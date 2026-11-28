@@ -324,7 +324,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
+    if n == 1 || n.is_multiple_of(5000) {
         tracing::info!(
             "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
@@ -352,8 +352,8 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
-    if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
-        SAID.store(n / 1000, Ordering::Relaxed);
+    if n >= 5000 * (SAID.load(Ordering::Relaxed) + 1) {
+        SAID.store(n / 5000, Ordering::Relaxed);
         tracing::info!(
             "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,

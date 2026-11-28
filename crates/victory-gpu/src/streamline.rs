@@ -122,7 +122,8 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT")
+                .map_or(!framegen && !fsr_framegen, |v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -354,6 +355,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// Highest frame index handed to `slGetNewFrameToken` across DLSS Super Resolution,
 /// DLSS Frame Generation, and PCL markers, so neither path ever jumps backwards.
 static TOKEN_FRAME: AtomicU32 = AtomicU32::new(0);
+/// Highest frame index already used by DLSS Super Resolution (`VIEWPORT_DLSS`), so two
+/// `record()` calls within the same `frame::current()` tick never reuse the same token.
+static LAST_DLSS_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
@@ -371,8 +375,24 @@ fn advance_token_frame(counter: &AtomicU32, hint: u32) -> u32 {
     }
 }
 
+/// Advances `counter` to at least `hint` and strictly past `last_dlss`, so two
+/// DLSS evaluations on `VIEWPORT_DLSS` never share a `FrameToken` (which
+/// Streamline rejects with `eErrorDuplicatedConstants`), while still sharing
+/// the current frame's token with Frame Generation when `counter` already
+/// advanced for the new frame.
+fn advance_dlss_token_frame(counter: &AtomicU32, last_dlss: &AtomicU32, hint: u32) -> u32 {
+    let min_dlss = last_dlss.load(Acquire).saturating_add(1);
+    let index = advance_token_frame(counter, hint.max(min_dlss));
+    last_dlss.store(index, Release);
+    index
+}
+
 fn monotonic_token_index(hint: u32) -> u32 {
     advance_token_frame(&TOKEN_FRAME, hint)
+}
+
+fn next_dlss_token_index(hint: u32) -> u32 {
+    advance_dlss_token_frame(&TOKEN_FRAME, &LAST_DLSS_TOKEN, hint)
 }
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
@@ -1571,7 +1591,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    let frame_index = monotonic_token_index(token_hint);
+    let frame_index = next_dlss_token_index(token_hint);
     let token = frame_token(sl, frame_index).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -2287,7 +2307,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    let present_only = std::env::var("VICTORY_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1");
+    asked.framegen = !present_only;
+    asked.present_hook = present_only;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -2545,7 +2567,7 @@ pub(crate) fn line(frames: f64) {
 mod failing_tests {
     use std::sync::atomic::AtomicU32;
 
-    use super::{advance_token_frame, dlss_failing, subject_matches};
+    use super::{advance_dlss_token_frame, advance_token_frame, dlss_failing, subject_matches};
 
     #[test]
     fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {
@@ -2559,16 +2581,22 @@ mod failing_tests {
     }
 
     #[test]
-    fn frame_tokens_never_go_backwards() {
+    fn frame_tokens_never_go_backwards_or_duplicate_dlss() {
         let counter = AtomicU32::new(0);
+        let last_dlss = AtomicU32::new(0);
         // Zero hint clamps to 1.
         assert_eq!(advance_token_frame(&counter, 0), 1);
-        // Menu presents advance the timeline to 500; first gameplay upscale cannot jump back to 1.
+        // Menu presents advance the timeline to 500; first gameplay upscale uses 500.
         assert_eq!(advance_token_frame(&counter, 500), 500);
-        assert_eq!(advance_token_frame(&counter, 1), 500);
-        // Next frame advances cleanly.
+        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 1), 500);
+        // A second DLSS evaluation within the same `frame::current()` tick advances to 501
+        // instead of reusing 500 (preventing `eErrorDuplicatedConstants`).
+        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 500), 501);
+        // Present for that frame shares 501, and present_ends advances to 502.
         assert_eq!(advance_token_frame(&counter, 501), 501);
-        assert_eq!(advance_token_frame(&counter, 499), 501);
+        assert_eq!(advance_token_frame(&counter, 502), 502);
+        // First DLSS evaluation of frame 502 shares 502.
+        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 502), 502);
     }
 
     #[test]

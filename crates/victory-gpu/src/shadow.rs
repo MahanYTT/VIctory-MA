@@ -5492,11 +5492,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let (buffer, card) = match card_for(size) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
+                static CARD_COPIES_LOGGED: AtomicU64 = AtomicU64::new(0);
+                let logged = CARD_COPIES_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                if logged <= 16 || logged.is_multiple_of(500) {
+                    tracing::info!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        count = logged,
+                        "a buffer's host copy is in the card's memory"
+                    );
+                }
                 let card = Card {
                     staging: buffer,
                     before: Mutex::default(),
