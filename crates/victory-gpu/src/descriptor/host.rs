@@ -1965,16 +1965,16 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static MOST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let custom = *MOST.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return custom.map_or(DYNAMIC, |c| c.clamp(DYNAMIC, (null / 2).max(DYNAMIC)));
     }
+    let most = custom.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
@@ -2297,14 +2297,8 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
             return None;
         };
         #[cfg(feature = "diagnostics")]
@@ -2313,6 +2307,45 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// Allocates `n` consecutive dynamic slots ([`HostHeap::dynamic`]); if the
+    /// ring is currently full across in-flight or queued submissions, wakes and
+    /// drains [`crate::queue::behind`] where allowed, settles completed GPU
+    /// flights to release their dynamic tables, and retries before giving up.
+    pub(crate) fn dynamic_or_reclaim(&self, n: u32) -> Option<u32> {
+        if let Some(first) = self.dynamic(n) {
+            return Some(first);
+        }
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        crate::queue::before_sync();
+        crate::queue::line_moved();
+        crate::host::settle_for_fence();
+        if let Some(first) = self.dynamic(n) {
+            return Some(first);
+        }
+        // When called from a `list::thin` worker thread (`no_drain_here`),
+        // `before_sync` is a no-op while `queue::behind`'s worker thread may
+        // still be pushing ready submissions to `Host`. Give it a few short
+        // passes to submit and land so their dynamic slots are released.
+        for _ in 0..16 {
+            if crate::queue::queued() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            crate::queue::line_moved();
+            crate::host::settle_for_fence();
+            if let Some(first) = self.dynamic(n) {
+                return Some(first);
+            }
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+        None
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
