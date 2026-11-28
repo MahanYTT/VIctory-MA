@@ -16,7 +16,8 @@
 >
 > **Labels.** Please label your issue or pull request so it reaches the right
 > list. If GitHub doesn't let you set labels, put the label in your title instead,
-> for example `[crash] Stops after the first cutscene`, and we'll set it.
+> for example `[crash] Stops after the first cutscene`: a bot turns the
+> tags into labels and takes them out of the title.
 >
 > - **What it is:** `bug`, `crash`, `performance`, `enhancement`, `question`,
 >   `documentation` or `report` (a test report or results, nothing to fix).
@@ -30,6 +31,10 @@
 > `pr-tests`. Add the area labels above too, and link the issue it fixes
 > (`Fixes #123`). Say how you tested it: your GPU, and what you saw before and
 > after.
+>
+> **Before you start on a fix,** search the open pull requests (and #1138) for
+> the issue number and the files you plan to change, and comment `/claim` on the
+> issue so others know you're on it. Opening a draft pull request early works too.
 
 ## Frame generation: what your card supports
 
