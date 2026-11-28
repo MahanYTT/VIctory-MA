@@ -532,6 +532,8 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // SAFETY: an open list; our root signature and pipeline; live source, count,
+    // scratch destination, and budget buffers in valid states.
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);

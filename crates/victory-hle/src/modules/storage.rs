@@ -87,18 +87,40 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
+fn used_bytes_uncached(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     entries
         .flatten()
         .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
+            Ok(m) if m.is_dir() => used_bytes_uncached(&e.path()),
             Ok(m) => m.len(),
             Err(_) => 0,
         })
         .sum()
+}
+
+/// Cached directory size (2 s TTL) to avoid synchronous recursive disk walks
+/// on the title's thread when it polls storage space repeatedly.
+fn used_bytes(dir: &Path) -> u64 {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(2);
+    static CACHE: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, at, bytes)) = cache.as_ref()
+        && path == dir
+        && at.elapsed() < TTL
+    {
+        return *bytes;
+    }
+    drop(cache);
+    let bytes = used_bytes_uncached(dir);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), Instant::now(), bytes));
+    bytes
 }
 
 /// What the host disk under `dir` has free (unlimited if unknown).

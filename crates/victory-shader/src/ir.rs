@@ -285,10 +285,10 @@ fn unspill(
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
-            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code < 105 => {
+            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code < 106 => {
                 Some((true, reg, *code, lane(k)?))
             }
-            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code < 105 => {
+            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code < 106 => {
                 Some((false, *reg, code, lane(k)?))
             }
             _ => None,
@@ -541,13 +541,13 @@ fn unspill(
         // scalars and leaves about 20 machine codes unused.
         let past = usize::from(PARKED);
         let mut free = [false; 256];
-        for c in (0..105).chain(108..=123) {
+        for c in (0..106).chain(108..=123) {
             free[c] = !used[c];
         }
         free[past..255].fill(true);
         let mut codes: Vec<Option<u8>> = vec![None; shared.len()];
         for &(lower, upper) in &pairs {
-            let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
+            let at = (108..123).chain((0..105).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
             // Not enough spare codes: leave the program as it is.
             let c = at?;
             (free[c], free[c + 1]) = (false, false);
@@ -555,7 +555,7 @@ fn unspill(
             codes[upper] = Some(c as u8 + 1);
         }
         for code in codes.iter_mut().filter(|c| c.is_none()) {
-            let c = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c])?;
+            let c = (108..=123).chain((0..106).rev()).chain(past..255).find(|&c| free[c])?;
             free[c] = false;
             *code = Some(c as u8);
         }
@@ -1766,10 +1766,10 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
+    let mut seen = RegSet::default();
+    r.retain(|&reg| {
+        let new = !contains(&seen, reg);
+        insert(&mut seen, reg);
         new
     });
     Ok(Some((r, w)))

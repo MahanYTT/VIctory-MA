@@ -61,13 +61,23 @@ impl Cache {
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(&output).and_then(|()| file.sync_all());
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(err) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
         }
-        published?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            let raced = matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+            ) && std::fs::metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+            if !raced {
+                return Err(err.into());
+            }
+        }
         Ok(path)
     }
 }
@@ -232,5 +242,30 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn concurrent_writers_publish_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    let conv = Upper {
+                        version: 1,
+                        runs: AtomicUsize::new(0),
+                    };
+                    cache.get_or_convert(&conv, b"shared-payload").unwrap()
+                })
+            })
+            .collect();
+        let paths: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for p in &paths {
+            assert_eq!(p, &paths[0]);
+            assert_eq!(std::fs::read(p).unwrap(), b"SHARED-PAYLOAD");
+        }
+        let dir = paths[0].parent().unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     }
 }

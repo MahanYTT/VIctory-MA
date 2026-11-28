@@ -1154,10 +1154,15 @@ fn open_unlocked(block: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
-    {
+    if done {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         opened.push(Opened { block, at, others, hot: hot() });
         TO_SETTLE.store(opened.len(), SeqCst);
+    } else {
+        for &other in &others {
+            TOLD.clear(other);
+        }
+        OPENING.clear(block);
     }
     #[cfg(feature = "diagnostics")]
     {

@@ -103,13 +103,16 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return out;
+    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
         form: text(victory_gpu::console::current().name()),
     };
-    // SAFETY: the caller passes room for the struct.
+    // SAFETY: checked non-null; the caller passes room for the struct.
     unsafe { out.write(info) };
     out
 }
@@ -270,7 +273,7 @@ mod device_type {
     pub(crate) fn module() -> HleModule {
         HleModule {
             name: "device type",
-            dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
+            dlls: &["advapi32.dll", "kernelbase.dll", "api-ms-win-core-registry-*"],
             exports: vec![
                 hle_export!(RegOpenKeyW),
                 hle_export!(RegOpenKeyExW),

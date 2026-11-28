@@ -970,43 +970,42 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let first = emit_program_plain(c, native, p, st, io, res);
-    let Ok((_, Some(wave))) = &first else {
-        return first;
-    };
-    if !loops_wave(native) || !st.host_wide.is_empty() {
-        return first;
-    }
-    let loops = lower::loop_branches(p, st);
-    if loops.is_empty() {
-        return first;
-    }
-    let needs = lower::take_needs();
-    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        emit_program_plain(c, native, p, &st, io, &res)
-    });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    match again {
-        Ok((shader, Some(w))) if w <= *wave => {
-            if why {
-                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+    if loops_wave(native) && st.host_wide.is_empty() && lower::uses_wave_size(native, p, st) {
+        let loops = lower::loop_branches(p, st);
+        if !loops.is_empty() {
+            let needs = lower::take_needs();
+            let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+                let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+                emit_program_plain(c, native, p, &st, io, &res)
+            });
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            let target = if native.wave64 {
+                lower::host_max_wave().min(64)
+            } else {
+                32
+            };
+            match again {
+                Ok((shader, Some(w))) if w <= target => {
+                    if why {
+                        eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+                    }
+                    lower::take_needs();
+                    return Ok((shader, Some(w)));
+                }
+                other => {
+                    if why {
+                        let what = match &other {
+                            Ok((_, w)) => format!("wave {w:?}"),
+                            Err(e) => e.to_string(),
+                        };
+                        eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+                    }
+                    lower::set_needs(needs);
+                }
             }
-            lower::take_needs();
-            Ok((shader, Some(w)))
-        }
-        other => {
-            if why {
-                let what = match &other {
-                    Ok((_, w)) => format!("wave {w:?}"),
-                    Err(e) => e.to_string(),
-                };
-                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
-            }
-            lower::set_needs(needs);
-            first
         }
     }
+    emit_program_plain(c, native, p, st, io, res)
 }
 
 fn emit_program_plain(
@@ -2753,7 +2752,7 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
+        super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -2764,8 +2763,7 @@ mod tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .unwrap();
-        l
+        .unwrap()
     }
 
     #[test]

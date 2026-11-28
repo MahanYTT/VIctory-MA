@@ -163,9 +163,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    // Ascending by size so evicting the largest buffers pops from the back in O(1).
+    spare.sort_by_key(|m| m.size);
+    let mut total: u64 = spare.iter().map(|m| m.size).sum();
+    let limit = kept();
+    while total > limit {
+        if let Some(evicted) = spare.pop() {
+            total -= evicted.size;
+        } else {
+            break;
+        }
     }
 }
 

@@ -202,6 +202,10 @@ trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> { None }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Whether host slot `slot` was connected on the last poll (without re-polling XInput).
+    fn pad_connected(&mut self, slot: usize) -> bool {
+        self.pad(slot).is_some()
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
@@ -611,6 +615,9 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        if was && !slot.connected {
+            slot.history.clear();
+        }
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -832,6 +839,9 @@ extern "system" fn temporal_reading(
         return fail(out, E_INVALIDARG);
     };
     let state = hub.state();
+    if !state.slots[index].connected {
+        return fail(out, DEVICE_DISCONNECTED);
+    }
     let history = &state.slots[index].history;
     hand(out, history.iter().rev().find(|r| r.timestamp <= time))
 }
@@ -1063,9 +1073,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
-        // The one pad is every host pad.
+        // The one pad is every host pad; check last polled connection without re-polling XInput.
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
+            if source.pad_connected(slot) {
                 source.rumble(slot, speed(low), speed(high));
             }
         }
@@ -1319,6 +1329,9 @@ mod host {
             };
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
+        fn pad_connected(&mut self, slot: usize) -> bool {
+            self.pads[slot].is_some()
+        }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
             // (`VICTORY_DUALSENSE`: 0 off, 1 both).
@@ -1369,7 +1382,7 @@ mod host {
                 .map(|(i, vk)| KeyState {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    scan_code: Some(vk).filter(|_| i < scripted_keys).and_then(super::letter_position).unwrap_or_else(|| {
+                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
                         // SAFETY: plain query.
                         unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
                     }),

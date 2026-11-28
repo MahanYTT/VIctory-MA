@@ -335,10 +335,12 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
+        let kind = MEM_RESERVE | MEM_COMMIT | if align >= 2 * MIB { PAGES_2M } else { 0 };
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
-            MEM_RESERVE | MEM_COMMIT,
+            kind,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
@@ -373,9 +375,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
+    // whole reservation (always below 4 GiB for 32-bit allocations), or a
+    // header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
+        if attributes & ALLOC_32BIT != 0 || (address as usize) < (1usize << 32) {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1801,6 +1804,31 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // Coalesce consecutive pages in `ops` that fall inside the same larger view
+    // so the view is unmapped and split once instead of once per page.
+    let mut i = 0;
+    while i < ops.len() {
+        let at = ops[i].at;
+        let larger = physical
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| at < **base + view.0 && (view.0 > PAGE || **base != at))
+            .map(|(base, view)| (*base, view.0));
+        if let Some((vbase, vsize)) = larger {
+            let vend = vbase + vsize;
+            let mut end = at + PAGE;
+            let mut j = i + 1;
+            while j < ops.len() && ops[j].at == end && end < vend {
+                end += PAGE;
+                j += 1;
+            }
+            unmap(physical, at, end - at);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -2167,15 +2195,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             // unmap; its own placeholder is there, and what stays of it
             // stays lazy.
             count(Soft::Gone, 1);
-            if at >= base && at + size <= end {
-                physical.holes.insert(at, size);
-            }
             if at < base {
                 map_lazy(physical, at, base - at, slice.clone(), None);
             }
             if at + size > end {
                 let index = slice.index + (end - at) / PAGE;
                 map_lazy(physical, end, at + size - end, Slice { index, ..slice }, None);
+            }
+            let (lo, hi) = (at.max(base), (at + size).min(end));
+            if lo < hi {
+                physical.holes.insert(lo, hi - lo);
             }
             continue;
         }
@@ -2189,15 +2218,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
-        }
         if at < base {
             map(physical, at, base - at, slice.clone());
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
+        }
+        if gone != 0 {
+            let (lo, hi) = (at.max(base), (at + size).min(end));
+            if lo < hi {
+                physical.holes.insert(lo, hi - lo);
+            }
         }
     }
 }
@@ -2826,10 +2858,17 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     unsafe { VirtualProtect(address, size, protect, old) }
 }
 
+pub(crate) fn materialize_if_lazy(address: usize, len: usize) {
+    if lazy_views() && len > 0 {
+        materialize_for(address, len, Touch::TitleCall);
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
+    let lazy = std::env::var_os("VICTORY_LAZY_VIEWS").is_some_and(|v| v == "1");
     let asks = [
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
@@ -2837,7 +2876,7 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: (soft || lazy).then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -3468,8 +3507,7 @@ mod tests {
             std::thread::scope(|s| {
                 let title = s.spawn(|| {
                     let mut n = 0u64;
-                    // SAFETY (the block): the first page is the title's all
-                    // the time; a fault would end the process.
+                    // SAFETY: the first page is the title's all the time; a fault would end the process.
                     unsafe {
                         while !stop.load(Ordering::Relaxed) {
                             assert_eq!((first as *const u64).read_volatile(), n);

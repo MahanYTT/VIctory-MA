@@ -560,8 +560,8 @@ impl Recorder {
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-        // SAFETY: a live buffer.
         let va = if is_buffer {
+            // SAFETY: a live buffer.
             unsafe { object.GetGPUVirtualAddress() }
         } else {
             0
@@ -1306,13 +1306,18 @@ unsafe extern "system" fn create_list(
                 iids.iter()
                     .all(|iid| query(p, iid).is_none_or(|q| q.as_raw() == p))
             });
+            let mut more = Vec::new();
             let mut all = vec![p];
             if !same {
-                all.extend(
-                    iids.iter()
-                        .filter_map(|iid| query(p, iid))
-                        .map(|q| q.as_raw()),
-                );
+                for iid in &iids {
+                    if let Some(q) = query(p, iid) {
+                        let raw = q.as_raw();
+                        if !all.contains(&raw) {
+                            all.push(raw);
+                            more.push(q);
+                        }
+                    }
+                }
             }
             {
                 let mut inner = lock(&state.inner);
@@ -1329,6 +1334,7 @@ unsafe extern "system" fn create_list(
                     Gone::List { ptr: q as usize },
                 );
             }
+            drop(more);
         }
         hr
     }

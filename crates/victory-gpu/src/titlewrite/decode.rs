@@ -389,16 +389,18 @@ fn arithmetic(alu: Alu, a: u64, b: u64, size: usize, keeps: bool, flags: u32) ->
 unsafe fn change(at: usize, size: usize, locked: bool, f: impl Fn(u64) -> u64) -> Option<u64> {
     if !locked {
         let mut bytes = [0u8; 8];
-        // SAFETY (both): by the caller.
-        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), size) };
-        let was = u64::from_le_bytes(bytes);
-        unsafe { std::ptr::copy_nonoverlapping(f(was).to_le_bytes().as_ptr(), at as *mut u8, size) };
-        return Some(was);
+        // SAFETY: by the caller, `at` is readable and writable for `size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), size);
+            let was = u64::from_le_bytes(bytes);
+            std::ptr::copy_nonoverlapping(f(was).to_le_bytes().as_ptr(), at as *mut u8, size);
+            return Some(was);
+        }
     }
     if !at.is_multiple_of(size) {
         return None;
     }
-    // SAFETY (all): by the caller, and aligned.
+    // SAFETY: by the caller, `at` is aligned and readable/writable for `size` bytes.
     Some(unsafe {
         match size {
             1 => u64::from(AtomicU8::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u8)).ok()?),
@@ -421,8 +423,10 @@ impl Store {
             return None;
         }
         let mut there = [0u8; 32];
-        // SAFETY: by the caller (32 bytes at the most).
-        unsafe { std::ptr::copy_nonoverlapping(self.at as *const u8, there.as_mut_ptr(), self.size) };
+        // Probe safely in case an unaligned vector store straddles into an unmapped 4 KiB page.
+        if !crate::host::read_into(self.at as *const u8, &mut there[..self.size]) {
+            return None;
+        }
         match self.op {
             Op::Put(bytes) => Some((there[..self.size] == bytes[..self.size], c.EFlags)),
             Op::Alu { alu, with, keeps } => {
@@ -460,7 +464,7 @@ impl Store {
         match self.op {
             Op::Put(bytes) => {
                 // As one, for those the processor stores as one.
-                // SAFETY (all): by the caller, aligned where it must be.
+                // SAFETY: by the caller, `to` is writable for `size` bytes and aligned where required.
                 unsafe {
                     let low = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
                     match size {
@@ -474,6 +478,7 @@ impl Store {
             }
             Op::Alu { alu, with, keeps } => {
                 let flags = c.EFlags;
+                // SAFETY: by the caller, `to` is readable and writable for `size` bytes.
                 let Some(was) = (unsafe { change(to, size, locked, |v| arithmetic(alu, v, with, size, keeps, flags).0) }) else {
                     return false;
                 };
@@ -481,6 +486,7 @@ impl Store {
             }
             Op::Xchg(register) => {
                 let value = register.get(c) & m;
+                // SAFETY: by the caller, `to` is readable and writable for `size` bytes.
                 let Some(was) = (unsafe { change(to, size, true, |_| value) }) else {
                     return false;
                 };
@@ -488,6 +494,7 @@ impl Store {
             }
             Op::Xadd(register) => {
                 let value = register.get(c);
+                // SAFETY: by the caller, `to` is readable and writable for `size` bytes.
                 let Some(was) = (unsafe { change(to, size, locked, |v| v.wrapping_add(value) & m) }) else {
                     return false;
                 };
@@ -496,6 +503,7 @@ impl Store {
             }
             Op::Cmpxchg(register) => {
                 let (value, expected) = (register.get(c) & m, c.Rax & m);
+                // SAFETY: by the caller, `to` is readable and writable for `size` bytes.
                 let Some(was) = (unsafe { change(to, size, locked, |v| if v & m == expected { value } else { v }) }) else {
                     return false;
                 };

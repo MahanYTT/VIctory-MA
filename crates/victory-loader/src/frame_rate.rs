@@ -64,10 +64,11 @@ pub fn parse_interval_ms(spec: &str) -> Option<f64> {
 /// "no limit"). `VICTORY_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
-    match title_fps.map(str::trim) {
+    match title_fps.map(str::trim).filter(|s| !s.is_empty()) {
         Some("off") => None,
         Some(rate) => rate.parse::<u32>().ok().filter(|r| *r <= 1000),
-        None if interval_ms <= 0.0 => Some(0),
+        None if !interval_ms.is_finite() || interval_ms < 0.0 => None,
+        None if interval_ms == 0.0 => Some(0),
         None => Some(((1000.0 / interval_ms).round() as u32).clamp(1, 1000)),
     }
 }

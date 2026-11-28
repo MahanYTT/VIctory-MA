@@ -20,6 +20,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -73,10 +74,10 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
 }
 
 pub struct Stream {
@@ -85,7 +86,7 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
-    convolver: Option<convolve::Convolver>,
+    convolver: Mutex<Option<convolve::Convolver>>,
 }
 
 /// One block of work.
@@ -174,8 +175,17 @@ pub extern "system" fn XDspActivate(
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
     let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
-        // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+        let mut ir_copy = vec![0f32; ir_floats as usize];
+        // SAFETY: the title's description says the impulse response holds `ir_floats` floats;
+        // copying as raw bytes tolerates any pointer alignment in the packed `StreamDesc`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ir.cast::<u8>(),
+                ir_copy.as_mut_ptr().cast::<u8>(),
+                ir_copy.len() * size_of::<f32>(),
+            );
+        }
+        convolve::Convolver::new(&ir_copy)
     } else {
         None
     };
@@ -202,12 +212,12 @@ pub extern "system" fn XDspActivate(
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
-        convolver,
+        convolver: Mutex::new(convolver),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -240,29 +250,41 @@ pub extern "system" fn XDspSubmitCommand(
         return E_INVALIDARG;
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let (stream, command) = unsafe { (&*stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
-        };
-        convolver.process(input, output, command.gains[0] * gain());
+    let mut guard = stream.convolver.lock().unwrap_or_else(|e| e.into_inner());
+    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = guard.as_mut() {
+        let mut input = vec![0f32; samples];
+        let mut output = vec![0f32; samples];
+        // SAFETY: copying via raw bytes tolerates unaligned title buffers and
+        // overlapping/in-place `command.input == command.output` without aliasing UB.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                command.input.cast::<u8>(),
+                input.as_mut_ptr().cast::<u8>(),
+                samples * size_of::<f32>(),
+            );
+        }
+        convolver.process(&input, &mut output, command.gains[0] * gain());
+        // SAFETY: `command.output` holds `samples` f32 values; byte copy tolerates any alignment.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                output.as_ptr().cast::<u8>(),
+                command.output.cast::<u8>(),
+                samples * size_of::<f32>(),
+            );
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        unsafe { std::ptr::write_bytes(command.output.cast::<u8>(), 0, samples * size_of::<f32>()) };
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    drop(guard);
+    let next = stream.status.submitted.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    stream.status.result.store(S_OK, Ordering::Release);
+    stream.status.completed.store(next, Ordering::Release);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { ticket.write(next) };
+        unsafe { ticket.write_unaligned(next) };
     }
     S_OK
 }
@@ -323,7 +345,12 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Acquire),
+                (*status).result.load(Ordering::Acquire),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);

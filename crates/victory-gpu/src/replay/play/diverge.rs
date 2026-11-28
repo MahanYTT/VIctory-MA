@@ -1271,8 +1271,8 @@ impl Player {
         // The arguments it ran with.
         if let Some(Cmd::Indirect { args, at, .. }) = unit.cmds.get(unit.to - 1)
             && let Some((p, part)) = reader.parts.iter().enumerate().find(|(_, p)| p.id == *args)
+            && let Some(bytes) = reader.bytes(part).get(*at as usize..)
         {
-            let bytes = &reader.bytes(part)[*at as usize..];
             let words: Vec<u32> = bytes
                 .chunks_exact(4)
                 .take(8)

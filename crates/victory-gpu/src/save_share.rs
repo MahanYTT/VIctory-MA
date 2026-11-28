@@ -79,6 +79,7 @@ pub fn share() -> Option<PathBuf> {
 }
 
 fn now() -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    // SAFETY: SYSTEMTIME is a plain C struct where all-zeroes is valid.
     let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
     // SAFETY: fills a plain structure of ours.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
@@ -103,6 +104,8 @@ mod zip {
 
     /// The most a zip may unpack to (all its files together).
     pub const MOST: u64 = 1 << 30;
+    /// The most a single file in a save zip may unpack to (128 MiB).
+    pub const MOST_ENTRY: usize = 128 << 20;
     const LOCAL: u32 = 0x0403_4b50;
     const CENTRAL: u32 = 0x0201_4b50;
     const END: u32 = 0x0605_4b50;
@@ -117,14 +120,57 @@ mod zip {
         (rc == zlib_rs::ReturnCode::Ok && packed.len() < data.len()).then(|| packed.to_vec())
     }
 
-    fn inflate(packed: &[u8], size: usize) -> Option<Vec<u8>> {
-        if size == 0 {
-            return Some(Vec::new());
+    pub(super) fn inflate(packed: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+        if expected_size > MOST_ENTRY {
+            return None;
         }
-        let mut out = vec![0u8; size];
-        let (got, rc) = zlib_rs::decompress_slice(&mut out, packed, zlib_rs::InflateConfig { window_bits: -15 });
-        let n = got.len();
-        (rc == zlib_rs::ReturnCode::Ok && n == size).then_some(out)
+        let mut state = zlib_rs::Inflate::new(false, 15);
+        if expected_size == 0 {
+            let mut extra = [0u8; 1];
+            let status = state
+                .decompress(packed, &mut extra, zlib_rs::InflateFlush::NoFlush)
+                .ok()?;
+            return (status == zlib_rs::Status::StreamEnd && state.total_out() == 0).then(Vec::new);
+        }
+        // Grow incrementally via streaming inflate instead of allocating `expected_size`
+        // upfront from an untrusted zip header.
+        let mut out = Vec::new();
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        loop {
+            if out_pos == expected_size {
+                let mut extra = [0u8; 1];
+                let status = state
+                    .decompress(&packed[in_pos..], &mut extra, zlib_rs::InflateFlush::NoFlush)
+                    .ok()?;
+                return (status == zlib_rs::Status::StreamEnd
+                    && state.total_out() as usize == expected_size)
+                    .then_some(out);
+            }
+            if out_pos == out.len() {
+                let next_len = if out.is_empty() {
+                    expected_size.min(packed.len().saturating_mul(4).clamp(4096, 64 * 1024))
+                } else {
+                    out.len().saturating_mul(2).min(expected_size)
+                };
+                out.resize(next_len, 0);
+            }
+            let status = state
+                .decompress(&packed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
+                .ok()?;
+            let next_in = state.total_in() as usize;
+            let next_out = state.total_out() as usize;
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    out.truncate(next_out);
+                    return (next_out == expected_size).then_some(out);
+                }
+                zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            }
+        }
     }
 
     /// The zip of `entries`, dated `(time, date)` (MS-DOS form).
@@ -209,24 +255,37 @@ mod zip {
             let (packed, size) = (u32_at(b, at + 20)? as usize, u32_at(b, at + 24)? as usize);
             let (name_len, extra, comment) = (u16_at(b, at + 28)? as usize, u16_at(b, at + 30)? as usize, u16_at(b, at + 32)? as usize);
             let local = u32_at(b, at + 42)? as usize;
-            let name = b.get(at + 46..at + 46 + name_len).ok_or_else(|| bad("the zip is cut short"))?;
+            let name_start = at.checked_add(46).ok_or_else(|| bad("the zip is cut short"))?;
+            let name_end = name_start.checked_add(name_len).ok_or_else(|| bad("the zip is cut short"))?;
+            let name = b.get(name_start..name_end).ok_or_else(|| bad("the zip is cut short"))?;
             let name = String::from_utf8_lossy(name).replace('\\', "/");
-            at += 46 + name_len + extra + comment;
+            at = name_end
+                .checked_add(extra)
+                .and_then(|v| v.checked_add(comment))
+                .ok_or_else(|| bad("the zip is cut short"))?;
             if flags & 1 != 0 {
                 return Err(bad("the zip has a password"));
             }
             if packed == 0xffff_ffff || size == 0xffff_ffff {
                 return Err(bad("zip64 files are not read"));
             }
-            total += size as u64;
+            if size > MOST_ENTRY {
+                return Err(bad("a file in the zip is larger than a save file can be"));
+            }
+            total = total.saturating_add(size as u64);
             if total > MOST {
                 return Err(bad("the zip unpacks to more than a save can be"));
             }
             if u32_at(b, local)? != LOCAL {
                 return Err(bad("the zip is damaged"));
             }
-            let start = local + 30 + u16_at(b, local + 26)? as usize + u16_at(b, local + 28)? as usize;
-            let body = b.get(start..start + packed).ok_or_else(|| bad("the zip is cut short"))?;
+            let start = local
+                .checked_add(30)
+                .and_then(|v| v.checked_add(u16_at(b, local + 26).ok()? as usize))
+                .and_then(|v| v.checked_add(u16_at(b, local + 28).ok()? as usize))
+                .ok_or_else(|| bad("the zip is cut short"))?;
+            let body_end = start.checked_add(packed).ok_or_else(|| bad("the zip is cut short"))?;
+            let body = b.get(start..body_end).ok_or_else(|| bad("the zip is cut short"))?;
             let data = match method {
                 0 if packed == size => body.to_vec(),
                 8 => inflate(body, size).ok_or_else(|| bad(format!("{name}: damaged in the zip")))?,
@@ -255,26 +314,67 @@ fn gather(dir: &Path, prefix: &str, out: &mut Vec<zip::Entry>) -> io::Result<()>
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<io::Result<_>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
-        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
-        if entry.file_type()?.is_dir() && is_settings(&entry.file_name().to_string_lossy()) {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
             continue;
         }
-        if entry.file_type()?.is_dir() {
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        if file_type.is_dir() && is_settings(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if file_type.is_dir() {
             gather(&entry.path(), &name, out)?;
-        } else {
+        } else if file_type.is_file() {
             out.push((name, std::fs::read(entry.path())?));
         }
     }
     Ok(())
 }
 
+/// Whether `component` is a Windows reserved DOS device name (matching the trimmed
+/// stem before `.`, case-insensitive).
+fn is_reserved_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Where an entry of a zip goes in `<data>\<title id>`: `saves/...` or
 /// `storage/...`, with at most one folder around them. `None`: not part of
-/// a save (a readme, say). A name that could reach out of the folder is refused.
+/// a save (a readme, say). A name that could reach out of the folder or hit a
+/// Windows reserved device name is refused.
 fn place(name: &str) -> io::Result<Option<PathBuf>> {
     let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     for p in &parts {
-        if *p == ".." || p.chars().any(|c| c.is_control() || r#"<>:"|?*"#.contains(c)) || p.ends_with([' ', '.']) {
+        if *p == ".."
+            || p.chars().any(|c| c.is_control() || r#"<>:"|?*"#.contains(c))
+            || p.ends_with([' ', '.'])
+            || is_reserved_device_name(p)
+        {
             return Err(bad(format!("{name}: not a name a save has")));
         }
     }
@@ -288,14 +388,27 @@ fn place(name: &str) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Writes the save in `data` into a new zip `<name>.zip` in `share`. The zip.
+/// Picks `<name>.zip` in `share`, or `<name> (2).zip`, `<name> (3).zip`, ... if it already exists.
+fn unique_zip(share: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let base = share.join(format!("{name}.zip"));
+    let base_part = share.join(format!("{name}.zip.part"));
+    if !base.exists() && !base_part.exists() {
+        return Ok((base, base_part));
+    }
+    for n in 2u32..=10_000 {
+        let candidate = share.join(format!("{name} ({n}).zip"));
+        let part = share.join(format!("{name} ({n}).zip.part"));
+        if !candidate.exists() && !part.exists() {
+            return Ok((candidate, part));
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("too many exports named {name}")))
+}
+
+/// Writes the save in `data` into a new zip `<name>.zip` (or `<name> (2).zip`, ...) in `share`.
 pub fn export(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     if !data.join(NEEDED).is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no save yet"));
-    }
-    let to = share.join(format!("{name}.zip"));
-    if to.exists() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", to.display())));
     }
     let mut entries = Vec::new();
     for part in PARTS {
@@ -306,8 +419,8 @@ pub fn export(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     }
     let bytes = zip::write(&entries, dos_now())?;
     std::fs::create_dir_all(share)?;
+    let (to, part) = unique_zip(share, name)?;
     // Written whole under another name first: a zip is never seen half written.
-    let part = share.join(format!("{name}.zip.part"));
     std::fs::write(&part, bytes)?;
     std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     Ok(to)
@@ -337,18 +450,22 @@ pub fn exports(share: &Path) -> Vec<String> {
 }
 
 /// Copies the folder `from` into `to` (made), with everything in it (`settings`: also the
-/// game's settings containers).
+/// game's settings containers). Symlinks are skipped.
 fn copy_dir(from: &Path, to: &Path, settings: bool) -> io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if file_type.is_dir() {
             if !settings && is_settings(&entry.file_name().to_string_lossy()) {
                 continue;
             }
             copy_dir(&entry.path(), &target, settings)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(entry.path(), &target)?;
         }
     }
@@ -401,21 +518,20 @@ pub fn stage(data: &Path, share: &Path, name: &str) -> io::Result<()> {
     done
 }
 
-/// Moves the game's settings containers in `old` (the save being replaced) to the same places
-/// in `new` (the import, which has none), so the player's settings outlast the import.
+/// Copies the game's settings containers from `old` (the save being replaced) to the same
+/// places in `new` (the import, which has none), leaving `old` intact in case swap rolls back.
 fn keep_settings(old: &Path, new: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(old)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || !file_type.is_dir() {
             continue;
         }
         let target = new.join(entry.file_name());
         if is_settings(&entry.file_name().to_string_lossy()) {
             if !target.exists() {
                 std::fs::create_dir_all(new)?;
-                if std::fs::rename(entry.path(), &target).is_err() {
-                    copy_dir(&entry.path(), &target, true)?;
-                }
+                copy_dir(&entry.path(), &target, true)?;
             }
         } else {
             keep_settings(&entry.path(), &target)?;
@@ -430,9 +546,9 @@ pub fn staged(data: &Path) -> bool {
 }
 
 /// Puts a staged import in place: the save there now is zipped first (into
-/// `share`, else `<data>\save-backups`), then each part of the import takes
-/// the place of the one it replaces (a part the import lacks is kept). The
-/// backup, or `None` when nothing was staged.
+/// `share`, else `<data>\save-backups`), then each part of the import is
+/// swapped into place via `*.before-import` with full rollback on error so
+/// live saves are never lost. The backup, or `None` when nothing was staged.
 pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBuf>> {
     let pending = data.join(PENDING);
     if !staged(data) {
@@ -448,6 +564,7 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
     } else {
         None
     };
+    let mut plan: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for part in PARTS {
         let new = pending.join(part);
         if !new.is_dir() {
@@ -457,11 +574,45 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
         if old.is_dir() {
             keep_settings(&old, &new)?;
         }
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
+        let prev = data.join(format!("{part}.before-import"));
+        plan.push((new, old, prev));
+    }
+    let mut swapped: Vec<(PathBuf, PathBuf, PathBuf, bool)> = Vec::new();
+    let swap_result: io::Result<()> = (|| {
+        for (new, old, prev) in &plan {
+            if prev.exists() {
+                std::fs::remove_dir_all(prev)?;
+            }
+            let had_old = old.exists();
+            if had_old {
+                std::fs::rename(old, prev)?;
+            }
+            swapped.push((new.clone(), old.clone(), prev.clone(), had_old));
+            if std::fs::rename(new, old).is_err() {
+                copy_dir(new, old, true)?;
+            }
         }
-        if std::fs::rename(&new, &old).is_err() {
-            copy_dir(&new, &old, true)?;
+        Ok(())
+    })();
+    if let Err(err) = swap_result {
+        for (new, old, prev, had_old) in swapped.into_iter().rev() {
+            if old.exists() {
+                // Return the moved staged dir back into `pending` if possible, else remove partial copy.
+                if !new.exists() && std::fs::rename(&old, &new).is_ok() {
+                    // restored staged part
+                } else {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+            }
+            if had_old && prev.exists() {
+                let _ = std::fs::rename(&prev, &old);
+            }
+        }
+        return Err(err);
+    }
+    for (_new, _old, prev, had_old) in swapped {
+        if had_old && prev.exists() {
+            let _ = std::fs::remove_dir_all(&prev);
         }
     }
     std::fs::remove_dir_all(&pending)?;
@@ -526,8 +677,16 @@ mod tests {
         assert_eq!(out, share.join("save 1.zip"));
         assert!(std::fs::metadata(&out).unwrap().len() < 10_000, "deflated");
         assert_eq!(read(&mine.join(SLOT)), big);
-        assert!(export(&mine, &share, "save 1").is_err(), "an export never writes over another");
-        assert_eq!(exports(&share), ["save 1.zip"]);
+        let second = export(&mine, &share, "save 1").unwrap();
+        assert_eq!(second, share.join("save 1 (2).zip"), "a repeat export picks a new name instead of overwriting");
+        let third_out = export(&mine, &share, "save 1").unwrap();
+        assert_eq!(third_out, share.join("save 1 (3).zip"));
+        assert!(out.is_file());
+        let listed = exports(&share);
+        assert_eq!(listed.len(), 3);
+        assert!(listed.contains(&"save 1.zip".to_owned()));
+        assert!(listed.contains(&"save 1 (2).zip".to_owned()));
+        assert!(listed.contains(&"save 1 (3).zip".to_owned()));
         // Import on the other PC: staged, put in place at the next start.
         stage(&theirs, &share, "save 1.zip").unwrap();
         assert!(staged(&theirs));
@@ -665,6 +824,75 @@ mod tests {
         stage(&data, &share, "old export").unwrap();
         apply(&data, &share, "t").unwrap();
         assert_eq!(read(&data.join(SLOT)), "old");
+        for f in [data, share] {
+            let _ = std::fs::remove_dir_all(f);
+        }
+    }
+
+    #[test]
+    fn reserved_windows_device_names_are_refused() {
+        for bad_name in [
+            "saves/CON",
+            "saves/prn.txt",
+            "saves/AUX.bin",
+            "saves/nul",
+            "saves/COM1",
+            "saves/com9.dat",
+            "saves/LPT1.sav",
+            "saves/lpt9",
+            "saves/CON .txt",
+            "storage/NUL/file",
+        ] {
+            assert!(place(bad_name).is_err(), "{bad_name} must be refused");
+        }
+        for ok_name in ["saves/CONSOLE", "saves/COM0", "saves/LPT0", "saves/NULL", "saves/normal.dat"] {
+            assert!(place(ok_name).is_ok(), "{ok_name} should be allowed");
+        }
+    }
+
+    #[test]
+    fn zip_inflate_caps_single_entry_and_streams_without_trusting_header_size() {
+        // Above per-entry cap is rejected immediately.
+        assert!(zip::inflate(&[0x03, 0x00], zip::MOST_ENTRY + 1).is_none());
+        // Tiny compressed payload claiming a huge size fails cleanly without allocating it.
+        assert!(zip::inflate(&[0x03, 0x00], zip::MOST_ENTRY).is_none());
+        // Empty raw deflate stream with expected size 0 succeeds.
+        assert_eq!(zip::inflate(&[0x03, 0x00], 0), Some(Vec::new()));
+        // Corrupt stream claiming a huge size fails cleanly.
+        assert!(zip::inflate(b"not deflate bytes", 64 << 20).is_none());
+        // Valid multi-chunk stream round-trips through streaming inflate.
+        let payload = "victory-save-data-0123456789 ".repeat(8_000);
+        let zipped = zip::write(&[(SLOT.to_owned(), payload.as_bytes().to_vec())], (0, 0)).unwrap();
+        let entries = zip::read(&zipped).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, payload.as_bytes());
+    }
+
+    #[test]
+    fn apply_rolls_back_all_parts_if_swap_fails_midway() {
+        let (data, share) = (folder("rollback-data"), folder("rollback-share"));
+        let user = "saves/0009000000000001/00000000-0000-0000-0000-00007952987a";
+        let settings = format!("{user}/SettingsProfileSettings~0b4e25fca06268d0/v5/0");
+        put(&data.join(SLOT), "original progress");
+        put(&data.join(&settings), "original settings");
+        put(&data.join("storage/lock.bin"), "original storage");
+
+        // Stage a replacement with both `saves` and `storage`.
+        let pending = data.join(PENDING);
+        put(&pending.join(SLOT), "new progress");
+        put(&pending.join("storage/lock.bin"), "new storage");
+
+        // Hold an open handle inside `data/storage` so renaming `data/storage` fails on Windows
+        // AFTER `data/saves` has already been swapped; rollback must restore both parts.
+        let held = std::fs::File::open(data.join("storage/lock.bin")).unwrap();
+        let err = apply(&data, &share, "rollback-test");
+        drop(held);
+        assert!(err.is_err(), "locked storage directory should force swap failure");
+        assert_eq!(read(&data.join(SLOT)), "original progress");
+        assert_eq!(read(&data.join(&settings)), "original settings");
+        assert_eq!(read(&data.join("storage/lock.bin")), "original storage");
+        assert!(!data.join("saves.before-import").exists());
+        assert!(!data.join("storage.before-import").exists());
         for f in [data, share] {
             let _ = std::fs::remove_dir_all(f);
         }

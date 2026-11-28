@@ -134,6 +134,8 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes actually allocated in card VRAM for this copy (0 when backed by shared system RAM).
+    vram_bytes: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -1705,7 +1707,7 @@ fn workers() -> &'static Workers {
                                 std::hint::spin_loop();
                             }
                             turns = turns.wrapping_add(1);
-                            if turns % 16 == 0 {
+                            if turns.is_multiple_of(16) {
                                 std::thread::yield_now();
                             }
                         }
@@ -2926,10 +2928,12 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            if card.vram_bytes > 0 {
+                if window {
+                    WINDOW_CARD_BYTES.fetch_sub(card.vram_bytes, Ordering::Relaxed);
+                } else {
+                    CARD_BYTES[0].fetch_sub(card.vram_bytes, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4897,6 +4901,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                vram_bytes: len.next_multiple_of(PIECE as u64),
             });
         }
         let shadow = Arc::new(shadow);
@@ -5054,6 +5059,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            vram_bytes: 0,
         });
         Some(shadow)
     }
@@ -5499,6 +5505,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    vram_bytes: size,
                 };
                 (on_card, Some(card))
             }
@@ -5702,19 +5709,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room {
+        if USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+            let made = host.uav_buffer(len);
+            if made.is_none() {
+                USED.fetch_sub(len, Ordering::Relaxed);
+            }
+            made
+        } else {
+            USED.fetch_sub(len, Ordering::Relaxed);
+            None
+        }
     } else {
         None
     };
-    let buffer = match on_card {
-        Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+    let (buffer, vram_bytes) = match on_card {
+        Some(buffer) => {
+            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            (buffer, len)
+        }
+        None => (host.shared_buffer(len)?.0, 0),
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -5728,6 +5745,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        vram_bytes,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -5818,6 +5836,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                vram_bytes: len,
             };
             (on_card, Some(card))
         }
@@ -5886,12 +5905,22 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
+    let mut retired = Vec::new();
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            let keep = Arc::strong_count(shadow) > 1
+                || crate::host::references(&shadow.buffer) > 1
+                || *used + LATELY > now;
+            if !keep {
+                retired.push(shadow.clone());
+            }
+            keep
         });
+    }
+    for shadow in retired {
+        crate::host::retire(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));

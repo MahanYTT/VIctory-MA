@@ -204,7 +204,13 @@ impl GraphicsState {
                     );
                     self.names = elements
                         .iter()
-                        .map(|e| CStr::from_ptr(e.SemanticName.0.cast()).to_owned())
+                        .map(|e| {
+                            if e.SemanticName.0.is_null() {
+                                c"".to_owned()
+                            } else {
+                                CStr::from_ptr(e.SemanticName.0.cast()).to_owned()
+                            }
+                        })
                         .collect();
                     self.inputs = elements
                         .iter()

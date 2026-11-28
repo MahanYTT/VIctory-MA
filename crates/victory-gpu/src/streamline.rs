@@ -349,10 +349,31 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
-/// Upscalings noted so far (their ids).
+/// Upscalings noted so far (their job ids for `PENDING`/`SUBMITTED` lookup).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// Highest frame index handed to `slGetNewFrameToken` across DLSS Super Resolution,
+/// DLSS Frame Generation, and PCL markers, so neither path ever jumps backwards.
+static TOKEN_FRAME: AtomicU32 = AtomicU32::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// Advances a monotonic frame-token counter to at least `hint` (never 0) and
+/// returns the resulting index for `slGetNewFrameToken`.
+fn advance_token_frame(counter: &AtomicU32, hint: u32) -> u32 {
+    let hint = hint.max(1);
+    let mut cur = counter.load(Acquire);
+    loop {
+        let next = cur.max(hint);
+        match counter.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn monotonic_token_index(hint: u32) -> u32 {
+    advance_token_frame(&TOKEN_FRAME, hint)
+}
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
@@ -516,7 +537,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    verify_signature(&path, "NVIDIA Corporation")?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
@@ -767,25 +788,147 @@ pub fn d3d12_core_path() -> Option<PathBuf> {
 /// `Err`: Windows' error code.
 pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-    let name = wide(path);
-    // SAFETY: a NUL-terminated path; the module stays loaded for the life of the process.
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = wide(&full);
+    // Its own folder and System32 only, never CWD or PATH.
+    // SAFETY: a NUL-terminated full path; the module stays loaded for the life of the process.
     let (module, code) = unsafe {
-        let module = LoadLibraryW(name.as_ptr());
+        let module = LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         (module, if module.is_null() { GetLastError() } else { 0 })
     };
     if module.is_null() {
-        tracing::warn!(dll = %path.display(), code, "{what}: did not load");
+        tracing::warn!(dll = %full.display(), code, "{what}: did not load");
         Err(code)
     } else {
-        tracing::info!(dll = %path.display(), "{what}: loaded");
+        tracing::info!(dll = %full.display(), "{what}: loaded");
         Ok(())
     }
 }
 
-/// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
-/// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+/// Whether `subject` (the Authenticode signer certificate's display name / CN) matches the
+/// expected publisher `expected_cn` at a word/punctuation boundary (case-insensitive).
+fn subject_matches(subject: &str, expected_cn: &str) -> bool {
+    let s = subject.trim();
+    let e = expected_cn.trim();
+    !e.is_empty()
+        && s.len() >= e.len()
+        && s.get(..e.len()).is_some_and(|head| head.eq_ignore_ascii_case(e))
+        && matches!(s.as_bytes().get(e.len()), None | Some(b',' | b' ' | b'.'))
+}
+
+/// Checks that the embedded Authenticode signer certificate of `file` belongs to `expected_cn`.
+fn verify_signer(file: &[u16], path: &Path, expected_cn: &str) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let mut store: HCERTSTORE = std::ptr::null_mut();
+    let mut msg: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `file` is NUL-terminated UTF-16; `store` and `msg` are valid out pointers
+    // freed by `Cleanup` on every exit path.
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            file.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut store,
+            &mut msg,
+            std::ptr::null_mut(),
+        )
+    };
+    struct Cleanup {
+        store: HCERTSTORE,
+        msg: *mut c_void,
+        cert: *const CERT_CONTEXT,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: each handle/context was returned by CryptoAPI and is released at most once.
+            unsafe {
+                if !self.cert.is_null() {
+                    CertFreeCertificateContext(self.cert);
+                }
+                if !self.msg.is_null() {
+                    CryptMsgClose(self.msg);
+                }
+                if !self.store.is_null() {
+                    CertCloseStore(self.store, 0);
+                }
+            }
+        }
+    }
+    let mut cleanup = Cleanup { store, msg, cert: std::ptr::null() };
+    if ok == 0 || store.is_null() || msg.is_null() {
+        return Err(format!("{} has no readable embedded Authenticode signature", path.display()));
+    }
+    let mut signer_bytes: u32 = 0;
+    // SAFETY: `msg` is a valid HCRYPTMSG; queries required buffer length.
+    let ok = unsafe { CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, std::ptr::null_mut(), &mut signer_bytes) };
+    if ok == 0 || (signer_bytes as usize) < size_of::<CMSG_SIGNER_INFO>() {
+        return Err(format!("{} signer info could not be read", path.display()));
+    }
+    let mut buf = vec![0u64; (signer_bytes as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: `buf` is 8-byte aligned and at least `signer_bytes` bytes long.
+    let ok = unsafe { CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, buf.as_mut_ptr().cast(), &mut signer_bytes) };
+    if ok == 0 {
+        return Err(format!("{} signer info could not be read", path.display()));
+    }
+    // SAFETY: `CryptMsgGetParam` populated `CMSG_SIGNER_INFO` at the start of `buf`.
+    let signer = unsafe { &*buf.as_ptr().cast::<CMSG_SIGNER_INFO>() };
+    let cert_info = CERT_INFO {
+        Issuer: signer.Issuer,
+        SerialNumber: signer.SerialNumber,
+        ..Default::default()
+    };
+    // SAFETY: `store` is valid and `cert_info` holds the signer's Issuer and SerialNumber.
+    let cert = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&raw const cert_info).cast(),
+            std::ptr::null(),
+        )
+    };
+    cleanup.cert = cert;
+    if cert.is_null() {
+        return Err(format!("{} signer certificate was not found", path.display()));
+    }
+    let mut name_buf = [0u16; 256];
+    // SAFETY: `cert` is a valid `CERT_CONTEXT`; `name_buf` receives up to 256 UTF-16 units including NUL.
+    let len = unsafe {
+        CertGetNameStringW(
+            cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as u32,
+        )
+    } as usize;
+    if len <= 1 {
+        return Err(format!("{} signer certificate has no subject name", path.display()));
+    }
+    let subject = String::from_utf16_lossy(&name_buf[..(len - 1).min(name_buf.len())]);
+    if !subject_matches(&subject, expected_cn) {
+        return Err(format!("{} is signed by '{subject}', expected '{expected_cn}'", path.display()));
+    }
+    Ok(())
+}
+
+/// The Authenticode signature of `path` (NVIDIA or AMD signs its DLLs), checked
+/// without going online, and verified to belong to `expected_cn`.
+fn verify_signature(path: &Path, expected_cn: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -810,11 +953,10 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+    if code != 0 {
+        return Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32));
     }
+    verify_signer(&file, path, expected_cn)
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -969,20 +1111,46 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     }
 }
 
+/// Wraps a native COM interface in Streamline's proxy via `slUpgradeInterface`.
+///
+/// Refcount contract (`sl.interposer.dll`): `slUpgradeInterface(void**)` queries the
+/// input COM object (`QueryInterface`, adding +1 to the native object's refcount) to
+/// back the new proxy (proxy refcount 1) and overwrites `*baseInterface` without
+/// releasing the caller's original reference:
+/// - `base` keeps its original reference and drops/releases it normally on the caller
+///   side (`device` stays owned by `Host`; `factory` drops at the end of `Host::presenter`;
+///   `swap_chain` drops on return from [`present_hooked`]).
+/// - The returned `T` owns the proxy's single reference via `T::from_raw`, which releases
+///   the proxy's reference on the underlying native object when dropped.
+/// - On failure or if `raw` is unchanged (already proxied), no new reference was created
+///   and `Err(code)` is returned without calling `T::from_raw`.
+fn upgrade_interface<T: Interface>(sl: &Sl, base: &T) -> Result<T, i32> {
+    let orig = base.as_raw();
+    let mut raw = orig;
+    // SAFETY: `orig` is a valid COM pointer whose reference is held by `base` across
+    // the call. On success with a fresh proxy, `slUpgradeInterface` writes a distinct
+    // proxy pointer of the same COM interface family with refcount 1 holding its own
+    // reference to the underlying native object.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == orig {
+        return Err(code);
+    }
+    // SAFETY: `raw` is a newly created Streamline proxy for `T` with refcount 1; `base`
+    // retains and releases only its own original reference on the underlying object.
+    Ok(unsafe { T::from_raw(raw) })
+}
+
 /// The direct queue, made through Streamline's proxy of `device` (frame
 /// generation hooks queue creation); the native queue is returned for our
 /// use and the proxy kept for the swap chain.
 fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    let mut raw = device.as_raw();
-    // SAFETY: an owned reference of ours; on success `raw` is a new proxy
-    // that holds its own reference to the device.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == device.as_raw() {
-        tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
-        return None;
-    }
-    // SAFETY: the proxy's one reference, now ours.
-    let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
+    let proxy_device = match upgrade_interface(sl, device) {
+        Ok(proxy) => proxy,
+        Err(code) => {
+            tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
+            return None;
+        }
+    };
     let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
     // SAFETY: plain queue creation through the proxy.
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
@@ -1014,16 +1182,14 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     }
     let sl = SL.get()?;
     let queue = PROXIES.get()?.queue.clone();
-    let mut raw = factory.as_raw();
-    // SAFETY: as for the device: a new proxy with its own reference.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
-        FG_READY.store(false, Release);
-        return None;
-    }
-    // SAFETY: the proxy's reference, now ours.
-    let proxy = unsafe { IDXGIFactory2::from_raw(raw) };
+    let proxy = match upgrade_interface(sl, factory) {
+        Ok(proxy) => proxy,
+        Err(code) => {
+            tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
+            FG_READY.store(false, Release);
+            return None;
+        }
+    };
     Some((proxy, queue))
 }
 
@@ -1043,6 +1209,12 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
+/// Whether our swap chain is owned by a Streamline or AMD FSR 3 proxy (so callers
+/// must not double-invoke `Present` on a tearing fallback).
+pub(crate) fn swap_chain_is_proxied() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire) || fsr::live_swap_chain()
+}
+
 /// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
@@ -1055,22 +1227,21 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
         return swap_chain;
     }
-    let mut raw = swap_chain.as_raw();
-    // SAFETY: an owned reference of ours; on success `raw` is a new proxy
-    // that holds its own reference to the swap chain.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == swap_chain.as_raw() {
-        tracing::warn!(
-            "Streamline: the swap chain was not upgraded: {} ({code}); presents stay unseen by Streamline",
-            abi::result_name(code)
-        );
-        return swap_chain;
-    }
+    let proxy = match upgrade_interface(sl, &swap_chain) {
+        Ok(proxy) => proxy,
+        Err(code) => {
+            tracing::warn!(
+                "Streamline: the swap chain was not upgraded: {} ({code}); presents stay unseen by Streamline",
+                abi::result_name(code)
+            );
+            return swap_chain;
+        }
+    };
     tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1): it sees every present");
     PRESENT_HOOKED.store(true, Release);
-    // SAFETY: the proxy's one reference, now ours; it implements the swap
-    // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
-    unsafe { IDXGISwapChain3::from_raw(raw) }
+    // `swap_chain` drops here, releasing our original native reference while `proxy`
+    // retains its own reference taken by `slUpgradeInterface`.
+    proxy
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
@@ -1291,7 +1462,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let current = crate::frame::current();
+    let token_hint = if current > 0 { current as u32 } else { id as u32 };
+    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, token_hint) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -1351,9 +1524,10 @@ struct Recorded {
 
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
-/// frame's constants (frame `id` of the upscaling's viewport), the textures
-/// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+/// frame's constants (frame `token_hint` clamped monotonically against
+/// `TOKEN_FRAME`), the textures as local tags. The textures are left in the
+/// states given.
+fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, token_hint: u32) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1397,7 +1571,8 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let frame_index = monotonic_token_index(token_hint);
+    let token = frame_token(sl, frame_index).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1490,12 +1665,15 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// The four textures the copies go to in turn (enough depth for frames in
+/// flight across recording, execution, and frame generation), with their size
+/// and format.
+const HUDLESS_RING: usize = 4;
+
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    textures: [ID3D12Resource; HUDLESS_RING],
 }
 
 // SAFETY: as above.
@@ -1564,7 +1742,7 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(&texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -1572,9 +1750,9 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(&copy, &texture) };
     list.keep(&copy);
-    list.keep(texture);
+    list.keep(&texture);
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
     pending.push(Copied { id, target: shown, texture: copy });
@@ -1595,7 +1773,7 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the two textures the colour without the interface is copied to
+/// One of the four textures the colour without the interface is copied to
 /// (copy `id`'s), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
@@ -1621,15 +1799,21 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let device = &crate::host::host()?.device;
         let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
+        match (make(), make(), make(), make()) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => {
+                if let Some(old) = textures.replace(HudlessTextures { size, format: format.0, textures: [a, b, c, d] }) {
+                    for tex in old.textures {
+                        crate::host::retire(tex);
+                    }
+                }
+            }
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
             }
         }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    textures.as_ref().map(|t| t.textures[(id as usize) % HUDLESS_RING].clone())
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -1698,7 +1882,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
-    let frame = frame as u32;
+    let mut calls = calls();
+    let frame = monotonic_token_index(frame as u32);
     let token = frame_token(sl, frame)?;
     let mark = |m: u32| {
         let began = std::time::Instant::now();
@@ -1706,7 +1891,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
-    let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -1981,10 +2165,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+    let next_frame = monotonic_token_index(frame.saturating_add(1));
+    if let Some(next) = frame_token(sl, next_frame) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
+        calls.simulating = Some(next_frame);
     }
     spent(T_MARKERS, began);
     if calls.framegen_on {
@@ -2046,6 +2231,37 @@ pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
 
 /// The host device was made for [`check`].
 static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
+/// [`shutdown`] has already run.
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Tears down frame generation, the host presenter/swap chain, FSR, and Streamline
+/// cleanly (idempotent). Returns `slShutdown`'s result code if Streamline was loaded.
+pub(crate) fn shutdown() -> Option<i32> {
+    if SHUT_DOWN.swap(true, AcqRel) {
+        return None;
+    }
+    resizing();
+    fsr::resizing();
+    if let Some(host) = crate::host::host() {
+        host.drop_presenter();
+    }
+    fsr::shutdown();
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
+        ready.store(false, Release);
+    }
+    *lock(&SUBMITTED) = None;
+    pending().clear();
+    lock(&HUD_SUBMITTED).clear();
+    lock(&HUD_PENDING).clear();
+    if let Some(old) = lock(&HUD_TEXTURES).take() {
+        for tex in old.textures {
+            crate::host::retire(tex);
+        }
+    }
+    let sl = SL.get()?;
+    // SAFETY: initialised; nothing of it is in use or called from here on.
+    Some(unsafe { (sl.shutdown)() })
+}
 
 /// The end of [`check`] with a device: frame generation off, our swap chain
 /// let go, Streamline shut down (`slShutdown`), before the process ends.
@@ -2059,16 +2275,7 @@ fn shut_down() -> Option<String> {
     if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let (sl, host) = (SL.get()?, crate::host::host()?);
-    resizing();
-    host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
-        ready.store(false, Release);
-    }
-    *lock(&SUBMITTED) = None;
-    lock(&HUD_SUBMITTED).clear();
-    // SAFETY: initialised; nothing of it is in use or called from here on.
-    let code = unsafe { (sl.shutdown)() };
+    let code = shutdown()?;
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
@@ -2170,7 +2377,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id as u32);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2336,7 +2543,9 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod failing_tests {
-    use super::dlss_failing;
+    use std::sync::atomic::AtomicU32;
+
+    use super::{advance_token_frame, dlss_failing, subject_matches};
 
     #[test]
     fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {
@@ -2347,5 +2556,31 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+
+    #[test]
+    fn frame_tokens_never_go_backwards() {
+        let counter = AtomicU32::new(0);
+        // Zero hint clamps to 1.
+        assert_eq!(advance_token_frame(&counter, 0), 1);
+        // Menu presents advance the timeline to 500; first gameplay upscale cannot jump back to 1.
+        assert_eq!(advance_token_frame(&counter, 500), 500);
+        assert_eq!(advance_token_frame(&counter, 1), 500);
+        // Next frame advances cleanly.
+        assert_eq!(advance_token_frame(&counter, 501), 501);
+        assert_eq!(advance_token_frame(&counter, 499), 501);
+    }
+
+    #[test]
+    fn signer_subject_matching_checks_expected_publisher() {
+        assert!(subject_matches("NVIDIA Corporation", "NVIDIA Corporation"));
+        assert!(subject_matches("NVIDIA Corporation PE Sign v2020", "NVIDIA Corporation"));
+        assert!(subject_matches("Advanced Micro Devices, Inc.", "Advanced Micro Devices"));
+        assert!(subject_matches("Advanced Micro Devices Inc.", "Advanced Micro Devices"));
+        assert!(subject_matches("  advanced micro devices  ", "Advanced Micro Devices"));
+        assert!(!subject_matches("Fake NVIDIA Corporation", "NVIDIA Corporation"));
+        assert!(!subject_matches("NVIDIA CorporationX", "NVIDIA Corporation"));
+        assert!(!subject_matches("Random Publisher", "Advanced Micro Devices"));
+        assert!(!subject_matches("NVIDIA Corporation", ""));
     }
 }

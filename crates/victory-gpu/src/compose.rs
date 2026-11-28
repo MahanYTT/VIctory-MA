@@ -126,6 +126,7 @@ impl Composer {
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
+            // SAFETY: live D3D12 device with a valid descriptor heap description.
             let heap = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

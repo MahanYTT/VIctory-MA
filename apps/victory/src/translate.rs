@@ -244,10 +244,25 @@ pub fn run(
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
+    if let Some(dir) = std::env::var_os("VICTORY_FAIL_DUMP") {
+        victory_core::ensure_outside_repo(Path::new(&dir))?;
+    }
+    if let Ok(spec) = std::env::var("VICTORY_DUMP_MATCH")
+        && let Some((dir, _)) = spec.split_once(';')
+    {
+        victory_core::ensure_outside_repo(Path::new(dir))?;
+    }
+    if let Some(file) = std::env::var_os("VICTORY_SHADER_CENSUS") {
+        victory_core::ensure_outside_repo(Path::new(&file))?;
+    }
     let paths = crate::default_paths(paths)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    // `VICTORY_HOST_WAVE=32` (or legacy `VICTORY_HOST_MAX_WAVE=32`): translate as for a host
+    // whose waves have at most 32 lanes (as the runtime does on such a card).
+    if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
+        .or_else(|_| std::env::var("VICTORY_HOST_MAX_WAVE"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         victory_shader::emit::set_host_max_wave(n);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).

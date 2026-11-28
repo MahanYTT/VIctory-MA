@@ -155,9 +155,30 @@ impl ImageInfo {
             })
             .collect();
 
-        // Validate section raw-data boundaries before accepting
+        let size_of_image = opt.size_of_image();
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "entry point {entry_rva:#x} is outside the image"
+            )));
+        }
+
+        // Validate section virtual and raw-data boundaries before accepting
         // the PE image.
         for section in &sections {
+            let Some(virtual_end) = section.rva.checked_add(section.virtual_size) else {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' has invalid virtual bounds",
+                    section.name
+                )));
+            };
+            if virtual_end > size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' extends beyond image bounds",
+                    section.name
+                )));
+            }
+
             if section.file_size == 0 {
                 continue;
             }
@@ -186,12 +207,12 @@ impl ImageInfo {
         };
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => parse_imports(&table, size_of_image)?,
             None => Vec::new(),
         };
-        let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
+        let delay_imports = parse_delay_imports(&file, size_of_image)?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), size_of_image)?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -205,8 +226,8 @@ impl ImageInfo {
             subsystem: opt.subsystem().0,
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
-            size_of_image: opt.size_of_image(),
-            entry_rva: opt.address_of_entry_point(),
+            size_of_image,
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -395,13 +416,23 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
+    const TLS64_DIRECTORY_SIZE: u32 = 40;
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
     };
     let directory_rva = dd.virtual_address.get(LE);
     if directory_rva == 0 {
         return Ok(None);
+    }
+    if directory_rva
+        .checked_add(TLS64_DIRECTORY_SIZE)
+        .is_none_or(|end| end > size_of_image)
+    {
+        return Err(PeError::Malformed(
+            "TLS directory extends outside the image".into(),
+        ));
     }
     let sections = file.section_table();
     let tls = sections
@@ -412,7 +443,7 @@ fn parse_tls(
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
-        let array_rva = va_to_rva(callbacks_va, image_base)?;
+        let array_rva = va_to_rva(callbacks_va, image_base, size_of_image)?;
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
@@ -421,7 +452,7 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            callback_rvas.push(va_to_rva(va, image_base, size_of_image)?);
         }
     }
     Ok(Some(TlsInfo {
@@ -431,9 +462,10 @@ fn parse_tls(
     }))
 }
 
-fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
+fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
+        .filter(|&rva| rva < size_of_image)
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
 }
 
@@ -691,5 +723,86 @@ mod tests {
                 (Some("gamma"), 2, Some(0x1204)),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_section_virtual_range_outside_image() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + 112..opt + 120].fill(0); // clear exports
+        let sec = opt + 240;
+
+        // Virtual range 0x1000 + 0x1001 = 0x2001 > size_of_image (0x2000).
+        let mut beyond = data.clone();
+        beyond[sec + 8..sec + 12].copy_from_slice(&0x1001u32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&beyond),
+            Err(PeError::Malformed(_))
+        ));
+
+        // Virtual range overflowing u32 (0xFFFF_FF00 + 0x200).
+        let mut overflow = data;
+        overflow[sec + 12..sec + 16].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&overflow),
+            Err(PeError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_entry_point_outside_image() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + 112..opt + 120].fill(0); // clear exports
+
+        // Entry point == size_of_image (0x2000) is out of bounds.
+        data[opt + 16..opt + 20].copy_from_slice(&0x2000u32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&data),
+            Err(PeError::Malformed(_))
+        ));
+
+        // Entry point inside the image (0x1000) is accepted.
+        data[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(ImageInfo::parse(&data).is_ok());
+    }
+
+    #[test]
+    fn rejects_tls_directory_and_callbacks_outside_image() {
+        const IMAGE_BASE: u64 = 0x1_8000_0000;
+        let mut base = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        base[opt + 112..opt + 120].fill(0); // clear exports
+        let tls_dir = opt + 112 + 9 * 8;
+
+        // Valid 40-byte TLS directory at RVA 0x1000 with callbacks array at 0x1080
+        // containing one callback at RVA 0x1100.
+        let mut valid = base.clone();
+        valid[tls_dir..tls_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        valid[tls_dir + 4..tls_dir + 8].copy_from_slice(&40u32.to_le_bytes());
+        valid[0x200 + 24..0x200 + 32]
+            .copy_from_slice(&(IMAGE_BASE + 0x1080).to_le_bytes());
+        valid[0x280..0x288].copy_from_slice(&(IMAGE_BASE + 0x1100).to_le_bytes());
+        let parsed = ImageInfo::parse(&valid).unwrap();
+        assert_eq!(parsed.tls.unwrap().callback_rvas, [0x1100]);
+
+        // TLS directory extending past size_of_image (0x1FE0 + 40 = 0x2008 > 0x2000).
+        let mut tls_past_end = base.clone();
+        let sec = opt + 240;
+        tls_past_end[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        tls_past_end[tls_dir..tls_dir + 4].copy_from_slice(&0x1FE0u32.to_le_bytes());
+        tls_past_end[tls_dir + 4..tls_dir + 8].copy_from_slice(&40u32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&tls_past_end),
+            Err(PeError::Malformed(_))
+        ));
+
+        // Callback VA whose RVA is >= size_of_image (0x2000).
+        let mut bad_cb = valid;
+        bad_cb[0x280..0x288].copy_from_slice(&(IMAGE_BASE + 0x2000).to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&bad_cb),
+            Err(PeError::Malformed(_))
+        ));
     }
 }

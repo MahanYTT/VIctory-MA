@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{PinnedView, VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
@@ -385,7 +385,7 @@ fn begun_before(view: &View) -> Option<u64> {
         return None;
     };
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    crate::pool::begun_before(&texture)
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -2886,9 +2886,12 @@ impl HostHeap {
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
-            && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
+            && let Some(resource) = match placed_texture(&view).as_ref().unwrap_or(&*view) {
+                View::Shader(resource, _) => Some(*resource),
+                _ => None,
+            }
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_resource(resource as crate::object::This).is_some_and(|t| crate::pool::fresh(&t))
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -2991,7 +2994,7 @@ impl HostHeap {
     /// upload without replacing its current host descriptor with `neutral()`;
     /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
     /// updates `Spans`/stride tracking once the GPU copy finishes.
-    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
+    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(PinnedView, u64)> {
         if index >= self.count {
             return None;
         }
@@ -3080,7 +3083,7 @@ impl HostHeap {
             };
             // Its memory went meanwhile: the texture pass finds that.
             if f.late.is_some()
-                && let View::Placed(_, resource, desc) = &view
+                && let View::Placed(_, resource, desc) = &*view
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
@@ -3538,22 +3541,33 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        // Drop any previous recording's cached views outside the `RefCell`
+        // borrow so releasing `PinnedView` / `Kept` resources cannot re-enter.
+        let old = LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if let Some(views) = views.as_mut()
+                && views.recording != recording
+            {
+                views.recording = recording;
+                return Some(std::mem::take(&mut views.made));
+            }
+            None
+        });
+        drop(old);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                let mut fresh = ListViews::new()?;
+                fresh.recording = recording;
+                *views = Some(fresh);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if at >= ListViews::SLOTS || matches!(&*view, View::Constant(..)) {
                     return None;
                 }
                 let twin = twinned(&view);
@@ -3947,7 +3961,7 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
-    pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+    pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<PinnedView> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -5065,12 +5079,16 @@ fn make_twinned(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| {
+                    let view = twin_uav(&twin, desc.as_ref())?;
+                    Some((twin, view))
+                })
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    let view = twin_uav(&twin, desc.as_ref())?;
+                    Some((twin, view))
                 });
             let texture = match twin {
                 Some((twin, view)) => {
@@ -5079,19 +5097,19 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
-                    texture,
+                    &texture,
                     None::<&ID3D12Resource>,
                     desc.as_ref().map(std::ptr::from_ref),
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(texture))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -6951,7 +6969,7 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
-    view: View,
+    view: PinnedView,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
@@ -7010,12 +7028,29 @@ thread_local! {
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<PinnedView> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
     })
+}
+
+/// Clears this thread's cached per-recording descriptors ([`LIST_VIEWS`]) so
+/// idle threads do not retain strong `ID3D12Resource` or `Resource`
+/// references across recordings and block `let_go_idle` VRAM eviction.
+pub(crate) fn clear_list_views() {
+    let old = LIST_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        let views = views.as_mut()?;
+        views.recording = 0;
+        if views.made.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut views.made))
+        }
+    });
+    drop(old);
 }
 
 /// Notes what is known of the record `words` in `recording`.

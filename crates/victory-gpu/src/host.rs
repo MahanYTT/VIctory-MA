@@ -35,7 +35,11 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
-const RTV_RING: u32 = 1024;
+pub fn set_before_restart(f: fn()) {
+    menu::set_before_restart(f);
+}
+
+const RTV_RING: u32 = 4096;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -1308,7 +1312,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<ByCopy<TwinUse>>,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -1341,6 +1345,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Whether the underlying D3D12 command list is currently open for recording.
+    open: std::sync::atomic::AtomicBool,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -1514,10 +1520,7 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
-    usize,
-    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
->;
+type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -3102,8 +3105,8 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -3604,7 +3607,7 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: &crate::fence::FenceRef, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -3612,7 +3615,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(fence.clone(), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -3769,10 +3772,12 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
+    // SAFETY: `event` is our live event handle, valid for the duration of the wait.
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
+    // SAFETY: `fence` is a live D3D12 fence.
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
         fail(format_args!(
@@ -4628,6 +4633,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                open: std::sync::atomic::AtomicBool::new(true),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -5461,7 +5467,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -5936,7 +5942,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
             }
             if last > 0 {
@@ -6830,6 +6836,9 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        if !self.open.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
@@ -7004,6 +7013,7 @@ impl HostList {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
         }
+        self.open.store(true, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -7848,8 +7858,12 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
+        {
+            let mut deferred = self.deferred();
+            if !deferred.budget_zeroed {
+                return;
+            }
+            deferred.budget_zeroed = false;
         }
         let (Some(Some(card)), Some(Some(budget))) =
             (self.card_budget.get(), self.budget.get())
@@ -9264,8 +9278,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
                 plain = n;
             }
         }
-        // SAFETY: the query inspects an address and fills a local structure.
+        // SAFETY: zeroed is a valid MEMORY_BASIC_INFORMATION.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory information for `at` into `info`.
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(plain);
@@ -10310,7 +10325,7 @@ impl Host {
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
-        unsafe {
+        let (result, restart) = unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -10503,6 +10518,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // FSR 3 frame generation: configure the swap chain after `copy` (with PrepareV2)
+            // has been closed and submitted, right before `Present`.
+            crate::streamline::fsr::configure_for_present();
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,
@@ -10519,7 +10537,11 @@ impl Host {
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                // Do not double-invoke `Present` on a Streamline or FSR 3 proxy swap chain
+                // within the same frame bracket; the next frame presents without tearing.
+                if !crate::streamline::swap_chain_is_proxied() {
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                }
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
@@ -10528,14 +10550,28 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
-            p.menu.frame();
+            let restart = p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let black = probe.is_some_and(|b| crate::capture::black(&b));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            let black = false;
+            (Some(black), restart)
+        };
+        drop(presenter);
+        if let Some(preload) = restart {
+            // Clean teardown before restarting: turn off frame generation, drain in-flight
+            // GPU work, release the swap chain, shut down FSR 3, then launch the PID-waiting
+            // relauncher, flush caches/rumble, shut down Streamline, and exit.
+            crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
+            settle_now(WHY_SYNC);
+            *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            crate::streamline::fsr::shutdown();
+            menu::finish_restart(preload);
         }
+        result
     }
 
     /// Lets the swap chain and what presents with it go, once everything

@@ -329,7 +329,16 @@ impl Module {
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
-            self.consts[o as usize] = self.consts[n as usize].clone();
+            if o == n {
+                return;
+            }
+            let prev = self.consts[o as usize].clone();
+            if self.const_ids.get(&prev) == Some(&o) {
+                self.const_ids.remove(&prev);
+            }
+            let next = self.consts[n as usize].clone();
+            self.consts[o as usize] = next.clone();
+            self.const_ids.entry(next).or_insert(o);
         }
     }
 

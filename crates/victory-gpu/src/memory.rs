@@ -167,6 +167,9 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Freed arena pages waiting for in-flight GPU submissions to finish before reuse:
+    /// `(retired_at_submission, copy, address)`.
+    retiring: std::collections::VecDeque<(u64, usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -248,6 +251,7 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            retiring: std::collections::VecDeque::new(),
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -374,6 +378,7 @@ impl Memory {
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
+        self.reclaim_retired();
         if let Some((copy, at)) = self.free.pop() {
             self.hold(page, at, copy);
             return true;
@@ -444,20 +449,34 @@ impl Memory {
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
+    /// Returns arena pages whose in-flight GPU submissions have completed to `self.free`.
+    fn reclaim_retired(&mut self) {
+        let finished = crate::host::submissions().1;
+        while let Some(&(submitted, copy, at)) = self.retiring.front() {
+            if submitted > finished {
+                break;
+            }
+            self.retiring.pop_front();
+            self.free.push((copy, at));
+        }
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
+    /// retired until in-flight GPU submissions finish.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
+        let retired_at = crate::host::submissions().0 + crate::queue::queued();
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                self.retiring.push_back((retired_at, held.copy, held.at));
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
             }
         }
+        self.reclaim_retired();
         self.stats.gone += 1;
     }
 

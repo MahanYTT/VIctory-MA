@@ -6,30 +6,62 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `bytes` to `path` unless it is already there, using a staging file
-/// unique to this process and call.
-pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
-    }
+fn create_staging(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("image");
-    let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
-    let staging = path.with_file_name(format!(
-        ".{name}.{}.{sequence}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&staging, bytes)?;
-    if let Err(error) = std::fs::rename(&staging, path) {
+    for _ in 0..128 {
+        let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+        let staging = path.with_file_name(format!(
+            ".{name}.{}.{sequence}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique staging file after 128 attempts",
+    ))
+}
+
+/// Writes `bytes` to `path` unless it is already there, using a staging file
+/// unique to this process and call.
+pub fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    let (staging, mut file) = create_staging(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&staging);
         return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        let raced = matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+        ) && std::fs::read(path).is_ok_and(|existing| existing == bytes);
+        if !raced {
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -72,5 +104,17 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .collect();
         assert!(leftovers.is_empty(), "no staging file survives an error");
+
+        // Destination is a directory: staging file is written, rename fails,
+        // and the staging file is cleaned up.
+        let as_dir = dir.path().join("blocked.bin");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(write_if_changed(&as_dir, b"bytes").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path() != as_dir)
+            .collect();
+        assert!(leftovers.is_empty(), "staging file left behind: {leftovers:?}");
     }
 }

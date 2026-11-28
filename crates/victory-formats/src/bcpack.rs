@@ -148,7 +148,7 @@ impl Tables {
             let used = m / 16 + 2;
             let mut at = 0u32;
             for b in 0..used {
-                if freq[m][b] == 0 {
+                if freq[m][b] == 0 || (b == 0 && freq[m][0] < 2) {
                     return Err(Error("a model has an empty bucket"));
                 }
                 start[m][b] = at;
@@ -482,10 +482,41 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
     (usize::from(ix.wrapping_add(delta)), usize::from(ix))
 }
 
+/// Spreads the low 4 bits of `v` onto the even bits of a byte.
+#[inline]
+fn spread4(v: u8) -> u8 {
+    let mut x = v & 0x0f;
+    x = (x | (x << 2)) & 0x33;
+    (x | (x << 1)) & 0x55
+}
+
 /// Two 4-bit symbols, the first on the even bits.
+#[inline]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    spread4(a) | (spread4(b) << 1)
+}
+
+/// Spreads the 8 bits of `v` onto the even bits of a `u16`.
+#[inline]
+fn spread8(v: u8) -> u16 {
+    let mut x = u16::from(v);
+    x = (x | (x << 4)) & 0x0f0f;
+    x = (x | (x << 2)) & 0x3333;
+    (x | (x << 1)) & 0x5555
+}
+
+/// Two bytes interleaved bit-by-bit, `a` on the even bits.
+#[inline]
+fn wide(a: u8, b: u8) -> u16 {
+    spread8(a) | (spread8(b) << 1)
+}
+
+/// Compacts the even bits of `v` into the low 4 bits.
+#[inline]
+fn compact4(v: u8) -> u8 {
+    let mut x = v & 0x55;
+    x = (x | (x >> 1)) & 0x33;
+    (x | (x >> 2)) & 0x0f
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -534,7 +565,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    let mut history = [Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -661,10 +692,10 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 }
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+#[inline]
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
     let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    let (even, odd) = (z(compact4(b)), z(compact4(b >> 1)));
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -771,7 +802,7 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1071,7 +1102,7 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1080,11 +1111,6 @@ fn bc6<'a>(
         },
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
-    };
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
@@ -1472,6 +1498,38 @@ mod tests {
         let mut no_tiling = tables();
         no_tiling[0] = 1;
         assert!(Tables::parse(&no_tiling).is_err());
+        // Bucket 0 with frequency 1 leaves 0 usable slots for symbol 0 (slot 0 is unused).
+        let mut collapsed_bucket0 = tables();
+        collapsed_bucket0[0..2].copy_from_slice(&1u16.to_le_bytes());
+        collapsed_bucket0[2..4].copy_from_slice(&65535u16.to_le_bytes());
+        assert!(Tables::parse(&collapsed_bucket0).is_err());
+    }
+
+    #[test]
+    fn swar_bit_ops_match_bit_serial_reference() {
+        let ref_interleave = |a: u8, b: u8| -> u8 {
+            let spread = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> k & 1) << (2 * k));
+            spread(a) | (spread(b) << 1)
+        };
+        let ref_wide = |a: u8, b: u8| -> u16 {
+            (0..8).fold(0u16, |acc, k| {
+                acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
+            })
+        };
+        let ref_nibbles = |b: u8, odd_first: bool| -> [i16; 2] {
+            let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
+            let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
+            let (even, odd) = (z(half(b)), z(half(b >> 1)));
+            if odd_first { [odd, even] } else { [even, odd] }
+        };
+        for a in 0..=255u8 {
+            assert_eq!(nibbles(a, false), ref_nibbles(a, false), "nibbles({a}, false)");
+            assert_eq!(nibbles(a, true), ref_nibbles(a, true), "nibbles({a}, true)");
+            for b in 0..=255u8 {
+                assert_eq!(interleave(a, b), ref_interleave(a, b), "interleave({a}, {b})");
+                assert_eq!(wide(a, b), ref_wide(a, b), "wide({a}, {b})");
+            }
+        }
     }
 
     #[test]

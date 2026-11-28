@@ -82,7 +82,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        if let Err(err) = unsafe { crate::tls::redirect(loaded.base(), &loaded.info) } {
+            // SAFETY: `module` was just mapped above and has not been registered or returned.
+            unsafe { FreeLibrary(loaded.module) };
+            return Err(err);
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
@@ -106,7 +110,10 @@ pub fn load_title_dlls(
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
     let dirs = (title_dir, cache_dir);
-    map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    if let Err(err) = map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded) {
+        unload_all(loaded);
+        return Err(err);
+    }
     Ok(loaded)
 }
 
@@ -122,8 +129,32 @@ pub fn load_title_dll(
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
     let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    if let Err(err) = map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded) {
+        unload_all(loaded);
+        return Err(err);
+    }
     Ok(loaded)
+}
+
+fn unload_all(loaded: Vec<(String, LoadedImage)>) {
+    for (_, image) in loaded.into_iter().rev() {
+        // SAFETY: mapped during a failing load and never attached or returned to callers.
+        unsafe { image.unload() };
+    }
+}
+
+/// Validates that `name` is a single bare filename inside `title_dir` (no path
+/// separators, drive prefixes, `.`, or `..`).
+fn single_dll_name(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let mut comps = Path::new(&lower).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(lower),
+        _ => None,
+    }
 }
 
 fn map_imports(
@@ -146,15 +177,30 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
+    let Some(name) = single_dll_name(name) else {
+        tracing::warn!(dll = name, "ignoring invalid title DLL name");
+        return Ok(());
+    };
     let path = dirs.0.join(&name);
     if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+        return Ok(());
+    }
+    if !victory_core::policy::is_within(&path, dirs.0)? {
+        tracing::warn!(
+            dll = %name,
+            path = %path.display(),
+            "refusing title DLL outside title directory"
+        );
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
-    map_imports(&image.info, dirs, wanted, seen, loaded)?;
+    if let Err(err) = map_imports(&image.info, dirs, wanted, seen, loaded) {
+        // SAFETY: `image` was just mapped and has never been attached or returned.
+        unsafe { image.unload() };
+        return Err(err);
+    }
     loaded.push((name, image));
     Ok(())
 }
@@ -292,8 +338,9 @@ impl LoadedImage {
                     std::io::Error::last_os_error()
                 );
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
+            // SAFETY: inside the image (verified by the PE parser) and now writable;
+            // unaligned in case a PE places an IAT at a non-8-byte-aligned RVA.
+            unsafe { slot.write_unaligned(address as u64) };
             let mut ignored = 0;
             // SAFETY: restoring the protection we just changed.
             unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };

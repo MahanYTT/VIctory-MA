@@ -156,12 +156,13 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
             std::ptr::null_mut(),
         )
     };
-    if status != 0 || info.teb.is_null() {
+    // 259 = STATUS_PENDING (STILL_ACTIVE): a terminated thread's TEB or stack may already be torn down.
+    if status != 0 || info.exit_status != 259 || info.teb.is_null() {
         // SAFETY: suspended above.
         unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
+    // SAFETY: the TEB of a suspended live thread of this process: its NT_TIB
     // holds the stack base at +8 and the stack limit at +0x10.
     let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
@@ -172,7 +173,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            unwind_into(&context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }

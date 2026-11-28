@@ -30,7 +30,7 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,6 +179,52 @@ pub struct Layout {
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
+    /// Precomputed contiguous column runs per mip, populated on first copy.
+    runs: RunsCache,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MipRuns {
+    runs: Vec<(usize, usize, usize)>,
+    chunk_size: Option<usize>,
+}
+
+/// Per-mip row-copy runs cached lazily on [`Layout`] so repeated `tile` /
+/// `detile` calls avoid allocating or rescanning columns, while [`Layout::new`]
+/// stays allocation-free when only layout geometry or offsets are queried.
+struct RunsCache(OnceLock<Arc<[OnceLock<MipRuns>]>>);
+
+impl RunsCache {
+    fn new() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl Clone for RunsCache {
+    fn clone(&self) -> Self {
+        let cache = OnceLock::new();
+        if let Some(slots) = self.0.get() {
+            let _ = cache.set(Arc::clone(slots));
+        }
+        Self(cache)
+    }
+}
+
+impl PartialEq for RunsCache {
+    fn eq(&self, _other: &Self) -> bool {
+        // Derived purely from `Layout`'s other fields.
+        true
+    }
+}
+
+impl Eq for RunsCache {}
+
+impl std::fmt::Debug for RunsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunsCache")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -344,6 +390,7 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: &EMPTY_PATTERN,
+            runs: RunsCache::new(),
         }
     }
 
@@ -526,6 +573,7 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            runs: RunsCache::new(),
         }
     }
 
@@ -658,6 +706,41 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// Cached contiguous column runs for `mip` (non-linear layouts only).
+    fn mip_runs(&self, mip: usize, m: &Mip) -> &MipRuns {
+        let slots = self
+            .runs
+            .0
+            .get_or_init(|| (0..self.mips.len()).map(|_| OnceLock::new()).collect());
+        slots[mip].get_or_init(|| self.compute_mip_runs(m))
+    }
+
+    fn compute_mip_runs(&self, m: &Mip) -> MipRuns {
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(m, 0) as usize;
+        for x in 1..m.width {
+            let offset = self.column(m, x) as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        // A mip can end partway through the last run. Check the other runs
+        // once so each row can copy them as fixed-size chunks.
+        let (body, _) = runs.split_at(runs.len().saturating_sub(1));
+        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+            body.iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+        });
+        MipRuns { runs, chunk_size }
+    }
+
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
@@ -713,28 +796,13 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
+        let (body, last, chunk_size) = if linear {
+            (&[][..], &[][..], None)
+        } else {
+            let cached = self.mip_runs(mip as usize, m);
+            let (body, last) = cached.runs.split_at(cached.runs.len().saturating_sub(1));
+            (body, last, cached.chunk_size)
+        };
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -1597,5 +1665,23 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn mip_runs_are_cached_across_copies_and_clones() {
+        let d = desc(64, 32, 4, 4, Swizzle::SW_64KB_D);
+        let a = Layout::new(&d).unwrap();
+        let b = Layout::new(&d).unwrap();
+        assert_eq!(a, b);
+        let tiled = vec![0x33u8; a.size as usize];
+        let mut linear = vec![0u8; 64 * 32 * 4];
+        a.detile(&tiled, 0, 0, &mut linear, 64 * 4, 64 * 32 * 4)
+            .unwrap();
+        assert_eq!(a, b, "populating the cache does not change layout equality");
+        let first = a.mip_runs(0, &a.mips[0]);
+        let second = a.mip_runs(0, &a.mips[0]);
+        assert!(std::ptr::eq(first, second));
+        let cloned = a.clone();
+        assert!(std::ptr::eq(first, cloned.mip_runs(0, &cloned.mips[0])));
     }
 }

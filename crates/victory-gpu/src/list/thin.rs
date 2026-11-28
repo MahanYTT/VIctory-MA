@@ -74,6 +74,27 @@ impl Drop for Front {
     }
 }
 
+/// Drops heap-owned `UPLOAD` and `EXTERNAL` records embedded in a command
+/// word stream that will never be replayed through [`translate`].
+fn free_unreplayed(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if i + 1 + len > stream.len() {
+            break;
+        }
+        let w = &stream[i + 1..i + 1 + len];
+        i += 1 + len;
+        if op == UPLOAD && !w.is_empty() && w[0] != 0 {
+            // SAFETY: boxed by `allocate_upload` and never replayed by `translate`.
+            drop(unsafe { Box::from_raw(w[0] as *mut Upload) });
+        } else if op == EXTERNAL && !w.is_empty() && w[0] != 0 {
+            // SAFETY: boxed by `put_external` and never replayed by `translate`.
+            drop(unsafe { Box::from_raw(w[0] as *mut super::External) });
+        }
+    }
+}
+
 impl Front {
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
@@ -83,6 +104,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        free_unreplayed(&self.words);
         self.words.clear();
     }
 
@@ -265,6 +287,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            free_unreplayed(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {

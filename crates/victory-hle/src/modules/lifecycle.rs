@@ -502,12 +502,14 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
-    // A pad left rumbling would run on until it is switched off.
+pub fn stop_for_restart() {
     crate::modules::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+}
+
+fn end() {
+    stop_for_restart();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -516,6 +518,9 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "lifecycle",
         dlls: &[
+            "user32.dll",
+            "kernelbase.dll",
+            "twinapi.appcore.dll",
             "api-ms-win-core-psm-appnotify-*",
             "ext-ms-win-rtcore-ntuser-window-*",
         ],

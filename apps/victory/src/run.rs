@@ -360,6 +360,7 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    victory_hle::set_before_restart(victory_hle::modules::lifecycle::stop_for_restart);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -423,12 +424,15 @@ fn watch(base: usize, size: usize) {
         .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
         .filter(|&rva| rva.checked_add(4).is_some_and(|end| end <= size))
         .collect();
+    if rvas.is_empty() {
+        return;
+    }
     std::thread::spawn(move || {
         let mut seen = vec![None; rvas.len()];
         loop {
             for (&rva, seen) in rvas.iter().zip(&mut seen) {
-                // SAFETY: four bytes inside the mapped image, checked above.
-                let value = unsafe { ((base + rva) as *const u32).read_volatile() };
+                // SAFETY: four bytes inside the mapped image, checked above; unaligned read tolerates any RVA.
+                let value = unsafe { ((base + rva) as *const u32).read_unaligned() };
                 if *seen != Some(value) {
                     eprintln!("VIctory: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
@@ -456,7 +460,7 @@ fn timers(base: usize, size: usize) {
         let start = std::time::Instant::now();
         let u32_at = |rva: usize| {
             // SAFETY: inside the mapped image (checked above), title data.
-            unsafe { ((base + rva) as *const u32).read_volatile() }
+            unsafe { ((base + rva) as *const u32).read_unaligned() }
         };
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -496,6 +500,9 @@ fn poke(base: usize, size: usize) {
         .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
         .filter(|&(rva, _)| rva < size)
         .collect();
+    if pokes.is_empty() {
+        return;
+    }
     std::thread::spawn(move || {
         loop {
             for &(rva, byte) in &pokes {
@@ -639,23 +646,27 @@ struct LoaderLock {
 #[cfg(windows)]
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Guard<'a>(&'a LoaderLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = lock();
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+        let _guard = Guard(self);
+        f()
     }
 }
 

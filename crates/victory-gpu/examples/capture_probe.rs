@@ -37,6 +37,7 @@ fn half(h: u16) -> f32 {
 }
 
 fn samplers(blob: &[u8]) {
+    // SAFETY: blob points to blob.len() readable bytes; COM deserializer returns a valid versioned desc while alive.
     unsafe {
         let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
         let r = D3D12CreateVersionedRootSignatureDeserializer(

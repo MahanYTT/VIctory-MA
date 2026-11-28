@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -31,27 +31,53 @@ const THUNK_SIZE: usize = 32;
 /// `base` is the image `info` describes, mapped and not yet running.
 pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let Some(tls) = &info.tls else { return Ok(0) };
-    // SAFETY: the TLS directory and the index it points to are in the image;
-    // the OS relocated the pointer and wrote the index.
-    let index_at = unsafe {
-        ((base + tls.directory_rva as usize + TLS64_ADDRESS_OF_INDEX) as *const usize).read()
-    } as *mut u32;
-    // SAFETY: as above.
-    let index = unsafe { index_at.read() };
+    let image_size = info.size_of_image as usize;
+    let image_end = base
+        .checked_add(image_size)
+        .ok_or_else(|| anyhow::anyhow!("image address range overflow"))?;
+    let dir_field_end = (tls.directory_rva as usize)
+        .checked_add(TLS64_ADDRESS_OF_INDEX + size_of::<usize>())
+        .ok_or_else(|| anyhow::anyhow!("TLS directory offset overflow"))?;
+    if dir_field_end > image_size {
+        bail!("TLS directory AddressOfIndex lies outside the image");
+    }
+    let index_ptr_at = base + tls.directory_rva as usize + TLS64_ADDRESS_OF_INDEX;
+    // SAFETY: verified to lie within `[base, base + size_of_image)`; the OS
+    // relocated the pointer and wrote the index.
+    let index_addr = unsafe { (index_ptr_at as *const usize).read_unaligned() };
+    if index_addr < base
+        || index_addr
+            .checked_add(size_of::<u32>())
+            .is_none_or(|end| end > image_end)
+    {
+        bail!("TLS AddressOfIndex ({index_addr:#x}) lies outside the image");
+    }
+    let index_at = index_addr as *mut u32;
+    // SAFETY: verified to lie within `[base, base + size_of_image)`.
+    let index = unsafe { index_at.read_unaligned() };
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    let thunks = thunks(near(base, image_size)?, index)?;
     let mut patched = 0;
     for section in info
         .sections
         .iter()
-        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0 && s.virtual_size != 0)
     {
+        let Some(sec_end) = section.rva.checked_add(section.virtual_size) else {
+            bail!("executable section '{}' overflows RVA space", section.name);
+        };
+        if sec_end > info.size_of_image {
+            bail!(
+                "executable section '{}' extends outside the image",
+                section.name
+            );
+        }
         let start = base + section.rva as usize;
         let len = section.virtual_size as usize;
         let mut old = 0;
-        // SAFETY: the section is part of the mapped image.
+        // SAFETY: the section is verified to lie inside the mapped image.
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
             bail!(
                 "VirtualProtect(code) failed: {}",
@@ -60,22 +86,34 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        let result = patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
+        patched += result?;
     }
-    // SAFETY: see `index_at`; `.data` is writable.
-    unsafe { index_at.write(0) };
+    let mut old = 0;
+    // SAFETY: `index_at` was verified to lie within `[base, base + size_of_image)`.
+    if unsafe { VirtualProtect(index_at.cast(), size_of::<u32>(), PAGE_READWRITE, &mut old) } == 0 {
+        bail!(
+            "VirtualProtect(TLS index) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: `[index_at, index_at + 4)` is inside the mapped image and temporarily writable.
+    unsafe {
+        index_at.write_unaligned(0);
+        VirtualProtect(index_at.cast(), size_of::<u32>(), old, &mut old);
+    }
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
@@ -92,9 +130,20 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && c[4..] == [0x25, 0x58, 0, 0, 0]
             && reg != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            let target = thunks
+                .checked_add(reg * THUNK_SIZE)
+                .ok_or_else(|| anyhow::anyhow!("TLS thunk address overflow"))?;
+            let call_end = at
+                .checked_add(i + 5)
+                .ok_or_else(|| anyhow::anyhow!("TLS call site address overflow"))?;
+            let rel = i32::try_from(target as i128 - call_end as i128).map_err(|_| {
+                anyhow::anyhow!(
+                    "TLS thunk at {target:#x} out of rel32 reach from {:#x}",
+                    at + i
+                )
+            })?;
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;
@@ -102,13 +151,15 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             i += 1;
         }
     }
-    count
+    Ok(count)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
 /// lea r, [r + index * 8]; ret` (flags untouched, like the load it replaces).
 fn thunks(block: *mut u8, index: u32) -> Result<usize> {
-    let disp = (index * 8).to_le_bytes();
+    let disp_val = i32::try_from(u64::from(index) * 8)
+        .map_err(|_| anyhow::anyhow!("TLS index {index} exceeds disp32 range"))?;
+    let disp = disp_val.to_le_bytes();
     for reg in 0..16u8 {
         let (r, low) = (reg >> 3, reg & 7);
         let mut code = vec![0x65, 0x48 | r << 2, 0x8B, low << 3 | 4, 0x25, 0x58, 0, 0, 0];
@@ -135,7 +186,23 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
+    // SAFETY: flushing our own process's instruction cache for our thunk page.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, 4096) };
     Ok(block as usize)
+}
+
+/// Returns whether every byte in `[base, base + size)` can reach all 16 TLS
+/// thunks at `thunks` with a signed 32-bit `call rel32`.
+fn within_rel32(base: usize, size: usize, thunks: usize) -> bool {
+    let Some(image_end) = base.checked_add(size) else {
+        return false;
+    };
+    let Some(last_thunk) = thunks.checked_add(15 * THUNK_SIZE) else {
+        return false;
+    };
+    let min_rel = thunks as i128 - image_end as i128;
+    let max_rel = last_thunk as i128 - (base as i128 + 5);
+    i32::try_from(min_rel).is_ok() && i32::try_from(max_rel).is_ok()
 }
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
@@ -146,11 +213,14 @@ fn near(base: usize, size: usize) -> Result<*mut u8> {
     if size >= 1 << 30 {
         bail!("image too large for TLS thunks within rel32 reach");
     }
-    let above = (base + size).next_multiple_of(GRANULE);
+    let above = base
+        .checked_add(size)
+        .and_then(|end| end.checked_next_multiple_of(GRANULE));
     for k in 0..(1usize << 14) {
+        let delta = (k + 1) * GRANULE;
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
-            Some(above + k * GRANULE),
+            base.checked_sub(delta),
+            above.and_then(|a| a.checked_add(k * GRANULE)),
         ] {
             let Some(hint) = hint else { continue };
             // SAFETY: a fresh allocation at a free address, or null.
@@ -163,7 +233,11 @@ fn near(base: usize, size: usize) -> Result<*mut u8> {
                 )
             };
             if !p.is_null() {
-                return Ok(p.cast());
+                if within_rel32(base, size, p as usize) {
+                    return Ok(p.cast());
+                }
+                // SAFETY: freeing an allocation we just made that landed out of rel32 reach.
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
             }
         }
     }
@@ -205,7 +279,7 @@ mod tests {
             // SAFETY: the page is ours and writable.
             let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page as usize, thunks).unwrap(), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
@@ -215,5 +289,15 @@ mod tests {
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
         }
+    }
+
+    #[test]
+    fn patch_and_thunks_reject_out_of_range_offsets() {
+        let mut code = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        assert!(patch(&mut code, 0x1000, 0x1_0000_0000).is_err());
+
+        // `index * 8` exceeding `i32::MAX` must be refused before writing into `block`.
+        assert!(thunks(std::ptr::null_mut(), 0x1000_0000).is_err());
+        assert!(thunks(std::ptr::null_mut(), u32::MAX).is_err());
     }
 }

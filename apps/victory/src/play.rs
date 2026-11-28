@@ -353,10 +353,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
-    // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
-    // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
-    // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+    // On Series X, only with DLSS on: the title's own FidelityFX upscaler only takes Series S
+    // sizes, and enabling FSR 3 on Series X without DLSS stopped the title during boot screens
+    // (0x80000003 at +0x2219650, or exit code 3; #331, #459). On Series S, the title's own
+    // FidelityFX upscaler runs without DLSS, so non-DLSS cards can use FSR 3 there.
+    if (dlss_on || series_s) && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -436,7 +437,7 @@ const LOG_PREFIX: &str = "victory-nvidia-play-";
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-nvidia-sdks.ps1");
+    let script = to.join(format!("get-nvidia-sdks-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -499,7 +500,7 @@ fn offer_dlss(picked: bool) {
 /// Runs the AMD fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
 fn fetch_fsr(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-amd-fsr.ps1");
+    let script = to.join(format!("get-amd-fsr-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH_FSR).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -576,7 +577,7 @@ fn older_rtx(name: &str) -> bool {
 /// Runs the fetcher: MFG Unlocker from its author's GitHub release into `to`.
 fn fetch_mfg(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-mfg-unlocker.ps1");
+    let script = to.join(format!("get-mfg-unlocker-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH_MFG).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -1084,6 +1085,15 @@ mod tests {
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        // Series S without DLSS: the title's own FidelityFX upscaler runs at Series S sizes,
+        // so AMD FSR 3 frame generation can run on non-DLSS cards there.
+        let mut o = options();
+        o.series_s = true;
+        o.framegen = Some(2);
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
     }
 
     #[test]

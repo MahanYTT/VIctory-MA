@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
 #[cfg(windows)]
 mod ahead;
 mod ambient;
@@ -44,6 +45,8 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub use host::set_before_restart;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

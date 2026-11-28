@@ -272,6 +272,18 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
 
+/// Configuration prepared in [`before_present`] while the copy command list is open,
+/// applied in [`configure_for_present`] right after that list is submitted and before `Present`.
+struct PendingConfigure {
+    swap_chain: *mut c_void,
+    on: bool,
+    hudless: Option<(ID3D12Resource, u32)>,
+    two_planes: bool,
+    size: [u32; 2],
+    debug: u32,
+    frame_id: u64,
+}
+
 /// What is kept from present to present: the contexts (boxed, for their
 /// addresses are handed out: the frame generation one to the swap chain's
 /// callback), the sizes the frame generation context was made for, and the
@@ -287,6 +299,10 @@ struct Live {
     frame_id: u64,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
+    /// Deferred `ffxConfigure` arguments applied after `ExecuteCommandLists` and before `Present`.
+    pending: Option<PendingConfigure>,
+    /// Keeps the hudless texture passed to `ffxConfigure` alive through `Present`.
+    presented_hudless: Option<ID3D12Resource>,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -338,7 +354,7 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         if !path.is_file() {
             return Err(format!("{} is missing", path.display()));
         }
-        super::verify_signature(&path)?;
+        super::verify_signature(&path, "Advanced Micro Devices")?;
         let file = super::wide(&path);
         // Its own folder and System32 only, never the current folder.
         // SAFETY: a NUL-terminated full path.
@@ -424,6 +440,10 @@ pub(crate) fn swap_chain(
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
     if code != OK || made.is_null() {
+        if code == OK && !context.is_null() {
+            // SAFETY: `context` was created by `ffx.create` above despite a null swap chain.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
+        }
         tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
         return None;
     }
@@ -433,10 +453,20 @@ pub(crate) fn swap_chain(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "FSR 3 frame generation: the swap chain has no IDXGISwapChain3");
+            // SAFETY: `context` was created by `ffx.create` above and is not stored in `LIVE`.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    *live() = Some(Live {
+        swap_chain_context: context,
+        swap_chain: swap_chain.as_raw(),
+        framegen: None,
+        frame_id: 0,
+        refused: None,
+        pending: None,
+        presented_hudless: None,
+    });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -464,9 +494,29 @@ pub(crate) fn resizing() {
     }
 }
 
+/// Destroys the FSR 3 swap chain context on process teardown/restart (after
+/// [`resizing`] has retired the frame generation context and the host presenter
+/// has dropped the swap chain).
+pub(crate) fn shutdown() {
+    SWAP_CHAIN.store(false, Release);
+    ON.store(false, Release);
+    let Some(ffx) = FFX.get() else { return };
+    if let Some(mut live) = live().take() {
+        retire(ffx, &mut live);
+        live.pending = None;
+        live.presented_hudless = None;
+        if !live.swap_chain_context.is_null() {
+            // SAFETY: our swap chain context; no presents or frame generation remain active.
+            unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
+        }
+    }
+}
+
 /// The frame generation context goes: the swap chain is told to stop calling
 /// it and its presents in flight are waited for first. Whether there was one.
 fn retire(ffx: &Ffx, live: &mut Live) -> bool {
+    live.pending = None;
+    live.presented_hudless = None;
     let Some((mut context, ..)) = live.framegen.take() else { return false };
     live.frame_id += 1;
     let mut off = ConfigureFrameGeneration {
@@ -596,6 +646,7 @@ pub(crate) fn before_present(
         }
     }
     let Some((context, ..)) = live.framegen.as_mut() else {
+        live.pending = None;
         PRESENTS_OFF.fetch_add(1, Relaxed);
         return;
     };
@@ -654,39 +705,69 @@ pub(crate) fn before_present(
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
     }
-    let on = prepared && wanted;
+    // Defer `ffxConfigure` until `configure_for_present()` is called after `copy.close()`
+    // and `ExecuteCommandLists`, right before `Present`.
+    live.pending = Some(PendingConfigure {
+        swap_chain: swap_chain.as_raw(),
+        on: prepared && wanted,
+        hudless,
+        two_planes,
+        size,
+        debug,
+        frame_id,
+    });
+}
+
+/// Applies the FSR 3 frame generation configuration queued by [`before_present`].
+/// Call right after submitting the present copy command list (`ExecuteCommandLists`)
+/// and before calling `swap_chain.Present(...)`.
+pub(crate) fn configure_for_present() {
+    if !SWAP_CHAIN.load(Acquire) {
+        return;
+    }
+    let Some(ffx) = FFX.get() else { return };
+    let mut guard = live();
+    let Some(live) = guard.as_mut() else { return };
+    let Some(pending) = live.pending.take() else { return };
+    let Some((context, ..)) = live.framegen.as_mut() else {
+        PRESENTS_OFF.fetch_add(1, Relaxed);
+        return;
+    };
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
-        swap_chain: swap_chain.as_raw(),
+        swap_chain: pending.swap_chain,
         present_callback: std::ptr::null(),
         present_callback_user: std::ptr::null_mut(),
         frame_generation_callback: Some(generate),
         frame_generation_callback_user: (&raw mut **context).cast(),
-        frame_generation_enabled: on,
+        frame_generation_enabled: pending.on,
         allow_async_workloads: false,
-        hudless_color: match (&hudless, on) {
+        hudless_color: match (&pending.hudless, pending.on) {
             (Some((texture, state)), true) => Resource::texture(texture, *state),
             _ => Resource::NONE,
         },
-        flags: debug,
+        flags: pending.debug,
         only_present_generated: false,
-        generation_rect: Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
-        frame_id,
+        generation_rect: Rect { left: 0, top: 0, width: pending.size[0] as i32, height: pending.size[1] as i32 },
+        frame_id: pending.frame_id,
     };
-    // SAFETY: our context and a filled description.
+    // SAFETY: our context and a filled description; `pending.hudless` is kept alive in
+    // `live.presented_hudless` through `Present`.
     let code = unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) };
     if code != OK {
         once!(warn, code, "FSR 3 frame generation: the configuration failed");
     }
-    let on = on && code == OK;
+    let on = pending.on && code == OK;
+    let had_hudless = pending.hudless.is_some();
+    live.presented_hudless = if on { pending.hudless.map(|(t, _)| t) } else { None };
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id, "FSR 3 frame generation switched");
+        tracing::info!(on, frame_id = pending.frame_id, "FSR 3 frame generation switched");
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
-        if hudless.is_some() {
+        if had_hudless {
             HUDLESS_GIVEN.fetch_add(1, Relaxed);
-            once!(info, two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
+            once!(info, two_planes = pending.two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
         }
     } else {
         PRESENTS_OFF.fetch_add(1, Relaxed);

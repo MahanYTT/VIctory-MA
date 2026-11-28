@@ -77,11 +77,19 @@ if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
+    $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $src = Join-Path $victoryHome 'data\7952987A'
     if (Test-Path $src) {
-        $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
+        $dFixed = try { ([IO.DriveInfo]::new('D')).DriveType -eq [IO.DriveType]::Fixed -and ([IO.DriveInfo]::new('D')).IsReady } catch { $false }
+        $root = if ($dFixed) { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
-        New-Item -ItemType Directory -Force $root | Out-Null
+        try {
+            New-Item -ItemType Directory -Force $root | Out-Null
+        } catch {
+            $root = Join-Path $env:USERPROFILE 'victory-save-backups'
+            $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
+            New-Item -ItemType Directory -Force $root | Out-Null
+        }
         Copy-Item $src $dst -Recurse -Force
         $files = @(Get-ChildItem $src -Recurse -File)
         $bad = 0
@@ -130,17 +138,25 @@ if ($opts.FrameGen) {
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
 }
+$prioJob = $null
 if ($Mode -in @('5', '6')) {
     # Raise the game to High priority once it is up (the submitting thread is the limit).
-    $null = Start-Job -ArgumentList $repo -ScriptBlock {
+    $prioJob = Start-Job -ArgumentList $repo -ScriptBlock {
         param($r)
         $end = (Get-Date).AddMinutes(15)
         while ((Get-Date) -lt $end) {
-            $p = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
+            $p = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($r, [StringComparison]::OrdinalIgnoreCase) }
             if ($p) { $p | ForEach-Object { $_.PriorityClass = 'High' }; break }
             Start-Sleep -Seconds 2
         }
     }
     Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
-& (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+try {
+    & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+} finally {
+    if ($prioJob) {
+        Stop-Job $prioJob -ErrorAction SilentlyContinue
+        Remove-Job $prioJob -Force -ErrorAction SilentlyContinue
+    }
+}

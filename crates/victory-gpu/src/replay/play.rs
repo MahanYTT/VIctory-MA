@@ -384,7 +384,10 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
         for part in &p.parts {
             match part {
                 wire::Part::Code { kind, blob } => {
-                    let c = &frame.codes[*blob as usize];
+                    let c = frame
+                        .codes
+                        .get(*blob as usize)
+                        .with_context(|| format!("pipeline {} references missing shader blob {blob}", p.id))?;
                     let mut bytes = vec![0; c.len as usize];
                     read_at(&file, &mut bytes, c.at)?;
                     let name: String = c.hash[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -437,7 +440,13 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
                 continue;
             }
             line(&format!("list {here} of submission {i}"));
-            for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
+            let cmds = &frame
+                .lists
+                .get(l as usize)
+                .with_context(|| format!("submission {i} references missing list {l}"))?
+                .commands
+                .0;
+            for (n, c) in Cmd::all(cmds)?.iter().enumerate() {
                 match c {
                     Cmd::Pipeline { pso } => {
                         line(&format!("{n} Pipeline {pso} {}", pipelines.get(pso).copied().unwrap_or_default()));
@@ -509,6 +518,7 @@ pub struct Player {
     pub folder: PathBuf,
     frame: Frame,
     device: ID3D12Device,
+    enhanced_barriers: bool,
     worker: Worker,
     info: Option<ID3D12InfoQueue>,
     frequency: f64,
@@ -588,10 +598,22 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        let enhanced_barriers = {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            let size = size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32;
+            // SAFETY: live device and correctly sized feature query struct.
+            let ok = unsafe {
+                device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size)
+                    .is_ok()
+            };
+            ok && o.EnhancedBarriersSupported.as_bool()
+        };
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
             device,
+            enhanced_barriers,
             info,
             frequency,
             objects: HashMap::new(),
@@ -898,8 +920,8 @@ impl Player {
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
-                    // SAFETY: a live resource.
                     let va = if is_buffer {
+                        // SAFETY: a live buffer resource.
                         unsafe { res.GetGPUVirtualAddress() }
                     } else {
                         0
@@ -1427,7 +1449,14 @@ impl Player {
         &mut self,
         parts: &[(T, u64, u64)],
         file: &File,
-        mut copy: impl FnMut(&Player, &ID3D12GraphicsCommandList, &[(&T, u64, u64)], &ID3D12Resource),
+        mut copy: impl FnMut(
+            &ID3D12Device,
+            &Frame,
+            &HashMap<u32, Object>,
+            &ID3D12GraphicsCommandList,
+            &[(&T, u64, u64)],
+            &ID3D12Resource,
+        ),
     ) -> Result<()> {
         // Batches of parts with their place in the buffer.
         let mut batches: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
@@ -1498,11 +1527,10 @@ impl Player {
                 .map(|&(i, at)| (&parts[i].0, parts[i].1, at))
                 .collect();
             let buffer = stagings[k].0.clone();
-            // The worker is another part of the player than `copy` uses.
-            let other = Worker::new(&self.device, &self.worker.queue)?;
-            let mut worker = std::mem::replace(&mut self.worker, other);
-            let sent = worker.send(|l| copy(self, l, &list, &buffer));
-            self.worker = worker;
+            let (device, frame, objects) = (&self.device, &self.frame, &self.objects);
+            let sent = self
+                .worker
+                .send(|l| copy(device, frame, objects, l, &list, &buffer));
             stagings[k].2 = sent?;
             if stepped {
                 self.worker.idle().with_context(|| format!("upload batch {n}"))?;
@@ -1574,12 +1602,12 @@ impl Player {
             })?;
         }
         let file = File::open(self.folder.join("contents.bin"))?;
-        self.upload(&textures, &file, |player, list, parts, staging| {
+        self.upload(&textures, &file, |device, frame, objects, list, parts, staging| {
             for (c, len, at) in parts {
-                let Some(o) = player.objects.get(&c.res) else {
+                let Some(o) = objects.get(&c.res) else {
                     continue;
                 };
-                let r = &player.frame.resources[o.index];
+                let r = &frame.resources[o.index];
                 if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
                     tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
                 }
@@ -1590,7 +1618,7 @@ impl Player {
                         continue;
                     }
                     let (all, _) = gpu::footprints(
-                        &player.device,
+                        device,
                         &gpu::to_desc(&r.desc),
                         c.first as u32,
                         c.count,
@@ -1672,9 +1700,9 @@ impl Player {
             .into_iter()
             .map(|d| (d.clone(), d.len, d.file))
             .collect();
-        self.upload(&first, &file, |player, list, parts, staging| {
+        self.upload(&first, &file, |_, _, objects, list, parts, staging| {
             for (d, len, at) in parts {
-                if let Some(o) = player.objects.get(&d.res) {
+                if let Some(o) = objects.get(&d.res) {
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
                 }
@@ -1699,7 +1727,7 @@ impl Player {
                 D3D12_RESOURCE_FLAG_NONE,
             )?;
             self.deltas = Some(buffer.clone());
-            self.upload(&later, &file, |_, list, parts, staging| {
+            self.upload(&later, &file, |_, _, _, list, parts, staging| {
                 for ((to, _), len, at) in parts {
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&buffer, *to, staging, *at, *len) };
@@ -1765,7 +1793,7 @@ impl Player {
             }
             let subs = gpu::subresources(&r.desc);
             let decays = r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
-            states.add(r.id, subs, r.state[0], decays);
+            states.add(r.id, subs, r.state.first().copied().unwrap_or(COMMON), decays);
             if r.state.len() > 1 {
                 for (i, s) in r.state.iter().enumerate() {
                     states.change(&states::Change {
@@ -2435,16 +2463,9 @@ impl Player {
     /// # Safety
     /// An open list.
     unsafe fn wait_for_all(&self, list: &ID3D12GraphicsCommandList) {
-        // SAFETY: the caller's; a feature structure of its size.
+        // SAFETY: the caller's; an open command list and cached device capability.
         unsafe {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            let size = size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32;
-            let known = self
-                .device
-                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size)
-                .is_ok();
-            if known
-                && o.EnhancedBarriersSupported.as_bool()
+            if self.enhanced_barriers
                 && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>()
             {
                 let all = [D3D12_GLOBAL_BARRIER {

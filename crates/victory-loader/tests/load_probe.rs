@@ -26,15 +26,23 @@ fn workspace_root() -> PathBuf {
 fn build_probe() -> PathBuf {
     let manifest = workspace_root().join("tests/fixtures/hle-probe/Cargo.toml");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hle-probe");
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "--quiet", "--manifest-path"])
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "--quiet", "--manifest-path"])
         .arg(&manifest)
         .arg("--target-dir")
-        .arg(&target)
-        .status()
-        .expect("running cargo");
+        .arg(&target);
+    let dll = if cfg!(all(target_arch = "x86_64", target_env = "msvc")) {
+        cmd.args(["--target", "x86_64-pc-windows-msvc"]);
+        target
+            .join("x86_64-pc-windows-msvc")
+            .join("debug")
+            .join("hle_probe.dll")
+    } else {
+        target.join("debug").join("hle_probe.dll")
+    };
+    let status = cmd.status().expect("running cargo");
     assert!(status.success(), "building hle-probe failed");
-    target.join("debug").join("hle_probe.dll")
+    dll
 }
 
 extern "system" fn fake_xgameruntime_initialize() -> i32 {

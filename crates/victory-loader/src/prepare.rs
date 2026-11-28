@@ -69,14 +69,31 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     // per module up to the null terminator, regardless of the recorded Size.
     if let Some(at) = layout::data_directory_offset(&bytes, dir::IMPORT) {
         let rva = layout::read_u32(&bytes, at).ok_or(PrepareError::Patch("no import RVA"))?;
-        if rva != 0 {
+        let size =
+            layout::read_u32(&bytes, at + 4).ok_or(PrepareError::Patch("no import size"))?;
+        if rva != 0 && size != 0 {
             let terminator = u32::try_from(info.imports.len())
                 .ok()
                 .and_then(|count| count.checked_mul(IMPORT_DESCRIPTOR_SIZE))
                 .and_then(|offset| rva.checked_add(offset))
                 .ok_or(PrepareError::Patch("import terminator RVA overflow"))?;
-            write_u32(&mut bytes, at, terminator)?;
-            write_u32(&mut bytes, at + 4, IMPORT_DESCRIPTOR_SIZE)?;
+            let has_zero_terminator = terminator
+                .checked_add(IMPORT_DESCRIPTOR_SIZE - 1)
+                .and_then(|term_end| {
+                    let start = info.rva_to_file_offset(terminator)?;
+                    let end = info.rva_to_file_offset(term_end)?;
+                    (end == start + IMPORT_DESCRIPTOR_SIZE - 1).then_some(start as usize)
+                })
+                .and_then(|start| bytes.get(start..start + IMPORT_DESCRIPTOR_SIZE as usize))
+                .is_some_and(|slice| slice == [0u8; IMPORT_DESCRIPTOR_SIZE as usize]);
+            if has_zero_terminator {
+                write_u32(&mut bytes, at, terminator)?;
+                write_u32(&mut bytes, at + 4, IMPORT_DESCRIPTOR_SIZE)?;
+            } else {
+                write(&mut bytes, at, &[0; layout::DATA_DIRECTORY_SIZE])?;
+            }
+        } else if rva != 0 {
+            write(&mut bytes, at, &[0; layout::DATA_DIRECTORY_SIZE])?;
         }
     }
     if let Some(at) = layout::data_directory_offset(&bytes, dir::BOUND_IMPORT) {
@@ -86,27 +103,30 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     if let Some(tls) = &info.tls
         && tls.callbacks_va != 0
     {
-        let at = info
-            .rva_to_file_offset(tls.directory_rva)
-            .ok_or(PrepareError::Patch("TLS directory is not file-backed"))?;
-        write_u64(
-            &mut bytes,
-            at as usize + layout::TLS64_ADDRESS_OF_CALLBACKS,
-            0,
-        )?;
+        let field_rva = tls
+            .directory_rva
+            .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
+            .ok_or(PrepareError::Patch("TLS callback field RVA overflow"))?;
+        let field_end_rva = field_rva
+            .checked_add(7)
+            .ok_or(PrepareError::Patch("TLS callback field RVA overflow"))?;
+        let start = info
+            .rva_to_file_offset(field_rva)
+            .ok_or(PrepareError::Patch("TLS callback pointer is not file-backed"))?;
+        let end = info
+            .rva_to_file_offset(field_end_rva)
+            .ok_or(PrepareError::Patch("TLS callback pointer is not file-backed"))?;
+        if start.checked_add(7) != Some(end) {
+            return Err(PrepareError::Patch("TLS callback pointer spans sections"));
+        }
+        write_u64(&mut bytes, start as usize, 0)?;
         // The field's base relocation would turn the 0 into `delta` whenever
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        // A field past the top of the RVA space has no relocation to clear.
-        if let Some(field_rva) = tls
-            .directory_rva
-            .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
-        {
-            for (entry, target) in dir64_relocations(&bytes, &info) {
-                if target == field_rva {
-                    write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
-                }
+        for (entry, target) in dir64_relocations(&bytes, &info) {
+            if target == field_rva {
+                write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
             }
         }
     }
@@ -136,18 +156,27 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
     let Some(start) = info.rva_to_file_offset(rva).filter(|_| size != 0) else {
         return out;
     };
-    let (mut at, end) = (start as usize, start as usize + size as usize);
-    while at + 8 <= end {
+    let Some(end) = (start as usize).checked_add(size as usize) else {
+        return out;
+    };
+    let mut at = start as usize;
+    while at.checked_add(8).is_some_and(|hdr_end| hdr_end <= end) {
         let (Some(page), Some(block)) =
             (layout::read_u32(bytes, at), layout::read_u32(bytes, at + 4))
         else {
             break;
         };
         let block = block as usize;
-        if block < 8 || at + block > end {
+        let Some(block_end) = at.checked_add(block) else {
+            break;
+        };
+        if block < 8 || block_end > end {
             break;
         }
-        for entry in (at + 8..at + block).step_by(2) {
+        // Only walk complete 2-byte relocation entries inside the block (an odd
+        // `block` size must not read a trailing byte past `block_end`).
+        let entries_end = at + 8 + ((block - 8) & !1);
+        for entry in (at + 8..entries_end).step_by(2) {
             let Some(e) = bytes.get(entry..entry + 2) else {
                 break;
             };
@@ -160,7 +189,7 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 out.push((entry, target));
             }
         }
-        at += block;
+        at = block_end;
     }
     out
 }
@@ -315,11 +344,11 @@ mod tests {
         );
     }
 
-    /// A TLS directory at the top of the 32-bit RVA space (in a section that
-    /// ends there) with one callback pointer: the RVA of the callback field
-    /// lies past 4 GiB. The image must still be prepared.
+    /// A TLS directory at the top of the 32-bit RVA space (whose virtual bounds
+    /// overflow `u32` and exceed `size_of_image`) is rejected as malformed
+    /// without panicking.
     #[test]
-    fn tls_directory_at_the_top_of_the_rva_space_is_prepared() {
+    fn tls_directory_at_the_top_of_the_rva_space_is_rejected_without_overflow() {
         const IMAGE_BASE: u64 = 0x1_4000_0000;
         const TLS_RVA: u32 = 0xFFFF_FFE8;
         const CALLBACKS_RVA: u32 = 0xFFFF_FF80;
@@ -358,14 +387,69 @@ mod tests {
             IMAGE_BASE + u64::from(CALLBACKS_RVA),
         )
         .unwrap();
-        // The callback array (at CALLBACKS_RVA) is empty: a zero slot.
 
-        let prepared = prepare(&image).unwrap();
-        assert_eq!(
-            layout::read_u64(&prepared.bytes, TLS_AT + 24),
-            Some(0),
-            "the callback pointer is cleared"
-        );
+        assert!(matches!(
+            prepare(&image),
+            Err(PrepareError::Pe(PeError::Malformed(_)))
+        ));
+    }
+
+    #[test]
+    fn odd_relocation_block_size_does_not_read_past_block_end() {
+        use victory_pe::SectionInfo;
+        const BLOCK_AT: usize = 0x200;
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut info = ImageInfo::parse(&bytes).unwrap();
+        info.sections = vec![SectionInfo {
+            name: ".reloc".into(),
+            rva: 0x1000,
+            virtual_size: 16,
+            file_offset: BLOCK_AT as u32,
+            file_size: 16,
+            characteristics: 0,
+        }];
+        let dir = layout::data_directory_offset(&bytes, dir::BASERELOC).unwrap();
+        write_u32(&mut bytes, dir, 0x1000).unwrap();
+        write_u32(&mut bytes, dir + 4, 11).unwrap();
+        // Block size 11: 8-byte header + one 2-byte entry + 1 stray trailing byte.
+        // Byte at BLOCK_AT + 10..12 looks like a DIR64 entry if read past block_end.
+        write_u32(&mut bytes, BLOCK_AT, 0x2000).unwrap();
+        write_u32(&mut bytes, BLOCK_AT + 4, 11).unwrap();
+        write_u16(&mut bytes, BLOCK_AT + 8, 0xA010).unwrap();
+        write_u16(&mut bytes, BLOCK_AT + 10, 0xA020).unwrap();
+        assert_eq!(dir64_relocations(&bytes, &info), [(BLOCK_AT + 8, 0x2010)]);
+    }
+
+    #[test]
+    fn zero_size_import_directory_is_not_activated() {
+        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let directory = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
+        // Non-zero RVA paired with size == 0: disabled import directory.
+        write_u32(&mut original, directory + 4, 0).unwrap();
+        let prepared = prepare(&original).unwrap();
+        assert_eq!(layout::read_u32(&prepared.bytes, directory), Some(0));
+        assert_eq!(layout::read_u32(&prepared.bytes, directory + 4), Some(0));
+    }
+
+    #[test]
+    fn missing_import_terminator_is_rejected() {
+        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let info = ImageInfo::parse(&original).unwrap();
+        let directory = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
+        // Point the import directory at the final 8 bytes of a section so no
+        // 20-byte null terminator fits inside the section.
+        let sec = info
+            .sections
+            .iter()
+            .find(|s| s.file_size >= 8 && s.virtual_size >= s.file_size)
+            .unwrap();
+        let rva = sec.rva + sec.file_size - 8;
+        write_u32(&mut original, directory, rva).unwrap();
+        write_u32(&mut original, directory + 4, 8).unwrap();
+        assert!(matches!(
+            prepare(&original),
+            Err(PrepareError::Pe(PeError::Malformed(_)))
+        ));
     }
 
     #[test]

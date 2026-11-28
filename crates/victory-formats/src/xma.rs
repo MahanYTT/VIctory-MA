@@ -126,6 +126,9 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    if start % PACKET_BITS < HEADER_BITS {
+        return None;
+    }
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -156,6 +159,9 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
 fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
+    if header.first_frame_bit as usize + LENGTH_BITS as usize > PACKET_BITS - HEADER_BITS {
+        return None;
+    }
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
     while at < start {
@@ -185,6 +191,9 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         while header.frames == 0 {
             next += 1 + header.skip as usize;
             header = packet(data, next)?;
+        }
+        if header.first_frame_bit as usize + LENGTH_BITS as usize > PACKET_BITS - HEADER_BITS {
+            return None;
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
@@ -1091,7 +1100,7 @@ impl Decoder {
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quant_scale(exp);
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
                     }
@@ -1150,6 +1159,27 @@ impl Decoder {
                 }
             }
         }
+    }
+}
+
+/// Bounds of the cached `10^(exp / 20)` table in [`quant_scale`].
+const QUANT_MIN: i32 = -512;
+const QUANT_MAX: i32 = 512;
+
+/// `10^(exp / 20)` from a cached table for typical exponents, falling back to
+/// `powf` outside it so every `exp` produces the exact same bits.
+#[inline]
+fn quant_scale(exp: i32) -> f32 {
+    static TABLE: OnceLock<Box<[f32]>> = OnceLock::new();
+    if (QUANT_MIN..=QUANT_MAX).contains(&exp) {
+        let table = TABLE.get_or_init(|| {
+            (QUANT_MIN..=QUANT_MAX)
+                .map(|e| 10f32.powf(e as f32 / 20.0))
+                .collect()
+        });
+        table[(exp - QUANT_MIN) as usize]
+    } else {
+        10f32.powf(exp as f32 / 20.0)
     }
 }
 
@@ -1444,6 +1474,45 @@ mod tests {
     fn packet_rejects_out_of_range_indices_and_partial_headers() {
         assert!(packet(&[0; 4], usize::MAX / PACKET_BYTES + 1).is_none());
         assert!(packet(&[0; 3], 0).is_none());
+    }
+
+    #[test]
+    fn read_frame_rejects_header_bits_and_bad_first_frame_bit() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        // Put valid-looking frame lengths in header bits: must be rejected.
+        put_bits(&mut data, 0, LENGTH_BITS, 200);
+        put_bits(&mut data, PACKET_BITS, LENGTH_BITS, 200);
+        for start in [0, 1, HEADER_BITS - 1, PACKET_BITS, PACKET_BITS + HEADER_BITS - 1] {
+            assert!(read_frame(&data, start).is_none(), "start {start}");
+        }
+
+        // Next packet has `frames = 1` but an out-of-range `first_frame_bit`.
+        let mut bad_next = vec![0u8; 2 * PACKET_BYTES];
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        put_bits(&mut bad_next, 0, 32, header(1, 0));
+        put_bits(&mut bad_next, HEADER_BITS, LENGTH_BITS, 200);
+        let too_far = (PACKET_BITS - HEADER_BITS - LENGTH_BITS as usize + 1) as u32;
+        put_bits(&mut bad_next, PACKET_BITS, 32, header(1, too_far));
+        let frame = read_frame(&bad_next, HEADER_BITS).expect("first frame is valid");
+        assert_eq!(frame.next, None);
+
+        // Current packet itself has an out-of-range `first_frame_bit`.
+        let mut bad_cur = vec![0u8; 2 * PACKET_BYTES];
+        put_bits(&mut bad_cur, 0, 32, header(2, too_far));
+        put_bits(&mut bad_cur, HEADER_BITS, LENGTH_BITS, 200);
+        let frame = read_frame(&bad_cur, HEADER_BITS).expect("frame payload itself reads");
+        assert_eq!(frame.next, None);
+    }
+
+    #[test]
+    fn quant_scale_matches_powf_bit_for_bit() {
+        for exp in (QUANT_MIN - 32)..=(QUANT_MAX + 32) {
+            assert_eq!(
+                quant_scale(exp).to_bits(),
+                10f32.powf(exp as f32 / 20.0).to_bits(),
+                "exp {exp}"
+            );
+        }
     }
 
     #[test]

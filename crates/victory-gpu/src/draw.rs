@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
-use crate::descriptor::View;
+use crate::descriptor::{PinnedView, View};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1321,6 +1321,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        crate::descriptor::host::clear_list_views();
         *self = State::default();
         self.pipeline = pipeline as usize;
     }
@@ -1481,15 +1482,15 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+            views.push((Some(texture), record.desc()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -1505,8 +1506,8 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
+        let dsv = dsv.map(|(texture, record)| host.dsv(&texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2502,7 +2503,7 @@ impl State {
                 let Some(view) = crate::descriptor::view(handle) else {
                     continue;
                 };
-                if let View::Placed(_, resource, desc) = &view {
+                if let View::Placed(_, resource, desc) = &*view {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                     let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                     if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
@@ -2512,11 +2513,11 @@ impl State {
                 }
                 if sync.is_some() || origin != this_list {
                     let placed = crate::descriptor::host::placed_texture(&view);
-                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
+                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&*view)) {
                         let resource = resource as This;
                         let texture = crate::resource::host_resource(resource);
-                        let title_fills = texture.is_some_and(crate::texture::title_written);
-                        let first = match (&placed, &view) {
+                        let title_fills = texture.as_ref().is_some_and(crate::texture::title_written);
+                        let first = match (&placed, &*view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
                             _ => 0,
                         };
@@ -2614,7 +2615,7 @@ impl State {
             }
         };
         let roots = self.roots_ref(false);
-        let entry = |slot: u8, dwords: u32| -> Option<View> {
+        let entry = |slot: u8, dwords: u32| -> Option<PinnedView> {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
             };
@@ -2628,7 +2629,10 @@ impl State {
             // Constants first: they say which records the buffers' are.
             let mut range = None;
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
-                let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) else {
+                let Some(cbv) = entry(u.slot, u.table_offset_dwords) else {
+                    continue;
+                };
+                let View::Constant(address, size) = *cbv else {
                     continue;
                 };
                 let from = words.len();
@@ -2647,7 +2651,7 @@ impl State {
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
                 let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
-                    .as_ref()
+                    .as_deref()
                     .and_then(crate::descriptor::host::buffer_range)
                 else {
                     continue;
@@ -2666,8 +2670,8 @@ impl State {
         // which small numbers among the words name all the time; they were
         // the "failed" sources of the first runs, 588 of 3,720.)
         bake_candidates(words, |w| {
-            heap.handle(w).and_then(crate::descriptor::view).as_ref().is_some_and(|view| {
-                crate::descriptor::host::is_texture_view(view) && !matches!(view, View::Shader(0, _))
+            heap.handle(w).and_then(crate::descriptor::view).is_some_and(|view| {
+                crate::descriptor::host::is_texture_view(&view) && !matches!(&*view, View::Shader(0, _))
             })
         })
     }
@@ -2707,12 +2711,12 @@ impl State {
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
-            let resource = match placed.as_ref().or(Some(&view)) {
+            let resource = match placed.as_ref().or(Some(&*view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => continue,
             };
             let mut first = 0;
-            if let View::Placed(false, desc_words, desc) = &view {
+            if let View::Placed(false, desc_words, desc) = &*view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(desc_words, first).unwrap_or(1);
@@ -2744,7 +2748,7 @@ impl State {
                 }
                 continue;
             }
-            if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
+            if !crate::texture::title_written(&texture) || crate::texture::host_wrote(resource as usize) {
                 // A texture the host renders to, writes or copied into: its
                 // contents are the host's own; the slot only has to show it.
                 if shown {
@@ -2981,8 +2985,9 @@ impl State {
         for (index, uploaded) in host.texture_slots_all_due(frame) {
             due[0] += 1;
             due[1] += u64::from(uploaded);
-            let state = match heap.handle(index).and_then(crate::descriptor::view) {
-                Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+            let pinned = heap.handle(index).and_then(crate::descriptor::view);
+            let state = match pinned.as_deref() {
+                Some(&View::Placed(false, resource, desc)) if resource[0] != 1 => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                     match crate::resource::placed_known(address, &resource) {
                         Some(texture) => crate::resource::copy_state(texture),
@@ -2991,7 +2996,7 @@ impl State {
                         None => Some((0, crate::resource::placed_bytes(&resource).unwrap_or(0), address)),
                     }
                 }
-                Some(View::Shader(object, _)) if crate::resource::title_fills(object as This) => {
+                Some(&View::Shader(object, _)) if crate::resource::title_fills(object as This) => {
                     crate::resource::copy_state(object as This)
                 }
                 _ => None,
@@ -3294,7 +3299,7 @@ impl State {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
-                    let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
+                    let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match *view {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
@@ -3315,7 +3320,7 @@ impl State {
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
-            if let Some(View::Placed(false, resource, desc)) = &held {
+            if let Some(View::Placed(false, resource, desc)) = held.as_deref() {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
@@ -3347,7 +3352,7 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = held
+            if let Some(&View::Shader(object, _)) = held.as_deref()
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
@@ -3442,12 +3447,12 @@ impl State {
                     });
                 }
             };
-            let placed = timed(6, || view.as_ref().and_then(crate::descriptor::host::placed_texture));
+            let placed = timed(6, || view.as_deref().and_then(crate::descriptor::host::placed_texture));
             if crate::residency::upload_refused() {
                 served = false;
                 break;
             }
-            let resource = match placed.as_ref().or(view.as_ref()) {
+            let resource = match placed.as_ref().or(view.as_deref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once(true);
@@ -3462,7 +3467,7 @@ impl State {
                 served = false;
                 break;
             }
-            let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
+            let title_fills = rest(6, || texture.as_ref().is_some_and(crate::texture::title_written));
             if !title_fills {
                 at_once(true);
                 // a render target, a depth or unordered access texture: the host's own
@@ -3476,7 +3481,7 @@ impl State {
             // submission that samples it.
             let tabled = rest(6, || crate::texture::is_staged(resource));
             // The host copy holds these very bytes: nothing to upload.
-            let first = match (&placed, &view) {
+            let first = match (&placed, view.as_deref()) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
@@ -3496,7 +3501,7 @@ impl State {
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                    if late && texture.as_ref().is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let Some(handle) = heap.handle(index) {
                             shown(1, || host.texture_slot_show_after(list, index, handle));
                         }
@@ -3517,7 +3522,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late && !tabled && texture.as_ref().is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -3574,7 +3579,7 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
-                && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
+                && let Some(texture) = texture.filter(crate::pool::fresh)
             {
                 use windows::core::Interface;
                 let raw = texture.as_raw() as usize;
@@ -3831,8 +3836,8 @@ impl State {
             // A view of a texture the title placed in its memory is a placed
             // record; its host texture is the one placed_texture names (run
             // final-3: the miss program's depth and most of its textures).
-            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
-            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let pinned = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&pinned).unwrap_or_else(|| (*pinned).clone());
             let resource = match view {
                 View::Shader(r, _) | View::Unordered(r, ..) => r,
                 _ => return None,
@@ -3866,9 +3871,9 @@ impl State {
         // (The description's words are D3D12_SHADER_RESOURCE_VIEW_DESC's: its
         // union starts at word 4, so a 2D view's plane is word 6; word 5 is
         // its levels, which run final-3 mistook for the plane.)
-        fn stencil_view(view: Option<View>) -> bool {
-            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
-            match view {
+        fn stencil_view(view: Option<&View>) -> bool {
+            let placed = view.and_then(crate::descriptor::host::placed_texture);
+            match placed.as_ref().or(view) {
                 Some(View::Shader(_, Some(d))) => {
                     matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
                 }
@@ -3879,7 +3884,8 @@ impl State {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return false;
             };
-            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
+            let pinned = crate::descriptor::view(table + u64::from(offset) * 4);
+            stencil_view(pinned.as_deref())
         };
         let depth_like = |d: &D3D12_RESOURCE_DESC| {
             use windows::Win32::Graphics::Dxgi::Common::{
@@ -3978,11 +3984,11 @@ impl State {
                 };
                 let mut plain = None;
                 for offset in (0..1600u32).step_by(8) {
-                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
-                    if stencil_view(Some(view.clone())) {
+                    let Some(pinned) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                    if stencil_view(Some(&pinned)) {
                         continue;
                     }
-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    let view = crate::descriptor::host::placed_texture(&pinned).unwrap_or_else(|| (*pinned).clone());
                     let View::Shader(resource, _) = view else { continue };
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
@@ -4199,7 +4205,7 @@ impl State {
         };
         let t = stage.translated();
         let mut text = String::new();
-        let entry = |slot: u8, dwords: u32| -> Option<View> {
+        let entry = |slot: u8, dwords: u32| -> Option<crate::descriptor::PinnedView> {
             let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else {
                 return None;
             };
@@ -4212,7 +4218,7 @@ impl State {
                 let _ = write!(text, "\n    ~table {label} no view");
                 continue;
             };
-            let range = match &view {
+            let range = match &*view {
                 View::Constant(address, size) => Some((*address, u64::from(*size))),
                 other => crate::descriptor::host::buffer_range(other),
             };
@@ -4247,7 +4253,7 @@ impl State {
         };
         if let Some(at) = material
             && uses(0, MATERIALS)
-            && let Some((base, len)) = entry(0, MATERIALS).as_ref().and_then(crate::descriptor::host::buffer_range)
+            && let Some((base, len)) = entry(0, MATERIALS).as_deref().and_then(crate::descriptor::host::buffer_range)
         {
             let at = u64::from(at);
             let _ = write!(text, "\n    ~material record at {at:#x} of the buffer at {base:#x} bytes {len}");
@@ -4262,7 +4268,7 @@ impl State {
             && let Some(slot) = t.used.iter().find(|u| u.root == RootType::Constants).map(|u| u.slot)
             && let Some(Root::Constants(words)) = self.roots_ref(false).get(usize::from(slot))
             && let Some(&at) = words.get(1)
-            && let Some((base, len)) = entry(0, GLOBAL).as_ref().and_then(crate::descriptor::host::buffer_range)
+            && let Some((base, len)) = entry(0, GLOBAL).as_deref().and_then(crate::descriptor::host::buffer_range)
         {
             let at = u64::from(at);
             let _ = write!(text, "\n    ~root constants {words:08x?}: record at {at:#x} of the buffer at {base:#x} bytes {len}");
@@ -4295,7 +4301,7 @@ impl State {
                 && heap
                     .handle(index)
                     .and_then(crate::descriptor::view)
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(crate::descriptor::host::is_texture_view);
             if names {
                 text.push_str(&Self::slot_line(heap, label, i * 4, index));
@@ -4323,7 +4329,7 @@ impl State {
         };
         format!(
             "\n    ~slot from={from}+{at:#x} slot={index} title=[{}] host=[{host}] queue=[{queue}]",
-            view_state(title.as_ref())
+            view_state(title.as_deref())
         )
     }
 
@@ -4706,8 +4712,9 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
+                let pinned = crate::descriptor::view(table + u64::from(k) * 32);
+                match pinned.as_deref() {
+                    Some(&View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4717,12 +4724,12 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at(index, view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable(list, kind, view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4730,7 +4737,7 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
+                            && crate::descriptor::host::is_texture_view(view)
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
@@ -4804,7 +4811,7 @@ impl State {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
                     (RootType::Table, Some(Root::Table(table))) => {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        describe(crate::descriptor::view(handle).as_ref())
+                        describe(crate::descriptor::view(handle).as_deref())
                     }
                     (root, _) => format!("{root:?}"),
                 };
@@ -4925,7 +4932,7 @@ impl State {
         let Root::Table(table) = self.roots_ref(false).first()? else {
             return None;
         };
-        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
+        let View::Constant(address, 480) = *crate::descriptor::view(table.checked_add(64)?)? else {
             return None;
         };
         let mut matrix = [0u8; 64];

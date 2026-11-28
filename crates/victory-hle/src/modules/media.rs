@@ -60,11 +60,12 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         text.clone()
     } else if let Some(rest) = text.strip_prefix(r"\??\") {
         // The same prefix as the object manager spells it; the host's file
-        // calls take it too.
+        // calls take it too. Translate if it names a mounted virtual drive.
         if !drive(rest) {
             return Err(("unc".into(), host_of(rest.trim_start_matches("UNC\\"))));
         }
-        return Ok(with_nul(url));
+        let rest_wide: Vec<u16> = rest.encode_utf16().collect();
+        return Ok(files::translate(&rest_wide).unwrap_or_else(|| with_nul(url)));
     } else if share(&text) {
         return Err(("unc".into(), host_of(&text[2..])));
     } else if drive(&text) {
@@ -92,10 +93,15 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         let whole = percent_decode(path);
         let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
         if !drive(&path) {
-            // With no host named, a path that starts with two separators
-            // names one: `file:////server/share` is `\\server\share`.
-            if !this_machine && share(&whole) {
-                return Err((scheme, host_of(whole.trim_start_matches(['/', '\\']))));
+            // Strip the single authority/path separator after `localhost` before
+            // checking for a UNC share (`file://localhost///server/share` -> `//server/share`).
+            let after_auth = if this_machine {
+                whole.strip_prefix(['/', '\\']).unwrap_or(&whole)
+            } else {
+                &whole
+            };
+            if share(after_auth) {
+                return Err((scheme, host_of(after_auth.trim_start_matches(['/', '\\']))));
             }
             // A local file without a drive: the host resolves it as is.
             return Ok(with_nul(url));
@@ -476,11 +482,48 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     S_OK
 }
 
+/// Host `mfreadwrite.dll!MFCreateSourceReaderFromURL` goes through the same local-only URL
+/// check and virtual-drive translation before reaching Media Foundation.
+pub extern "system" fn MFCreateSourceReaderFromURL(
+    url: *const u16,
+    attributes: Unknown,
+    out: *mut Unknown,
+) -> HRESULT {
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(error) => {
+            if !out.is_null() {
+                // SAFETY: the title's out parameter.
+                unsafe { out.write(std::ptr::null_mut()) };
+            }
+            return error;
+        }
+    };
+    static CREATE: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(create) =
+        *CREATE.get_or_init(|| crate::host::function("mfreadwrite.dll", "MFCreateSourceReaderFromURL"))
+    else {
+        return UNSUPPORTED_SCHEME;
+    };
+    // SAFETY: the host's `MFCreateSourceReaderFromURL(LPCWSTR, IMFAttributes*, IMFSourceReader**)`.
+    let create: extern "system" fn(*const u16, Unknown, *mut Unknown) -> HRESULT =
+        unsafe { std::mem::transmute(create) };
+    create(url.as_ptr(), attributes, out)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
+    }
+}
+
+pub(crate) fn readwrite_module() -> HleModule {
+    HleModule {
+        name: "media readwrite",
+        dlls: &["mfreadwrite.dll"],
+        exports: vec![hle_export!(MFCreateSourceReaderFromURL)],
     }
 }
 
@@ -575,6 +618,12 @@ mod tests {
             assert_eq!(asked(path), Err(("unc".into(), "server".into())), "{path}");
         }
         for url in SHARE_URLS {
+            assert_eq!(asked(url), Err(("file".into(), "server".into())), "{url}");
+        }
+        for url in [
+            "file://localhost///server/share/a.mp4",
+            "file://localhost/%5C%5Cserver/share/a.mp4",
+        ] {
             assert_eq!(asked(url), Err(("file".into(), "server".into())), "{url}");
         }
         // Local files that look alike still pass: one leading separator, a

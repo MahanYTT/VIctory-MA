@@ -1004,9 +1004,10 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lower_with = |ticket: bool| {
-        // SAFETY: tests that read this switch hold ONE_AT_A_TIME
+        // SAFETY: tests that read this switch hold ONE_AT_A_TIME.
         unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
         let shader = lowered_on(&native, &p, &HashSet::new(), 32);
+        // SAFETY: tests that read this switch hold ONE_AT_A_TIME.
         unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
         shader.expect("lower")
     };

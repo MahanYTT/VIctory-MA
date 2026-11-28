@@ -113,15 +113,21 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
-/// Memory for code within reach of a `jmp rel32` at `at`.
-pub(crate) fn near(at: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+/// Memory for code within reach of a `jmp rel32` at `at`, allocated with `protect`.
+pub(crate) fn near(at: usize, protect: u32) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
     let at = at & !0xffff;
-    (0x10_0000..0x7000_0000).step_by(0x10_0000).flat_map(|d| [at.checked_sub(d), at.checked_add(d)]).flatten().find_map(|place| {
-        // SAFETY: reserves free memory at that address or fails.
-        let got = unsafe { VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
-        (got != 0).then_some(got)
-    })
+    (0x10_0000..0x7000_0000)
+        .step_by(0x10_0000)
+        .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
+        .flatten()
+        .find_map(|place| {
+            // SAFETY: reserves free memory at that address or fails.
+            let got = unsafe {
+                VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, protect)
+            } as usize;
+            (got != 0).then_some(got)
+        })
 }
 
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
@@ -132,12 +138,23 @@ pub(crate) fn near(at: usize) -> Option<usize> {
 /// # Safety
 /// `at` is in the title's code, which stays mapped.
 unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `at` is mapped title code where the loop faulted; check whether
+    // another thread already replaced the loop with `jmp stub`.
+    if unsafe { std::ptr::read_volatile(at as *const u8) } == 0xe9 {
+        return true;
+    }
     if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
+        *stubs = near(at, PAGE_EXECUTE_READ).map(|place| (place, 0));
     }
     let Some((place, used)) = stubs.as_mut() else {
         return false;
@@ -149,12 +166,27 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
         return false;
     }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
+    {
+        let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old = 0u32;
+        // SAFETY: `[stub, stub + body.len())` lies inside our `STUBS` allocation;
+        // temporarily toggle RX -> RWX while copying so already-published stubs on
+        // the same page stay executable, then restore RX and flush the icache.
+        unsafe {
+            if VirtualProtect(stub as *const _, body.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+            VirtualProtect(stub as *const _, body.len(), PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
+        }
     }
+    // SAFETY: the stub is now RX and flushed; patch the title's loop to jump to it.
+    let done = unsafe { patch(at, [a, b, c, d, e], jump) };
+    if done {
+        *used += body.len().next_multiple_of(16);
+    }
+    done
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
@@ -174,23 +206,27 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
+/// Replaces the bytes at `at`, which are `was`, by `replacement`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
 ///
 /// # Safety
-/// `at` is in code that stays mapped, and `patch` does for it what `was` does.
-unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+/// `at` is in code that stays mapped, and `replacement` does for it what `was` does.
+unsafe fn patch_slice(at: usize, was: &[u8], replacement: &[u8]) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    if was.len() != replacement.len()
+        || was.is_empty()
+        || (at & 15) + was.len() > 16
+        || !std::is_x86_feature_detected!("cmpxchg16b")
+    {
         return false;
     }
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + N;
+    let here = (at & 15)..(at & 15) + was.len();
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back; the processor has the instruction (asked above).
@@ -202,11 +238,14 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
         let done = loop {
             let bytes = &now.to_le_bytes()[here.clone()];
-            if bytes == patch {
+            if bytes == replacement {
                 // (Another thread's fault at the same place: done already.)
                 break true;
             }
-            let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
+            let Some(new) = (bytes == was)
+                .then(|| with_patch(now, at, replacement))
+                .flatten()
+            else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
@@ -219,6 +258,15 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
         done
     }
+}
+
+/// Fixed-length wrapper around [`patch_slice`].
+///
+/// # Safety
+/// Same as [`patch_slice`].
+unsafe fn patch<const N: usize>(at: usize, was: [u8; N], replacement: [u8; N]) -> bool {
+    // SAFETY: forwarded to `patch_slice`.
+    unsafe { patch_slice(at, &was, &replacement) }
 }
 
 /// Diagnostics: how often each place in the title's code raises one of these exceptions, the
@@ -301,16 +349,142 @@ mod sites {
 
 fn readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let Some(end) = va.checked_add(bytes) else {
+        return false;
+    };
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
+    found
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (m.BaseAddress as usize)
+            .checked_add(m.RegionSize)
+            .is_some_and(|region_end| region_end >= end)
 }
 
 fn writable(va: usize, bytes: usize) -> bool {
-    writable_to(va, va + bytes) == Some(va + bytes)
+    let Some(end) = va.checked_add(bytes) else {
+        return false;
+    };
+    writable_to(va, end) == Some(end)
+}
+
+fn gpr_mut(ctx: &mut CONTEXT, reg: u8) -> &mut u64 {
+    match reg & 15 {
+        0 => &mut ctx.Rax,
+        1 => &mut ctx.Rcx,
+        2 => &mut ctx.Rdx,
+        3 => &mut ctx.Rbx,
+        4 => &mut ctx.Rsp,
+        5 => &mut ctx.Rbp,
+        6 => &mut ctx.Rsi,
+        7 => &mut ctx.Rdi,
+        8 => &mut ctx.R8,
+        9 => &mut ctx.R9,
+        10 => &mut ctx.R10,
+        11 => &mut ctx.R11,
+        12 => &mut ctx.R12,
+        13 => &mut ctx.R13,
+        14 => &mut ctx.R14,
+        _ => &mut ctx.R15,
+    }
+}
+
+/// Emulates the second `clzero` loop form when `rip` is at its `clzero`:
+/// `top: mov rax, a; add a, 0x40; clzero; cmp a, b; jb top`.
+///
+/// Returns `None` if `rip` is not inside that loop, `Some(Err(()))` if the
+/// initial line at `rax` is not writable (so the real fault should proceed),
+/// or `Some(Ok(rip_delta))` (`8` when the whole loop completed, `3` when it
+/// stopped early at an unwritable page, cap, or wraparound boundary).
+///
+/// # Safety
+/// `ctx` is the faulting thread's context at `clzero`.
+unsafe fn try_clzero_loop2(ctx: &mut CONTEXT, rip: usize) -> Option<Result<usize, ()>> {
+    let base = rip.checked_sub(7)?;
+    if !readable(base, 15) {
+        return None;
+    }
+    // SAFETY: `readable(base, 15)` verified all 15 bytes around `rip` are committed and readable.
+    let window = unsafe { std::slice::from_raw_parts(base as *const u8, 15) };
+    let &[
+        rex @ (0x48 | 0x4c),
+        0x89,
+        load,
+        add_rex @ (0x48 | 0x49),
+        0x83,
+        add,
+        0x40,
+        0x0f,
+        0x01,
+        0xfc,
+        cmp_rex @ 0x48..=0x4f,
+        0x39,
+        cmp_modrm,
+        0x72,
+        0xf1,
+    ] = window
+    else {
+        return None;
+    };
+    if load & 0xc7 != 0xc0 || add & 0xf8 != 0xc0 || cmp_modrm >> 6 != 3 {
+        return None;
+    }
+    let a = (cmp_modrm & 7) | ((cmp_rex & 1) << 3);
+    let b = ((cmp_modrm >> 3) & 7) | ((cmp_rex & 4) << 1);
+    let load_a = ((load >> 3) & 7) | ((rex & 4) << 1);
+    let add_a = (add & 7) | ((add_rex & 1) << 3);
+    if a != load_a || a != add_a || a == 0 || b == 0 || a == b {
+        return None;
+    }
+    let line0 = (ctx.Rax as usize) & !63;
+    if !writable(line0, 64) {
+        return Some(Err(()));
+    }
+    // SAFETY: the 64-byte line at `line0` is committed and writable.
+    unsafe { std::ptr::write_bytes(line0 as *mut u8, 0, 64) };
+    ZEROED.fetch_add(64, Relaxed);
+
+    let next = *gpr_mut(ctx, a);
+    let limit = *gpr_mut(ctx, b);
+    if next >= limit {
+        ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(next, limit);
+        return Some(Ok(8));
+    }
+
+    const MOST: u64 = (2 << 30) / 64;
+    let wanted = (limit - next).div_ceil(64);
+    let before_wrap = (u64::MAX - next) / 64;
+    let passes = wanted.min(MOST).min(before_wrap) as usize;
+    if passes == 0 {
+        return Some(Ok(3));
+    }
+    let first = (next as usize) & !63;
+    let Some(stop) = first.checked_add(passes * 64) else {
+        return Some(Ok(3));
+    };
+    let mut at = first;
+    while at < stop {
+        let Some(to) = writable_to(at, stop) else { break };
+        // SAFETY: committed and writable from `at` to `to`.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
+        at = to;
+    }
+    let done = ((at - first) / 64) as u64;
+    if done > 0 {
+        ZEROED.fetch_add(done * 64, Relaxed);
+        ctx.Rax = next + (done - 1) * 64;
+        *gpr_mut(ctx, a) = next + done * 64;
+    }
+    if done < wanted {
+        return Some(Ok(3));
+    }
+    let final_a = *gpr_mut(ctx, a);
+    ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(final_a, limit);
+    Some(Ok(8))
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
@@ -392,19 +566,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if what != ConsoleOnly::Ud2 {
         sites::count(rip, what);
     }
+    let mut step = len;
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                }
+            // Nothing to write back on the PC: atomically patch to NOPs when the
+            // instruction stays inside one aligned 16-byte block; otherwise emulate it.
+            let nops = [0x90u8; 16];
+            if len <= nops.len()
+                // SAFETY: the title's code, where `clwb` just faulted; NOPs of the same
+                // length are equivalent on coherent PC memory.
+                && unsafe { patch_slice(rip, &code[..len], &nops[..len]) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
@@ -422,23 +597,31 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             std::hint::spin_loop();
         }
         ConsoleOnly::Clzero => {
-            // with an address-size prefix (0x67) the line is at EAX, zero-extended
-            let a32 = code[..len - 3].contains(&0x67);
-            let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
-            if !writable(line, 64) {
-                return 0; // the real instruction faults there too
+            if len == 3
+                // SAFETY: `ctx` is the faulting thread's context at `clzero`.
+                && let Some(res) = unsafe { try_clzero_loop2(ctx, rip) }
+            {
+                let Ok(delta) = res else { return 0 };
+                step = delta;
+            } else {
+                // with an address-size prefix (0x67) the line is at EAX, zero-extended
+                let a32 = code[..len - 3].contains(&0x67);
+                let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
+                if !writable(line, 64) {
+                    return 0; // the real instruction faults there too
+                }
+                // SAFETY: the 64-byte line is committed and writable.
+                unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
             }
-            // SAFETY: the 64-byte line is committed and writable.
-            unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             // (and not again: the next time it is plain stores)
-            if len == 12
+            let patched = len == 12
                 && patches_clzero()
                 // SAFETY: the title's code, where the loop's first instruction just faulted.
-                && unsafe { patch_clzero(rip, &code[..12]) }
-            {
+                && unsafe { patch_clzero(rip, &code[..12]) };
+            if patched {
                 #[cfg(feature = "diagnostics")]
                 sites::patched();
             }
@@ -455,7 +638,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             let wanted = if end > start { (end - start).div_ceil(64) } else { 1 };
             let passes = wanted.min(MOST);
             let first = start & !63;
-            let Some(stop) = first.checked_add(passes * 64) else { return 0 };
+            let Some(stop) = first.checked_add(passes * 64) else {
+                // If we already replaced the loop with `jmp stub`, re-run `rip` so the
+                // stub faults cleanly with an access violation rather than `#UD` on `0xe9`.
+                return if patched { CONTINUE_EXECUTION } else { 0 };
+            };
             // Region by region: a block may lie across several (the title's pages are
             // mapped one view each), and one answer for all of it was a refusal, after
             // which every 64-byte line took an exception of its own.
@@ -468,7 +655,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             }
             let done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                // If `rip` was patched to `jmp stub`, resume there so the CPU enters the
+                // stub and raises a genuine access violation on the target address instead
+                // of an unhandled `#UD` on `0xe9`.
+                return if patched { CONTINUE_EXECUTION } else { 0 };
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);
@@ -480,10 +670,24 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(ctx.Rax, end as u64);
         }
         ConsoleOnly::Rdpru => {
-            let mut v = 0i64;
-            // SAFETY: a valid out pointer.
-            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut v) };
-            let v = if ctx.Rcx as u32 <= 1 { v as u64 } else { 0 };
+            let v = if ctx.Rcx as u32 <= 1 {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: `rdtsc` is always available on x86-64 and touches no memory.
+                    unsafe { core::arch::x86_64::_rdtsc() }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let mut qpc = 0i64;
+                    // SAFETY: a valid out pointer.
+                    unsafe {
+                        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut qpc);
+                    }
+                    qpc as u64
+                }
+            } else {
+                0
+            };
             ctx.Rax = v & 0xFFFF_FFFF;
             ctx.Rdx = v >> 32;
         }
@@ -521,7 +725,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.High = 0;
         }
     }
-    ctx.Rip += len as u64;
+    ctx.Rip += step as u64;
     // How often this runs at all (each one is an exception: a trip into Windows and back).
     let emulated = EMULATED.fetch_add(1, Relaxed) + 1;
     if emulated >= 1 << 16 && emulated.is_power_of_two() {
@@ -631,7 +835,17 @@ mod tests {
                 assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
                 assert_eq!((context.Rip, context.Rax), (page as u64 + 28, first as u64 + 128));
                 if patches_clzero() {
+                    use windows_sys::Win32::System::Memory::{
+                        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, VirtualQuery,
+                    };
                     assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
+                    let rel = i32::from_le_bytes(std::ptr::read_unaligned(
+                        (page + 17) as *const [u8; 4],
+                    ));
+                    let stub = (page + 16 + 5).wrapping_add_signed(rel as isize);
+                    let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    assert_ne!(VirtualQuery(stub as *const _, &mut m, size_of_val(&m)), 0);
+                    assert_eq!(m.Protect, PAGE_EXECUTE_READ, "stub page must be RX at rest");
                     block.fill(0xaa);
                     let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
                     // From inside a line to inside the third: whole lines, one past the end.
@@ -649,5 +863,140 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn clzero_loop_on_unwritable_memory_resumes_patched_jump() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: pages allocated and freed by this test; nothing executes them here.
+        unsafe {
+            let code_page =
+                VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    as *mut u8;
+            let ro_page =
+                VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY)
+                    as usize;
+            assert!(!code_page.is_null() && ro_page != 0);
+            let loop_bytes = [
+                0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3,
+            ];
+            std::ptr::copy_nonoverlapping(loop_bytes.as_ptr(), code_page.add(16), loop_bytes.len());
+            let mut old = 0;
+            assert_ne!(
+                VirtualProtect(code_page.cast(), 4096, PAGE_EXECUTE_READ, &mut old),
+                0
+            );
+            let rip = code_page as u64 + 16;
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = rip;
+            ctx.Rax = ro_page as u64;
+            ctx.Rdx = ro_page as u64 + 128;
+            let result = emulate(&mut ctx);
+            if patches_clzero() {
+                assert_eq!(result, CONTINUE_EXECUTION);
+                assert_eq!(ctx.Rip, rip, "resumes at the patched jmp stub");
+                assert_eq!(*code_page.add(16), 0xe9);
+            } else {
+                assert_eq!(result, 0);
+            }
+            VirtualFree(code_page.cast(), 0, MEM_RELEASE);
+            VirtualFree(ro_page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn clwb_patches_atomically_within_sixteen_bytes_and_skips_crossing() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: page allocated, modified, and freed by this test.
+        unsafe {
+            let page =
+                VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    as *mut u8;
+            assert!(!page.is_null());
+            let clwb = [0x66u8, 0x0f, 0xae, 0x30]; // clwb [rax]
+            // Offset 4 fits within [0..16); offset 14 crosses the 16-byte boundary.
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page.add(4), clwb.len());
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page.add(14), clwb.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = page as u64 + 4;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, page as u64 + 8);
+            assert_eq!(std::slice::from_raw_parts(page.add(4), 4), [0x90; 4]);
+
+            ctx.Rip = page as u64 + 14;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, page as u64 + 18);
+            assert_eq!(std::slice::from_raw_parts(page.add(14), 4), clwb);
+
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(page.cast(), &mut m, size_of_val(&m)), 0);
+            assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn rdpru_and_second_clzero_loop_form_are_emulated() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: pages allocated and freed by this test.
+        unsafe {
+            let page =
+                VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    as *mut u8;
+            assert!(!page.is_null());
+            // rdpru at offset 0
+            std::ptr::copy_nonoverlapping([0x0fu8, 0x01, 0xfd].as_ptr(), page, 3);
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = page as u64;
+            ctx.Rcx = 0;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, page as u64 + 3);
+            assert_ne!((ctx.Rdx << 32) | ctx.Rax, 0);
+            assert!(ctx.Rax >> 32 == 0 && ctx.Rdx >> 32 == 0);
+
+            ctx.Rip = page as u64;
+            ctx.Rcx = 2;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!((ctx.Rax, ctx.Rdx), (0, 0));
+
+            // Second clzero loop form at offset 64:
+            // mov rax, rdx; add rdx, 0x40; clzero; cmp rdx, r8; jb -15
+            let loop2 = [
+                0x48u8, 0x89, 0xd0, 0x48, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4c, 0x39, 0xc2,
+                0x72, 0xf1,
+            ];
+            std::ptr::copy_nonoverlapping(loop2.as_ptr(), page.add(64), loop2.len());
+            #[repr(align(64))]
+            struct Lines([u8; 192]);
+            let mut mem = Lines([0xff; 192]);
+            let start = mem.0.as_mut_ptr() as u64;
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = page as u64 + 64 + 7;
+            ctx.Rax = start + 64;
+            ctx.Rdx = start + 128;
+            ctx.R8 = start + 192;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, page as u64 + 64 + 15);
+            assert_eq!((ctx.Rax, ctx.Rdx), (start + 128, start + 192));
+            assert_eq!(
+                ctx.EFlags & crate::crash::CMP_FLAGS,
+                crate::crash::cmp_flags(start + 192, start + 192)
+            );
+            assert!(mem.0[..64].iter().all(|&b| b == 0xff));
+            assert!(mem.0[64..192].iter().all(|&b| b == 0));
+
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 }

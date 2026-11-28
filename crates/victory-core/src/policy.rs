@@ -72,7 +72,7 @@ pub fn is_within(path: &Path, root: &Path) -> Result<bool, PolicyError> {
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
-    let absolute = if path.is_absolute() {
+    let mut current = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
@@ -83,7 +83,23 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
             .join(path)
     };
 
-    let mut existing = absolute.as_path();
+    // If lexical normalization collapses `..` over a non-existent tail,
+    // previously unexamined existing prefixes (such as a symlink or junction
+    // pointing into the repo) may now be exposed. Re-canonicalize the longest
+    // existing prefix of the normalized path until it settles (bounded to
+    // avoid infinite loops).
+    for _ in 0..8 {
+        let (out, normalized) = resolve_once(&current, path)?;
+        if normalized == out || normalized == current {
+            return Ok(normalized);
+        }
+        current = normalized;
+    }
+    Ok(current)
+}
+
+fn resolve_once(absolute: &Path, original: &Path) -> Result<(PathBuf, PathBuf), PolicyError> {
+    let mut existing = absolute;
     let mut rest = Vec::new();
     loop {
         match std::fs::canonicalize(existing) {
@@ -92,7 +108,8 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                 for component in rest.iter().rev() {
                     out.push(component);
                 }
-                return Ok(normalize(&out));
+                let normalized = normalize(&out);
+                return Ok((out, normalized));
             }
             Err(source) => match (existing.parent(), existing.file_name()) {
                 (Some(parent), Some(name)) => {
@@ -106,7 +123,7 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                 }
                 _ => {
                     return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
+                        path: original.to_path_buf(),
                         source,
                     });
                 }
@@ -175,5 +192,58 @@ mod tests {
         let path = base.join("a").join("..").join("b");
         let resolved = resolve(&path).expect("a `..` in the missing tail must resolve lexically");
         assert_eq!(resolved, resolve(&base.join("b")).unwrap());
+    }
+
+    #[test]
+    fn re_canonicalizes_after_missing_dot_dot_in_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_repo = tempfile::tempdir().unwrap();
+        std::fs::write(fake_repo.path().join(ROOT_MARKER), "").unwrap();
+        let repo_sub = fake_repo.path().join("crates");
+        std::fs::create_dir(&repo_sub).unwrap();
+
+        let canon_tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let existing_sub = tmp.path().join("RealSub");
+        std::fs::create_dir(&existing_sub).unwrap();
+
+        // Lexical `missing/..` before an existing directory must still
+        // canonicalize that directory (including case on Windows).
+        let via_missing = canon_tmp
+            .join("missing")
+            .join("..")
+            .join("RealSub")
+            .join("out");
+        assert_eq!(
+            resolve(&via_missing).unwrap(),
+            resolve(&existing_sub.join("out")).unwrap()
+        );
+
+        // A symlink or junction into a repo subdirectory placed after
+        // `missing/..` must not bypass `ensure_outside_repo`.
+        let link = tmp.path().join("link-to-sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&repo_sub, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&repo_sub, &link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&repo_sub)
+                .output()
+                .is_ok_and(|o| o.status.success());
+
+        if linked {
+            let sneaky = canon_tmp
+                .join("missing")
+                .join("..")
+                .join("link-to-sub")
+                .join("out");
+            let result = ensure_outside_repo(&sneaky);
+            let _ = std::fs::remove_dir(&link);
+            assert!(
+                matches!(result, Err(PolicyError::InsideRepo { .. })),
+                "symlink/junction after missing/.. bypassed repo check: {result:?}"
+            );
+        }
     }
 }

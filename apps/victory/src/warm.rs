@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                     while !rest.is_empty() {
                         let (made, ended) = child(rest, |n, ms, there| {
                             if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                                let _ = writeln!(lock(&slow_out), "{} {ms:.0}", keys[n]);
                             }
                             let mut state = lock(&state);
                             state.0.push(ms);
@@ -121,6 +121,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
+                                if made == 0 && why.starts_with("could not start worker:") {
+                                    println!("warm worker error: {why}");
+                                    break;
+                                }
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
@@ -222,25 +226,37 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let mut process = match spawned {
+        Ok(p) => p,
+        Err(e) => return (0, Some(format!("could not start worker: {e}"))),
+    };
+    let Some(out) = process.stdout.take() else {
+        let _ = process.kill();
+        let _ = process.wait();
+        return (0, Some("worker stdout unavailable".to_owned()));
+    };
     let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+    let state = Mutex::new((Instant::now(), false));
+    let done_cv = Condvar::new();
     let hung = AtomicBool::new(false);
     let mut made = 0;
     std::thread::scope(|s| {
         s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
+            let mut guard = lock(&state);
+            while !guard.1 {
+                let elapsed = guard.0.elapsed();
+                if elapsed >= LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
                     return;
                 }
+                let wait = (LONGEST - elapsed).min(Duration::from_secs(5));
+                let (next, _) = done_cv.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                guard = next;
             }
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
+            lock(&state).0 = Instant::now();
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -250,7 +266,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
+        lock(&state).1 = true;
+        done_cv.notify_all();
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());

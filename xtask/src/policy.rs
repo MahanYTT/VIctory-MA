@@ -168,11 +168,12 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        }
         let digits = longest_hex_literal_run(content);
         if digits > MAX_ENCODED_RUN {
             problems.push(format!(
@@ -190,7 +191,7 @@ fn longest_encoded_run(content: &[u8]) -> Option<usize> {
 }
 
 /// Most hex digits in `\xNN` escapes or `0x` literals with only commas,
-/// whitespace or backslashes between them: a byte string or `xxd -i` array,
+/// quotes, whitespace or backslashes between them: a byte string or `xxd -i` array,
 /// which `longest_encoded_run` sees as many 3- or 4-character runs.
 /// shortcut: decimal arrays (`[77, 90, ...]`) still pass, add a literal count if one shows up.
 fn longest_hex_literal_run(content: &[u8]) -> usize {
@@ -211,7 +212,7 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
                     .count();
                 i += 2 + len + suffix;
             }
-            [b, ..] if matches!(b, b',' | b'\\') || b.is_ascii_whitespace() => i += 1,
+            [b, ..] if matches!(b, b',' | b'\\' | b'"') || b.is_ascii_whitespace() => i += 1,
             _ => {
                 run = 0;
                 i += 1;
@@ -249,9 +250,14 @@ mod tests {
             !check("data.bin", b"hello").is_empty(),
             "extension not allowed"
         );
+        let big = check("a.rs", &vec![b' '; super::MAX_FILE_SIZE + 1]);
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
-            "too big"
+            big.iter().any(|p| p.contains("exceeds")),
+            "too big: {big:?}"
+        );
+        assert!(
+            check("a.rs", &vec![b' '; super::MAX_FILE_SIZE]).is_empty(),
+            "exact limit is allowed"
         );
     }
 
@@ -259,6 +265,25 @@ mod tests {
     fn rejects_data_smuggled_into_text() {
         let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
         assert!(!check("src/blob.rs", blob.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn reports_both_encoded_run_and_hex_literal_run_independently() {
+        let encoded = "A1".repeat(400);
+        let lits: Vec<String> = synthetic(300).map(|b| format!("0x{b:02x}")).collect();
+        let src = format!(
+            "const A: &str = \"{encoded}\";\nconst B: [u8; 300] = [{}];\n",
+            lits.join(", ")
+        );
+        let problems = check("src/both.rs", src.as_bytes());
+        assert!(
+            problems.iter().any(|p| p.contains("hex/base64 run")),
+            "expected encoded-run violation: {problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("\\x/0x literals")),
+            "expected hex-literal violation: {problems:?}"
+        );
     }
 
     /// Synthetic bytes, never game data.
@@ -276,6 +301,21 @@ mod tests {
             !check("src/data.rs", src.as_bytes()).is_empty(),
             "{} bytes of \\x-escaped hex passed",
             src.len()
+        );
+
+        // Multi-line split string literals must not reset the hex run.
+        let chunks: Vec<String> = synthetic(300)
+            .collect::<Vec<_>>()
+            .chunks(16)
+            .map(|chunk| {
+                let s: String = chunk.iter().map(|b| format!("\\x{b:02x}")).collect();
+                format!("\"{s}\"")
+            })
+            .collect();
+        let split_src = format!("const DATA: &str = concat!(\n    {}\n);\n", chunks.join(",\n    "));
+        assert!(
+            !check("src/split.rs", split_src.as_bytes()).is_empty(),
+            "split \\x-escaped string literals passed"
         );
     }
 

@@ -54,11 +54,9 @@ pub(super) trait Keep {
 /// # Safety
 /// `at` points at a value of `size` bytes.
 unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
-    // SAFETY: the caller's.
-    Part::Plain {
-        kind,
-        data: Blob(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec()),
-    }
+    // SAFETY: caller guarantees `at` points at `size` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec();
+    Part::Plain { kind, data: Blob(bytes) }
 }
 
 unsafe fn code(kind: i32, c: &D3D12_SHADER_BYTECODE, keep: &mut dyn Keep) -> Option<Part> {
@@ -206,6 +204,12 @@ pub(super) unsafe fn stream(
                 Holds::Pointers(n) => (8, n),
                 Holds::Plain(n) => (4, n),
             };
+            if at.checked_add(from).and_then(|o| o.checked_add(size)).is_none_or(|end| end > d.SizeInBytes) {
+                keep.lost(&format!(
+                    "truncated pipeline stream subobject of type {kind}"
+                ));
+                break;
+            }
             let value = base.add(at + from);
             match h {
                 Holds::Root => parts.push(Part::Root {
@@ -264,6 +268,14 @@ pub(super) fn make(
                 codes.push(c);
             }
             Part::Plain { kind, data } => {
+                if let Some(Holds::Plain(expected)) = holds(*kind)
+                    && data.0.len() != expected
+                {
+                    return Err(format!(
+                        "pipeline subobject {kind} has {} bytes, expected {expected}",
+                        data.0.len()
+                    ));
+                }
                 bytes.extend(kind.to_le_bytes());
                 bytes.extend_from_slice(&data.0);
             }

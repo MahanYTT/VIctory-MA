@@ -160,25 +160,53 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    if !prefix.is_empty() || root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
+        if tail.is_empty() && out.len() == 6 && out[5] == u16::from(b':') {
+            out.push(b'\\'.into());
+        }
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
+    let dot = u16::from(b'.');
+    let has_parent = tail
+        .split(|c| SEPARATORS.contains(c))
+        .any(|part| part == [dot, dot]);
+    let mut out = root.to_vec();
+    if has_parent {
+        // Clamp `..` at the virtual drive root so `G:\..\secret` stays inside `root`.
+        let backslash = u16::from(b'\\');
+        while out.len() > 3 && out.last().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.pop();
+        }
+        if out.len() == 3 && out[1] == u16::from(b':') && SEPARATORS.contains(&out[2]) {
+            out.pop();
+        }
+        let mut parts: Vec<&[u16]> = Vec::new();
+        for part in tail.split(|c| SEPARATORS.contains(c)) {
+            match part {
+                [] => {}
+                [d] if *d == dot => {}
+                [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+                _ => parts.push(part),
+            }
+        }
+        if parts.is_empty() {
+            out.push(backslash);
+        } else {
+            for part in parts {
+                out.push(backslash);
+                out.extend_from_slice(part);
+            }
+        }
+        out.push(0);
+        return Some(out);
+    }
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    out.extend_from_slice(tail);
     out.push(0);
     Some(out)
 }
@@ -429,12 +457,14 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
-    if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
+    if let Some(host) = &mut p.1 {
+        let stripped = host.strip_prefix(&VERBATIM[..]).unwrap_or(host.as_slice());
+        if let [letter, colon, sep, ..] = stripped
+            && *colon == u16::from(b':')
+            && SEPARATORS.contains(sep)
+        {
+            *host = vec![*letter, *colon, *sep, 0];
+        }
     }
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
         p.ptr(),
@@ -535,6 +565,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    super::xmem::materialize_if_lazy(buffer as usize, len as usize);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
@@ -562,15 +593,12 @@ pub extern "system" fn ReadFile(
     done
 }
 
-/// The host CRT reads large requests straight into the caller's buffer
-/// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// Opens guarded blocks before calling the host CRT's `fread` so kernel reads
+/// directly into title memory do not fail on read-only watch pages.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    let total = size.saturating_mul(count);
+    super::xmem::materialize_if_lazy(buffer as usize, total);
+    let _writing = victory_gpu::kernel_writing(buffer as usize, total);
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )
@@ -869,6 +897,15 @@ mod tests {
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
+        );
+        // `..` is clamped at the virtual drive root even on short paths.
+        assert_eq!(
+            tr(r"G:\..\secret.txt".into()),
+            Some(format!(r"{}\secret.txt", package.path().display()))
+        );
+        assert_eq!(
+            tr(r"G:\a\..\..\b\c.txt".into()),
+            Some(format!(r"{}\b\c.txt", package.path().display()))
         );
     }
 

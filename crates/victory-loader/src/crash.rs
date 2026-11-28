@@ -35,19 +35,35 @@ pub(crate) const MAX_FRAMES: usize = 40;
 static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
     std::sync::OnceLock::new();
 
-/// Debugging aid: on a reported crash, also write each `[address, address
-/// + len)` (readable title memory, e.g. an engine table) to its file.
+/// Debugging aid: on a reported crash, also write each `[address, address + len)`
+/// (readable title memory, e.g. an engine table) to its file.
+/// Paths inside the repository are refused with a warning.
 #[cfg(feature = "diagnostics")]
 pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
-    let _ = SAVE.set(ranges);
+    let safe: Vec<_> = ranges
+        .into_iter()
+        .filter(|(_, _, path)| match victory_core::ensure_outside_repo(path) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "save_on_crash: skipping path inside repository");
+                false
+            }
+        })
+        .collect();
+    let _ = SAVE.set(safe);
 }
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone.
+/// crash can be read after the console is gone. Paths inside the repository
+/// are refused with a warning.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Err(error) = victory_core::ensure_outside_repo(&file) {
+        tracing::warn!(%error, "log_crashes_to: ignoring path inside repository");
+        return;
+    }
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -151,12 +167,18 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        // Only bytes inside the faulting instruction's page are read: the next page may
+        // not be mapped.
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            [0x0f, 0x01, 0xfd] => {
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        match &bytes[..n] {
+            [0x0f, 0x01, 0xfc, ..] => return clzero(context),
+            [0x0f, 0x01, 0xfa, ..] => {}
+            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
+            [0x0f, 0x01, 0xfd, ..] => {
                 // Flags are left as they are: a Zen 3 changes none, for
                 // known counters or not (measured in user mode).
                 let known = context.Rcx as u32 <= 1;
@@ -165,12 +187,6 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 context.Rdx = cycles >> 32;
             }
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
                 if let Some(pass) = clwb_loop(&bytes[..n])
                     && let Some(end) =
                         clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
@@ -188,7 +204,8 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters)
+                else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -298,6 +315,19 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
 
+/// The register value after a `clzero` loop (`add r, 0x40; cmp r, limit; jb`)
+/// finishes without wrapping past `u64::MAX`, or `None` if it would wrap (in
+/// which case we fall back to single-instruction `clzero` emulation).
+fn clzero_loop_end(start: u64, limit: u64) -> Option<u64> {
+    let step = if start < limit {
+        (limit - start).div_ceil(0x40).checked_mul(0x40)?
+    } else {
+        0x40
+    };
+    let end = start.checked_add(step)?;
+    (end >= limit).then_some(end)
+}
+
 /// `clzero` at `context.Rip`. An exception costs about a microsecond and
 /// titles clear tens of kilobytes at a time, a line per pass, so the two
 /// loops compilers build around the instruction are done whole in one
@@ -332,16 +362,18 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
             && limit != 0
         {
             let limit = *gpr(context, limit);
-            loop {
-                zero(context.Rax);
-                context.Rax = context.Rax.wrapping_add(0x40);
-                if context.Rax >= limit {
-                    break;
+            if clzero_loop_end(context.Rax, limit).is_some() {
+                loop {
+                    zero(context.Rax);
+                    context.Rax = context.Rax.wrapping_add(0x40);
+                    if context.Rax >= limit {
+                        break;
+                    }
                 }
+                context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(context.Rax, limit);
+                context.Rip += 12;
+                return true;
             }
-            context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(context.Rax, limit);
-            context.Rip += 12;
-            return true;
         }
     }
     if (7..=0x1000 - 8).contains(&page) {
@@ -358,20 +390,23 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
             && a != 0
             && b != 0
         {
+            let next = *gpr(context, a);
             let limit = *gpr(context, b);
-            loop {
-                zero(context.Rax);
-                let next = *gpr(context, a);
-                if next >= limit {
-                    break;
+            if next >= limit || clzero_loop_end(next, limit).is_some() {
+                loop {
+                    zero(context.Rax);
+                    let next = *gpr(context, a);
+                    if next >= limit {
+                        break;
+                    }
+                    context.Rax = next;
+                    *gpr(context, a) = next.wrapping_add(0x40);
                 }
-                context.Rax = next;
-                *gpr(context, a) = next.wrapping_add(0x40);
+                context.EFlags =
+                    context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
+                context.Rip += 8;
+                return true;
             }
-            context.EFlags =
-                context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
-            context.Rip += 8;
-            return true;
         }
     }
     zero(context.Rax);
@@ -423,30 +458,36 @@ pub(crate) const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let prefix = *code.first()?;
+    let second = *code.get(1)?;
+    let (rex, at) = if second & 0xf0 == 0x40 {
+        (second, 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    if !matches!(prefix, 0x66 | 0xf2)
+        || *code.get(at)? != 0x0f
+        || !matches!(*code.get(at + 1)?, 0x78 | 0x79)
+    {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = *code.get(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = *code.get(at + 1)? == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
+        let f = if prefix == 0x66 {
+            xmm[src].Low
+        } else {
+            xmm[src].High as u64
+        };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
@@ -525,12 +566,23 @@ const CPP_MAGIC: usize = 0x1993_0520;
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
 unsafe fn thrown(p: &[usize]) -> String {
+    if p.len() < 4 || p[2] == 0 || p[3] == 0 {
+        return "rethrow".into();
+    }
     // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
     // type array at +12 (count, then type RVAs), each type's descriptor at
     // +4, whose decorated name starts at +16; the object is at `p[1]`.
     unsafe {
         let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
+        let types_rva = rva(p[2] + 12);
+        if types_rva == 0 {
+            return "rethrow".into();
+        }
+        let types = p[3] + types_rva;
+        let count = rva(types);
+        if count == 0 {
+            return "rethrow".into();
+        }
         let name = |i: usize| {
             let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
             std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
@@ -543,8 +595,10 @@ unsafe fn thrown(p: &[usize]) -> String {
                 format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
             }
             // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
+            _ if p[1] != 0 && (0..count.min(32)).any(|i| name(i) == ".?AVexception@std@@") => {
+                let message = (p[1] as *const *const std::ffi::c_char)
+                    .add(1)
+                    .read_unaligned();
                 if message.is_null() {
                     String::new()
                 } else {
@@ -616,7 +670,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
+    for (i, pc) in unwind(context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
     if to_file {
@@ -641,7 +695,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
 /// thunks, leaf functions) is taken to have its return address at `rsp`.
-fn unwind(context: CONTEXT) -> Vec<u64> {
+fn unwind(context: &CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
@@ -657,11 +711,11 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
-    let mut aligned = Aligned16(context);
+    let mut aligned = Aligned16(*context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
     while frames.len() < MAX_FRAMES {
@@ -851,7 +905,7 @@ mod tests {
             RtlCaptureContext(&mut context.0);
             let mut walked = [null_mut(); 8];
             let n = RtlCaptureStackBackTrace(0, 8, walked.as_mut_ptr(), null_mut());
-            let frames = unwind(context.0);
+            let frames = unwind(&context.0);
             let walked = walked[..usize::from(n)]
                 .iter()
                 .map(|&f| f as usize)

@@ -43,6 +43,34 @@ function Get-Range([string]$Url, [long]$First, [long]$Last) {
     } finally { $r.Close() }
 }
 
+# Standard IEEE 802.3 CRC-32 for checking zip entries extracted via HTTP range requests.
+function Get-Crc32([byte[]]$Data) {
+    if (-not $script:CrcTable) {
+        $t = New-Object uint32[] 256
+        for ($i = 0; $i -lt 256; $i++) {
+            [uint32]$c = $i
+            for ($k = 0; $k -lt 8; $k++) {
+                if (($c -band 1) -ne 0) { $c = 0xEDB88320 -bxor ($c -shr 1) } else { $c = $c -shr 1 }
+            }
+            $t[$i] = $c
+        }
+        $script:CrcTable = $t
+    }
+    [uint32]$crc = 0xFFFFFFFF
+    $t = $script:CrcTable
+    for ($i = 0; $i -lt $Data.Length; $i++) {
+        $crc = $t[($crc -bxor $Data[$i]) -band 0xFF] -bxor ($crc -shr 8)
+    }
+    [uint32]($crc -bxor 0xFFFFFFFF)
+}
+
+function Assert-NvidiaSignature([string]$Path) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*CN=NVIDIA Corporation*') {
+        throw "$(Split-Path $Path -Leaf) is not validly signed by NVIDIA Corporation ($($sig.Status)); not kept"
+    }
+}
+
 # Takes the named files out of a zip on a server without downloading the whole zip: its directory is at
 # its end, and each file in it can be asked for by its place. $Want: a regex on the paths in the zip.
 # Each goes into $Into under the part of its path after the SDK's top folder.
@@ -63,10 +91,13 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     $dir = if ($dirAt -ge $length - $tailLen) {
         $from = [int]($dirAt - ($length - $tailLen)); , $tail[$from..($from + $dirSize - 1)]
     } else { Get-Range $real $dirAt ($dirAt + $dirSize - 1) }
+    New-Item -ItemType Directory -Force $Into | Out-Null
+    $rootFull = [IO.Path]::GetFullPath($Into).TrimEnd('\') + '\'
     $got = 0
     $at = 0
     while ($at + 46 -le $dir.Length -and [BitConverter]::ToUInt32($dir, $at) -eq 0x02014b50) {
         $method = [BitConverter]::ToUInt16($dir, $at + 10)
+        $crcExpected = [BitConverter]::ToUInt32($dir, $at + 16)
         $packed = [BitConverter]::ToUInt32($dir, $at + 20)
         $size = [BitConverter]::ToUInt32($dir, $at + 24)
         $nameLen = [BitConverter]::ToUInt16($dir, $at + 28)
@@ -88,11 +119,20 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
             $z = [IO.Compression.DeflateStream]::new($in, [IO.Compression.CompressionMode]::Decompress)
             $z.CopyTo($out); $z.Close()
         } else { throw "$name is packed in a way this script does not know ($method)" }
-        if ($out.Length -ne $size) { throw "$name came out $($out.Length) bytes long, not $size" }
+        $bytes = $out.ToArray()
+        if ($bytes.Length -ne $size) { throw "$name came out $($bytes.Length) bytes long, not $size" }
+        $crcActual = Get-Crc32 $bytes
+        if ($crcActual -ne $crcExpected) { throw "$name failed CRC-32 check (got 0x$($crcActual.ToString('X8')), expected 0x$($crcExpected.ToString('X8')))" }
         $rel = ($name -replace '^.*?(?=(bin/x64/|license\.txt$))', '') -replace '/', '\'
-        $to = Join-Path $Into $rel
+        $to = [IO.Path]::GetFullPath((Join-Path $Into $rel))
+        if (-not $to.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing archive entry outside destination: $name" }
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-        [IO.File]::WriteAllBytes($to, $out.ToArray())
+        $part = "$to.part"
+        [IO.File]::WriteAllBytes($part, $bytes)
+        if ($to -like '*.dll') {
+            try { Assert-NvidiaSignature $part } catch { Remove-Item $part -Force -ErrorAction SilentlyContinue; throw }
+        }
+        Move-Item $part $to -Force
         Write-Host ("  {0}  {1:N1} MB" -f $rel, ($size / 1MB))
         $got++
     }
@@ -124,7 +164,13 @@ if (-not $missing) {
         New-Item -ItemType Directory -Force $bin | Out-Null
         Get-ChildItem (Join-Path $top 'bin\x64') -File |
             Where-Object { $dlls -contains $_.Name -or $_.Name -match 'license.*\.txt$' } |
-            Copy-Item -Destination $bin -Force
+            ForEach-Object {
+                if ($_.Extension -eq '.dll') { Assert-NvidiaSignature $_.FullName }
+                $dest = Join-Path $bin $_.Name
+                $part = "$dest.part"
+                Copy-Item $_.FullName -Destination $part -Force
+                Move-Item $part $dest -Force
+            }
         Copy-Item (Join-Path $top 'license.txt') $sl -Force -ErrorAction SilentlyContinue
         Remove-Item $into -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item $zip -Force
@@ -132,6 +178,7 @@ if (-not $missing) {
 }
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
+foreach ($d in $dlls) { Assert-NvidiaSignature (Join-Path $bin $d) }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''
 Write-Host 'Done. They are used from the next start.'

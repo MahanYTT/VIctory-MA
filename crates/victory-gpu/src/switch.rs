@@ -2,12 +2,30 @@
 
 use std::ffi::OsStr;
 
-/// Whether a switch's value turns it on: it is set, and is not `0`.
+/// Whether a switch's value turns it on: it is set, and (after trimming ASCII
+/// whitespace) is neither empty nor `0`.
 ///
 /// A switch used to be on whenever its variable existed, so `VICTORY_D3D12_WARP=0` (typed to switch it off, or left
-/// over from comparing two runs) still selected the software adapter. Any other value keeps the old meaning.
+/// over from comparing two runs) still selected the software adapter. Trimming ASCII whitespace and treating empty
+/// values as off prevents accidental trailing spaces or cleared variables from turning switches on.
 fn value_is_on(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|v| v != "0")
+    value.is_some_and(|v| match v.to_str() {
+        Some(s) => {
+            let trimmed = s.trim_ascii();
+            !trimmed.is_empty() && trimmed != "0"
+        }
+        None => !v.is_empty(),
+    })
+}
+
+/// Whether a default-on switch (`toggled!`) is on: unset is on; when set,
+/// ASCII-trimmed empty string or `0` turns it off.
+#[cfg(any(windows, test))]
+pub(crate) fn toggled_is_on(value: Option<&OsStr>) -> bool {
+    match value {
+        None => true,
+        Some(v) => value_is_on(Some(v)),
+    }
 }
 
 /// Whether the environment variable `name` switches something on.
@@ -15,9 +33,9 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
-/// A switch that is on unless its variable is `0`, read once; with
-/// `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on and off while
-/// the title runs.
+/// A switch that is on unless its variable is `0` or empty (after trimming ASCII
+/// whitespace), read once; with `VICTORY_AB` naming it (diagnostics builds,
+/// `crate::ab`), on and off while the title runs.
 #[cfg(windows)]
 #[macro_export]
 #[doc(hidden)]
@@ -28,7 +46,7 @@ macro_rules! toggled {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
                 Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                None => Ok($crate::switch::toggled_is_on(std::env::var_os($name).as_deref())),
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -37,7 +55,7 @@ macro_rules! toggled {
         #[cfg(not(feature = "diagnostics"))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            *ON.get_or_init(|| $crate::switch::toggled_is_on(std::env::var_os($name).as_deref()))
         }
     }};
 }
@@ -70,29 +88,35 @@ macro_rules! asked_for {
 
 #[cfg(test)]
 mod tests {
-    use super::value_is_on;
+    use super::{toggled_is_on, value_is_on};
     use std::ffi::OsStr;
 
     #[test]
     fn unset_is_off() {
         assert!(!value_is_on(None));
+        assert!(toggled_is_on(None));
     }
 
     #[test]
-    fn zero_is_off() {
-        assert!(!value_is_on(Some(OsStr::new("0"))));
+    fn zero_and_empty_are_off() {
+        for value in ["0", " 0", "0 ", "\t0\r\n", "", "   ", "\t\n"] {
+            assert!(!value_is_on(Some(OsStr::new(value))), "{value:?}");
+            assert!(!toggled_is_on(Some(OsStr::new(value))), "{value:?}");
+        }
     }
 
     #[test]
     fn one_is_on() {
         assert!(value_is_on(Some(OsStr::new("1"))));
+        assert!(value_is_on(Some(OsStr::new(" 1 "))));
+        assert!(toggled_is_on(Some(OsStr::new("1"))));
     }
 
     #[test]
-    fn other_values_keep_their_old_meaning() {
-        // Documented as `=1`; anything else that was on before stays on: only `0` is new.
-        for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
+    fn other_non_empty_values_are_on() {
+        for value in ["true", "yes", "2", "00", " true "] {
             assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
+            assert!(toggled_is_on(Some(OsStr::new(value))), "{value:?}");
         }
     }
 }

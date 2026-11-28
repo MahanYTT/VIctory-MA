@@ -19,6 +19,7 @@ use windows::core::Interface;
 fn private_mb() -> f64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: POD Win32 struct zero-initialized before setting `cb` and filling via Win32.
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: our own process, a counters structure of the size given.
@@ -35,6 +36,7 @@ fn write_combined() -> (f64, f64, usize) {
     let (mut committed, mut present, mut regions) = (0u64, 0u64, 0usize);
     let mut at = 0usize;
     loop {
+        // SAFETY: POD Win32 struct zero-initialized before VirtualQuery populates it.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
         if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {

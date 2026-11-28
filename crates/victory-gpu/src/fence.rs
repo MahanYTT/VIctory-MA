@@ -39,6 +39,55 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// Reference-counted handle to a title `Fence` held by deferred queues
+/// (`queue::Held`, `queue::behind::Job`, `host::Late`), preventing use-after-free
+/// if the title releases the fence before asynchronous waits or signals complete.
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    pub(crate) fn from_raw(this: This) -> Self {
+        if !this.is_null() {
+            object::add_ref(this);
+        }
+        Self(this as usize)
+    }
+
+    pub(crate) const fn null() -> Self {
+        Self(0)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+}
+
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        if self.0 != 0 {
+            object::add_ref(self.0 as This);
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            release(self.0 as This);
+        }
+    }
+}
+
+// SAFETY: `Fence` uses atomic refcounting and internal synchronization; `FenceRef`
+// holds an owned COM reference until dropped.
+unsafe impl Send for FenceRef {}
+// SAFETY: as above.
+unsafe impl Sync for FenceRef {}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -115,7 +164,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 let current = fence.value.load(Ordering::Acquire);
                 if current >= value {
@@ -136,6 +185,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                     );
                 }
                 crate::queue::release_held(false);
+                crate::host::settle_for_fence();
             }
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

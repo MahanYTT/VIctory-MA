@@ -104,13 +104,15 @@ pub(crate) extern "system" fn set_interval(
     // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
-    // A new interval starts from now, after the last tick handed out.
+    // Read `LAST` under the `clock()` lock so a concurrent wait cannot advance
+    // past `first` between reading `LAST` and installing the new clock.
+    let mut guard = clock();
     let first = LAST
         .iter()
-        .map(|t| t.load(Ordering::Relaxed))
+        .map(|t| t.load(Ordering::Acquire))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    *guard = Some(Clock {
         start: Instant::now(),
         interval,
         first,
@@ -142,10 +144,73 @@ pub(crate) fn test_advance() {
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LAST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
+}
+
+/// Sleeps for `duration` using a per-thread high-resolution Windows waitable
+/// timer when available (sub-millisecond resolution instead of the default
+/// 15.6 ms system timer tick), falling back to `std::thread::sleep`.
+fn sleep_precise(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+        };
+
+        struct Timer(HANDLE);
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was returned by `CreateWaitableTimerExW` and is closed once.
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+
+        thread_local! {
+            static TIMER: Timer = {
+                // SAFETY: null attributes and name create an anonymous high-resolution timer.
+                let h = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                Timer(h)
+            };
+        }
+
+        let waited = TIMER.with(|t| {
+            if t.0.is_null() {
+                return false;
+            }
+            // Relative due time in negative 100-nanosecond intervals.
+            let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due = -ticks;
+            // SAFETY: `t.0` is a valid waitable timer owned by this thread; `due` lives for the call.
+            let ok = unsafe { SetWaitableTimer(t.0, &due, 0, None, std::ptr::null(), 0) };
+            if ok == 0 {
+                return false;
+            }
+            // SAFETY: `t.0` is armed and owned by this thread.
+            unsafe { WaitForSingleObject(t.0, INFINITE) };
+            true
+        });
+        if waited {
+            return;
+        }
+    }
+    std::thread::sleep(duration);
 }
 
 /// The next tick after now and after the last one a wait for `kind` ended
@@ -205,13 +270,13 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        last(kind).fetch_max(tick, Ordering::Release);
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]

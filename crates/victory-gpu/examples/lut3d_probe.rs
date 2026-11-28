@@ -102,6 +102,7 @@ fn dxc(source: &str) -> Vec<u8> {
 fn compile(entry: PCSTR) -> Vec<u8> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: SRC is a valid static HLSL source string and entry is a NUL-terminated ASCII name; blob slices are bounded by GetBufferSize().
     unsafe {
         let r = D3DCompile(
             SRC.as_ptr().cast(),
@@ -132,6 +133,7 @@ fn compile(entry: PCSTR) -> Vec<u8> {
 }
 
 fn main() -> windows::core::Result<()> {
+    // SAFETY: standalone D3D12 probe invoking COM/DXGI/D3D12 APIs on locally created objects.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut device: Option<ID3D12Device> = None;

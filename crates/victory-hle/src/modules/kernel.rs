@@ -60,7 +60,8 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    let ansi = host::wide_to_acp(&path);
+    copy_truncated(&ansi, title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -444,6 +445,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &[
             "kernel32.dll",
             "kernelbase.dll",
+            "ucrtbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
@@ -549,6 +551,49 @@ mod host {
         unsafe { GetProcAddress(module, name) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
     }
 
+    pub(super) fn wide_to_acp(text: &str) -> Vec<u8> {
+        use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return Vec::new();
+        }
+        // SAFETY: queries required byte count for `wide` under the active Windows ANSI code page.
+        let needed = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                0,
+                wide.as_ptr(),
+                wide.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        if needed <= 0 {
+            return text.as_bytes().to_vec();
+        }
+        let mut out = vec![0u8; needed as usize];
+        // SAFETY: `out` has `needed` bytes as returned above.
+        let written = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                0,
+                wide.as_ptr(),
+                wide.len() as i32,
+                out.as_mut_ptr(),
+                needed,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        if written <= 0 {
+            return text.as_bytes().to_vec();
+        }
+        out.truncate(written as usize);
+        out
+    }
+
     pub(super) fn free_library(module: *mut c_void) -> i32 {
         // SAFETY: see above.
         unsafe { FreeLibrary(module) }
@@ -636,6 +681,10 @@ mod host {
 
     pub(super) fn get_module_file_name_w(_: *mut c_void, _: *mut u16, _: u32) -> u32 {
         0
+    }
+
+    pub(super) fn wide_to_acp(text: &str) -> Vec<u8> {
+        text.as_bytes().to_vec()
     }
 
     pub(super) fn get_module_file_name_a(_: *mut c_void, _: *mut u8, _: u32) -> u32 {

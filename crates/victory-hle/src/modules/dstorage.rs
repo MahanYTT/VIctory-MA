@@ -122,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -150,7 +150,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, instance: 0 },
+    );
+    // SAFETY: just created by `Instance::create` and not yet shared.
+    unsafe { (*file.cast::<Instance<File>>()).state.instance = file as usize };
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -278,6 +283,19 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Address of the enclosing `Instance<File>`, removed from `WALLS_FILES` on drop.
+    instance: usize,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.instance != 0 {
+            WALLS_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(addr, _)| *addr != self.instance);
+        }
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -393,8 +411,10 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
     struct Event(HANDLE);
     impl Drop for Event {
         fn drop(&mut self) {
-            // SAFETY: our own event.
-            unsafe { CloseHandle(self.0) };
+            if !self.0.is_null() {
+                // SAFETY: our own event.
+                unsafe { CloseHandle(self.0) };
+            }
         }
     }
     thread_local! {
@@ -404,7 +424,7 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
     }
     DONE.with(|done| {
         if done.0.is_null() {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::other("CreateEventW failed"));
         }
         let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
         overlapped.Anonymous.Anonymous.Offset = offset as u32;
@@ -592,8 +612,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
-    note: Note,
+    read: Read,
     staging: u64,
 }
 
@@ -775,8 +794,10 @@ pub(crate) mod stream_log {
             return;
         }
         let now = now();
-        let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
-        let r = &job.request;
+        let ago = |t: Option<std::time::Instant>| {
+            t.map_or(0, |t| now.saturating_sub(t.elapsed().as_millis() as u64))
+        };
+        let r = &job.read.request;
         line(format_args!(
             "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
             job.lane,
@@ -786,8 +807,8 @@ pub(crate) mod stream_log {
             r.source_size,
             r.destination_size,
             r.options,
-            ago(job.note.enqueued),
-            ago(job.note.submitted),
+            ago(job.read.note.enqueued),
+            ago(job.read.note.submitted),
             ago(Some(started)),
             result.err().unwrap_or(0)
         ));
@@ -798,7 +819,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -806,13 +827,16 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute(&job.read.request);
         reading.end();
-        walls_request(&job.request, &result, started);
+        walls_request(&job.read.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the file reference before signaling completion and outside
+        // the scheduler lock.
+        drop(job.read.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -828,10 +852,10 @@ impl Lanes {
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
-        *bytes += u64::from(job.request.destination_size);
+        *bytes += u64::from(job.read.request.destination_size);
         *busy += started.elapsed();
-        if job.request.options & BCPACK != 0 {
-            self.bcpack.0 += u64::from(job.request.destination_size);
+        if job.read.request.options & BCPACK != 0 {
+            self.bcpack.0 += u64::from(job.read.request.destination_size);
             self.bcpack.1 += started.elapsed();
         }
         let since = *self.since.get_or_insert(started);
@@ -868,17 +892,16 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, read) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = u64::from(read.request.destination_size.max(read.request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -886,8 +909,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
-            request,
-            note,
+            read,
             staging,
         })
     }
@@ -1009,9 +1031,12 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
+    // Drop queued commands (releasing files and status arrays) outside the scheduler lock.
+    let dropped = (
+        std::mem::take(&mut lane.unsubmitted),
+        std::mem::take(&mut lane.reads),
+        std::mem::take(&mut lane.statuses),
+    );
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1020,6 +1045,8 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    drop(dropped);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1062,11 +1089,20 @@ enum Command {
     Status(Status),
 }
 
+/// A counted reference on a `File` source held while a read is queued or running.
+struct FileRef(*mut Instance<File>);
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    file: Option<FileRef>,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1181,9 +1217,9 @@ impl Traced {
         if trace() == 0 {
             return None;
         }
-        let at_start = list_hash(&job.request);
-        let pages = list_of(&job.request).unwrap_or_default();
-        let (offset, len) = Traced::bytes(&job.request);
+        let at_start = list_hash(&job.read.request);
+        let pages = list_of(&job.read.request).unwrap_or_default();
+        let (offset, len) = Traced::bytes(&job.read.request);
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
             let writers = writers.get_or_insert_with(Writers::new);
@@ -1216,8 +1252,8 @@ impl Traced {
     }
 
     fn end(self, job: &Job, result: &Result<(), HRESULT>) {
-        let (offset, len) = Traced::bytes(&job.request);
-        let at_end = list_hash(&job.request);
+        let (offset, len) = Traced::bytes(&job.read.request);
+        let at_end = list_hash(&job.read.request);
         let moved = super::xmem::pages_shown(&self.pages, offset, len) != self.shown;
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1231,7 +1267,7 @@ impl Traced {
                 }
             }
         }
-        let note = &job.note;
+        let note = &job.read.note;
         // A request of the title's submit: its list is filled in by then,
         // and stays.
         let late = note.at_submit != self.at_start || self.at_start != at_end;
@@ -1243,8 +1279,8 @@ impl Traced {
             seq = job.seq,
             queue = job.lane,
             early = note.early,
-            list = format_args!("{:p}", job.request.destination),
-            page_offset = job.request.page_offset,
+            list = format_args!("{:p}", job.read.request.destination),
+            page_offset = job.read.request.page_offset,
             size = len,
             enqueued_ms_ago = since(note.enqueued),
             submitted_ms_ago = since(note.submitted),
@@ -1292,8 +1328,15 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let file = if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+        let ptr = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(ptr);
+        Some(FileRef(ptr))
+    } else {
+        None
+    };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1620,6 +1663,7 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        super::xmem::materialize_if_lazy(request.destination as usize, len);
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2249,7 +2293,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            file: None,
+        }));
     }
 
     #[test]
@@ -2573,5 +2621,31 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn queued_file_stays_alive_after_title_release_and_cleans_up_walls_files() {
+        let plain = pattern(4096);
+        let (_dir, file) = file_with(&plain);
+        let addr = file as usize;
+        assert!(
+            WALLS_FILES.lock().unwrap().iter().any(|(a, _)| *a == addr),
+            "opened file is registered in WALLS_FILES"
+        );
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = vec![0u8; 256];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 256, file, 100, 256));
+        enqueue_status(queue, array, 0);
+        // Title releases its own reference while the request is still queued.
+        let release_file: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        assert_eq!(release_file(file), 1, "queued request holds a reference");
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, plain[100..356]);
+        assert!(
+            !WALLS_FILES.lock().unwrap().iter().any(|(a, _)| *a == addr),
+            "released file is removed from WALLS_FILES"
+        );
+        void(queue, 0x40);
     }
 }

@@ -218,6 +218,42 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     Some((len, out))
 }
 
+/// Returns whether `[at, at + len)` is entirely committed, readable, and executable.
+fn readable_code(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let mut cursor = at;
+    while cursor < end {
+        // SAFETY: zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` writes to our local struct without dereferencing `cursor`.
+        if unsafe { VirtualQuery(cursor as *const _, &mut m, size_of_val(&m)) } == 0 {
+            return false;
+        }
+        let protect = m.Protect & 0xff;
+        let executable = matches!(
+            protect,
+            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        );
+        if m.State != MEM_COMMIT || m.Protect & PAGE_GUARD != 0 || !executable {
+            return false;
+        }
+        let Some(region_end) = (m.BaseAddress as usize).checked_add(m.RegionSize) else {
+            return false;
+        };
+        if region_end <= cursor {
+            return false;
+        }
+        cursor = region_end;
+    }
+    true
+}
+
 /// Changes the places of `list` that are in the image called `name`, mapped at `base` with `size`
 /// bytes: how many.
 ///
@@ -225,7 +261,10 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
 /// The image stays mapped, and no thread runs its code yet.
 pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualFree,
+        VirtualProtect,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut room: Option<(usize, usize)> = None;
     let mut done = 0;
@@ -238,17 +277,25 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        if !image.eq_ignore_ascii_case(name)
+            || offset.checked_add(16).is_none_or(|end| end > size)
+            || !seen.insert(offset)
+        {
             continue;
         }
-        let at = base + offset;
+        let Some(at) = base.checked_add(offset) else {
+            continue;
+        };
+        if !readable_code(at, 16) {
+            continue;
+        }
         if room.is_none() {
-            room = crate::console_insn::near(at).map(|place| (place, 0));
+            room = crate::console_insn::near(at, PAGE_READWRITE).map(|place| (place, 0));
         }
         let Some((place, used)) = room.as_mut() else {
-            return done;
+            break;
         };
-        // SAFETY: sixteen bytes inside the image; what is not mapped in it is not named.
+        // SAFETY: `readable_code(at, 16)` verified all 16 bytes are committed and readable.
         let code: [u8; 16] = unsafe { std::ptr::read_unaligned(at as *const _) };
         let to = *place + *used;
         let Some((len, body)) = stub(&code, at, to) else {
@@ -259,11 +306,11 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
             continue;
         };
         if *used + body.len() > crate::console_insn::STUBS_LEN {
-            return done;
+            break;
         }
         let mut old = 0;
-        // SAFETY: our own code memory, which nothing runs yet; then the instruction, whose page is
-        // made writable for it and put back, and which nothing runs either.
+        // SAFETY: our own writable stub memory, which nothing runs yet; then the instruction,
+        // whose page is made writable for it and put back, and which nothing runs either.
         unsafe {
             std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
             if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
@@ -276,6 +323,24 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         }
         *used += body.len().next_multiple_of(16);
         done += 1;
+    }
+    if let Some((place, used)) = room {
+        if used == 0 {
+            // SAFETY: unused allocation made above.
+            unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
+        } else {
+            let mut old = 0;
+            // SAFETY: sealing our own stub allocation from RW to RX before any title code runs.
+            unsafe {
+                VirtualProtect(
+                    place as *const _,
+                    crate::console_insn::STUBS_LEN,
+                    PAGE_EXECUTE_READ,
+                    &mut old,
+                );
+                FlushInstructionCache(GetCurrentProcess(), place as *const _, used);
+            }
+        }
     }
     done
 }
@@ -472,6 +537,43 @@ mod tests {
             let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(place);
             f(data);
             assert_eq!(data.add(0x31).read(), 0x83);
+        }
+    }
+
+    #[test]
+    fn skips_overflowing_and_non_executable_sites_and_seals_stubs_rx() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_READONLY, VirtualAlloc, VirtualFree, VirtualProtect,
+            VirtualQuery,
+        };
+        // mov r9, rcx ; or byte [r9+31h], 80h ; ret
+        let code = [0x49, 0x89, 0xc9, 0x41, 0x80, 0x49, 0x31, 0x80, 0xc3];
+        // SAFETY: fresh memory of our own, protected and queried within its bounds.
+        unsafe {
+            let place =
+                VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                    as usize;
+            assert_ne!(place, 0);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (place + 0x1000) as *mut u8, code.len());
+            let mut old = 0;
+            assert_ne!(
+                VirtualProtect((place + 0x1000) as *const _, 0x1000, PAGE_READONLY, &mut old),
+                0
+            );
+            // Overflowing offset and read-only (non-executable) page are skipped;
+            // the executable site at offset 3 is patched.
+            let list = "t.dll fffffffffffffff8\nt.dll 1003\nt.dll 3\n";
+            assert_eq!(apply("t.dll", place, 0x2000, list), 1);
+            assert_eq!(std::ptr::read((place + 0x1003) as *const u8), 0x41);
+            assert_eq!(std::ptr::read((place + 3) as *const u8), 0xe9);
+            let rel = i32::from_le_bytes(std::ptr::read_unaligned((place + 4) as *const [u8; 4]));
+            let stub = (place + 3 + 5).wrapping_add_signed(rel as isize);
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(stub as *const _, &mut m, size_of_val(&m)), 0);
+            assert_eq!(m.Protect, PAGE_EXECUTE_READ, "stubs must be RX, not RWX");
+            VirtualFree(place as *mut _, 0, MEM_RELEASE);
         }
     }
 }

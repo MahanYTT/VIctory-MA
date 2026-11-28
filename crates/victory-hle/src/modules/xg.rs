@@ -351,9 +351,11 @@ fn copy_args(
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
+    let bytes = (m.width as usize).checked_mul(l.desc.element_bytes as usize)?;
     let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
+    let depth_bytes = depths.checked_sub(1)?.checked_mul(depth as usize)?;
+    let row_bytes = (m.height as usize).checked_sub(1)?.checked_mul(row as usize)?;
+    let linear = depth_bytes.checked_add(row_bytes)?.checked_add(bytes)?;
     Some(CopyArgs {
         layout: l,
         mip,
@@ -426,10 +428,11 @@ extern "system" fn copy_from(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
+    let needed = a.layout.bytes_from(a.mip) as usize;
+    // SAFETY: the title's memory holds at least the resident prefix for `a.mip` and its rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts(tiled.add(offset), needed),
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
@@ -512,6 +515,9 @@ extern "system" fn tiling(
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
             let wanted = (standard * slices).saturating_sub(first).min(*n);
+            if wanted > 0 && out.is_null() {
+                return E_INVALIDARG;
+            }
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
                 let m = &l.mips[mip as usize];

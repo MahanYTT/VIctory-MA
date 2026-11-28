@@ -117,11 +117,30 @@ pub(super) unsafe fn install(
     // SAFETY: `have` entries are readable; the object's table is at least
     // as long as its interface, and what lies behind it is only copied.
     unsafe { std::ptr::copy_nonoverlapping(at as *const usize, new.table.as_mut_ptr(), have) };
-    if readable(at - PRE * 8, PRE * 8) == PRE * 8 {
-        // SAFETY: as above.
-        unsafe {
-            std::ptr::copy_nonoverlapping((at as *const usize).sub(PRE), new.pre.as_mut_ptr(), PRE)
+    if let Some(pre_start) = at.checked_sub(PRE * 8)
+        && readable(pre_start, PRE * 8) == PRE * 8
+    {
+        let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION =
+            // SAFETY: zeroed is a valid MEMORY_BASIC_INFORMATION.
+            unsafe { std::mem::zeroed() };
+        // SAFETY: plain query on the vtable address.
+        let queried = unsafe {
+            windows_sys::Win32::System::Memory::VirtualQuery(
+                at as *const c_void,
+                &mut info,
+                size_of::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>(),
+            )
         };
+        if queried != 0 && pre_start >= info.AllocationBase as usize {
+            // SAFETY: `pre_start..at` lies within the same readable allocation as `at`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::with_exposed_provenance::<usize>(pre_start),
+                    new.pre.as_mut_ptr(),
+                    PRE,
+                )
+            };
+        }
     }
     patch(&mut new.table);
     let new: &'static Shim = Box::leak(new);

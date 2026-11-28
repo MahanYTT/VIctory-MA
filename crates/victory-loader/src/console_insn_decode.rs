@@ -115,22 +115,24 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     match (*code.get(i + 1)?, code.get(i + 2).copied()) {
         (0x01, Some(0xFC)) => {
             // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
-            // (not after an 0x67: that CLZERO is at EAX, and the jb goes back to the 0F, past the
-            // prefix – it is stepped alone, the loop is taken from the next one)
-            if code.len() >= i + 12
-                && !code[..i].contains(&0x67)
-                && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
-                && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
-                && code[i + 8] == 0x39
-                && code[i + 10..i + 12] == [0x72, 0xF4]
+            // Require no prefix (`i == 0`), since `jb -12` jumps directly to `0F`, and verify
+            // ModRM encodes `cmp rax, <non-rax reg>` (`mod == 3`, `rm == 0`, `reg_idx != 0`).
+            if i == 0
+                && code.len() >= 12
+                && code[3..7] == [0x48, 0x83, 0xC0, 0x40]
+                && (code[7] == 0x48 || code[7] == 0x4C)
+                && code[8] == 0x39
+                && code[9] & 0xC7 == 0xC0
+                && code[10..12] == [0x72, 0xF4]
             {
-                let rex_r = code[i + 7] == 0x4C;
-                let modrm = code[i + 9];
+                let rex_r = code[7] == 0x4C;
+                let modrm = code[9];
                 let reg_idx = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
-                Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, i + 12))
-            } else {
-                Some((ConsoleOnly::Clzero, i + 3))
+                if reg_idx != 0 {
+                    return Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, 12));
+                }
             }
+            Some((ConsoleOnly::Clzero, i + 3))
         }
         (0x01, Some(0xFD)) => Some((ConsoleOnly::Rdpru, i + 3)),
         (0x01, Some(0xFA)) => Some((ConsoleOnly::Monitorx, i + 3)),
@@ -186,13 +188,23 @@ mod tests {
             decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4]),
             Some((ConsoleOnly::ClzeroLoop { end_reg: 10 }, 12))
         );
-        // clzero loop against rdx (48 39 D0 = cmp rax, rdx)
+        // clzero loop against rdx (48 39 D0 = cmp rax, rdx) and r8 (4C 39 C0 = cmp rax, r8)
         assert_eq!(
             decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4]),
             Some((ConsoleOnly::ClzeroLoop { end_reg: 2 }, 12))
         );
-        // the same loop after an address-size prefix: that one CLZERO alone
+        assert_eq!(
+            decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC0, 0x72, 0xF4]),
+            Some((ConsoleOnly::ClzeroLoop { end_reg: 8 }, 12))
+        );
+        // any prefix before clzero: jb -12 targets 0F, not the prefix, so decode single clzero
         assert_eq!(decode(&[0x67, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 4)));
+        assert_eq!(decode(&[0x2E, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 4)));
+        // invalid ModRM (memory operand 0x10 or wrong rm register 0xD1 = cmp rcx, rdx): single clzero
+        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x10, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
+        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD1, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
+        // cmp rax, rax (48 39 C0): reg_idx == 0 is not a valid loop bound
+        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFD]), Some((ConsoleOnly::Rdpru, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFA]), Some((ConsoleOnly::Monitorx, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFB]), Some((ConsoleOnly::Mwaitx, 3)));

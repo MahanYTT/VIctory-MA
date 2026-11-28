@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -68,9 +69,13 @@ unsafe extern "system" fn blob_qi(
     iid: *const [u8; 16],
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the validator passes valid pointers.
+    if out.is_null() {
+        return 0x8000_4003_u32 as i32; // E_POINTER
+    }
+    // SAFETY: `out` is checked non-null above, and `iid` is checked non-null
+    // before dereferencing; the validator passes valid pointers.
     unsafe {
-        if *iid == IUNKNOWN || *iid == IDXC_BLOB {
+        if !iid.is_null() && (*iid == IUNKNOWN || *iid == IDXC_BLOB) {
             *out = this.cast();
             0
         } else {
@@ -141,18 +146,23 @@ impl Validator {
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: plain Win32 calls with a NUL-terminated name.
+        // SAFETY: plain Win32 calls with a NUL-terminated name; `module` is
+        // freed on any error path before returning.
         unsafe {
             let module = LoadLibraryW(name.as_ptr());
             if module.is_null() {
-                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
+                let display = String::from_utf16_lossy(&name[..name.len().saturating_sub(1)]);
+                return Err(format!("cannot load {display}"));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
-                .ok_or("dxil.dll lacks DxcCreateInstance")?;
+            let Some(create) = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast()) else {
+                FreeLibrary(module);
+                return Err("dxil.dll lacks DxcCreateInstance".into());
+            };
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
             if hr < 0 || object.is_null() {
+                FreeLibrary(module);
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
             Ok(Validator {

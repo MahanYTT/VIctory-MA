@@ -509,8 +509,9 @@ pub(crate) fn sync_heaps() {
                     changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
-                    let whole =
-                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    let whole = unsafe {
+                        copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed)
+                    };
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
@@ -1054,6 +1055,59 @@ impl View {
     }
 }
 
+/// A [`View`] whose referenced `Resource` objects (if any) are pinned alive
+/// by owned references for the lifetime of this guard. Dropping this guard
+/// releases those references (never while `VIEWS` is locked).
+#[derive(Clone)]
+pub(crate) struct PinnedView {
+    view: View,
+    _held: [Option<crate::resource::Held>; 2],
+}
+
+impl PinnedView {
+    /// Wraps a [`View`] that does not reference a title `Resource` object
+    /// (e.g. `Constant`, `Sampler`, `ConsoleSampler`, `Placed`, or a null
+    /// resource view).
+    pub(crate) fn unpinned(view: View) -> Self {
+        Self {
+            view,
+            _held: [None, None],
+        }
+    }
+}
+
+impl std::ops::Deref for PinnedView {
+    type Target = View;
+
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+impl AsRef<View> for PinnedView {
+    fn as_ref(&self) -> &View {
+        &self.view
+    }
+}
+
+impl std::fmt::Debug for PinnedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.view.fmt(f)
+    }
+}
+
+impl PartialEq for PinnedView {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+    }
+}
+
+impl PartialEq<View> for PinnedView {
+    fn eq(&self, other: &View) -> bool {
+        self.view == *other
+    }
+}
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -1231,7 +1285,7 @@ fn shape_census(shape: &Shape, count: usize) {
             set.insert(w);
         }
     }
-    if count == 1000 || (count > 0 && count % 50_000 == 0) {
+    if count == 1000 || (count > 0 && count.is_multiple_of(50_000)) {
         let distinct: Vec<String> = seen.iter().map(|s| s.len().to_string()).collect();
         let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
         tracing::info!(
@@ -1546,8 +1600,8 @@ pub(crate) fn make_waiting() {
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            let same = match view(handle).as_deref() {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => *r == resource,
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
@@ -1677,17 +1731,53 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Pins any non-null `Resource` objects referenced by `view` while `VIEWS` is
+/// held shared. Returns `(ok, held)` so any partial guard is dropped only
+/// after the caller releases `VIEWS`.
+fn pin_view(view: &View) -> (bool, [Option<crate::resource::Held>; 2]) {
+    let [r, c] = view.resources();
+    let mut held = [None, None];
+    if r != 0 {
+        let Some(h) = crate::resource::Held::pin(r as This) else {
+            return (false, held);
+        };
+        held[0] = Some(h);
+    }
+    if c != 0 {
+        let Some(h) = crate::resource::Held::pin(c as This) else {
+            return (false, held);
+        };
+        held[1] = Some(h);
+    }
+    (true, held)
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+/// Referenced `Resource` objects are pinned under `VIEWS.read()` so they
+/// cannot be freed while the caller inspects the returned view.
+fn view_at(i: u32, generation: u32) -> Option<PinnedView> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let result = {
+                let views = views_read();
+                views
+                    .list
+                    .get(i as usize)
+                    .filter(|(_, current)| *current == generation)
+                    .map(|(view, _)| {
+                        let view = view.clone();
+                        let (ok, held) = pin_view(&view);
+                        (ok, view, held)
+                    })
+            };
+            // `VIEWS` read lock is dropped before any partial `Held` guard
+            // can drop (`Resource::drop` calls `forget` -> `VIEWS.write()`).
+            let (ok, view, held) = result?;
+            ok.then_some(PinnedView { view, _held: held })
         }
-        CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        CONSTANT => Some(PinnedView::unpinned(constant_of(i, generation))),
+        PLACED => views_read().placed_of(i, generation).map(PinnedView::unpinned),
         _ => None,
     }
 }
@@ -1703,7 +1793,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
-pub(crate) fn view(handle: u64) -> Option<View> {
+pub(crate) fn view(handle: u64) -> Option<PinnedView> {
     if handle == 0 {
         return None;
     }
@@ -1890,16 +1980,20 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
-        // SAFETY: as above.
+        {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe {
+                crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
+            };
+        }
         #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
-        };
+        {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe {
+                std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+            };
+        }
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -1992,6 +2086,19 @@ pub(crate) extern "system" fn create_heap(
     else {
         return E_INVALIDARG;
     };
+    #[cfg(windows)]
+    let placement = {
+        let mut raw = [0u8; 16];
+        if crate::host::read_into(desc_ptr.wrapping_add(1).cast::<u8>(), &mut raw) {
+            Placement {
+                address: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+                size: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+            }
+        } else {
+            Placement { address: 0, size: 0 }
+        }
+    };
+    #[cfg(not(windows))]
     // SAFETY: read only as a hint: a title that passes the plain
     // description has its own stack or data after it.
     let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
@@ -2146,6 +2253,7 @@ mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: reserving and committing one private write-watched page for the test.
         let memory = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
@@ -2212,7 +2320,7 @@ mod tests {
             let first = slot;
             // Kept as `normal_placed` makes it (a buffer view's first element folded into its address).
             let (r, d) = normal_placed(unordered, resource, desc);
-            assert_eq!(view(handle), Some(View::Placed(unordered, r, d)));
+            assert_eq!(view(handle).as_deref(), Some(&View::Placed(unordered, r, d)));
             let mut noisy = desc;
             for w in unused {
                 noisy[w] = 0xdead_beef;
@@ -2229,7 +2337,7 @@ mod tests {
         create_placed_srv(null, &resource, &tex, handle);
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
-        assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+        assert_eq!(view(handle).as_deref(), Some(&View::Placed(false, resource, tex)));
     }
 
     #[test]
@@ -2251,8 +2359,8 @@ mod tests {
             create(null, &resource, &view_desc, handle);
             assert_eq!(slot, first);
             assert_eq!(
-                view(handle),
-                Some(View::Placed(unordered, expected, view_desc))
+                view(handle).as_deref(),
+                Some(&View::Placed(unordered, expected, view_desc))
             );
             let mut other = resource;
             other[12] = 4;
@@ -2268,15 +2376,14 @@ mod tests {
         let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
         let (s0, s1, s2, s3) = (at(0), at(1), at(2), at(3));
         create_cbv(null, &[0x1000, 1, 256, 0], s0);
-        assert_eq!(view(s0), Some(View::Constant(0x1_0000_1000, 256)));
+        assert_eq!(view(s0).as_deref(), Some(&View::Constant(0x1_0000_1000, 256)));
         create_srv(null, null, std::ptr::null(), s1);
-        assert_eq!(view(s1), Some(View::Shader(0, None)));
+        assert_eq!(view(s1).as_deref(), Some(&View::Shader(0, None)));
         // The same view twice is one entry.
         create_srv(null, null, std::ptr::null(), s2);
         // SAFETY: both slots are in `heap`.
-        assert_eq!(unsafe { *(s1 as *const [u32; 3]) }, unsafe {
-            *(s2 as *const [u32; 3])
-        });
+        let (a, b) = unsafe { (*(s1 as *const [u32; 3]), *(s2 as *const [u32; 3])) };
+        assert_eq!(a, b);
         // Two ranges of one into one range of two.
         let (dst, dst_n, src, src_n) = ([s2], [2u32], [s0, s1], [1u32, 1]);
         copy(
@@ -2305,7 +2412,7 @@ mod tests {
             for size in [0u32, 1, 255, 256, 4000, (1 << 14) - 1, 1 << 14, 65536, (1 << 22) - 256] {
                 let [i, generation] = constant_words(address, size).expect("fits");
                 assert_eq!(generation >> KIND_SHIFT, CONSTANT);
-                assert_eq!(view_at(i, generation), Some(View::Constant(address, size)), "{address:#x} {size}");
+                assert_eq!(view_at(i, generation).as_deref(), Some(&View::Constant(address, size)), "{address:#x} {size}");
             }
         }
         assert_eq!(constant_words(top + 1, 256), None, "an address past 47 bits");
@@ -2390,7 +2497,8 @@ mod tests {
         for n in 0..500u32 {
             // Other padding every time, seven offsets into one ring.
             create_placed_srv(null, &resource(n.wrapping_mul(0x9e37_79b9), 0x1_0000), &view_desc(n.wrapping_mul(0x85eb_ca6b), n % 7, base), at);
-            let Some(View::Placed(false, r, d)) = view(at) else { panic!("a placed view") };
+            let Some(v) = view(at) else { panic!("a placed view") };
+            let View::Placed(false, r, d) = *v else { panic!("a placed view") };
             // Padding cleared; the first element and the address kept as given
             // (folding them is VICTORY_PLACED_FOLD=1, off: it swapped clothing).
             assert_eq!(u64::from(d[10]) | u64::from(d[11]) << 32, base);
@@ -2427,25 +2535,25 @@ mod tests {
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
-            assert_eq!(view(at), Some(View::Constant(address, 512)));
+            assert_eq!(view(at).as_deref(), Some(&View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
             let (r, d) = normal_placed(false, resource, desc);
-            assert_eq!(view(at), Some(View::Placed(false, r, d)));
+            assert_eq!(view(at).as_deref(), Some(&View::Placed(false, r, d)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
         let (r, d) = normal_placed(true, resource, desc);
-        assert_eq!(view(at), Some(View::Placed(true, r, d)));
+        assert_eq!(view(at).as_deref(), Some(&View::Placed(true, r, d)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
         let (r, d) = normal_placed(false, resource, desc);
-        assert_eq!(view(at), Some(View::Placed(false, r, d)));
+        assert_eq!(view(at).as_deref(), Some(&View::Placed(false, r, d)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -2466,16 +2574,24 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = 0x7777_0000usize as This;
+        let resource = crate::resource::test_buffer(64);
+        let addr = resource as usize;
         create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
-        forget(0x7777_0000);
+        let pinned = view(a).expect("live view");
+        assert_eq!(*pinned, View::Shader(addr, None));
+        drop(pinned);
+        forget(addr);
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
-        assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(b).as_deref(), Some(&View::Shader(addr, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+        // Pinning keeps the resource alive across release until the guard drops.
+        let pinned = view(b).expect("pinned view");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource), 1);
+        drop(pinned);
+        assert_eq!(view(b), None, "stale after resource drop");
     }
 
     /// The title places its shader-visible heap in its own memory

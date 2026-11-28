@@ -407,33 +407,28 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
-pub(crate) fn twin_resource<'a>(
+pub(crate) fn twin_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.map(|t| t.colour.texture.clone())
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 #[cfg(windows)]
-pub(crate) fn twin_plane_resource<'a>(
+pub(crate) fn twin_plane_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.plane.as_ref().map(|p| p.texture.clone())
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -1471,21 +1466,40 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title texture held alive by an owned reference ([`alias_of`]); the
-/// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
-/// f8fab6fb), as carried in CuteBooty/victory-8gb.
-#[cfg(windows)]
+/// A title resource held alive by an owned reference ([`alias_of`],
+/// [`crate::descriptor::PinnedView`]); the reference is let go when this is
+/// dropped. Fork PR #1336 (CwWwWwW, f8fab6fb), as carried in
+/// CuteBooty/victory-8gb.
 pub(crate) struct Held(This);
 
-#[cfg(windows)]
+// SAFETY: `Resource` is thread-safe (its reference count is atomic and its
+// mutable fields are atomics or behind mutexes).
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
 impl Held {
-    /// The texture the handle keeps alive.
+    /// Pins a live `Resource` by incrementing its reference count while it is
+    /// still greater than zero. Returns `None` if `this` is null or is
+    /// already being released.
+    pub(crate) fn pin(this: This) -> Option<Self> {
+        (!this.is_null() && crate::object::add_ref_alive(this)).then_some(Held(this))
+    }
+
+    /// The resource the handle keeps alive.
+    #[cfg(windows)]
     pub(crate) fn get(&self) -> This {
         self.0
     }
 }
 
-#[cfg(windows)]
+impl Clone for Held {
+    fn clone(&self) -> Self {
+        crate::object::add_ref(self.0);
+        Held(self.0)
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         crate::object::release_boxed::<Resource>(self.0);
@@ -1831,15 +1845,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn host_made<'a>(
+pub(crate) fn host_made(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(host.texture.clone())
 }
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
@@ -2907,19 +2920,14 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
 #[cfg(windows)]
-pub(crate) fn host_resource<'a>(
+pub(crate) fn host_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that), or until
-    // `let_go_idle` takes it: only from a texture the title fills, that no
-    // list and no slot holds and that nothing asked for in seconds (the
-    // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(host.texture.clone())
 }
 
 /// Whether `this` is a valid title resource created by this runtime.
@@ -3119,12 +3127,12 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
 #[derive(Clone)]
 pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
 
+#[cfg(windows)]
 // SAFETY: the host texture is named only in queue calls, which any thread
 // may make; what it has been given is behind a lock of its own.
-#[cfg(windows)]
 unsafe impl Send for OnDemand {}
-// SAFETY: as above.
 #[cfg(windows)]
+// SAFETY: as above.
 unsafe impl Sync for OnDemand {}
 
 #[cfg(windows)]
@@ -3275,16 +3283,20 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: the sweep looks at the ones
+        // Forget descriptors first so no concurrent `VIEWS.read()` lookup can
+        // observe this resource once drop has begun; any reader that pinned it
+        // beforehand prevented `Resource::drop` from running until release.
+        let address = std::ptr::from_ref::<Resource>(self) as usize;
+        crate::descriptor::forget(address);
+        // Out of the table of textures next: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
-            let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at) == Some(&address) {
                     targets.remove(&at);
                 }
             }
@@ -3320,14 +3332,17 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::texture::forget(address);
         if self.desc.dimension == BUFFER {
-            crate::shadow::unregister(
-                std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
-            );
+            crate::shadow::unregister(address, self.data() as u64);
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Resource {
+    fn drop(&mut self) {
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
     }
 }
 
@@ -4413,7 +4428,7 @@ mod tests {
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
             back.list.ResourceBarrier(&[crate::host::transition(
-                host_image,
+                &host_image,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
@@ -4580,21 +4595,21 @@ mod tests {
         unsafe {
             let l = &list.list;
             // The pattern into the twin, the twin into the depth texture.
-            l.ResourceBarrier(&[moved(twin, written, dest), moved(host_depth, tested, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
-            l.CopyResource(host_depth, twin);
+            l.ResourceBarrier(&[moved(&twin, written, dest), moved(&host_depth, tested, dest)]);
+            l.CopyTextureRegion(&whole(&twin), 0, 0, 0, &rows(&upload, 0), None);
+            l.ResourceBarrier(&[moved(&twin, dest, source)]);
+            l.CopyResource(&host_depth, &twin);
             // Zeros over the twin, then the depth texture back into it.
-            l.ResourceBarrier(&[moved(twin, source, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
-            l.ResourceBarrier(&[moved(host_depth, dest, source)]);
-            l.CopyResource(twin, host_depth);
+            l.ResourceBarrier(&[moved(&twin, source, dest)]);
+            l.CopyTextureRegion(&whole(&twin), 0, 0, 0, &rows(&upload, 1024), None);
+            l.ResourceBarrier(&[moved(&host_depth, dest, source)]);
+            l.CopyResource(&twin, &host_depth);
             // The twin read back; both textures to the states they had.
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
-            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(twin), None);
+            l.ResourceBarrier(&[moved(&twin, dest, source)]);
+            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(&twin), None);
             l.ResourceBarrier(&[
-                moved(twin, source, written),
-                moved(host_depth, source, tested),
+                moved(&twin, source, written),
+                moved(&host_depth, source, tested),
             ]);
         }
         list.close();
@@ -4756,9 +4771,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(twin, written, dest)]);
-            l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
-            l.ResourceBarrier(&[moved(twin, dest, written)]);
+            l.ResourceBarrier(&[moved(&twin, written, dest)]);
+            l.CopyTextureRegion(&whole(&twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            l.ResourceBarrier(&[moved(&twin, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -4778,10 +4793,10 @@ mod tests {
         // SAFETY: an open list and live resources; a whole subresource.
         unsafe {
             let l = &back.list;
-            l.ResourceBarrier(&[moved(host_depth, state, source)]);
-            let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
+            l.ResourceBarrier(&[moved(&host_depth, state, source)]);
+            let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            l.ResourceBarrier(&[moved(host_depth, source, state)]);
+            l.ResourceBarrier(&[moved(&host_depth, source, state)]);
         }
         back.close();
         host.execute(&[&back]);
@@ -4983,9 +4998,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(plane, written, dest)]);
-            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
-            l.ResourceBarrier(&[moved(plane, dest, written)]);
+            l.ResourceBarrier(&[moved(&plane, written, dest)]);
+            l.CopyTextureRegion(&whole(&plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
+            l.ResourceBarrier(&[moved(&plane, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -5061,7 +5076,7 @@ float4 lit() : SV_Target { return 1.0; }
         let state = D3D12_RESOURCE_STATES(state as i32);
         let colour = host.rtv(Some(&target), None);
         let depth_view = host.dsv(
-            host_depth,
+            &host_depth,
             Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: DXGI_FORMAT(45),
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
@@ -5073,7 +5088,7 @@ float4 lit() : SV_Target { return 1.0; }
         unsafe {
             let l = &back.list;
             if state != tested {
-                l.ResourceBarrier(&[moved(host_depth, state, tested)]);
+                l.ResourceBarrier(&[moved(&host_depth, state, tested)]);
             }
             l.ClearRenderTargetView(colour, &[0.0; 4], None);
             l.SetGraphicsRootSignature(&signature);

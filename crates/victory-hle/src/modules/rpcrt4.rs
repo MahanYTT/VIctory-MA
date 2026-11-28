@@ -131,8 +131,12 @@ extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i3
     let mut bytes = Vec::with_capacity(37);
     bytes.extend_from_slice(&text);
     bytes.push(0);
+    let ptr = allocate(&bytes);
+    if ptr.is_null() {
+        return OUT_OF_MEMORY;
+    }
     // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    unsafe { out.write(ptr.cast()) };
     OK
 }
 
@@ -148,8 +152,12 @@ extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
     let mut units: Vec<u16> = text.iter().map(|&b| u16::from(b)).collect();
     units.push(0);
     let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let ptr = allocate(&bytes);
+    if ptr.is_null() {
+        return OUT_OF_MEMORY;
+    }
     // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    unsafe { out.write(ptr.cast()) };
     OK
 }
 

@@ -42,9 +42,17 @@ impl Record<'_> {
                         zlib_rs::InflateFlush::NoFlush,
                     )
                     .ok()?;
-                return (status == zlib_rs::Status::StreamEnd
-                    && state.total_out() as usize == self.unpacked_size)
-                    .then_some(out);
+                let next_in = state.total_in() as usize;
+                let next_out = state.total_out() as usize;
+                if next_out != self.unpacked_size {
+                    return None;
+                }
+                match status {
+                    zlib_rs::Status::StreamEnd => return Some(out),
+                    zlib_rs::Status::Ok if next_in > in_pos => in_pos = next_in,
+                    zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+                }
+                continue;
             }
             if out_pos == out.len() {
                 let next_len = if out.is_empty() {
@@ -87,25 +95,41 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+    let mut cursor = 0usize;
+    std::iter::from_fn(move || {
+        while cursor < file.len() {
+            let rel = memchr::memmem::find(&file[cursor..], &MARKER)?;
+            let at = cursor + rel;
+            if let Some(rec) = record(file, at) {
+                // Advance past the entire record payload so markers inside
+                // compressed streams are not scanned as nested records.
+                cursor = at + 12 + rec.packed.len();
+                return Some(rec);
+            }
+            cursor = at + 1;
+        }
+        None
+    })
 }
 
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
-        file.get(o..o + 4)
+        file.get(o..o.checked_add(4)?)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
     let n = u32_at(at.checked_sub(4)?)?;
-    let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    let unpacked_size = u32_at(at.checked_add(8)?)?;
+    if u32_at(at.checked_add(4)?)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
         return None;
     }
     let nul = at.checked_sub(6)?;
+    let start = at.checked_add(12)?;
+    let end = at.checked_add(n)?;
     Some(Record {
         offset: at,
         name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
-        packed: file.get(at + 12..at + n)?,
+        packed: file.get(start..end)?,
         unpacked_size,
     })
 }
@@ -214,5 +238,63 @@ mod tests {
         truncated[r.offset - 4..r.offset].copy_from_slice(&new_n.to_le_bytes());
         truncated[r.offset + 4..r.offset + 8].copy_from_slice(&new_n.to_le_bytes());
         assert_eq!(records(&truncated).next().unwrap().unpack(), None);
+    }
+
+    #[test]
+    fn unpacks_streams_with_trailing_empty_deflate_blocks() {
+        // Non-final stored block ("hello"), followed by multiple empty non-final
+        // stored blocks, then a final empty stored block.
+        let mut packed = vec![0x00, 5, 0, 0xFA, 0xFF];
+        packed.extend_from_slice(b"hello");
+        for _ in 0..8 {
+            packed.extend_from_slice(&[0x00, 0, 0, 0xFF, 0xFF]);
+        }
+        packed.extend_from_slice(&[0x01, 0, 0, 0xFF, 0xFF]);
+
+        let rec = Record {
+            offset: 0,
+            name: Some("PS_trailing"),
+            kind: 0x32,
+            packed: &packed,
+            unpacked_size: 5,
+        };
+        assert_eq!(rec.unpack().as_deref(), Some(&b"hello"[..]));
+
+        // Without the final block the stream is truncated and must be rejected.
+        let truncated = Record {
+            packed: &packed[..packed.len() - 5],
+            ..rec
+        };
+        assert_eq!(truncated.unpack(), None);
+    }
+
+    #[test]
+    fn records_skip_over_valid_record_payloads() {
+        // Put a valid-looking inner record verbatim inside a raw deflate stored
+        // block so the marker appears inside the outer record's payload.
+        let inner = record_bytes("PS_inner", 0x32, b"nested");
+        let len = inner.len() as u16;
+        let mut stored = Vec::with_capacity(5 + inner.len());
+        stored.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        stored.extend_from_slice(&len.to_le_bytes());
+        stored.extend_from_slice(&(!len).to_le_bytes());
+        stored.extend_from_slice(&inner);
+
+        let n = (stored.len() + 12) as u32;
+        let mut file = vec![0xF4, 0x01, 0, 0, 9];
+        file.extend_from_slice(b"PS_outer\0");
+        file.push(0x32);
+        for v in [n, 0x000D_DCE7, n, inner.len() as u32] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&stored);
+        file.extend(record_bytes("PS_after", 0x41, b"tail"));
+
+        let found: Vec<_> = records(&file).collect();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, Some("PS_outer"));
+        assert_eq!(found[0].unpack().as_deref(), Some(inner.as_slice()));
+        assert_eq!(found[1].name, Some("PS_after"));
+        assert_eq!(found[1].unpack().as_deref(), Some(&b"tail"[..]));
     }
 }
