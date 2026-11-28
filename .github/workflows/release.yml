@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Check whether commit already has a release
+        id: check
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          if ($env:EVENT_NAME -ne 'workflow_dispatch') {
+            $existing = git tag --points-at $env:TARGET_SHA "v*-*Z"
+            if ($existing) {
+              Write-Host "Commit $env:TARGET_SHA already released ($existing); skipping duplicate release."
+              "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
+            }
+          }
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.skip != 'true'
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Build release victory.exe
+        if: steps.check.outputs.skip != 'true'
+        run: cargo build --release --locked -p victory
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          $exe = Join-Path $PWD 'target\release\victory.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Release binary missing: $exe"
+          }
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object { $_.name -eq 'victory' } | Select-Object -First 1 -ExpandProperty version)
+          if (-not $version) {
+            throw 'Could not resolve victory package version from cargo metadata'
+          }
+          $now = [DateTime]::UtcNow
+          $dateStr = $now.ToString('yyyy-MM-dd')
+          $timeCompact = $now.ToString('HHmmss')
+          $timeDisplay = $now.ToString('HH:mm:ss')
+          $tag = "v$version-$dateStr-${timeCompact}Z"
+          $title = "v$version $dateStr $timeDisplay UTC"
+          $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shortSha = $env:TARGET_SHA.Substring(0, [Math]::Min(7, $env:TARGET_SHA.Length))
+          $subject = (git log -1 --pretty=%s $env:TARGET_SHA).Trim()
+          $notes = @(
+            "## victory.exe $title"
+            ''
+            'Put `victory.exe` beside `game_scarlett_master.exe` and double-click it, or run `victory.exe play`.'
+            ''
+            "- Commit: ``$shortSha`` - $subject"
+            "- Built: $dateStr $timeDisplay UTC"
+            "- SHA-256 of ``victory.exe``: ``$sha256``"
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8 -NoNewline
+          gh release create $tag $exe --target $env:TARGET_SHA --title $title --notes-file $notesFile --latest

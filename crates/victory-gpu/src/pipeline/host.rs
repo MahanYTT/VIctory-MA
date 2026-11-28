@@ -285,10 +285,24 @@ impl GraphicsState {
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
+        // Microsoft WARP (and some older drivers) skips the depth bounds test
+        // when `DepthEnable` is false; enabling depth with `ALWAYS` and `ZERO`
+        // write mask preserves identical depth and stencil behavior everywhere.
+        let force_depth = self.depth_bounds
+            && !d.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN;
         D3D12_DEPTH_STENCIL_DESC1 {
-            DepthEnable: d.DepthEnable,
-            DepthWriteMask: d.DepthWriteMask,
-            DepthFunc: d.DepthFunc,
+            DepthEnable: if force_depth { true.into() } else { d.DepthEnable },
+            DepthWriteMask: if force_depth {
+                D3D12_DEPTH_WRITE_MASK_ZERO
+            } else {
+                d.DepthWriteMask
+            },
+            DepthFunc: if force_depth {
+                D3D12_COMPARISON_FUNC_ALWAYS
+            } else {
+                d.DepthFunc
+            },
             StencilEnable: d.StencilEnable,
             StencilReadMask: d.StencilReadMask,
             StencilWriteMask: d.StencilWriteMask,
