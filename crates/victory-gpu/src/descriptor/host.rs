@@ -2310,9 +2310,10 @@ impl HostHeap {
     }
 
     /// Allocates `n` consecutive dynamic slots ([`HostHeap::dynamic`]); if the
-    /// ring is currently full across in-flight or queued submissions, wakes and
-    /// drains [`crate::queue::behind`] where allowed, settles completed GPU
-    /// flights to release their dynamic tables, and retries before giving up.
+    /// ring is currently full across in-flight or queued submissions, waits
+    /// lock-free for one in-flight batch at a time to land (releasing its
+    /// dynamic tables without taking `host.submitted` or draining the whole
+    /// pipeline) and retries before giving up.
     pub(crate) fn dynamic_or_reclaim(&self, n: u32) -> Option<u32> {
         if let Some(first) = self.dynamic(n) {
             return Some(first);
@@ -2320,23 +2321,21 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
-        crate::queue::before_sync();
-        crate::queue::line_moved();
-        crate::host::settle_for_fence();
-        if let Some(first) = self.dynamic(n) {
-            return Some(first);
-        }
-        // When called from a `list::thin` worker thread (`no_drain_here`),
-        // `before_sync` is a no-op while `queue::behind`'s worker thread may
-        // still be pushing ready submissions to `Host`. Give it a few short
-        // passes to submit and land so their dynamic slots are released.
-        for _ in 0..16 {
-            if crate::queue::queued() == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(250));
+        for pass in 0..32 {
             crate::queue::line_moved();
-            crate::host::settle_for_fence();
+            if !crate::host::wait_one_landing() {
+                if crate::queue::queued() == 0 {
+                    if pass == 0 {
+                        crate::queue::before_sync();
+                        let _ = crate::host::wait_one_landing();
+                    }
+                    if let Some(first) = self.dynamic(n) {
+                        return Some(first);
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
             if let Some(first) = self.dynamic(n) {
                 return Some(first);
             }

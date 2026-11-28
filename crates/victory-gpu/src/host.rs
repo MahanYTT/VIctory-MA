@@ -3728,6 +3728,33 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Waits for one in-flight GPU batch to land (releasing its dynamic descriptor
+/// tables) without taking `host.submitted`, so the `queue::behind` submitting
+/// thread can keep preparing and sending submissions in parallel. Returns
+/// `true` if a flight was in the air or being landed, or `false` if none was.
+pub(crate) fn wait_one_landing() -> bool {
+    if !late() {
+        return false;
+    }
+    if relay() {
+        let line = line();
+        if line.line.is_empty() && !line.settling {
+            return false;
+        }
+        let before = FINISHED.load(Ordering::Acquire);
+        RELAY_MOVED.notify_one();
+        let (back, _) = LINE_LANDED
+            .wait_timeout_while(line, std::time::Duration::from_millis(4), |l| {
+                FINISHED.load(Ordering::Acquire) <= before && (!l.line.is_empty() || l.settling)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(back);
+        return true;
+    }
+    settle_now(WHY_FENCE);
+    true
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
