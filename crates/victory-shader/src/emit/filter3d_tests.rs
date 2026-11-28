@@ -138,6 +138,9 @@ fn by_hand_and_by_the_card_agree() {
         })
         .collect();
     let cases = cases();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");

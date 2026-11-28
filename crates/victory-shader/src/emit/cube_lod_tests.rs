@@ -108,6 +108,9 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         MaxAnisotropy: 1,
         ..Default::default()
     };
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");
