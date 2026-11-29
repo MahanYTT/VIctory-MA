@@ -29,7 +29,20 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        let mut state = zlib_rs::Inflate::new(false, 15);
+        // A preload worker inflates many independent records from the same pack.
+        // Keep zlib's window allocation on that thread and reset its history
+        // before each stream, including the one after a corrupt record.
+        thread_local! {
+            static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+                std::cell::RefCell::new(zlib_rs::Inflate::new(false, 15));
+        }
+        INFLATE.with_borrow_mut(|state| {
+            state.reset(false);
+            self.unpack_with(state)
+        })
+    }
+
+    fn unpack_with(&self, state: &mut zlib_rs::Inflate) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
@@ -238,6 +251,10 @@ mod tests {
         truncated[r.offset - 4..r.offset].copy_from_slice(&new_n.to_le_bytes());
         truncated[r.offset + 4..r.offset + 8].copy_from_slice(&new_n.to_le_bytes());
         assert_eq!(records(&truncated).next().unwrap().unpack(), None);
+
+        // The worker must still decode the next record from a fresh history.
+        assert_eq!(records(&good).next().unwrap().unpack(), Some(payload));
+        assert_eq!(records(&empty).next().unwrap().unpack(), Some(Vec::new()));
     }
 
     #[test]
