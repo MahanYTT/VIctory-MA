@@ -116,7 +116,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
         (0x01, Some(0xFC)) => {
             // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
             // Require no prefix (`i == 0`), since `jb -12` jumps directly to `0F`, and verify
-            // ModRM encodes `cmp rax, <non-rax reg>` (`mod == 3`, `rm == 0`, `reg_idx != 0`).
+            // ModRM encodes `cmp rax, <reg>` (`mod == 3`, `rm == 0`).
             if i == 0
                 && code.len() >= 12
                 && code[3..7] == [0x48, 0x83, 0xC0, 0x40]
@@ -128,9 +128,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
                 let rex_r = code[7] == 0x4C;
                 let modrm = code[9];
                 let reg_idx = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
-                if reg_idx != 0 {
-                    return Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, 12));
-                }
+                return Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, 12));
             }
             Some((ConsoleOnly::Clzero, i + 3))
         }
@@ -203,8 +201,11 @@ mod tests {
         // invalid ModRM (memory operand 0x10 or wrong rm register 0xD1 = cmp rcx, rdx): single clzero
         assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x10, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD1, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
-        // cmp rax, rax (48 39 C0): reg_idx == 0 is not a valid loop bound
-        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
+        // cmp rax, rax (48 39 C0): decoded as ClzeroLoop { end_reg: 0 }; the stub refuses it.
+        assert_eq!(
+            decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0, 0x72, 0xF4]),
+            Some((ConsoleOnly::ClzeroLoop { end_reg: 0 }, 12))
+        );
         assert_eq!(decode(&[0x0F, 0x01, 0xFD]), Some((ConsoleOnly::Rdpru, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFA]), Some((ConsoleOnly::Monitorx, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFB]), Some((ConsoleOnly::Mwaitx, 3)));

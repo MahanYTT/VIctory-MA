@@ -6,6 +6,11 @@ on:
     branches: [main]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version tag override (default: vYYYY.MM.DD-next.N)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -27,74 +32,173 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 1
-          fetch-tags: true
-
-      - name: Check whether commit already has a release
-        id: check
+      - name: Check whether commit already has a release and resolve version
+        id: plan
         shell: pwsh
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          VERSION_OVERRIDE: ${{ inputs.version || '' }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $sha = $env:TARGET_SHA
+
+          function Find-ExistingRelease([string]$targetSha) {
+            $relLines = @(gh api "repos/$repo/releases?per_page=30" --jq '.[] | select(.draft | not) | "\(.tag_name)\t\(.target_commitish)"')
+            if ($LASTEXITCODE -ne 0) { throw "gh api releases failed" }
+            if ($relLines.Count -eq 0) { return $null }
+
+            $tagLines = @(gh api "repos/$repo/git/matching-refs/tags/" --paginate --jq '.[] | "\(.ref)\t\(.object.type)\t\(.object.sha)"')
+            if ($LASTEXITCODE -ne 0) { throw "gh api tags failed" }
+            $tagMap = @{}
+            foreach ($line in $tagLines) {
+              if (-not $line) { continue }
+              $parts = $line -split "`t", 3
+              $name = $parts[0] -replace '^refs/tags/', ''
+              $tagMap[$name] = @{ type = $parts[1]; sha = $parts[2] }
+            }
+
+            foreach ($line in $relLines) {
+              if (-not $line) { continue }
+              $parts = $line -split "`t", 2
+              $tagName = $parts[0]
+              $targetCommitish = $parts[1]
+              if ($targetCommitish -eq $targetSha) { return $tagName }
+              if ($tagMap.ContainsKey($tagName)) {
+                $obj = $tagMap[$tagName]
+                $resolved = $obj.sha
+                if ($obj.type -eq 'tag') {
+                  $resolved = (gh api "repos/$repo/git/tags/$($obj.sha)" --jq '.object.sha').Trim()
+                }
+                if ($resolved -eq $targetSha) { return $tagName }
+              }
+            }
+            return $null
+          }
+
           if ($env:EVENT_NAME -ne 'workflow_dispatch') {
-            $existing = git tag --points-at $env:TARGET_SHA "v*-*Z"
+            $existing = Find-ExistingRelease $sha
             if ($existing) {
-              Write-Host "Commit $env:TARGET_SHA already released ($existing); skipping duplicate release."
+              Write-Host "Commit $sha already has GitHub Release '$existing'; skipping duplicate release."
               "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
               exit 0
             }
           }
+
+          $now = [DateTime]::UtcNow
+          $dateDot = $now.ToString('yyyy.MM.dd')
+          $version = $env:VERSION_OVERRIDE.Trim()
+          if (-not $version) {
+            $prefix = "v$dateDot-next."
+            $refs = @(gh api "repos/$repo/git/matching-refs/tags/$prefix" --paginate --jq '.[].ref')
+            if ($LASTEXITCODE -ne 0) { throw "gh api matching-refs failed" }
+            $maxN = 0
+            foreach ($ref in $refs) {
+              if (-not $ref) { continue }
+              $t = $ref -replace '^refs/tags/', ''
+              if ($t -match ("^" + [regex]::Escape($prefix) + "(\d+)$")) {
+                $n = [int]$Matches[1]
+                if ($n -gt $maxN) { $maxN = $n }
+              }
+            }
+            $version = "$prefix$($maxN + 1)"
+          }
+          Write-Host "Resolved release version: $version"
           "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@v5
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 1
 
       - name: Install Rust toolchain
-        if: steps.check.outputs.skip != 'true'
+        if: steps.plan.outputs.skip != 'true'
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.check.outputs.skip != 'true'
+        if: steps.plan.outputs.skip != 'true'
 
       - name: Build release victory.exe
-        if: steps.check.outputs.skip != 'true'
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          VICTORY_BUILD_NAME: ${{ steps.plan.outputs.version }}
         run: cargo build --release --locked -p victory
 
       - name: Create GitHub Release
-        if: steps.check.outputs.skip != 'true'
+        if: steps.plan.outputs.skip != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $sha = $env:TARGET_SHA
+
+          # Re-check right before publishing in case a local release landed during the build.
+          if ($env:EVENT_NAME -ne 'workflow_dispatch') {
+            $relLines = @(gh api "repos/$repo/releases?per_page=15" --jq '.[] | select(.draft | not) | "\(.tag_name)\t\(.target_commitish)"')
+            if ($LASTEXITCODE -eq 0 -and $relLines.Count -gt 0) {
+              $tagLines = @(gh api "repos/$repo/git/matching-refs/tags/" --paginate --jq '.[] | "\(.ref)\t\(.object.type)\t\(.object.sha)"')
+              $tagMap = @{}
+              foreach ($line in $tagLines) {
+                if (-not $line) { continue }
+                $parts = $line -split "`t", 3
+                $name = $parts[0] -replace '^refs/tags/', ''
+                $tagMap[$name] = @{ type = $parts[1]; sha = $parts[2] }
+              }
+              foreach ($line in $relLines) {
+                if (-not $line) { continue }
+                $parts = $line -split "`t", 2
+                $tagName = $parts[0]
+                $targetCommitish = $parts[1]
+                if ($targetCommitish -eq $sha) {
+                  Write-Host "Commit $sha was released as '$tagName' while building; skipping."
+                  exit 0
+                }
+                if ($tagMap.ContainsKey($tagName)) {
+                  $obj = $tagMap[$tagName]
+                  $resolved = $obj.sha
+                  if ($obj.type -eq 'tag') {
+                    $resolved = (gh api "repos/$repo/git/tags/$($obj.sha)" --jq '.object.sha').Trim()
+                  }
+                  if ($resolved -eq $sha) {
+                    Write-Host "Commit $sha was released as '$tagName' while building; skipping."
+                    exit 0
+                  }
+                }
+              }
+            }
+          }
+
           $exe = Join-Path $PWD 'target\release\victory.exe'
           if (-not (Test-Path -LiteralPath $exe)) {
             throw "Release binary missing: $exe"
           }
-          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-          $version = ($meta.packages | Where-Object { $_.name -eq 'victory' } | Select-Object -First 1 -ExpandProperty version)
-          if (-not $version) {
-            throw 'Could not resolve victory package version from cargo metadata'
-          }
+          $version = $env:RELEASE_VERSION
           $now = [DateTime]::UtcNow
           $dateStr = $now.ToString('yyyy-MM-dd')
-          $timeCompact = $now.ToString('HHmmss')
           $timeDisplay = $now.ToString('HH:mm:ss')
-          $tag = "v$version-$dateStr-${timeCompact}Z"
-          $title = "v$version $dateStr $timeDisplay UTC"
+          $title = "$version $dateStr $timeDisplay UTC"
           $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shortSha = $env:TARGET_SHA.Substring(0, [Math]::Min(7, $env:TARGET_SHA.Length))
-          $subject = (git log -1 --pretty=%s $env:TARGET_SHA).Trim()
+          $shortSha = $sha.Substring(0, [Math]::Min(7, $sha.Length))
+          $subject = (git log -1 --pretty=%s $sha).Trim()
           $notes = @(
             "## victory.exe $title"
             ''
             'Put `victory.exe` beside `game_scarlett_master.exe` and double-click it, or run `victory.exe play`.'
             ''
+            "- Version: ``$version``"
             "- Commit: ``$shortSha`` - $subject"
             "- Built: $dateStr $timeDisplay UTC"
             "- SHA-256 of ``victory.exe``: ``$sha256``"
           ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8 -NoNewline
-          gh release create $tag $exe --target $env:TARGET_SHA --title $title --notes-file $notesFile --latest
+          gh release create $version $exe --target $sha --title $title --notes-file $notesFile --latest

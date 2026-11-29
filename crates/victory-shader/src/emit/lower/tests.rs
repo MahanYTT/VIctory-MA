@@ -1,8 +1,9 @@
-use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
+use super::super::bitcode::pred;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{io, ir, resource, structure};
+use crate::{io, ir, resource, spill, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -11,6 +12,32 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+
+/// A program's constant table starts after its instructions, unless a
+/// load at a fixed offset reads below that.
+#[test]
+fn the_code_table_starts_after_the_instructions() {
+    // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+    let mut words = vec![0xBF80_0000, S_ENDPGM];
+    words.extend(0..1000u32);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).unwrap();
+    let at = |offset: u32, dynamic: bool| resource::Address {
+        param: resource::CODE,
+        offset,
+        dynamic: dynamic.then_some(ir::Value(0)),
+        dynamic2: None,
+    };
+    let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+    // A load at a computed offset from the code's start: the table is
+    // the constants only, not the whole program.
+    assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+    assert_eq!(code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+    // A load at a fixed offset inside the instructions keeps the start.
+    assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+    // Loads past the instructions only: from the lowest of them.
+    assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
+}
 
 /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
 /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
@@ -387,6 +414,97 @@ fn lower_wave(
     })
 }
 
+/// Lowers a compute program that reads a root UAV descriptor from the
+/// spilled user-data table and indexes it with the lane's v0. The
+/// descriptor's dword 2 is `records`, dword 3 is `word3`; `idxen` selects
+/// the index-only form rather than an offset-only one.
+fn lower_spilled_root_buffer(
+    records: u32,
+    word3: u32,
+    idxen: bool,
+) -> Result<Lowered, crate::ShaderError> {
+    let words = vec![
+        0x8703_FF01,
+        0x0000_00FF, // s_and_b32 s3, s1, 0xff
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xF404_0001,
+        0xFA00_0000, // s_load_dwordx2 s[0:1], s[2:3], 0
+        0xBE80_03FF | 18 << 16,
+        records, // s_mov_b32 s18, records
+        0xBE80_03FF | 19 << 16,
+        word3, // s_mov_b32 s19, word3
+        if idxen { 0xE030_2000 } else { 0xE030_1000 },
+        0x8004_0100, // buffer_load_dword v1, v0, s[16:19], idxen or offen
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Descriptor, 16, 0)
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 16,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = spill::build(&native)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
+fn iult_count(l: &Lowered) -> usize {
+    l.cmp_preds.iter().filter(|&&p| p == pred::IULT).count()
+}
+
+#[test]
+fn oob_select_one_checks_only_indexed_elements_past_num_records() {
+    let oob_select_one = 1 << 28;
+    let checked = lower_spilled_root_buffer(4, oob_select_one, true).unwrap();
+    let other_mode = lower_spilled_root_buffer(4, 0, true).unwrap();
+    let offset_only = lower_spilled_root_buffer(4, oob_select_one, false).unwrap();
+    assert_eq!(
+        iult_count(&checked),
+        iult_count(&other_mode) + 1,
+        "OOB_SELECT 1 idxen adds the element check"
+    );
+    assert_eq!(
+        iult_count(&checked),
+        iult_count(&offset_only) + 1,
+        "an offset-only access has no element to check"
+    );
+    // The out-of-range address and its high half are replaced with zero.
+    assert_eq!(checked.selects, other_mode.selects + 2);
+    assert_eq!(checked.selects, offset_only.selects + 2);
+}
+
 /// Root parameter `slot` in user SGPRs from `user_data` on.
 fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     RootParam {
@@ -407,7 +525,9 @@ fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
             .call_args("dx.op.createHandleFromHeap")
             .map(|args| m.address_value(args[1], &[160, 2, 3]))
             .collect();
-        assert_eq!(slots, [Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)]);
+        // The loads' handle, and since #559 the size query's own one at the same index.
+        assert!(!slots.is_empty());
+        assert!(slots.iter().all(|&s| s == Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)), "{slots:?}");
     }));
     lower_with(
         &resource::tests::TWO_TERM_TABLE_LOAD,
@@ -957,32 +1077,6 @@ fn sdwa_16bit_reserved_dst_unused_is_refused() {
             "unexpected error for dst_sel={dst_sel}: {err}"
         );
     }
-}
-
-/// A program's constant table starts after its instructions, unless a
-/// load at a fixed offset reads below that.
-#[test]
-fn the_code_table_starts_after_the_instructions() {
-    // s_nop 0, s_endpgm, then 1,000 dwords of constants.
-    let mut words = vec![0xBF80_0000, S_ENDPGM];
-    words.extend(0..1000u32);
-    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let p = ir::build(&code, false, 256).unwrap();
-    let at = |offset: u32, dynamic: bool| resource::Address {
-        param: resource::CODE,
-        offset,
-        dynamic: dynamic.then_some(ir::Value(0)),
-        dynamic2: None,
-    };
-    let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
-    // A load at a computed offset from the code's start: the table is
-    // the constants only, not the whole program.
-    assert_eq!(super::code_table_start(&p, &[&computed], 0), 8);
-    assert_eq!(super::code_table_start(&p, &[&computed, &fixed_after], 0), 8);
-    // A load at a fixed offset inside the instructions keeps the start.
-    assert_eq!(super::code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
-    // Loads past the instructions only: from the lowest of them.
-    assert_eq!(super::code_table_start(&p, &[&fixed_after], 12), 12);
 }
 
 #[test]
