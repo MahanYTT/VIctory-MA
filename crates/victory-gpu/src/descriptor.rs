@@ -650,6 +650,7 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        let mirror_end = start + u64::from(mirrored_count) * step;
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
@@ -684,13 +685,20 @@ pub(crate) fn sync_heaps() {
             spent[0] += since(began);
             for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
                 let from = start as usize + first as usize * step as usize;
-                parts.push((from, from + n as usize * step as usize));
+                if from < mirror_end as usize {
+                    parts.push((from, (from + n as usize * step as usize).min(mirror_end as usize)));
+                }
             }
         } else {
             let began = std::time::Instant::now();
-            let taken = written.take(start as usize, end as usize);
+            let watch_end = mirror_watch_end(start as usize, mirror_end as usize, end as usize);
+            let taken = written.take(start as usize, watch_end);
             spent[0] += since(began);
             for (range_from, range_end) in taken {
+                let range_end = range_end.min(mirror_end as usize);
+                if range_from >= range_end {
+                    continue;
+                }
                 let mut page = range_from & !(crate::watch::PAGE - 1);
                 while page < range_end {
                     parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
@@ -1026,6 +1034,16 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// Take the full last tracked page so its change can be acknowledged, even
+/// when only its first few descriptor slots have host counterparts.
+#[cfg(windows)]
+fn mirror_watch_end(start: usize, mirror_end: usize, heap_end: usize) -> usize {
+    if start == mirror_end {
+        return start;
+    }
+    mirror_end.checked_next_multiple_of(crate::watch::PAGE).unwrap_or(heap_end).min(heap_end)
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2919,6 +2937,49 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capped_mirror_acknowledges_the_boundary_page_without_consuming_another_readers_writes() {
+        use crate::watch::{PAGE, track};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: private test allocation with write tracking enabled.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let start = base + 32;
+        let end = base + 4 * PAGE;
+        let mirror_end = base + PAGE + 32;
+        let take_end = mirror_watch_end(start, mirror_end, end);
+        assert_eq!(take_end, base + 2 * PAGE);
+        assert_eq!(mirror_watch_end(start, start, end), start);
+        assert_eq!(mirror_watch_end(start, end - 32, end - 32), end - 32);
+        let mirror = track(start, end - start, false).unwrap();
+        let other = track(start, end - start, false).unwrap();
+        for addr in [start, mirror_end - 1, end - 1] {
+            // SAFETY: each address belongs to the allocation above.
+            unsafe { (addr as *mut u8).write_volatile(1) };
+        }
+        let first = mirror.take(start, take_end);
+        assert!(first.iter().any(|&(a, b)| a < mirror_end && mirror_end <= b));
+        assert!(first.iter().all(|&(_, b)| b <= take_end));
+        assert!(mirror.take(start, take_end).is_empty());
+        let independent = other.take(start, end);
+        for addr in [start, mirror_end - 1, end - 1] {
+            assert!(independent.iter().any(|&(a, b)| a <= addr && addr < b));
+        }
+        // SAFETY: still committed; a later write to the last mirrored slot must reach the mirror.
+        unsafe { ((mirror_end - 1) as *mut u8).write_volatile(2) };
+        let next = mirror.take(start, take_end);
+        assert!(next.iter().any(|&(a, b)| a < mirror_end && mirror_end <= b));
+        // SAFETY: release the private test allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[cfg(windows)]
