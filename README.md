@@ -1,5 +1,5 @@
 # VIctory on NVIDIA with enhancements and improvements by [MahanYTT](https://github.com/MahanYTT)
-![Downloads](https://img.shields.io/github/downloads/MahanYTT/VIctory-NVIDIA-Next/total?style=for-the-badge&color=16a34a)
+![Downloads](https://img.shields.io/github/downloads/MahanYTT/VIctory-MA/total?style=for-the-badge&color=16a34a)
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
