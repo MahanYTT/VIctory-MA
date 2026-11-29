@@ -207,7 +207,20 @@ pub fn run(
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
-                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+                if matches!(console, Console::SeriesS) && mode.scale() > 2.0 / 3.0 {
+                    match native_1440p::prepare_series_s_gpu_pool(&mut prepared) {
+                        Ok(()) => {
+                            println!("memory         Series S GPU pools raised (2199 MiB + 710 MiB) for {} upscaling", mode.name());
+                            cfg.cache_subdir(&format!("images/series-s-upscaler-{}", mode.name()))?
+                        }
+                        Err(e) => {
+                            println!("memory         Series S GPU pools were not raised: {e:#}");
+                            cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+                        }
+                    }
+                } else {
+                    cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+                }
             }
             Err(e) => {
                 println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");

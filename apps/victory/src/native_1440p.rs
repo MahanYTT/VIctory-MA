@@ -234,6 +234,42 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// Entry `[3]` of the title's Series S memory pool table (`0x0618_6250`):
+/// the `protection 0x2404` GPU pool (`1277 MiB` on Series S, sized for a
+/// 1280x720 scene) vs Series X's `2199 MiB`.
+const SERIES_S_GPU_POOL: u32 = 0x0618_6268;
+const STOCK_SERIES_S_GPU_POOL: u64 = 0x4fd0_0000;
+const SERIES_X_GPU_POOL: u64 = 0x8970_0000;
+/// Transient render-graph pool size in 64 KiB pages (`0x1D488A0`): `mov eax,
+/// 0x1290` (`297 MiB` on Series S vs `0x2c60` = `710 MiB` on Series X).
+const SERIES_S_TRANSIENT_POOL: u32 = 0x01d4_88ac;
+const STOCK_SERIES_S_TRANSIENT_PAGES: u32 = 0x1290;
+const SERIES_X_TRANSIENT_PAGES: u32 = 0x2c60;
+
+/// Raises Series S's GPU pool (`protection 0x2404`, `1277 MiB`) and transient
+/// render-graph pool (`297 MiB`) to Series X sizes (`2199 MiB` and `710 MiB`)
+/// when rendering above Series S's stock 1280x720 scene (e.g. 1920x1080 DLAA),
+/// preventing early `Game Init` OOM (`int3` at `+0x2219650` and `+0x2473e88`).
+pub(super) fn prepare_series_s_gpu_pool(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the Series S GPU pool is only known for the retail build {RETAIL_BUILD}"
+    );
+    // Validate both stock sites before writing either.
+    ensure!(
+        *field::<8>(image, SERIES_S_GPU_POOL)? == STOCK_SERIES_S_GPU_POOL.to_le_bytes(),
+        "unexpected Series S GPU pool size"
+    );
+    let [s_lo, s_hi] = [(STOCK_SERIES_S_TRANSIENT_PAGES & 0xff) as u8, (STOCK_SERIES_S_TRANSIENT_PAGES >> 8) as u8];
+    ensure!(
+        *field::<5>(image, SERIES_S_TRANSIENT_POOL)? == [0xb8, s_lo, s_hi, 0, 0],
+        "unexpected Series S transient render-graph pool size"
+    );
+    *field::<8>(image, SERIES_S_GPU_POOL)? = SERIES_X_GPU_POOL.to_le_bytes();
+    field::<5>(image, SERIES_S_TRANSIENT_POOL)?[1..].copy_from_slice(&SERIES_X_TRANSIENT_PAGES.to_le_bytes());
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image
@@ -325,5 +361,23 @@ mod tests {
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }
         }
+    }
+
+    /// With the retail executable (as above): Series S's GPU pools are raised
+    /// from 1277 MiB + 297 MiB to Series X's 2199 MiB + 710 MiB, and a second
+    /// patch is refused.
+    #[test]
+    fn patches_series_s_gpu_pool_for_dlaa() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        assert_eq!(*field::<8>(&mut image, SERIES_S_GPU_POOL).unwrap(), STOCK_SERIES_S_GPU_POOL.to_le_bytes());
+        assert_eq!(field::<5>(&mut image, SERIES_S_TRANSIENT_POOL).unwrap()[1..], STOCK_SERIES_S_TRANSIENT_PAGES.to_le_bytes());
+        prepare_series_s_gpu_pool(&mut image).unwrap();
+        assert_eq!(*field::<8>(&mut image, SERIES_S_GPU_POOL).unwrap(), SERIES_X_GPU_POOL.to_le_bytes());
+        assert_eq!(field::<5>(&mut image, SERIES_S_TRANSIENT_POOL).unwrap()[1..], SERIES_X_TRANSIENT_PAGES.to_le_bytes());
+        assert!(prepare_series_s_gpu_pool(&mut image).is_err());
     }
 }
