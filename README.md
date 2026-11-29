@@ -36,6 +36,7 @@
 - [Reporting Issues](#reporting-issues)
 - [Documentation](#documentation)
 - [Credits](#credits)
+- [Star History](#star-history)
 - [License](#license)
 
 ---
@@ -278,6 +279,18 @@ VIctory-MA stands on the work of the broader VIctory community and preserves ful
   - [DueTonight](https://github.com/DueTonight) and [mikan123pro](https://github.com/mikan123pro) — Save sharing (F1 export/import) testing ([discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520))
 - **Third-party runtimes (loaded dynamically at runtime, never bundled)**: NVIDIA Streamline, DLSS, and Reflex (NVIDIA); AMD FidelityFX SDK (AMD); DirectX 12 Agility SDK (Microsoft).
 - Significant portions of both upstream VIctory-NVIDIA and VIctory-MA were developed with [Claude Code](https://claude.com/claude-code).
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=mahanytt%2Fvictory-ma&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=mahanytt/victory-ma&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=mahanytt/victory-ma&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=mahanytt/victory-ma&type=date&legend=bottom-right" />
+ </picture>
+</a>
 
 ---
 
