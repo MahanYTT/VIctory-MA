@@ -38,17 +38,29 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
 /// module.
 const FROM_ADDRESS: u32 = 4;
 
+enum ExLookup {
+    Resolved(*mut c_void),
+    Host(String),
+    Fallback,
+}
+
 /// What [`GetModuleHandleW`] answers, plus a module found by an address in
-/// it; `None` leaves it to the host.
-fn title_module(flags: u32, name: Option<String>, address: usize) -> Option<*mut c_void> {
+/// it; `Fallback` leaves it to the host.
+fn title_module(flags: u32, name: Option<String>, address: usize) -> ExLookup {
     if flags & FROM_ADDRESS != 0 {
-        return runtime::image_containing(address).map(|base| base as *mut c_void);
+        return match runtime::image_containing(address) {
+            Some(base) => ExLookup::Resolved(base as *mut c_void),
+            None => ExLookup::Fallback,
+        };
     }
     match name {
-        None => runtime::main_image().map(|base| base as *mut c_void),
+        None => match runtime::main_image() {
+            Some(base) => ExLookup::Resolved(base as *mut c_void),
+            None => ExLookup::Fallback,
+        },
         Some(name) => match find_module(&name, Ask::Probe) {
-            ModuleLookup::Resolved(handle) => Some(handle),
-            ModuleLookup::Host(dll) => Some(host::get_system_module_handle(&dll)),
+            ModuleLookup::Resolved(handle) => ExLookup::Resolved(handle),
+            ModuleLookup::Host(dll) => ExLookup::Host(dll),
         },
     }
 }
@@ -61,7 +73,7 @@ fn give_module(out: *mut *mut c_void, module: *mut c_void) -> i32 {
     }
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(module) };
-    1
+    i32::from(!module.is_null())
 }
 
 /// See [`GetModuleHandleW`]; title images and our console modules are not
@@ -73,8 +85,9 @@ pub extern "system" fn GetModuleHandleExW(
 ) -> i32 {
     let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| wide(name));
     match title_module(flags, text, name as usize) {
-        Some(module) => give_module(out, module),
-        None => host::get_module_handle_ex_w(flags, name, out),
+        ExLookup::Resolved(module) => give_module(out, module),
+        ExLookup::Host(dll) => host::get_system_module_handle_ex(flags, &dll, out),
+        ExLookup::Fallback => host::get_module_handle_ex_w(flags, name, out),
     }
 }
 
@@ -86,8 +99,9 @@ pub extern "system" fn GetModuleHandleExA(
 ) -> i32 {
     let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| narrow(name));
     match title_module(flags, text, name as usize) {
-        Some(module) => give_module(out, module),
-        None => host::get_module_handle_ex_a(flags, name, out),
+        ExLookup::Resolved(module) => give_module(out, module),
+        ExLookup::Host(dll) => host::get_system_module_handle_ex(flags, &dll, out),
+        ExLookup::Fallback => host::get_module_handle_ex_a(flags, name, out),
     }
 }
 
@@ -1190,6 +1204,20 @@ mod host {
         unsafe { GetModuleHandleW(wide.as_ptr()) }
     }
 
+    pub(super) fn get_system_module_handle_ex(flags: u32, dll: &str, out: *mut *mut c_void) -> i32 {
+        if !crate::host::is_bare_dll_name(dll) {
+            if !out.is_null() {
+                // SAFETY: checked non-null; zero out-pointer on failure as GetModuleHandleEx does.
+                unsafe { out.write(std::ptr::null_mut()) };
+            }
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated bare DLL name; caller's flags and output pointer.
+        unsafe { GetModuleHandleExW(flags, wide.as_ptr(), out.cast()) }
+    }
+
     pub(super) fn get_module_handle_ex_w(flags: u32, name: *const u16, out: *mut *mut c_void) -> i32 {
         // SAFETY: see above.
         unsafe { GetModuleHandleExW(flags, name, out.cast()) }
@@ -1406,6 +1434,14 @@ mod host {
         std::ptr::null_mut()
     }
 
+    pub(super) fn get_system_module_handle_ex(_: u32, _: &str, out: *mut *mut c_void) -> i32 {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        0
+    }
+
     pub(super) fn get_module_file_name_w(_: *mut c_void, _: *mut u16, _: u32) -> u32 {
         0
     }
@@ -1530,6 +1566,30 @@ mod tests {
         // Past the image: the host's answer (no module there).
         assert_eq!(GetModuleHandleExA(FROM_ADDRESS, past, &mut out), 0);
         runtime::forget_image(base);
+    }
+
+    /// Missing, refused, or unloaded modules fail `GetModuleHandleExW`/`A`
+    /// with `0` (`FALSE`), `*out = NULL`, and `ERROR_MOD_NOT_FOUND`.
+    #[cfg(windows)]
+    #[test]
+    fn module_handle_ex_returns_false_and_null_when_module_is_missing() {
+        let mut out = 0x1234usize as *mut c_void;
+        assert_eq!(GetModuleHandleExW(0, w("WININET.DLL").as_ptr(), &mut out), 0);
+        assert!(out.is_null());
+
+        out = 0x1234usize as *mut c_void;
+        assert_eq!(GetModuleHandleExA(0, c"late_missing.dll".as_ptr().cast(), &mut out), 0);
+        assert!(out.is_null());
+
+        out = 0x1234usize as *mut c_void;
+        assert_eq!(GetModuleHandleExW(0, w("not_loaded_host_12345.dll").as_ptr(), &mut out), 0);
+        assert!(out.is_null());
+
+        // Loaded allow-listed host DLLs still resolve and respect flags.
+        out = std::ptr::null_mut();
+        assert_eq!(GetModuleHandleExW(2, w("kernel32.dll").as_ptr(), &mut out), 1);
+        assert_eq!(out, GetModuleHandleW(w("kernel32.dll").as_ptr()));
+        assert_eq!(GetModuleHandleExW(0, w("kernel32.dll").as_ptr(), std::ptr::null_mut()), 0);
     }
 
     /// The title's idle and lowest threads run below normal; the others as
