@@ -35,11 +35,11 @@ V vs(uint id : SV_VertexID) {
     return v;
 }
 [RootSignature(RS)]
-// Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
-// plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
+// Bit-level NaN/Inf-safe saturate: map both NaN and ±Inf to 0.0 so neither
+// turns pure white (`1.0` blowing up composition) or masks the scene via overlay alpha.
 float clean1(float x) {
 #if CLEAN
-    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+    return (asuint(x) & 0x7FFFFFFFu) >= 0x7F800000u ? 0.0 : saturate(x);
 #else
     return saturate(x);
 #endif

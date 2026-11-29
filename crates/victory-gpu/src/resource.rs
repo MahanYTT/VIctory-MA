@@ -2065,6 +2065,14 @@ fn first_upload_allowance_mb() -> u64 {
 /// while it waits ([`draw.rs`](crate::draw)'s face-texture note). It never
 /// crosses 80% of the card's budget. Render-target and buffer-copy reserves
 /// still have to fit in the remaining budget, so a burst that would exhaust
+/// Whole-card budget ceiling for allocating *new* texture blocks: leaves
+/// 8% headroom below DXGI's budget when frame generation is active so
+/// dynamic FG allocations do not push VRAM into Windows paging stalls.
+#[cfg(any(windows, test))]
+fn whole_card_budget(budget: u64, framegen_active: bool) -> u64 {
+    if framegen_active { budget / 100 * 92 } else { budget }
+}
+
 /// the card as a whole shuts it off.
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
@@ -2079,7 +2087,9 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept()
     });
-    let why = first_upload_decision(
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    let card_budget = memory.map_or(0, |[budget, ..]| whole_card_budget(budget, fg_active));
+    let why = first_upload_decision_with_card_budget(
         memory,
         reserve,
         room(memory),
@@ -2093,6 +2103,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // ponytail: a scan per over-budget decision; keep a running widest in
         // pool.rs if it shows in a profile.
         if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        card_budget,
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2126,7 +2137,38 @@ pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
 /// so it can be replayed against a log line in a test.
 #[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments, reason = "pure decision helper mirroring log line inputs for test replay")]
+#[cfg_attr(not(test), expect(dead_code, reason = "preserving existing test replay entrypoint"))]
 fn first_upload_decision(
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    room_ok: bool,
+    explicit_limit: bool,
+    allowance_mb: u64,
+    filled: u64,
+    counted: u64,
+    free_blocks: u64,
+    widest_free: u64,
+) -> FirstUpload {
+    let card_budget = memory.map_or(0, |[budget, ..]| budget);
+    first_upload_decision_with_card_budget(
+        memory,
+        reserve,
+        room_ok,
+        explicit_limit,
+        allowance_mb,
+        filled,
+        counted,
+        free_blocks,
+        widest_free,
+        card_budget,
+    )
+}
+
+/// Core first-upload admission logic parameterized by the whole-card limit
+/// (`whole_card_limit`), allowing active frame generation to reserve VRAM headroom.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments, reason = "pure decision helper mirroring log line inputs for test replay")]
+fn first_upload_decision_with_card_budget(
     memory: Option<[u64; 4]>,
     reserve: u64,
     room_ok: bool,
@@ -2136,6 +2178,7 @@ fn first_upload_decision(
     _counted: u64,
     free_blocks: u64,
     widest_free: u64,
+    whole_card_limit: u64,
 ) -> FirstUpload {
     if room_ok {
         return FirstUpload::Allow;
@@ -2168,7 +2211,7 @@ fn first_upload_decision(
     // charging the upload to that sum refused 60,000 faces in five seconds,
     // though nothing they needed would have grown the card's use. Only bytes
     // past the free blocks can ask for a new heap; those still have to fit
-    // under the budget. `counted` is kept for diagnostics and the line, not
+    // under the whole-card limit. `counted` is kept for diagnostics and the line, not
     // charged twice.
     //
     // `free_blocks` overstates that room, though: it counts pieces given back
@@ -2181,7 +2224,7 @@ fn first_upload_decision(
     // (`widest_free`).
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
+    if needs_new_block && used.saturating_add(new_card_bytes) >= whole_card_limit {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
@@ -2201,30 +2244,49 @@ pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept()
     });
-    first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    let card_budget = memory.map_or(0, |[budget, ..]| whole_card_budget(budget, fg_active));
+    first_upload_headroom_with_card_budget(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks, card_budget)
 }
 
 /// The headroom calculation with every input passed in, so a test can replay
 /// a room line from a log.
 #[cfg(any(windows, test))]
+#[cfg_attr(not(test), expect(dead_code, reason = "preserving existing test replay entrypoint"))]
 fn first_upload_headroom_from(
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    allowance_mb: u64,
+    filled: u64,
+    counted: u64,
+    free_blocks: u64,
+) -> u64 {
+    let card_budget = memory.map_or(0, |[budget, ..]| budget);
+    first_upload_headroom_with_card_budget(memory, reserve, allowance_mb, filled, counted, free_blocks, card_budget)
+}
+
+/// Core headroom calculation parameterized by `whole_card_limit` so active
+/// frame generation reserves VRAM headroom below DXGI's budget.
+#[cfg(any(windows, test))]
+fn first_upload_headroom_with_card_budget(
     memory: Option<[u64; 4]>,
     reserve: u64,
     allowance_mb: u64,
     filled: u64,
     _counted: u64,
     free_blocks: u64,
+    whole_card_limit: u64,
 ) -> u64 {
     let Some([budget, used, ..]) = memory else { return 0 };
     let ceiling = room_line(budget)
         .saturating_add(allowance_mb << 20)
         .min(budget / 100 * 80);
     // The whole-card room for first uploads is what fits in the free texture
-    // blocks (no new card memory) plus any headroom under the budget for bytes
+    // blocks (no new card memory) plus any headroom under the whole-card limit for bytes
     // that need a new block. `counted` already had the free blocks taken out,
     // so charging `reserve` against it a second time shut the window whenever
     // a new scene made the target reserve come back.
-    let whole_card = budget.saturating_sub(used).saturating_add(free_blocks);
+    let whole_card = whole_card_limit.saturating_sub(used).saturating_add(free_blocks);
     ceiling
         .saturating_sub(filled.saturating_add(reserve))
         .min(whole_card.saturating_sub(reserve))
@@ -6328,6 +6390,68 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(
             super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
             super::FirstUpload::Allow
+        );
+    }
+
+    #[test]
+    fn framegen_whole_card_headroom_reserves_eight_percent_for_new_blocks() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = 14_366 * MIB;
+        let fg_limit = super::whole_card_budget(budget, true);
+        assert_eq!(fg_limit, budget / 100 * 92);
+        assert_eq!(super::whole_card_budget(budget, false), budget);
+
+        let used = fg_limit - 10 * MIB;
+        let free_blocks = 128 * MIB;
+        let memory = Some([budget, used, 0, 0]);
+        let filled = 7_500 * MIB;
+
+        // Fits in existing free texture blocks (`new_card_bytes == 0`): allowed.
+        assert_eq!(
+            super::first_upload_decision_with_card_budget(
+                memory,
+                64 * MIB,
+                false,
+                false,
+                128,
+                filled,
+                0,
+                free_blocks,
+                64 * MIB,
+                fg_limit,
+            ),
+            super::FirstUpload::Allow
+        );
+
+        // Exceeds free blocks by 16 MiB and pushes past the 92% FG whole-card limit.
+        assert_eq!(
+            super::first_upload_decision_with_card_budget(
+                memory,
+                free_blocks + 16 * MIB,
+                false,
+                false,
+                128,
+                filled,
+                0,
+                free_blocks,
+                free_blocks,
+                fg_limit,
+            ),
+            super::FirstUpload::WholeCard
+        );
+
+        // Headroom reflects free_blocks + (fg_limit - used) - reserve = 128 + 10 - 64 = 74 MiB.
+        assert_eq!(
+            super::first_upload_headroom_with_card_budget(
+                memory,
+                64 * MIB,
+                128,
+                filled,
+                0,
+                free_blocks,
+                fg_limit,
+            ),
+            74 * MIB
         );
     }
 

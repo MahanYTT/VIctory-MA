@@ -1857,7 +1857,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
-    if code != 0 {
+    if code == OUT_OF_VRAM {
+        once!(warn, "DLSS: slDLSSSetOptions: {} ({code}) (continuing; card memory is past its budget)", abi::result_name(code));
+    } else if code != 0 {
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
@@ -1868,7 +1870,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-    if code != 0 {
+    if code == OUT_OF_VRAM {
+        once!(warn, "DLSS: slSetConstants: {} ({code}) (continuing; card memory is past its budget)", abi::result_name(code));
+    } else if code != 0 {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
     }
     let kinds = [
@@ -2283,7 +2287,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         // keep DLSS Frame Generation on even when an in-world Bink TV or
         // billboard is playing (fullscreen Bink movies submit no 3D upscaling
         // and already take the `else` branch below, matching `fsr::before_present`).
-        code == 0
+        // Treat `OUT_OF_VRAM` (`39`) as non-fatal, matching `dlssg_set_options`.
+        code == 0 || code == OUT_OF_VRAM
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -2438,7 +2443,7 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Frames frame generation showed for the last frame presented (1 while it is off).
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
@@ -2514,7 +2519,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
-        if code == 0 {
+        if code == 0 || code == OUT_OF_VRAM {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
