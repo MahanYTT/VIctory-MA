@@ -265,19 +265,18 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let (stores, stores_by_address) = if programs.is_empty() {
-        (true, true)
+    let (stores, stores_by_address, writes) = if programs.is_empty() {
+        (true, true, true)
     } else {
-        programs.iter().fold((false, false), |(s, sa), prog| {
-            let (ps, psa) = classify_stores(prog);
-            (s || ps, sa || psa)
+        programs.iter().fold((false, false, false), |(s, sa, w), prog| {
+            let (ps, psa, pw) = classify_writes(&prog.code);
+            (s || ps, sa || psa, w || pw)
         })
     };
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
-    let writes = stores || programs.iter().any(writes);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -436,8 +435,8 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Classifies a console program's store capabilities in a single decode
-/// pass, returning `(stores, stores_by_address)`.
+/// Classifies a console program's writes in a single decode pass,
+/// returning `(stores, stores_by_address, writes)`.
 ///
 /// `stores`: the program can store to buffer memory (buffer, typed-buffer,
 /// scalar-memory, flat or global store or atomic, or undecodable code).
@@ -445,62 +444,34 @@ pub(crate) fn builder_runs() -> bool {
 ///
 /// `stores_by_address`: the program can store through raw addresses (flat
 /// or global store or atomic, or undecodable code).
-#[cfg(windows)]
-fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
+/// `writes`: a buffer or image store or atomic, or undecodable code.
+#[cfg(any(windows, test))]
+fn classify_writes(program: &[u8]) -> (bool, bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return (true, true);
+    let Ok(code) = decode(program) else {
+        return (true, true, true);
     };
-    let (mut stores, mut by_addr) = (false, false);
-    for i in code.iter() {
-        if !stores {
-            let name = i.name();
-            match i.encoding {
-                Encoding::Mubuf
-                | Encoding::Mtbuf
-                | Encoding::Smem
-                | Encoding::Flat
-                | Encoding::Global => {
-                    if name.is_none_or(|n| {
-                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                    }) {
-                        stores = true;
-                    }
-                }
-                Encoding::Sop1 => {
-                    if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
-                        stores = true;
-                    }
-                }
-                _ => {}
+    let mut stores = false;
+    let write = |n: &str| n.contains("store") || n.contains("atomic");
+    let buffer_write = |n: &str| write(n) && !n.contains("scratch");
+    for i in &code {
+        match i.encoding {
+            Encoding::Flat | Encoding::Global if i.name().is_none_or(buffer_write) => {
+                return (true, true, true);
             }
-        }
-        if !by_addr
-            && matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-        {
-            by_addr = true;
-        }
-        if stores && by_addr {
-            break;
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem if !stores => {
+                stores = i.name().is_none_or(buffer_write);
+            }
+            Encoding::Sop1 if !stores => {
+                stores = i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+            }
+            _ => {}
         }
     }
-    (stores, by_addr)
-}
-
-/// Whether a console program can store to a texture (an image store or
-/// atomic), or code that does not decode: with [`stores`], whether a later
-/// command may read what it wrote.
-#[cfg(windows)]
-fn writes(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
+    let writes = stores || code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(write)
+    });
+    (stores, false, writes)
 }
 
 #[repr(C)]
@@ -1286,6 +1257,26 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn classify_writes_keeps_image_buffer_and_raw_stores_distinct() {
+        const END: u32 = 0xbf81_0000;
+        let cases: &[(&[u32], (bool, bool, bool))] = &[
+            (&[END], (false, false, false)),
+            (&[0xf000_0000, 0, END], (false, false, false)), // image_load
+            (&[0xf020_0000, 0, END], (false, false, true)), // image_store
+            (&[0xf1fc_0001, 0, END], (false, false, true)), // unknown image opcode
+            (&[0xe070_0000, 0, END], (true, false, true)),  // buffer_store_dword
+            (&[0xdc70_4000, 0, END], (false, false, false)), // scratch_store_dword
+            (&[0xdc70_8000, 0, END], (true, true, true)),   // global_store_dword
+            (&[0xbe80_2000], (true, false, true)),          // s_setpc_b64
+            (&[0xfc00_0000], (true, true, true)),           // undecodable instruction
+        ];
+        for &(words, expected) in cases {
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(super::classify_writes(&code), expected, "{words:08x?}");
+        }
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]
