@@ -1127,21 +1127,24 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if result == E_PENDING {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
-    // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
-    let publish = || {
-        let (status, size) = words(block);
-        size.store(required_size, Ordering::Release);
-        status.store(result as u32 as usize, Ordering::Release);
-    };
     // The first completion wins. Upstream guards this with the `done` lock
     // rather than a claimed flag, so the guard below reads `is_some()`.
     let mut done = lock(&call.done);
     if done.is_some() {
         return;
     }
+    // Read before publishing: once the status is set, the title may free
+    // the block. Checked after `done.is_some()` so a losing completion
+    // (such as a worker finishing after `XAsyncCancel`) never touches a
+    // freed block.
+    // SAFETY: `done` is `None` under its lock, so no status was published
+    // yet and `block` is still in flight.
+    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let publish = || {
+        let (status, size) = words(block);
+        size.store(required_size, Ordering::Release);
+        status.store(result as u32 as usize, Ordering::Release);
+    };
     if result < 0 || required_size == 0 {
         // Record the result before cleanup, so a second completion is
         // refused and waiters get the result while cleanup still runs.
@@ -3038,6 +3041,64 @@ mod tests {
         assert!(XTaskQueueDispatch(q, WORK, 0));
         assert_eq!(*lock(&EVENTS), ["terminated", "returned"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    /// A worker thread finishing after `XAsyncCancel` must not dereference
+    /// the `AsyncBlock` once the canceled call has been published and freed.
+    #[cfg(windows)]
+    #[test]
+    fn late_worker_completion_after_cancel_does_not_touch_freed_block() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        // SAFETY: allocates one private read-write page for the AsyncBlock.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        let block = page.cast::<AsyncBlock>();
+        // SAFETY: `page` is freshly committed and large enough for `AsyncBlock`.
+        unsafe {
+            block.write(AsyncBlock {
+                queue: std::ptr::null(),
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            });
+        }
+
+        let identity = 0x55usize as *const c_void;
+        assert_eq!(
+            pending_with(block, identity, move || {
+                let _ = started_tx.send(());
+                let _ = finish_rx.recv();
+                let _ = done_tx.send(());
+                Ok(vec![1, 2, 3])
+            }),
+            S_OK
+        );
+
+        started_rx.recv().unwrap();
+        let worker_call = Arc::downgrade(&call(block).unwrap());
+        XAsyncCancel(block);
+        assert_eq!(XAsyncGetStatus(block, true), E_ABORT);
+
+        // Unmap the page immediately after cancellation, before the worker completes.
+        // SAFETY: `page` was allocated by `VirtualAlloc` above and the call is canceled.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+
+        finish_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        // The detached worker owns the last call reference until complete_call returns.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while worker_call.strong_count() != 0 {
+            assert!(std::time::Instant::now() < deadline, "late completion did not return");
+            std::thread::yield_now();
+        }
     }
 }
 
