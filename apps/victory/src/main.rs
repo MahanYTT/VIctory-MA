@@ -702,9 +702,11 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
+            if !used || !warm::precompile_known_shaders(jobs)? {
+                translate::precompile(paths, jobs)?;
+            }
             println!(
                 "Pipeline warm-up: {}",
                 if used {

@@ -922,6 +922,15 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// The name and DXGI UMD driver version of the card the title will run on
+/// (without creating a D3D12 device, so safe before Streamline hooks D3D12).
+pub fn adapter_name_and_driver() -> Option<(String, i64)> {
+    let (adapter, name) = game_adapter()?;
+    // SAFETY: plain DXGI adapter query.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+    Some((name, driver))
+}
+
 /// The name of the card the title will run on (the launcher asks whether to
 /// fetch AMD's FSR 3 files only where DLSS Frame Generation will not run).
 pub fn adapter_name() -> Option<String> {

@@ -278,6 +278,80 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Fast pre-D3D12 translator key for `victory play`'s warmup mark: depends on
+/// the shader translator fingerprint (`VICTORY_TRANSLATOR`), the GPU adapter
+/// name, driver version, and shader-translation switches, never on `victory.exe`'s
+/// bytes or filename. Safe to compute before Streamline hooks D3D12.
+pub fn translator_warmup_key(card: &str, driver: i64, switches: &[(&str, &str)]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(env!("VICTORY_TRANSLATOR").as_bytes());
+    h.update(card.as_bytes());
+    h.update(&driver.to_le_bytes());
+    let mut sorted: Vec<_> = switches.to_vec();
+    sorted.sort_unstable();
+    for (k, v) in sorted {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Precompiles all unique shader containers recorded in `dir/known-shaders.bin`
+/// into the active shader cache in parallel across `threads` workers, avoiding
+/// a full 100+ GB `.rpf` directory scan on incremental updates. Returns `None`
+/// when `known-shaders.bin` is absent or empty.
+pub fn precompile_known(
+    dir: &Path,
+    threads: usize,
+    progress: &(dyn Fn(usize) + Sync),
+) -> Option<(usize, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut places = Vec::new();
+    let mut seen = HashSet::new();
+    walk_shaders(dir, |_, hash, at, len| {
+        if seen.insert(hash) {
+            places.push((at, len));
+        }
+    });
+    if places.is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(dir.join(SHADERS)).ok()?;
+    let threads = threads.max(1).min(places.len());
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(&(at, len)) = places.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let start = at as usize;
+                    let end = start.saturating_add(len as usize);
+                    let Some(container) = bytes.get(start..end) else {
+                        continue;
+                    };
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::shader_cache::precompile(container)
+                    })) {
+                        Ok(Ok(_)) => {
+                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(1000) {
+                                progress(n);
+                            }
+                        }
+                        _ => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Some((done.into_inner(), failed.into_inner()))
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -687,5 +761,20 @@ mod tests {
         assert_eq!(keys(&dir)[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translator_warmup_key_follows_card_driver_and_switches() {
+        let base = translator_warmup_key("RTX 5070 Ti", 100, &[("VICTORY_EARLY_DEPTH", "1")]);
+        assert_eq!(base.len(), 16);
+        assert_eq!(base, translator_warmup_key("RTX 5070 Ti", 100, &[("VICTORY_EARLY_DEPTH", "1")]));
+        assert_ne!(base, translator_warmup_key("RTX 5080", 100, &[("VICTORY_EARLY_DEPTH", "1")]));
+        assert_ne!(base, translator_warmup_key("RTX 5070 Ti", 101, &[("VICTORY_EARLY_DEPTH", "1")]));
+        assert_ne!(base, translator_warmup_key("RTX 5070 Ti", 100, &[("VICTORY_EARLY_DEPTH", "0")]));
+        assert_ne!(base, translator_warmup_key("RTX 5070 Ti", 100, &[("VICTORY_EARLY_DEPTH", "1"), ("VICTORY_BVH_BUILDER", "1")]));
+        // Missing/empty `known-shaders.bin` returns None cleanly.
+        let empty = scratch("precompile-empty");
+        assert_eq!(precompile_known(&empty, 4, &|_| {}), None);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

@@ -1129,13 +1129,63 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     ))
 }
 
-/// The file that says this victory.exe (its bytes) had its first start, where
-/// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
-/// `None`: the exe could not be read.
-fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(program).ok()?;
-    let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
+/// Shader switches that alter translated DXIL output (`shader_cache::KEYED`).
+const WARMUP_SHADER_SWITCHES: [&str; 6] = [
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_EARLY_DEPTH",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_SAMPLED_MARKS",
+];
+
+/// The file that says this shader translator (`VICTORY_TRANSLATOR`), GPU adapter,
+/// driver version, and shader switches have already preloaded their shaders and
+/// pipeline library: `%LOCALAPPDATA%\victory\warmed\translator-<hash>`.
+///
+/// Keying by the translator + GPU/driver rather than `victory.exe`'s raw bytes
+/// means non-shader updates (and browser-renamed `victory (N).exe` downloads)
+/// launch immediately without repeating a multi-minute preload.
+fn warmup_mark(home: &Path, s: &BTreeMap<String, String>) -> PathBuf {
+    let (card, driver) = victory_hle::streamline::adapter_name_and_driver().unwrap_or_default();
+    let switches: Vec<(&str, &str)> = WARMUP_SHADER_SWITCHES
+        .iter()
+        .map(|&k| (k, s.get(k).map_or("", String::as_str)))
+        .collect();
+    let key = victory_hle::known_pipelines::translator_warmup_key(&card, driver, &switches);
+    home.join("warmed").join(format!("translator-{key}"))
+}
+
+/// Whether `host-pipelines.bin` in the active cache directory is already populated.
+fn has_warm_pipeline_library(home: &Path, s: &BTreeMap<String, String>) -> bool {
+    let cache_dir = s
+        .get("VICTORY_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| victory_core::Config::load().ok().map(|c| c.cache_dir))
+        .unwrap_or_else(|| home.join("cache"));
+    let lib = cache_dir.join("pipelines").join("host-pipelines.bin");
+    lib.metadata().is_ok_and(|m| m.is_file() && m.len() >= (64 << 10))
+}
+
+/// One-time migration check: true if `warmed_dir` has legacy 16-hex exe-hash marks
+/// from earlier runs of this translator and no `translator-*` mark yet.
+fn has_legacy_warmed_mark(warmed_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(warmed_dir) else {
+        return false;
+    };
+    let mut has_legacy = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("translator-") {
+            return false;
+        }
+        if name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            has_legacy = true;
+        }
+    }
+    has_legacy
 }
 
 /// Keep paths as environment values when PowerShell starts the launcher again.
@@ -1282,18 +1332,30 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
     // every start would preload again.
     let mut preload = false;
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
+    let clearing = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
+    if !clearing
+        && !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
     {
-        if let Some(dir) = mark.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let mark = warmup_mark(&home, &s);
+        let has_lib = has_warm_pipeline_library(&home, &s);
+        let warm_dir = home.join("warmed");
+        let already_warm = (mark.exists() && has_lib)
+            || (has_lib && has_legacy_warmed_mark(&warm_dir));
+        if !already_warm {
+            if let Some(dir) = mark.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&mark, "this shader translator made every shader on its first start\r\n");
+            println!("First start with this shader translator: preloading shaders and pipelines before the game starts,");
+            println!("once (updates that do not change the shader translator skip this step automatically).");
+            preload = true;
+        } else if !mark.exists() {
+            if let Some(dir) = mark.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&mark, "migrated from warm host-pipelines.bin\r\n");
         }
-        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
-        println!("First start of this version of victory.exe: every shader is made before the game starts,");
-        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
-        preload = true;
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -1924,5 +1986,33 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    #[test]
+    fn translator_warmup_migrates_legacy_marks_only_when_pipeline_library_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let cache = home.join("cache");
+        let pipelines = cache.join("pipelines");
+        std::fs::create_dir_all(&pipelines).unwrap();
+        let mut s = BTreeMap::new();
+        s.insert("VICTORY_CACHE_DIR".to_owned(), cache.to_string_lossy().into_owned());
+
+        // Missing or tiny library never counts as warm.
+        assert!(!has_warm_pipeline_library(home, &s));
+        std::fs::write(pipelines.join("host-pipelines.bin"), vec![0u8; 1024]).unwrap();
+        assert!(!has_warm_pipeline_library(home, &s));
+        std::fs::write(pipelines.join("host-pipelines.bin"), vec![0u8; 64 << 10]).unwrap();
+        assert!(has_warm_pipeline_library(home, &s));
+
+        // Legacy 16-hex exe marks migrate once, but once any `translator-*` mark exists
+        // a newer translator hash will not falsely inherit it.
+        let warmed = home.join("warmed");
+        std::fs::create_dir_all(&warmed).unwrap();
+        assert!(!has_legacy_warmed_mark(&warmed));
+        std::fs::write(warmed.join("9d7fe2794611f935"), b"legacy").unwrap();
+        assert!(has_legacy_warmed_mark(&warmed));
+        std::fs::write(warmed.join("translator-0123456789abcdef"), b"translator").unwrap();
+        assert!(!has_legacy_warmed_mark(&warmed));
     }
 }

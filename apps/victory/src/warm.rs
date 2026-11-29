@@ -15,6 +15,9 @@ use victory_hle::known_pipelines as known;
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
+/// Larger batch size when `--used` targets only early/slow pipelines and children
+/// read `host-pipelines.bin`, cutting child process spawns and 436 MB library opens.
+const AT_ONCE_USED: usize = 160;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -83,6 +86,31 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
+/// Precompiles all unique shaders from `known-shaders.bin` into the shader cache
+/// in parallel, avoiding a full 100+ GB `.rpf` game-directory walk when `known-shaders.bin`
+/// is already populated.
+pub fn precompile_known_shaders(jobs: Option<usize>) -> Result<bool> {
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let started = Instant::now();
+    let Some((done, failed)) = known::precompile_known(&dir, threads, &|n| {
+        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+    }) else {
+        return Ok(false);
+    };
+    println!(
+        "{done} shaders in the cache, {failed} do not translate, {:.0} s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(true)
+}
+
+fn warm_batch_size(used: bool) -> usize {
+    if used { AT_ONCE_USED } else { AT_ONCE }
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -92,37 +120,29 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    // The driver keeps what is made here by program path and card: made by
-    // another copy of this program, or on the other card of a PC with two, a
-    // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
-    // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
-    // the picture where the 5070 had not made a pipeline yet).
-    //
-    // `VICTORY_WARM_SHARED=1` (with `--used`): the pipelines are also stored in the host
-    // pipeline library (`fill_library`), which is named by what is in a pipeline and not
-    // by program, so the mark is made without the program's path and any copy of this
-    // program with the same translator, driver, card and samplers takes it as done.
+    // `VICTORY_WARM_SHARED=0` reverts to per-exe-path marks; on by default for `--used`
+    // so `warm-done.txt` and `host-pipelines.bin` stay valid across updates and
+    // browser-renamed `victory (N).exe` downloads (full `--all` warm stays per-driver only
+    // so 88k pipelines never bloat `host-pipelines.bin`).
     let shared = shared_on() && used;
-    let (fingerprint, card) = fingerprint();
-    let fingerprint = if shared { mark_fingerprint(&known::fingerprint(), "", &card, true) } else { fingerprint };
-    if shared_on() && !used {
-        println!("VICTORY_WARM_SHARED applies to `warm --used` only: this warm keeps the driver's cache, as before");
-    }
+    let (exe_fingerprint, card) = fingerprint();
+    let shared_fingerprint = mark_fingerprint(&known::fingerprint(), "", &card, true);
+    let fingerprint = if shared { shared_fingerprint.clone() } else { exe_fingerprint.clone() };
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     // A shared mark means "stored in the library": without the library's file it is not trusted.
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
-    let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
-    if !library_there {
+    let library_there = library_dir.join(LIBRARY_FILE).is_file();
+    if shared && !library_there {
         println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
     }
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
             && of == fingerprint
-            && library_there
+            && (!shared || library_there)
         {
             done.insert(key);
         }
@@ -136,11 +156,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad = bad_keys(&listed_bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || !done.contains(key))
+                && !bad.contains(key)
+                && (!used || early.contains(key) || slow.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -154,7 +178,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    let chunks: Vec<&[usize]> = all.chunks(warm_batch_size(used)).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
@@ -249,10 +273,11 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
     }
 }
 
-/// `VICTORY_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
-/// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
+/// `VICTORY_WARM_SHARED=0` disables shared pipeline-library marks; on by default
+/// so `warm` stores compiled pipelines in `host-pipelines.bin` and marks them done
+/// independent of the `.exe` filename.
 fn shared_on() -> bool {
-    std::env::var_os("VICTORY_WARM_SHARED").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_WARM_SHARED").is_none_or(|v| v != "0")
 }
 
 /// What a warm's done marks are made under. `shared`: the translator, driver and samplers
@@ -352,18 +377,42 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let (bad, early, slow, listed_done) = (
+        read("warm-bad.txt"),
+        read("early-pipelines.txt"),
+        read("slow-pipelines.txt"),
+        read("warm-done.txt"),
+    );
     // As `run` took them: one that ended a process for another translator,
     // driver or card was tried again there.
-    let bad = bad_keys(&bad, &fingerprint().0);
+    let (_, card) = fingerprint();
+    let shared_fp = mark_fingerprint(&known::fingerprint(), "", &card, true);
+    let bad = bad_keys(&bad, &shared_fp);
+    let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
+    let library_there = library_dir.join(LIBRARY_FILE).is_file();
+    let mut done: HashSet<&str> = HashSet::new();
+    if library_there && shared_on() {
+        for line in listed_done.lines() {
+            if let Some((of, key)) = line.split_once(' ')
+                && of == shared_fp
+            {
+                done.insert(key);
+            }
+        }
+    }
     let early: HashSet<&str> = early.lines().collect();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !done.contains(key) && !bad.contains(key) && (early.contains(key) || slow.contains(key))
         })
         .collect();
+    if all.is_empty() {
+        println!("into the pipeline library: 0 pipelines (loading and slow ones)");
+        println!("0 of 0 in the pipeline library in 0 s");
+        return Ok(());
+    }
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
@@ -473,7 +522,11 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
 fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
-    victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    // Open `host-pipelines.bin` read-only in the child worker so pipelines whose
+    // emitted DXIL bytecode is unchanged hit `Load*Pipeline` in ~0.2 ms instead
+    // of recompiling in the driver. The child exits without saving; `fill_library`
+    // in the parent writes any newly compiled pipelines.
+    victory_hle::known_pipelines::use_library(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -567,5 +620,13 @@ mod tests {
     #[test]
     fn shared_and_default_marks_differ() {
         assert_ne!(mark_fingerprint("base", "p", "card", true), mark_fingerprint("base", "p", "card", false));
+    }
+
+    #[test]
+    fn used_warm_batches_larger_and_shared_defaults_on() {
+        assert!(warm_batch_size(true) > warm_batch_size(false));
+        if std::env::var_os("VICTORY_WARM_SHARED").is_none() {
+            assert!(shared_on());
+        }
     }
 }
