@@ -2732,7 +2732,7 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
-        for pass in 0..32 {
+        for pass in 0..200 {
             crate::queue::line_moved();
             if !crate::host::wait_one_landing() {
                 if crate::queue::queued() == 0 {

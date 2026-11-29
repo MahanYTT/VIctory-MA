@@ -66,11 +66,24 @@ fn clean() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
 }
 
+/// Ring depth for Frame Generation plane copies (`BUFFER_UI_COLOR_AND_ALPHA` and
+/// `BUFFER_HUDLESS_COLOR`), matching async execution + DLSS-G queue frames in flight.
+const FG_PLANE_RING: usize = 4;
+
+fn next_ring_slot(turn: &mut usize) -> usize {
+    let slot = *turn % FG_PLANE_RING;
+    *turn = turn.wrapping_add(1);
+    slot
+}
+
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
-    interfaces: Vec<InterfaceCopy>,
+    interfaces: [InterfaceCopy; FG_PLANE_RING],
+    scenes: [InterfaceCopy; FG_PLANE_RING],
+    interface_turn: usize,
+    scene_turn: usize,
     step: u32,
     shadow_lift: f32,
 }
@@ -79,6 +92,32 @@ pub(crate) struct Composer {
 struct InterfaceCopy {
     size: [u32; 2],
     texture: Option<ID3D12Resource>,
+}
+
+fn ensure_ring_plane(
+    host: &Host,
+    item: &mut InterfaceCopy,
+    size: [u32; 2],
+    flags: D3D12_RESOURCE_FLAGS,
+    what: &str,
+) -> Option<ID3D12Resource> {
+    if item.size != size {
+        if let Some(old) = item.texture.take() {
+            crate::host::retire(old);
+        }
+        item.size = size;
+        match crate::streamline::texture(
+            &host.device,
+            size,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            flags,
+            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+        ) {
+            Ok(texture) => item.texture = Some(texture),
+            Err(error) => tracing::warn!(%error, ?size, "could not allocate the {what}"),
+        }
+    }
+    item.texture.clone()
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -143,7 +182,10 @@ impl Composer {
                 root,
                 pso,
                 views: Vec::new(),
-                interfaces: Vec::new(),
+                interfaces: std::array::from_fn(|_| InterfaceCopy::default()),
+                scenes: std::array::from_fn(|_| InterfaceCopy::default()),
+                interface_turn: 0,
+                scene_turn: 0,
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 shadow_lift,
@@ -174,29 +216,21 @@ impl Composer {
             && formats[1] == DXGI_FORMAT_R8G8B8A8_UNORM;
         // Constant-sized heaps for two draws: they must not overwrite each other's SRVs.
         self.ensure_slot(host, slot * 2 + usize::from(!direct)).ok()?;
-        self.interfaces.resize_with(self.interfaces.len().max(slot + 1), InterfaceCopy::default);
-        let item = &mut self.interfaces[slot];
-        if item.size != size {
-            if let Some(old) = item.texture.take() {
-                crate::host::retire(old);
-            }
-            item.size = size;
-            match crate::streamline::texture(
-                &host.device, size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-            ) {
-                Ok(texture) => item.texture = Some(texture),
-                Err(error) => tracing::warn!(%error, ?size, "could not allocate the combined frame generation interface"),
-            }
-        }
-        let texture = item.texture.clone()?;
+        let ring_slot = next_ring_slot(&mut self.interface_turn);
+        let texture = ensure_ring_plane(
+            host,
+            &mut self.interfaces[ring_slot],
+            size,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            "combined frame generation interface",
+        )?;
         copy.keep(&texture);
         copy.keep(source.0);
         let list = &copy.list;
         use crate::host::transition;
         let read = if direct { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
         // SAFETY: live textures and an open list. The copy path has matching extents
-        // and formats. The caller reuses a slot after its previous flight finishes.
+        // and formats. The monotonic 4-slot ring keeps prior FG interfaces intact.
         unsafe {
             if source.1 != read {
                 list.ResourceBarrier(&[transition(source.0, source.1, read)]);
@@ -212,6 +246,53 @@ impl Composer {
             }
             if source.1 != read {
                 list.ResourceBarrier(&[transition(source.0, read, source.1)]);
+            }
+        }
+        Some(texture)
+    }
+
+    /// Snapshot the HUD-less scene plane into a 4-slot ring so DLSS Frame
+    /// Generation never reads a live base plane overwritten in flight.
+    pub(crate) fn copy_scene(
+        &mut self,
+        host: &Host,
+        copy: &crate::host::HostList,
+        source: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+        format: DXGI_FORMAT,
+        size: [u32; 2],
+    ) -> Option<ID3D12Resource> {
+        if self.shadow_lift != 0.0 || format != DXGI_FORMAT_R8G8B8A8_UNORM {
+            return None;
+        }
+        // SAFETY: a live base scene resource.
+        let desc = unsafe { source.0.GetDesc() };
+        if desc.Width != u64::from(size[0])
+            || desc.Height != size[1]
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+        {
+            return None;
+        }
+        let ring_slot = next_ring_slot(&mut self.scene_turn);
+        let texture = ensure_ring_plane(
+            host,
+            &mut self.scenes[ring_slot],
+            size,
+            D3D12_RESOURCE_FLAG_NONE,
+            "frame generation HUD-less scene copy",
+        )?;
+        copy.keep(&texture);
+        copy.keep(source.0);
+        let list = &copy.list;
+        use crate::host::transition;
+        // SAFETY: live textures with matching extents and format, and an open list.
+        unsafe {
+            if source.1 != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                list.ResourceBarrier(&[transition(source.0, source.1, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            list.CopyResource(&texture, source.0);
+            if source.1 != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                list.ResourceBarrier(&[transition(source.0, D3D12_RESOURCE_STATE_COPY_SOURCE, source.1)]);
             }
         }
         Some(texture)
@@ -330,6 +411,20 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::{FG_PLANE_RING, next_ring_slot};
+
+    #[test]
+    fn plane_ring_cycles_through_all_four_slots() {
+        let mut turn = 0;
+        let slots: Vec<usize> = (0..8).map(|_| next_ring_slot(&mut turn)).collect();
+        assert_eq!(slots, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(turn, 8);
+        assert_eq!(FG_PLANE_RING, 4);
     }
 }
 

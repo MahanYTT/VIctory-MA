@@ -2380,7 +2380,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak(most, targets, peak, now.saturating_sub(since), settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2423,23 +2423,17 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 
 /// What [`targets_room_kept`] keeps of `most` without the flat switch: half
 /// as much again as the targets have held at their most (`peak`), and at
-/// least 256 MiB, never more than `most`.
-///
-/// The flat 3,072 MB is only ever given back once the targets hold half of
-/// it, which the runtime's own targets of a 720p world (the SeriesS and
-/// SeriesX2 profiles) never do: measured on an 8 GB card (RTX 4060 Laptop,
-/// 2026-11-27) the targets held 390 MB, so 2,675 MB stayed reserved for
-/// them for the whole run, and the texture queue weighed 6,182 MB against a
-/// line of 6,181 MB with the card 41 % used ("no room, new textures wait"):
-/// the skin textures of passers-by and the coffee shop's waitress were never
-/// uploaded (black faces, the phone's screen empty) until the reserve was
-/// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
-/// targets of a 1440p world (peak 2.9 GB) still get what they had.
+/// least 256 MiB, never more than `most`, until targets have stopped growing
+/// for `settle` ms (`still_ms`; `settle` 0: always kept).
 #[cfg(any(windows, test))]
-fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+    if settle > 0 && targets >= LEAST && still_ms >= settle {
+        0
+    } else {
+        peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+    }
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -2528,14 +2522,29 @@ fn face_headroom_bytes() -> u64 {
     })
 }
 
+/// Budget-aware texture queue line when frame generation is live: reserve fixed
+/// MiB headroom for FG buffers instead of pinning 8 GB and 16 GB cards to 74%.
+#[cfg(any(windows, test))]
+fn fg_line_for(budget: u64, active: bool) -> u64 {
+    if active {
+        let reserve = 1792u64 << 20;
+        budget.saturating_sub(reserve).clamp(budget / 100 * 74, budget / 100 * 86)
+    } else {
+        let reserve = 1280u64 << 20;
+        budget.saturating_sub(reserve).clamp(budget / 100 * 80, budget / 100 * 88)
+    }
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
-/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set,
+/// [`fg_line_for`] when frame generation is live, else [`line_for`].
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
+    } else if crate::streamline::framegen_live() {
+        fg_line_for(budget, crate::streamline::framegen_wanted() > 0)
     } else {
         line_for(budget)
     }
@@ -6133,15 +6142,34 @@ float4 lit() : SV_Target { return 1.0; }
         let most = 3072 * MIB;
         // The SeriesS profile on an 8 GB card: the targets stay at 390 MB,
         // and 195 MB is kept where the flat reserve kept 2,682 MB.
-        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 0, 20_000), 195 * MIB);
+        // Once settled past the timeout, the unused headroom drops to 0.
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 20_000, 20_000), 0);
         // A world's first frames: half as much again as their peak so far.
-        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB, 10_000, 20_000), 325 * MIB);
         // 1440p: the peak passes what the switch allows; never more than it.
-        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB, 0, 20_000), 172 * MIB);
         // A scene's targets given back: the peak still holds what they may want.
-        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB, 30_000, 20_000), most);
         // Nothing made yet: at least 256 MiB.
-        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 0, 30_000, 20_000), 256 * MIB);
+    }
+
+    #[test]
+    fn framegen_room_line_scales_headroom_with_vram_budget() {
+        const MIB: u64 = 1 << 20;
+        // 8 GB GPU (~7,373 MiB DXGI budget): 7,373 - 1,792 = 5,581 MiB (~75.7%, within [74%, 86%]).
+        let b8 = 7373 * MIB;
+        assert_eq!(super::fg_line_for(b8, true), b8 - 1792 * MIB);
+        assert_eq!(super::fg_line_for(b8, false), b8 - 1280 * MIB);
+        // 12 GB GPU (~11,059 MiB budget): 11,059 - 1,792 = 9,267 MiB (~83.8%).
+        let b12 = 11_059 * MIB;
+        assert_eq!(super::fg_line_for(b12, true), b12 - 1792 * MIB);
+        assert_eq!(super::fg_line_for(b12, false), b12 / 100 * 88);
+        // 16 GB GPU (13,966 MiB budget): clamped to 86% (12,010 MiB, leaving ~1,956 MiB below budget).
+        let b16 = 13_966 * MIB;
+        assert_eq!(super::fg_line_for(b16, true), b16 / 100 * 86);
+        assert!(b16 - super::fg_line_for(b16, true) >= 1792 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

@@ -1382,17 +1382,196 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Toggle snapshot copies of depth and motion vectors for DLSS Frame Generation
+/// (`VICTORY_FRAMEGEN_SNAPSHOT=0` disables and tags the live host resources).
+fn fg_input_snapshots_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_SNAPSHOT").is_none_or(|v| v != "0"))
+}
+
+const FG_INPUT_RING: usize = 4;
+
+struct FgInputRing {
+    size: [u32; 2],
+    format: i32,
+    textures: [ID3D12Resource; FG_INPUT_RING],
+    shader_read: [bool; FG_INPUT_RING],
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for FgInputRing {}
+
+static FG_DEPTH_TEXTURES: Mutex<Option<FgInputRing>> = Mutex::new(None);
+static FG_MOTION_TEXTURES: Mutex<Option<FgInputRing>> = Mutex::new(None);
+
+fn retire_fg_input_ring(ring: &Mutex<Option<FgInputRing>>) {
+    if let Some(old) = lock(ring).take() {
+        for tex in old.textures {
+            crate::host::retire(tex);
+        }
+    }
+}
+
+fn copy_subresource(
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    dst_sub: u32,
+    src: &ID3D12Resource,
+    src_sub: u32,
+) {
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: `dst` is alive for the duration of the command list.
+        pResource: unsafe { std::mem::transmute_copy(dst) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: `src` is alive for the duration of the command list.
+        pResource: unsafe { std::mem::transmute_copy(src) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+    };
+    // SAFETY: valid live resources and subresource indices.
+    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+}
+
+fn snapshot_fg_input(
+    host: &crate::host::HostList,
+    resource: crate::object::This,
+    ffx_state: u32,
+    ring: &Mutex<Option<FgInputRing>>,
+    id: u64,
+    label: &str,
+) -> Option<(ID3D12Resource, u32)> {
+    crate::external::prepare_input(host, resource)?;
+    let (src, legal) = crate::external::host_texture(host, resource, plan::input_state(ffx_state))?;
+    // SAFETY: a live texture.
+    let desc = unsafe { src.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || desc.Width == 0
+        || desc.Height == 0
+    {
+        return None;
+    }
+    let size = [desc.Width as u32, desc.Height];
+    let format = desc.Format.0;
+    let slot = (id as usize) % FG_INPUT_RING;
+    let (dst, was_shader_read) = {
+        let mut guard = lock(ring);
+        if guard.as_ref().is_none_or(|r| r.size != size || r.format != format) {
+            let device = &crate::host::host()?.device;
+            let make = || texture(device, size, desc.Format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
+            match (make(), make(), make(), make()) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) => {
+                    if let Some(old) = guard.replace(FgInputRing {
+                        size,
+                        format,
+                        textures: [a, b, c, d],
+                        shader_read: [false; FG_INPUT_RING],
+                    }) {
+                        for tex in old.textures {
+                            crate::host::retire(tex);
+                        }
+                    }
+                }
+                (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                    once!(warn, label, error = %e, "DLSS Frame Generation: could not allocate input snapshot ring");
+                    return None;
+                }
+            }
+        }
+        let ring_state = guard.as_mut()?;
+        let dst = ring_state.textures[slot].clone();
+        let was_shader_read = std::mem::replace(&mut ring_state.shader_read[slot], true);
+        (dst, was_shader_read)
+    };
+    const COPY_SOURCE_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const COPY_DEST_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+    let src_state = D3D12_RESOURCE_STATES(legal as i32);
+    let read_state = D3D12_RESOURCE_STATES(SHADER_READ as i32);
+    let mut pre = Vec::with_capacity(2);
+    if legal != COPY_SOURCE_STATE.0 as u32 {
+        pre.push(crate::host::transition(&src, src_state, COPY_SOURCE_STATE));
+    }
+    if was_shader_read {
+        pre.push(crate::host::transition(&dst, read_state, COPY_DEST_STATE));
+    }
+    // SAFETY: live textures and an open list.
+    unsafe {
+        if !pre.is_empty() {
+            host.list.ResourceBarrier(&pre);
+        }
+        if desc.MipLevels == 1 && desc.DepthOrArraySize == 1 {
+            host.list.CopyResource(&dst, &src);
+        } else {
+            copy_subresource(&host.list, &dst, 0, &src, 0);
+            if matches!(format, 19 | 20 | 44 | 45) {
+                let plane1 = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
+                copy_subresource(&host.list, &dst, 1, &src, plane1);
+            }
+        }
+        let mut post = Vec::with_capacity(2);
+        if legal != COPY_SOURCE_STATE.0 as u32 {
+            post.push(crate::host::transition(&src, COPY_SOURCE_STATE, src_state));
+        }
+        post.push(crate::host::transition(&dst, COPY_DEST_STATE, read_state));
+        host.list.ResourceBarrier(&post);
+    }
+    host.keep(&src);
+    host.keep(&dst);
+    match label {
+        "depth" => once!(
+            info,
+            label,
+            ?size,
+            format,
+            mips = desc.MipLevels,
+            layout = desc.Layout.0,
+            alignment = desc.Alignment,
+            "DLSS Frame Generation: snapshotting input texture at upscale dispatch"
+        ),
+        _ => once!(
+            info,
+            label,
+            ?size,
+            format,
+            mips = desc.MipLevels,
+            layout = desc.Layout.0,
+            alignment = desc.Alignment,
+            "DLSS Frame Generation: snapshotting motion texture at upscale dispatch"
+        ),
+    }
+    Some((dst, SHADER_READ))
+}
+
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
-        return;
+    let snapped = fg_input_snapshots_enabled()
+        .then(|| {
+            let depth = snapshot_fg_input(host, up.resources[DEPTH].0, up.resources[DEPTH].1, &FG_DEPTH_TEXTURES, id, "depth")?;
+            let motion = snapshot_fg_input(host, up.resources[MOTION].0, up.resources[MOTION].1, &FG_MOTION_TEXTURES, id, "motion")?;
+            Some((depth, motion))
+        })
+        .flatten();
+    let (depth_source, motion_source) = match snapped {
+        Some(((depth_tex, depth_state), (motion_tex, motion_state))) => (
+            Source::Fixed(depth_tex, depth_state),
+            Source::Fixed(motion_tex, motion_state),
+        ),
+        None => {
+            let (Some(depth), Some(motion)) =
+                (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
+            else {
+                return;
+            };
+            (Source::Host(depth), Source::Host(motion))
+        }
     };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth: depth_source, motion: motion_source, camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1645,7 +1824,15 @@ pub(crate) fn submitted(id: u64) {
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let camera = up.camera.planes_in_order();
+    if camera.jitter != [0.0, 0.0] {
+        once!(
+            info,
+            jitter = ?camera.jitter,
+            mvec_scale = ?camera.motion_scale,
+            "DLSS: first non-zero camera jitter seen"
+        );
+    }
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
@@ -2182,8 +2369,14 @@ pub(crate) fn wants_combined_interface() -> bool {
         && lock(&SUBMITTED).as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed))
 }
 
+/// Toggle Streamline's recomposition without changing the tagged inputs.
+fn ui_recomposition_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var("VICTORY_DLSSG_UI_RECOMPOSE").is_ok_and(|value| value.trim() == "0"))
+}
+
 const FG_INPUTS: [u32; 4] = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA];
-const FG_HISTORY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+const FG_HISTORY_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 static FG_HISTORY_GAPS: AtomicU64 = AtomicU64::new(0);
 
 /// What [`present_begins`] began, for [`present_ends`].
@@ -2258,7 +2451,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         let desc = unsafe { texture.GetDesc() };
         desc.Width == u64::from(planes.size[0]) && desc.Height == planes.size[1]
     });
-    let recompose_ui = planes.recompose_ui && overlay.is_some();
+    let recompose_ui = planes.recompose_ui && overlay.is_some() && ui_recomposition_enabled();
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -2677,6 +2870,8 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
             crate::host::retire(tex);
         }
     }
+    retire_fg_input_ring(&FG_DEPTH_TEXTURES);
+    retire_fg_input_ring(&FG_MOTION_TEXTURES);
     let Some(sl) = SL.get() else { return Ok(None) };
     let _calls = calls();
     // SAFETY: initialised; nothing of it is in use or called from here on.

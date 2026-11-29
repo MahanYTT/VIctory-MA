@@ -310,6 +310,17 @@ fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Opti
             return None;
         }
     };
+    Some(read_dispatch_words(&host, &root, &pso, shader, constants, dwords))
+}
+
+fn read_dispatch_words(
+    host: &Host,
+    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    shader: &HostShader,
+    constants: &[u32],
+    dwords: u32,
+) -> Vec<u32> {
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         if u.root == RootType::Constants {
@@ -318,8 +329,8 @@ fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Opti
     }
     let out = host
         .dispatch(
-            &root,
-            &pso,
+            root,
+            pso,
             &Dispatch {
                 roots: vec![(0, Root::Constants(ud))],
                 views: &[View::RawUav(dwords)],
@@ -328,7 +339,7 @@ fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Opti
             },
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out[0][..dwords as usize].to_vec())
+    out[0][..dwords as usize].to_vec()
 }
 
 /// The same sum inside `if (t >= s0) { ... }` on a host of 64-lane waves: the lanes below s0
@@ -2104,6 +2115,15 @@ fn nv05d1_lane_read_program(
 
 #[test]
 fn nv05d1_native_readlane_gpu_reference() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = match Host::new(false) {
+        Ok(host) => Some(host),
+        Err(error) if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_none() => {
+            eprintln!("NV05D1: running IR and DXIL checks only; no SM 6.6 hardware device ({error})");
+            None
+        }
+        Err(error) => panic!("NV05D1 requires an SM 6.6 hardware device: {error}"),
+    };
     for (wave64, threads, lane) in [
         (false, 32, 0),
         (false, 32, 15),
@@ -2145,11 +2165,9 @@ fn nv05d1_native_readlane_gpu_reference() {
                 .expect("DXIL validation");
         }
 
-        let got = dispatched_words(
-            &shader,
-            &[0; 4],
-            threads,
-        ).expect("NV05D1 requires hardware GPU readback");
+        let Some(host) = &host else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("NV05D1 hardware pipeline");
+        let got = read_dispatch_words(host, &root, &pso, &shader, &[0; 4], threads);
 
         assert_eq!(
             got,

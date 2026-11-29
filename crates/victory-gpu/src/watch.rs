@@ -109,6 +109,7 @@ fn next_asking() -> u64 {
 /// the time follows the megabytes, not the number of askings), to find the
 /// few pages `crate::memory` itself had just written.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static OWNED_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
@@ -127,6 +128,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
+    OWNED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -134,10 +136,14 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
+    OWNED_NONEMPTY.store(!owned.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
+    if !OWNED_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
     owned.iter().any(|&(a, b)| a <= first && last <= b)
 }
@@ -1036,13 +1042,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+pub(crate) fn ahead_kept() -> bool {
+    journal().kept
+}
+
+/// [`nothing_new`] under an already-held read guard on [`JOURNAL`].
+pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1051,7 +1062,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let known = known || owned(first, last);
-    let j = journal();
+    let j = &j.0;
     if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
         return false;
     }
@@ -1060,6 +1071,16 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+/// Whether nothing of `[start, end)` was written that a copy with the notes
+/// `copied` (the asking after which each page from page `base` on was taken)
+/// and `ranged` (the asking after which a range that holds this one was
+/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
+/// asked: the submission's asking covers the range, or its blocks are known
+/// by their bits. `false` if something would have to be asked.
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    nothing_new_in(&read_journal(), start, end, base, copied, ranged)
 }
 
 impl Tracked {

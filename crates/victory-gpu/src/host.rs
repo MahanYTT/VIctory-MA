@@ -9440,6 +9440,41 @@ impl Batch {
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
 
+    fn filter_clean(mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        const FEW: usize = 256;
+        const CHUNK: usize = 64;
+        let all = spans.len();
+        if all <= FEW {
+            let j = crate::watch::read_journal();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            return spans;
+        }
+        let dirty: std::sync::Arc<Vec<std::sync::atomic::AtomicU8>> =
+            std::sync::Arc::new((0..all).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+        let spans_ref = std::sync::Arc::new(spans);
+        let (s, d) = (spans_ref.clone(), dirty.clone());
+        crate::shadow::wide_each(all.div_ceil(CHUNK), move |chunk| {
+            let from = chunk * CHUNK;
+            let to = (from + CHUNK).min(all);
+            let j = crate::watch::read_journal();
+            for i in from..to {
+                let (shadow, addr, end) = &s[i];
+                if !shadow.nothing_new_in(&j, *addr, *end - *addr) {
+                    d[i].store(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let spans = std::sync::Arc::try_unwrap(spans_ref).unwrap_or_else(|arc| (*arc).clone());
+        let kept: Vec<_> = spans
+            .into_iter()
+            .zip(dirty.iter())
+            .filter_map(|(item, flag)| (flag.load(Ordering::Relaxed) != 0).then_some(item))
+            .collect();
+        FLUSHES[2].fetch_add((all - kept.len()) as u64, Ordering::Relaxed);
+        kept
+    }
+
     fn update_chunk(ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], check_unchanged: bool) {
         let mut unchanged = 0;
         for (shadow, from, to) in ranges {
@@ -9511,21 +9546,14 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = spans.len() > 1;
+        // Two-phase check: read-only parallel filter with one journal guard per chunk
+        // before dispatching dirty updates, eliminating RwLock writer starvation.
+        let ahead = spans.len() > 1 && !crate::watch::ahead_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        let spans = Self::filter_clean(spans);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |range| {
@@ -9536,7 +9564,7 @@ impl Batch {
                 }
                 return;
             }
-            Self::update_chunk(&spans[range.start - due.len()..range.end - due.len()], many);
+            Self::update_chunk(&spans[range.start - due.len()..range.end - due.len()], false);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9650,22 +9678,10 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
-            let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
-        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::ahead_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9675,6 +9691,11 @@ impl Batch {
                 .map(|r| (r.1, r.2))
                 .collect();
             crate::watch::ask_ahead(&ranges);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if light {
+            let started = std::time::Instant::now();
+            self.refreshes = Self::filter_clean(std::mem::take(&mut self.refreshes));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -9688,7 +9709,7 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |range| {
-                    Self::update_chunk(&refreshes[range], refreshes.len() > FEW);
+                    Self::update_chunk(&refreshes[range], false);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -11094,6 +11115,13 @@ impl Host {
             if let Some(ui) = &ui {
                 draw_interface(ui);
             }
+            let hudless_scene = if ui.is_some() {
+                planes.and_then(|(_, _, base_fmt, _)| {
+                    p.composer.as_mut()?.copy_scene(self, copy, (texture, state), base_fmt, [width, height])
+                })
+            } else {
+                None
+            };
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 let (over, over_state, over_fmt) = ui.as_ref().map_or((over, over_state, over_fmt), |ui| {
                     (ui, D3D12_RESOURCE_STATE_COPY_DEST, DXGI_FORMAT_R8G8B8A8_UNORM)
@@ -11269,7 +11297,10 @@ impl Host {
             let presenting = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
-                    base: (texture, state_u32),
+                    base: hudless_scene
+                        .as_ref()
+                        .filter(|_| composed)
+                        .map_or((texture, state_u32), |s| (s, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)),
                     overlay: ui.as_ref().map(|ui| (ui, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)).or(overlay).filter(|_| composed),
                     recompose_ui: ui.is_some() && composed,
                     size: [width, height],

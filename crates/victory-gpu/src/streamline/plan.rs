@@ -267,7 +267,7 @@ impl Camera {
             camera_far: self.far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
-            motion_vectors_invalid_value: 0.0,
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted()),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
@@ -474,6 +474,7 @@ mod tests {
         // back to [-1, 1].
         assert_eq!(c.mvec_scale, [1.0, 1.0]);
         assert_eq!(c.jitter_offset, [0.25, -0.5]);
+        assert_eq!(c.motion_vectors_invalid_value, abi::INVALID_FLOAT);
         assert_eq!((c.depth_inverted, c.reset, c.camera_motion_included), (abi::TRUE, abi::TRUE, abi::TRUE));
         assert_eq!(c.motion_vectors_jittered, abi::FALSE);
         assert!((c.camera_aspect_ratio - 1706.0 / 960.0).abs() < 1e-6);

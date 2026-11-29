@@ -4499,6 +4499,15 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_with(address, len, None)
+    }
+
+    /// [`Shadow::nothing_new`] under an already-held read guard on [`watch`'s](crate::watch) journal.
+    pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
+        self.nothing_new_with(address, len, Some(j))
+    }
+
+    fn nothing_new_with(&self, address: usize, len: usize, journal: Option<&crate::watch::JournalRead>) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4517,7 +4526,10 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        let same = match journal {
+            Some(j) => crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, copied.ranged(from, to)),
+            None => crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to)),
+        };
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
