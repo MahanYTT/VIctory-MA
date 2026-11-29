@@ -159,6 +159,14 @@ fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// The UI pool: two legacy UI surfaces and two UI targets of the default
+/// output size (see [`prepare`]), rounded up to 2 MiB. The same for every
+/// output size.
+fn ui_pool_bytes() -> Result<u64> {
+    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
+        .next_multiple_of(2 << 20))
+}
+
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
 fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
@@ -194,10 +202,13 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
     // the legacy surfaces (the title's allocator asserted, `int3` at
     // `0x56A2AFD`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    //
+    // The title takes as much of the pool for every output size: sized for
+    // the output instead of for 2560x1440, the pool was 106 MiB at
+    // 3440x1440 and 100 MiB at 3024x1440, the title used the same 93.75 MiB
+    // of it, and the 12.25 MiB (`rax` 0xC40000) or 6.25 MiB left over
+    // stopped it at that assert, in System Init (#2260, #2339, #2391).
+    let pool_size = u32::try_from(ui_pool_bytes()?)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -408,6 +419,13 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ui_pool_is_the_same_for_every_output_size() {
+        // 0x5E00000: what the title's UI setup leaves less than 2 MiB of
+        // (its assert at 0x247AF25), as with a 2560x1440 output.
+        assert_eq!(ui_pool_bytes().unwrap(), 0x5e0_0000);
+    }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p
