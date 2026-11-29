@@ -3134,6 +3134,7 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3189,6 +3190,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut by_age_went = 0u64;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -3222,7 +3224,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = if host_idle.is_some() {
+            let mut made = if flush == 0 {
                 let Ok(made) = r.host.made.try_lock() else { continue };
                 made
             } else {
@@ -3234,7 +3236,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3275,6 +3277,7 @@ pub(crate) fn let_go_idle() {
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
+            by_age_went += 1;
             bytes += host.bytes;
             if first.is_none() {
                 first = Some(at);
@@ -3342,7 +3345,7 @@ pub(crate) fn let_go_idle() {
     // card passed its line).
     drop(all);
     if most != u64::MAX && !skip_by_age {
-        if went == 0 {
+        if by_age_went == 0 {
             NEXT_BY_AGE_MS.store(crate::host::now_ms().saturating_add(10_000), Relaxed);
         } else {
             NEXT_BY_AGE_MS.store(0, Relaxed);

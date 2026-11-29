@@ -49,9 +49,9 @@ unsafe impl Sync for Marks {}
 
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 
-/// Readback cadence in frames (~0.5–1.5 s, well inside slot eviction's idle
-/// window of ~300 frames).
-const SWEEP_EVERY: u64 = 30;
+/// Readback cadence in frames (~0.25–0.3 s at 20 fps, catching newly visible
+/// textures quickly while keeping GPU copy overhead negligible at <=512 KiB).
+const SWEEP_EVERY: u64 = 6;
 
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);

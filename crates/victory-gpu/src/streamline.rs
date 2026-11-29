@@ -3331,8 +3331,23 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
             }
-            let before = Stuck { count: FG_STUCK.load(Relaxed), tries: FG_TRIES.load(Relaxed) };
-            let (after, rearm) = stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after());
+            let focused = window_is_foreground();
+            let was_focused = FG_FOCUSED.swap(focused, Relaxed);
+            let before = if !focused {
+                FG_STUCK.store(0, Relaxed);
+                Stuck { count: 0, tries: FG_TRIES.load(Relaxed) }
+            } else if !was_focused {
+                FG_STUCK.store(0, Relaxed);
+                FG_TRIES.store(0, Relaxed);
+                Stuck { count: 0, tries: 0 }
+            } else {
+                Stuck { count: FG_STUCK.load(Relaxed), tries: FG_TRIES.load(Relaxed) }
+            };
+            let (after, rearm) = if focused {
+                stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after())
+            } else {
+                (before, false)
+            };
             FG_STUCK.store(after.count, Relaxed);
             FG_TRIES.store(after.tries, Relaxed);
             if after.tries == REARM_TRIES && before.tries < REARM_TRIES {
@@ -3388,6 +3403,26 @@ static FG_REARM_OFF: AtomicBool = AtomicBool::new(false);
 static FG_REARMS: AtomicU32 = AtomicU32::new(0);
 /// Of them, in a row since frame generation last showed more than one frame a present.
 static FG_TRIES: AtomicU32 = AtomicU32::new(0);
+/// Whether our process owned the foreground window on the previous present;
+/// used lock-free inside `after_present` (where `Host::presenter` is held) so
+/// unfocused presents never burn [`REARM_TRIES`].
+static FG_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+fn window_is_foreground() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries against the desktop's foreground window and this process id.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
 /// Switches in a row that do not bring the generated frames back before it is left as it is:
 /// with the title's window not in front it shows one frame a present until it is again, and a
 /// switch does not change that (45 switches in one run of 2026-11-28, all without focus).

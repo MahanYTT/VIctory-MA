@@ -865,6 +865,46 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Drops retired COM/D3D12 objects on a persistent background thread so WDDM
+/// resource destruction never stalls `victory-relay` during flight landings.
+fn retire_background(done: Vec<(u64, Retired)>) {
+    const MAX_PENDING_BATCHES: usize = 64;
+    static STATE: (Mutex<std::collections::VecDeque<Vec<(u64, Retired)>>>, std::sync::Condvar) =
+        (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let ok = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(|| {
+                let (lock, ready) = &STATE;
+                loop {
+                    let batch = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    drop(batch);
+                }
+            })
+            .is_ok()
+    });
+    if !ok {
+        drop(done);
+        return;
+    }
+    let (lock, ready) = &STATE;
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_PENDING_BATCHES {
+        drop(q);
+        drop(done);
+        return;
+    }
+    q.push_back(done);
+    ready.notify_one();
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
@@ -889,7 +929,11 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    if cfg!(test) || timing.is_some() {
+        drop(done);
+    } else if !done.is_empty() {
+        retire_background(done);
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -17364,6 +17408,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn retire_background_drops_on_worker_thread() {
+        use std::sync::{Arc, Condvar, Mutex};
+        struct DropSignal(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                let (lock, ready) = &*self.0;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                ready.notify_all();
+            }
+        }
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        super::retire_background(vec![(1, super::Retired::Any(Box::new(DropSignal(signal.clone()))))]);
+        let (lock, ready) = &*signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = ready
+            .wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(*done, "victory-bury thread did not drop retired object");
     }
 
     #[test]

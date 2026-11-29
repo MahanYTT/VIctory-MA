@@ -1555,7 +1555,13 @@ impl DueBuckets {
         true
     }
 
-    fn collect_due_and_census(&self, frame: u64, checked_map: &FastMap<u32, Checked>, due: &mut Due) -> [u64; 6] {
+    fn collect_due_and_census(
+        &self,
+        frame: u64,
+        checked_map: &FastMap<u32, Checked>,
+        held: &FastMap<u32, u64>,
+        due: &mut Due,
+    ) -> [u64; 6] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
         for (_, bucket) in self.by_due.range(..=frame) {
             c[1] += bucket.len() as u64;
@@ -1565,7 +1571,7 @@ impl DueBuckets {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped {
+                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
                     let checked_pos = if again {
                         if let Some(&checked) = checked_map.get(&e.index) {
                             let pos = due.checked.len() as u32;
@@ -1578,6 +1584,26 @@ impl DueBuckets {
                         NO_CHECKED
                     };
                     due.again.push((e.index, e.write, checked_pos));
+                } else {
+                    due.fresh.push((e.index, e.write));
+                }
+            }
+        }
+        if !held.is_empty() {
+            for (&index, &write) in held {
+                let Some(e) = self.entry(index) else {
+                    continue;
+                };
+                if e.due <= frame || e.write != write || e.flags & (FLAG_CHECKED | FLAG_MAPPED) != 0 {
+                    continue;
+                }
+                if crate::sampled::sampled_lately(index, 24) != Some(true) {
+                    continue;
+                }
+                c[1] += 1;
+                c[4] = c[4].max(frame.saturating_sub(e.written));
+                if e.looks > 0 || e.flags & FLAG_SOON != 0 {
+                    due.again.push((e.index, e.write, NO_CHECKED));
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -1677,10 +1703,18 @@ impl TextureQueue {
         }
     }
 
+    #[inline]
+    fn clear_held(&mut self, index: u32) {
+        if !self.held.is_empty() && self.held.remove(&index).is_some() && self.held.is_empty() {
+            self.marks.set_held(false);
+        }
+    }
+
     /// Slot `index` holds fresh `entry` (`flags == 0`) now.
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
         debug_assert_eq!(entry.flags, 0);
+        self.clear_held(index);
         self.marks.set(index, entry.write);
         if let Some(buckets) = &mut self.due_buckets {
             let old_flags = buckets.put(index, entry);
@@ -1733,6 +1767,7 @@ impl TextureQueue {
         if removed.flags & FLAG_MAPPED != 0 {
             self.mapped.remove(&index);
         }
+        self.clear_held(index);
         self.marks.set(index, 0);
         true
     }
@@ -1785,7 +1820,7 @@ impl TextureQueue {
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
         if let Some(buckets) = &self.due_buckets {
-            return buckets.collect_due_and_census(frame, &self.checked, due);
+            return buckets.collect_due_and_census(frame, &self.checked, &self.held, due);
         }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
         for e in &self.entries {
@@ -1799,6 +1834,8 @@ impl TextureQueue {
                 c[2] += 1;
             }
             let sampled_wake = e.due > frame
+                && !again
+                && !mapped
                 && self.held.get(&e.index) == Some(&e.write)
                 && crate::sampled::sampled_lately(e.index, 24) == Some(true);
             if e.due <= frame || sampled_wake {
@@ -1941,16 +1978,24 @@ impl Due {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        // By the number of the write, counted over the run.
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
-        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
+        let mut hot_again = Vec::new();
+        again.retain(|&item| {
+            if crate::sampled::sampled_lately(item.0, 60) == Some(true) {
+                hot_again.push(item);
+                false
+            } else {
+                true
+            }
+        });
+        if hot_again.len() > max {
+            hot_again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
+            hot_again.truncate(max);
+        }
+        hot_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        for &(index, write, checked_pos) in &hot_again {
             order.push((index, write));
             known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
@@ -1966,13 +2011,31 @@ impl Due {
                 }
             });
             if !hot.is_empty() {
+                if hot.len() > need {
+                    hot.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                    hot.truncate(need);
+                }
                 hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                for item in hot.into_iter().take(max - order.len()) {
+                for item in hot {
                     order.push(item);
+                    known.push(None);
                 }
             }
-            let need = max - order.len();
-            if need > 0 && !fresh.is_empty() {
+        }
+        let need = max - order.len();
+        if need > 0 && !again.is_empty() {
+            if again.len() > need {
+                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                again.truncate(need);
+            }
+            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &again {
+                order.push((index, write));
+                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+            }
+        }
+        let need = max - order.len();
+        if need > 0 && !fresh.is_empty() {
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
@@ -2004,7 +2067,6 @@ impl Due {
                         order.push(fresh[old]);
                     }
                 }
-            }
             }
         }
         known.resize(order.len(), None);
@@ -2056,14 +2118,16 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         let mut clear_checked = false;
-        self.update_same(index, write, |e| {
+        if self.update_same(index, write, |e| {
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 clear_checked = true;
             }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
-        });
+        }) {
+            self.clear_held(index);
+        }
         if clear_checked {
             self.checked.remove(&index);
         }
@@ -2117,6 +2181,7 @@ impl TextureQueue {
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
         }) {
+            self.clear_held(index);
             self.mapped.insert(index, mapped.max(1));
         }
         if clear_checked {
@@ -2146,6 +2211,7 @@ impl TextureQueue {
                 clear_checked = true;
             }
         }) {
+            self.clear_held(index);
             if clear_mapped {
                 self.mapped.remove(&index);
             }
@@ -2179,9 +2245,8 @@ impl TextureQueue {
     /// memory came back: taken first by the next pass that has it due.
     fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
         self.changed(index, frame, due);
-        if let Some(&pos) = self.by_slot.get(&index) {
-            self.entries[pos as usize].flags |= FLAG_SOON;
-        }
+        let write = self.writes;
+        self.update_same(index, write, |e| e.flags |= FLAG_SOON);
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -9465,6 +9530,59 @@ void main() {
             }
         }
         check_invariants(&idx);
+    }
+
+    #[test]
+    fn held_cleared_on_state_transitions_and_changed_soon_parity() {
+        for indexed in [false, true] {
+            let marks = std::sync::Arc::new(QueueMarks::new(32));
+            let mut q = TextureQueue::with_marks_and_index(marks.clone(), indexed);
+
+            // Hold slot 1, then advance it to recheck (same write): must leave `held`.
+            let w1 = q.written_returning(1, 10, 10, false).unwrap();
+            q.hold(1, w1, 50);
+            assert!(q.held.contains_key(&1));
+            assert!(marks.has_held());
+            q.recheck(1, w1, 60, (0x1000, 4096), 0xdead_beef, 0, 10);
+            assert!(!q.held.contains_key(&1));
+            assert!(!marks.has_held());
+
+            // Hold slot 2, then partly upload: must leave `held`.
+            let w2 = q.written_returning(2, 10, 10, false).unwrap();
+            q.hold(2, w2, 50);
+            q.partly(2, w2, 20, 4096);
+            assert!(!q.held.contains_key(&2));
+
+            // Hold slot 3, then later(): must leave `held`.
+            let w3 = q.written_returning(3, 10, 10, false).unwrap();
+            q.hold(3, w3, 50);
+            q.later(3, w3, 10, 16);
+            assert!(!q.held.contains_key(&3));
+
+            // Hold slot 4, then done(): must leave `held`.
+            let w4 = q.written_returning(4, 10, 10, false).unwrap();
+            q.hold(4, w4, 50);
+            q.done(4, w4);
+            assert!(!q.held.contains_key(&4));
+
+            // Hold slot 5, then overwrite via written(): must leave `held`.
+            let w5 = q.written_returning(5, 10, 10, false).unwrap();
+            q.hold(5, w5, 50);
+            q.written(5, 11, 11, false);
+            assert!(!q.held.contains_key(&5));
+            assert!(!marks.has_held());
+        }
+
+        // `changed_soon` must promote slots ahead of fresh entries in both flat and DueBuckets modes.
+        let mut flat = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), false);
+        let mut idx = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), true);
+        for q in [&mut flat, &mut idx] {
+            q.written(1, 10, 10, false);
+            q.changed_soon(2, 10, 10);
+            q.written(3, 10, 10, false);
+        }
+        assert_eq!(flat.due(10, 10), idx.due(10, 10));
+        assert_eq!(idx.due(10, 10)[0].0, 2);
     }
 
     /// Verifies `DueBuckets` skips future buckets when nothing is due and
