@@ -3273,8 +3273,8 @@ impl HostHeap {
     }
 
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
-    pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+    /// [`HostHeap::release`]: the first's index, without logging on a miss.
+    pub(crate) fn dynamic_try(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -3285,8 +3285,6 @@ impl HostHeap {
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let Some(first) = slots.alloc(n) else {
             drop(slots);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
             return None;
@@ -3298,17 +3296,34 @@ impl HostHeap {
         Some(self.count + first)
     }
 
-    /// Allocates `n` consecutive dynamic slots ([`HostHeap::dynamic`]); if the
+    /// `n` consecutive free dynamic slots (view heaps only), taken until
+    /// [`HostHeap::release`]: the first's index.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        let found = self.dynamic_try(n);
+        if found.is_none() && !self.sampler && n > 0 && n <= self.dynamic {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+        }
+        found
+    }
+
+    /// Allocates `n` consecutive dynamic slots ([`HostHeap::dynamic_try`]); if the
     /// ring is currently full across in-flight or queued submissions, waits
-    /// lock-free for one in-flight batch at a time to land (releasing its
-    /// dynamic tables without taking `host.submitted` or draining the whole
-    /// pipeline) and retries before giving up.
-    pub(crate) fn dynamic_or_reclaim(&self, n: u32) -> Option<u32> {
-        if let Some(first) = self.dynamic(n) {
+    /// lock-free for one in-flight batch at a time to land (unparking any
+    /// newly-parked tables via `unpark` after each landing so they coalesce
+    /// back into the free bitmap) and retries before giving up.
+    pub(crate) fn dynamic_or_reclaim_with(&self, n: u32, mut unpark: impl FnMut() -> bool) -> Option<u32> {
+        if let Some(first) = self.dynamic_try(n) {
             return Some(first);
         }
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
+        }
+        if unpark()
+            && let Some(first) = self.dynamic_try(n)
+        {
+            return Some(first);
         }
         for pass in 0..200 {
             crate::queue::line_moved();
@@ -3318,14 +3333,18 @@ impl HostHeap {
                         crate::queue::before_sync();
                         let _ = crate::host::wait_one_landing();
                     }
-                    if let Some(first) = self.dynamic(n) {
+                    let _ = unpark();
+                    if let Some(first) = self.dynamic_try(n) {
                         return Some(first);
                     }
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
-            if let Some(first) = self.dynamic(n) {
+            // Landed lists may park freed tables in `SharedTables` instead of returning
+            // their slots to `DynamicSlots`; unpark before retrying allocation.
+            let _ = unpark();
+            if let Some(first) = self.dynamic_try(n) {
                 return Some(first);
             }
         }

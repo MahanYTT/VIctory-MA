@@ -2981,7 +2981,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         let extents = [camera.render, camera.motion_size(), planes.size, planes.size];
         let tags: [_; 4] = std::array::from_fn(|i| {
             let resource = resources[i].as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
-            let extent = if resource.is_null() { abi::Extent::default() } else { abi::Extent::sized(extents[i]) };
+            // Streamline warns on a zero extent even for null optional tags (dlfgPresent.cpp:421).
+            let extent = abi::Extent::sized(extents[i]);
             abi::ResourceTag::new(resource, FG_INPUTS[i], abi::VALID_UNTIL_PRESENT, extent)
         });
         // SAFETY: tags of live textures in the states they are in at the

@@ -3081,7 +3081,11 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| host.dynamic_or_reclaim(1)) else {
+            let Some(index) = host
+                .dynamic_try(1)
+                .or_else(|| unparked_room(key.0, host, 1))
+                .or_else(|| host.dynamic_or_reclaim_with(1, || SharedTables::unpark(key.0, host)))
+            else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -3154,7 +3158,11 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| host.dynamic_or_reclaim(1)) else {
+            let Some(index) = host
+                .dynamic_try(1)
+                .or_else(|| unparked_room(key.0, host, 1))
+                .or_else(|| host.dynamic_or_reclaim_with(1, || SharedTables::unpark(key.0, host)))
+            else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -5809,59 +5817,64 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| host.dynamic_or_reclaim(n)) else {
-                // No room, but another list made a table of the same
-                // records this frame at another table: the draw reads that
-                // run, and this table's title slots are marked a table's as
-                // a made one's are.
-                if shared_tables()
-                    && same_tables()
-                    && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
-                {
-                    #[cfg(feature = "diagnostics")]
+            let first = host.dynamic_try(n).or_else(|| unparked_room(heap_key.0, host, n));
+            let first = match first {
+                Some(first) => Some(first),
+                None => {
+                    // Before waiting on in-flight landings, check if another list already
+                    // made a table of the exact same records this frame at another address.
+                    if shared_tables()
+                        && same_tables()
+                        && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
                     {
-                        crate::copystat::add(crate::copystat::C::FreshSameUsed, 1);
-                        crate::copystat::add(crate::copystat::C::FreshSameUsedSlots, u64::from(n));
-                    }
-                    self.shared.push((heap_key.0, host.id(), first));
-                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                        }
-                    }
-                    for &k in selected.iter() {
-                        if group.entry(k).is_some() {
-                            continue;
-                        }
-                        let handle = table + u64::from(k) * 32;
-                        if let Some(view) = crate::descriptor::view(handle)
-                            && let Some(kind) = view_kind(&view)
+                        #[cfg(feature = "diagnostics")]
                         {
-                            readable(list, kind, &view);
+                            crate::copystat::add(crate::copystat::C::FreshSameUsed, 1);
+                            crate::copystat::add(crate::copystat::C::FreshSameUsedSlots, u64::from(n));
                         }
-                    }
-                    if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
-                        for k in 0..n {
-                            let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            if n <= 64 || group.entry(k).is_some() {
-                                host.slot_tabled(title + k);
+                        self.shared.push((heap_key.0, host.id(), first));
+                        self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                        for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                            let handle = table + u64::from(u.table_offset_dwords) * 4;
+                            if let Some(view) = crate::descriptor::view(handle) {
+                                readable(list, u.kind, &view);
                             }
-                            let at = table + u64::from(k) * 32;
-                            if let Some(view) = crate::descriptor::view(at)
-                                && crate::descriptor::host::is_texture_view(&view)
+                        }
+                        for &k in selected.iter() {
+                            if group.entry(k).is_some() {
+                                continue;
+                            }
+                            let handle = table + u64::from(k) * 32;
+                            if let Some(view) = crate::descriptor::view(handle)
+                                && let Some(kind) = view_kind(&view)
                             {
-                                host.texture_slot_tabled(title + k, read);
-                                if read {
-                                    host.mirror_after(list, title + k, at);
+                                readable(list, kind, &view);
+                            }
+                        }
+                        if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
+                            for k in 0..n {
+                                let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
+                                if n <= 64 || group.entry(k).is_some() {
+                                    host.slot_tabled(title + k);
+                                }
+                                let at = table + u64::from(k) * 32;
+                                if let Some(view) = crate::descriptor::view(at)
+                                    && crate::descriptor::host::is_texture_view(&view)
+                                {
+                                    host.texture_slot_tabled(title + k, read);
+                                    if read {
+                                        host.mirror_after(list, title + k, at);
+                                    }
                                 }
                             }
                         }
+                        made.push((slot, first * 32));
+                        continue;
                     }
-                    made.push((slot, first * 32));
-                    continue;
+                    host.dynamic_or_reclaim_with(n, || SharedTables::unpark(heap_key.0, host))
                 }
+            };
+            let Some(first) = first else {
                 // The draw must not run with the title's own offsets
                 // (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -7215,7 +7228,7 @@ fn same_tables() -> bool {
 /// `n` dynamic slots of `host` once the tables parked in the title heap at
 /// `heap` went back, if any were.
 fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
-    SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
+    SharedTables::unpark(heap, host).then(|| host.dynamic_try(n)).flatten()
 }
 
 /// Title heap, then the table, its slot count and a hash of its records.

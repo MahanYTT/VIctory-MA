@@ -6298,7 +6298,6 @@ impl Shadow {
     /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
     /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
     /// common (no pending shader writes) path.
-    #[allow(dead_code)]
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;

@@ -236,7 +236,7 @@ const BETWEEN: u64 = 4 << 20;
 const MOST: usize = 12288;
 
 /// The most bytes between two places of one host copy read by one copy into
-/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, off when unset or zero).
+/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, 256 bytes by default; `0`: off).
 ///
 /// A frame's 2,000-5,000 fills of constant buffers read some hundreds of
 /// bytes each out of the title's ring, one after the other. The gaps are
@@ -244,7 +244,7 @@ const MOST: usize = 12288;
 /// refresh of the host copy already covers those gaps.
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256))
 }
 
 /// A range of a host copy that steps read, and where it goes in the buffer
@@ -1662,8 +1662,14 @@ impl Host {
                 to,
             });
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
-        let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+        let gap = join_gap();
+        let mut read_spans = lay_out(&mut read_at, gap);
+        let mut end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+        if end > BETWEEN && gap > 0 {
+            // Fall back to tight packing if gap joining overflowed the staging buffer.
+            read_spans = lay_out(&mut read_at, 0);
+            end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+        }
         if end > BETWEEN {
             return Err("too much at once");
         }

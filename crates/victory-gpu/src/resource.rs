@@ -2677,6 +2677,17 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
     if framegen_reserve && !framegen_available {
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
+    if framegen_reserve
+        && let Some(p) = percent
+    {
+        // Automatic frame-generation reserve (`VICTORY_FRAMEGEN_ROOM_RESERVE=1`): reserve fixed
+        // MiB headroom instead of pinning 12-16 GB+ GPUs to flat 80% while FG's own swap-chain
+        // buffers are already counted in `CurrentUsage`, keeping `p` as the small-card floor.
+        let (reserve, cap_pct) = if p <= 80 { (1792u64 << 20, 88) } else { (1280u64 << 20, 90) };
+        let floor = budget / 100 * p.clamp(50, 97);
+        let ceiling = line_for(budget).min(budget / 100 * cap_pct).max(floor);
+        return budget.saturating_sub(reserve).clamp(floor, ceiling);
+    }
     percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
 }
 
@@ -6817,6 +6828,11 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
         assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
         assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+        // 16 GB class budget: fixed 1792 MiB reserve gives ~12.7 GB instead of flat 80% (~11.6 GB),
+        // while a manual percent without `VICTORY_FRAMEGEN_ROOM_RESERVE` is obeyed verbatim.
+        let budget_16g = 14_500 * MIB;
+        assert_eq!(room_line_for(budget_16g, Some(80), true, true), budget_16g - 1792 * MIB);
+        assert_eq!(room_line_for(budget_16g, Some(80), false, true), budget_16g / 100 * 80);
     }
 
     /// The room kept for render targets goes once the world's targets are

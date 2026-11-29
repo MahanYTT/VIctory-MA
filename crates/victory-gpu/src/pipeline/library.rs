@@ -825,11 +825,21 @@ pub(crate) fn pipeline(
     let build = || {
         let mut made = create();
         if made.as_ref().is_err_and(|err| err.code() == windows::Win32::Foundation::E_OUTOFMEMORY) {
-            // The caller caches the result for the run. Give a transient allocation
-            // failure time to clear before recording this pipeline as unavailable.
+            // The caller caches permanent failures for the run. Free spare GPU scratch
+            // buffers and give transient startup compile memory pressure time to clear.
             tracing::warn!(pipeline = name, "retrying host pipeline creation after an out-of-memory result");
+            crate::host::trim_spare_chunks();
             std::thread::sleep(std::time::Duration::from_millis(100));
             made = create();
+            if made.as_ref().is_err_and(|err| err.code() == windows::Win32::Foundation::E_OUTOFMEMORY) {
+                // Defer instead of permanently blacklisting the pipeline for the whole run:
+                // `pipeline::make::Pending` will retry once memory pressure subsides.
+                crate::memguard::refuse_compile(
+                    name,
+                    crate::memguard::Verdict::Commit,
+                    crate::memguard::figures_now(),
+                );
+            }
         }
         made
     };
