@@ -2,7 +2,7 @@
 
 use super::{
     Attr, Bin, Fields, Inst, Lower, Operand, Reg, ResourceType, Role, RootType, Site, Source, Tag,
-    UsedResource, V, Val, Value, Why,
+    Term, UsedResource, V, Val, Value, Why,
 };
 
 impl<'a> Lower<'a> {
@@ -490,6 +490,18 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        // AMD's DXIL compiler can crash when a raw buffer size query and the
+        // following indexed load share a block. Keep the load in a new block.
+        if props.0 & 0xff == 11
+            && use_at.is_some()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(next));
+            self.cur = next;
         }
         Ok(())
     }
