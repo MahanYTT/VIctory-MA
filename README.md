@@ -128,7 +128,7 @@ Matches the first hardware adapter containing the string (case-insensitive). Ver
 
 | Key | Action |
 | --- | --- |
-| **F1** | Open/close the settings menu (DLSS, Frame Gen, FPS cap, console profile, Gray Shadow Lift, controls, save export/import, key bindings). Lines marked `LIVE` apply immediately; **SAVE AND RESTART NOW** cleanly relaunches. |
+| **F1** | Open/close the settings menu (DLSS, Frame Gen, FPS cap, console profile, Gray Shadow Lift, controls, save export/import, key bindings). Lines marked `LIVE` apply immediately; **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
 | **F3** | Toggle the live telemetry overlay (FPS, FG FPS, frame times, draws, GPU/CPU busy %, RAM/VRAM). |
 | **F8** | Toggle vehicle camera auto-center bypass live (`VICTORY_VEHICLE_AUTO_CENTER=1` re-enables stock centering). |
 | **F9** | Manually toggle mouse cursor capture. |
@@ -140,7 +140,7 @@ Matches the first hardware adapter containing the string (case-insensitive). Ver
 
 #### Input Modes (`F1 → CONTROLS`)
 - **Auto**: Mixed keyboard/mouse and controller input.
-- **Keyboard**: Keyboard gamepad emulation (`VICTORY_PROMPTS=gamepad` switches stock keyboard prompts back to Xbox icons).
+- **Prompts follow F1 settings only**: Xbox button prompts by default, keyboard prompts when `CONTROLS` is `KEYBOARD` or `MOUSE AND KEYBOARD` is on (animated hold prompts keep original icons; custom `bindings.ini` keeps gamepad icons).
 - **Gamepad**: XInput with native Sony HID fallback when XInput is absent.
 - **DualSense (Native)**: Reads DualSense and DualSense Edge over USB or Bluetooth directly, even if a virtual XInput pad is present.
 

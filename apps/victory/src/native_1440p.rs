@@ -207,7 +207,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // the output instead of for 2560x1440, the pool was 106 MiB at
     // 3440x1440 and 100 MiB at 3024x1440, the title used the same 93.75 MiB
     // of it, and the 12.25 MiB (`rax` 0xC40000) or 6.25 MiB left over
-    // stopped it at that assert, in System Init (#2260, #2339, #2391).
+    // stopped it at that assert, in System Init (#2055, #2260, #2339, #2391).
     let pool_size = u32::try_from(ui_pool_bytes()?)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");

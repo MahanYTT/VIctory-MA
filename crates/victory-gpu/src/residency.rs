@@ -13,7 +13,16 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `status` has valid `dwLength` and outlives the call.
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    // The free RAM the memory bench tells (`crate::host::FREE_RAM_SAID`).
+    #[cfg(test)]
+    if let Some(said) = crate::host::FREE_RAM_SAID
+        .load(Ordering::Relaxed)
+        .checked_sub(1)
+    {
+        status.ullAvailPhys = said;
+    }
+    ok.then_some(status)
 }
 
 /// What is left to commit, as the layer's decisions count it: what is left
