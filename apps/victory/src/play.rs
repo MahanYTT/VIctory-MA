@@ -50,6 +50,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
+/// AMD's PC upscaler, which `VICTORY_PC_FSR` (FSR 4 in F1) loads beside [`FSR_FILES`].
+const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
@@ -229,6 +232,17 @@ pub(crate) struct Play {
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    /// Keyboard and mouse: the mouse aims the camera directly, with no stick in
+    /// between (native mouse aiming, `VICTORY_NATIVE_MOUSE=1`; title build
+    /// 1.0.2.1). `[` and `]` change its sensitivity, F5 lets the mouse go.
+    #[arg(long)]
+    native_mouse: bool,
+    /// Keyboard and mouse: a key layout in place of a controller
+    /// (`VICTORY_PAD_KEYS`). `pc`: W A S D, Left Shift, Space, F, R, Tab, Q/E;
+    /// single keys may follow it (`pc,G=Y`). The game's prompts then show
+    /// these keys.
+    #[arg(long, value_name = "LAYOUT")]
+    keys: Option<String>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -387,12 +401,13 @@ fn has_fsr(dir: &Path) -> bool {
 
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
-/// a repository's `amd-sdk`, or the files themselves).
-fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
+/// a repository's `amd-sdk`, or the files themselves). `upscaler`: AMD's
+/// PC upscaler has to be there too.
+fn fidelityfx_dir(here: &Path, upscaler: bool) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d) && (!upscaler || d.join(FSR_UPSCALER).is_file()))
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -512,6 +527,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
+    // Keyboard and mouse, as options of their own (launchers read `play --help`); a `--set`
+    // of the same switch still wins.
+    if o.native_mouse {
+        s.insert("VICTORY_NATIVE_MOUSE".to_owned(), "1".to_owned());
+    }
+    if let Some(keys) = o.keys.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        s.insert("VICTORY_PAD_KEYS".to_owned(), keys.to_owned());
+    }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
@@ -531,7 +554,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        if !pc_fsr && fg_type != "dlss" && wants_fg {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -662,8 +685,12 @@ fn fetch_fsr(to: &Path) -> Result<()> {
         .context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
-        status.success() && has_fsr(to),
+        has_fsr(to),
         "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+    );
+    anyhow::ensure!(
+        status.success() && to.join(FSR_UPSCALER).is_file(),
+        "AMD's FSR 4 upscaler did not arrive (see above); FSR 3 frame generation works, FSR 4 leaves the upscaling to the title"
     );
     Ok(())
 }
@@ -684,13 +711,13 @@ fn offer_fsr(card: &str) {
         return;
     }
     if card.is_empty() {
-        println!("FSR 3 frame generation is chosen, and AMD's files for it are not on this PC yet.");
+        println!("AMD FSR is chosen, and AMD's files for it are not on this PC yet.");
     } else {
         println!("This card ({card}) has no DLSS frame generation (it needs an RTX 40 or later), but AMD's");
         println!("FSR 3 frame generation runs on it (2x). AMD's files for it are not on this PC yet.");
     }
     println!("They are AMD's own, under AMD's licence, and come from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK");
-    println!("(about 30 MB, once).");
+    println!("(about 85 MB, once).");
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
@@ -1280,14 +1307,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+        if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here) {
+        if let Some(dir) = fidelityfx_dir(&here, uses_pc_fsr) {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
@@ -1452,6 +1479,12 @@ fn restart_args(o: &Play) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.native_mouse {
+        args.push("--native-mouse".to_owned());
+    }
+    if let Some(keys) = &o.keys {
+        args.extend(["--keys".to_owned(), quoted(keys)]);
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -1509,6 +1542,8 @@ mod tests {
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
+            native_mouse: false,
+            keys: None,
             more: Vec::new(),
             preload: false,
         }
@@ -1694,16 +1729,39 @@ mod tests {
 
     #[test]
     fn experimental_fsr4_uses_pc_upscaling_without_streamline() {
-        let mut options = options();
-        options.fg_type = "fsr4".to_owned();
-        options.framegen = Some(2);
-        let (settings, _) = settings(&options, &[], None);
-        assert_eq!(settings["VICTORY_PC_FSR"], "1");
-        assert_eq!(settings["VICTORY_FSR_FRAMEGEN"], "4");
-        assert_eq!(settings["VICTORY_DLSS_MODE"], "quality");
-        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
-        assert!(!settings.contains_key("VICTORY_DLSS"));
-        assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+        for menu in ["", "VICTORY_MENU_FG_TYPE=fsr4\r\n"] {
+            for framegen in [Some(2), None] {
+                let mut options = options();
+                options.fg_type = if menu.is_empty() { "fsr4" } else { "auto" }.to_owned();
+                options.framegen = framegen;
+                options.framegen_ready = framegen.is_none();
+                let (settings, _) = settings(&options, &parse_menu(menu), None);
+                assert_eq!(settings["VICTORY_PC_FSR"], "1");
+                assert_eq!(settings["VICTORY_FSR_FRAMEGEN"], "4");
+                assert_eq!(settings["VICTORY_DLSS_MODE"], "quality");
+                let times = if framegen.is_some() { "2" } else { "0" };
+                assert_eq!(settings["VICTORY_FRAMEGEN_X"], times);
+                assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], times);
+                assert!(!settings.contains_key("VICTORY_DLSS"));
+                assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+                assert!(!settings.contains_key(NO_DLSS_NOTE), "{:?}", settings.get(NO_DLSS_NOTE));
+            }
+        }
+    }
+
+    #[test]
+    fn fsr4_keeps_the_series_s_picture_warning() {
+        let mut o = options();
+        o.series_s = true;
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_FG_TYPE=fsr4\r\nVICTORY_MENU_S_RES=540\r\n");
+        let (s, series_s) = settings(&o, &menu, None);
+        assert!(series_s);
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "4");
+        assert_eq!(s["VICTORY_MENU_S_RES"], "720");
+        let note = &s[NO_DLSS_NOTE];
+        assert!(note.contains("SERIES S PICTURE"), "{note}");
+        assert!(!note.contains("FRAME GEN OFF"), "{note}");
     }
 
     #[test]
@@ -1718,6 +1776,9 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+        // Choosing FSR 3 still needs DLSS upscaling, unlike PC FSR 4.
+        let said = note(&o, "VICTORY_MENU_FG_TYPE=fsr\r\nVICTORY_MENU_S_RES=720\r\n", None).unwrap();
+        assert!(said.contains("FRAME GEN OFF"), "{said}");
     }
 
     #[test]
@@ -1821,6 +1882,24 @@ VICTORY_MENU_S_RES=360
         let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
         assert!(!series_s);
         assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
+    }
+
+    #[test]
+    fn keyboard_and_mouse_options_set_their_switches_and_set_still_wins() {
+        let mut o = options();
+        let (plain, _) = settings(&o, &[], None);
+        assert_eq!(plain.get("VICTORY_NATIVE_MOUSE"), None);
+        assert_eq!(plain.get("VICTORY_PAD_KEYS"), None);
+        o.native_mouse = true;
+        o.keys = Some("pc,G=Y".to_owned());
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_NATIVE_MOUSE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_PAD_KEYS").map(String::as_str), Some("pc,G=Y"));
+        let line = restart_args(&o);
+        assert!(line.contains("--native-mouse") && line.contains("--keys"), "{line}");
+        o.more = vec!["VICTORY_NATIVE_MOUSE=0".to_owned()];
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_NATIVE_MOUSE").map(String::as_str), Some("0"));
     }
 
     #[test]

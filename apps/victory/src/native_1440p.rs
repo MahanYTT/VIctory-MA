@@ -83,12 +83,15 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     if usable(size) { size } else { DEFAULT }
 }
 
-/// The main monitor's size in pixels.
+/// The main monitor's physical size in pixels (`EnumDisplaySettingsW` before
+/// DPI scaling, falling back to `GetSystemMetrics` if unavailable).
 #[cfg(windows)]
 fn monitor_size() -> Option<(u32, u32)> {
+    if let Some(size) = victory_hle::modules::display::primary_monitor_size() {
+        return Some(size);
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    // SAFETY: plain queries. (The process is not DPI aware yet, so a scaled
-    // desktop reports its scaled size; the shape is what counts here.)
+    // SAFETY: plain queries when display settings could not be read.
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
 }

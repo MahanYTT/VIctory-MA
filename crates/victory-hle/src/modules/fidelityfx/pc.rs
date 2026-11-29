@@ -13,6 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 const GET_VERSIONS: u64 = 4;
+const GET_PROVIDER_VERSION: u64 = 6;
 const QUERY_MEMORY_USAGE: u64 = 0x1_0009;
 const NO_PROVIDER: u32 = 4;
 
@@ -73,7 +74,10 @@ static CONTEXTS: Mutex<Option<HashMap<usize, Arc<Context>>>> = Mutex::new(None);
 pub(super) fn init(dir: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let path = std::path::absolute(dir.join(UPSCALER_DLL)).map_err(|e| e.to_string())?;
-    streamline::verify_signature(&path)?;
+    if !path.is_file() {
+        return Err(format!("{} is missing (run `victory get-fsr`)", path.display()));
+    }
+    streamline::verify_signature_for(&path, "Advanced Micro Devices")?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: a signed DLL, named by absolute path and resolved from its directory and System32.
     let module = unsafe {
@@ -185,8 +189,42 @@ pub(super) fn create(
                 created,
             }),
         );
-    tracing::info!(render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX upscaler created");
+    // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
+    // elsewhere): the log is the only place that says.
+    let provider = provider_version(api, context);
+    tracing::info!(
+        render = ?asked.max_render,
+        output = ?asked.max_output,
+        provider = provider.as_deref().unwrap_or("?"),
+        "PC FidelityFX upscaler created"
+    );
     OK
+}
+
+/// `ffxQueryGetProviderVersion` on a live context: AMD's name for the
+/// provider behind it, such as "4.0.2"; `None` where it is not answered.
+fn provider_version(api: &Api, context: *mut *mut c_void) -> Option<String> {
+    #[repr(C)]
+    struct ProviderVersion {
+        header: Header,
+        id: u64,
+        name: *const std::ffi::c_char,
+    }
+    const _: () = assert!(size_of::<ProviderVersion>() == 32);
+    let mut asked = ProviderVersion {
+        header: Header {
+            kind: GET_PROVIDER_VERSION,
+            next: null_mut(),
+        },
+        id: 0,
+        name: null(),
+    };
+    // SAFETY: a live context just made and a descriptor to fill, as ffx_api.h gives them.
+    if unsafe { (api.query)(context, &mut asked.header) } != OK || asked.name.is_null() {
+        return None;
+    }
+    // SAFETY: the SDK returns a static, NUL-terminated name.
+    Some(unsafe { CStr::from_ptr(asked.name) }.to_string_lossy().into_owned())
 }
 
 fn get(slot: *mut *mut c_void) -> Option<(usize, Arc<Context>)> {

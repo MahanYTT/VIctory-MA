@@ -326,6 +326,24 @@ mod tests {
     }
 }
 
+/// Physical pixel dimensions of the primary display adapter (`EnumDisplaySettingsW`),
+/// unaffected by Windows DPI scaling even before the process sets DPI awareness.
+#[cfg(windows)]
+pub fn primary_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: zeroed `DEVMODEW` with `dmSize` initialized for `EnumDisplaySettingsW`.
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    // SAFETY: valid mutable `DEVMODEW` for the primary display (`null` device name).
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    (ok != 0 && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0).then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+}
+
+#[cfg(not(windows))]
+pub fn primary_monitor_size() -> Option<(u32, u32)> {
+    None
+}
+
 #[cfg(test)]
 mod hdr {
     use super::*;

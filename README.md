@@ -78,13 +78,13 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 | **NVIDIA GeForce RTX 50** | **DLSS Frame Generation / MFG** | **2x to 6x** native via Streamline (live switchable in F1) |
 | **NVIDIA GeForce RTX 40** | **DLSS Frame Generation** | **2x** native via Streamline |
 | **NVIDIA GeForce RTX 20 / 30** | **AMD FSR 3 (2x)** or **[MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)** | FSR 3 is natively supported (up to **2x**, requires DLSS upscaling on). MFG Unlocker is an optional third-party mod (off by default in **F1 → MFG UNLOCKER**); [DLSS Enabler](https://www.nexusmods.com/site/mods/757) is also documented in [docs/dlss.md](docs/dlss.md) |
-| **Other SM 6.6 GPUs (no DLSS)** | **Experimental FSR 4** (`--fg-type fsr4`) / None | Standard FSR 3 requires DLSS upscaling; experimental PC FSR 4 runs without Streamline |
+| **Other SM 6.6 GPUs (no DLSS)** | **Experimental FSR 4** (`--fg-type fsr4`) / None | Standard FSR 3 requires DLSS upscaling; experimental PC FSR 4 upscales without Streamline (2x SDR max; FSR 4 on RX 9000, FSR 3.1 elsewhere) |
 
 - At startup, the overlay banner and console show which upscaler and frame generator are active (and why if unavailable).
-- Switch modes anytime in **F1 → FRAME GEN TYPE** (`AUTO`, `DLSS`, `FSR 3`) and **FRAME GENERATION** (`OFF`, `2X`–`6X`).
+- Switch modes anytime in **F1 → FRAME GEN TYPE** (`AUTO`, `DLSS`, `FSR 3`, `FSR 4 (EXPERIMENTAL)`) and **FRAME GENERATION** (`OFF`, `2X`–`6X`).
 - **SDK downloads (on demand, never bundled)**:
   - **NVIDIA Streamline / DLSS (~70 MB)**: Offered once on first launch, or run `victory.exe get-dlss` / `Get-NVIDIA-DLSS.cmd`. Verified against NVIDIA Authenticode signatures.
-  - **AMD FidelityFX / FSR 3 (~30 MB)**: Offered when needed, or run `victory.exe get-fsr` / `Get-AMD-FSR.cmd`. Verified against AMD Authenticode signatures and SHA-256.
+  - **AMD FidelityFX / FSR 3 & FSR 4 (~85 MB)**: Offered when needed (or with FSR 4 chosen in F1), or run `victory.exe get-fsr` / `Get-AMD-FSR.cmd`. Fetches `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`, and `amd_fidelityfx_upscaler_dx12.dll` (verified against AMD Authenticode signatures and SHA-256).
   - **Microsoft D3D12 Agility SDK (~22 MB, Windows 10 only)**: Windows 10's inbox D3D12 stops at Shader Model 6.5 while translated shaders require **SM 6.6**; offered automatically on Windows 10, or run `victory.exe get-d3d12` / `Get-D3D12.cmd`. Windows 11 uses its built-in runtime (existing `D3D12\D3D12Core.dll` versions such as 1.618/1.620 are auto-detected).
 
 ---

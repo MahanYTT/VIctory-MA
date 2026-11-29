@@ -81,6 +81,12 @@ This fork is built and tested on NVIDIA cards only. On AMD and Intel GPUs it
 may crash where an NVIDIA card doesn't, often inside the GPU driver. Reports
 with logs are still welcome.
 
+Without DLSS, pick **F1, FRAME GEN TYPE, FSR 4 (EXPERIMENTAL)**: AMD's PC
+upscaler then does the upscaling, and where AMD's files offer it also the
+frame generation. It needs `amd_fidelityfx_upscaler_dx12.dll` beside AMD's other
+files: run `victory.exe get-fsr`. Without it the log says `PC FidelityFX is
+unavailable` and the game upscales on its own.
+
 ### The game closes after about 20 seconds on the first start
 
 That is on purpose. The first start of each new version runs the game for

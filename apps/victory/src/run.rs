@@ -396,7 +396,8 @@ pub fn run(
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
     let (upscaler, changed) = upscaler_mode(
         available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        available.dlss,
+        // The PC upscaler takes the title's upscalings at any size, as DLSS does.
+        available.dlss || pc_mode,
         asked.series_s,
         asked.mode,
     );

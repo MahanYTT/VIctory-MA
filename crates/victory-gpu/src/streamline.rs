@@ -1276,7 +1276,7 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
 
 /// The Authenticode signature of `path` (NVIDIA or AMD signs its DLLs), checked
 /// without going online, and verified to belong to `expected_cn`.
-pub(crate) fn verify_signature_for(path: &Path, expected_cn: &str) -> Result<(), String> {
+pub fn verify_signature_for(path: &Path, expected_cn: &str) -> Result<(), String> {
     verify_signature_checked(path, Some(expected_cn))
 }
 
