@@ -141,7 +141,12 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     if !bases.is_empty() {
         for inst in &mut list {
             if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
-                inst.vgpr_base = bases[k].1;
+                // (code that only ends as a folded program's does may hold any)
+                let (d, s) = bases[k].1;
+                inst.vgpr_base = (d.min(MAX_VGPRS), s.min(MAX_VGPRS));
+                if inst.name().is_some() && machine_effects(inst, wave64, vgprs).is_none() {
+                    return Err(ShaderError::Isa { offset: inst.offset, reason: "a VGPR base past the registers" });
+                }
             }
         }
     }

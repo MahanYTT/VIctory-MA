@@ -657,7 +657,6 @@ impl Recorder {
                 .and_then(|o| o.SetPrivateDataInterface(&KEY, &notice));
             if set.is_err() {
                 self.problem("an object's end cannot be followed");
-                std::mem::forget(notice);
             }
         }
     }

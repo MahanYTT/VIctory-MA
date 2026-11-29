@@ -134,17 +134,17 @@ shader cache keys on the switch).
 - `s_getpc_b64` addresses keep reading the console's code (appended after the
   rewritten program); branches that no longer reach become the compiler's far
   jump (`s_getpc`/`s_add`/`s_setpc`, which the decoder follows).
-- A program whose per-lane conditions grow too large for structurisation
-  ("lane conditions too large") takes its EXEC branches wave-wide
-  (`structure_wide`), which on one host wave per console wave is exact.
-- A program with LDS accesses or group barriers takes every branch on a lane
-  mask wave-wide (`emit/mod.rs` `wave_wide_branches`). On the console those
-  branches are the wave's: all 64 lanes write LDS before any reads it, and the
-  whole group reaches each barrier. Taken per lane, NVIDIA may run a wave's
-  divergent paths at different times (LDS exchanged between them races) and a
-  barrier in a per-lane region keeps its fence only. Without this the opening
-  cutscene's lights went dark and parts of a scene were missing; widening only
-  the branches around barriers was not enough.
+- Every branch on a lane mask is taken wave-wide (`structure_wide`, `emit/mod.rs`
+  `wave_wide_branches`), which on one host wave per console wave is exact. On
+  the console those branches are the wave's: scalar code behind a skip runs when
+  some lane is left and sets every lane's scalar, all 64 lanes write LDS before
+  any reads it, and the whole group reaches each barrier. Taken per lane, NVIDIA
+  may run a wave's divergent paths at different times (LDS exchanged between
+  them races) and a barrier in a per-lane region keeps its fence only. Branches
+  on EXEC are taken so from the start: decided per lane, their conditions over
+  both halves' compares can be too large to follow ("lane conditions too
+  large"). A program with a branch lanes would still take one by one is left to
+  the other forms.
 - `VICTORY_WAVE_FOLDED_ONLY=<text>,...` (debugging) folds only containers
   holding one of the texts (program names such as `CS_ShadowRender`).
 

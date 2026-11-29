@@ -600,14 +600,14 @@ pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
-    LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
-    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
+    LdsOrder, all_lane_blocks, branches_around, lane_regions, lds_init_hoists, lds_order,
+    loop_branches, needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
 use analysis::{
     all_lane_blocks_of, every_thread_blocks, lane_constant_masks, lane_uniform, lds_analyze,
-    lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need,
+    lds_bounds, lds_init_hoist_on, log_wave64_why, long_loops, meeting_mode, need,
 };
 
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
@@ -704,6 +704,27 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+#[cfg(test)]
+pub(super) fn in_folded() -> bool {
+    FOLDED.get()
+}
+
+/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
+/// written in a block every lane runs is a ballot of every console lane's bit, whatever
+/// lanes it holds outside EXEC ([`Lower::mask_dword`]).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    // (put back when `f` panics too: pipeline workers catch that and go on to other programs on
+    // this thread)
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _was = Reset(FOLDED.replace(true));
+    f()
+}
+
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
 /// host wave as a wave of its own ("local"): no exchange between the two
 /// halves of a console wave, so no barriers and no need for every lane to
@@ -720,16 +741,6 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
-/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
-/// written in a block every lane runs is a ballot of every console lane's bit, whatever
-/// lanes it holds outside EXEC ([`Lower::mask_dword`]).
-pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
-    let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
-}
-
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -13942,6 +13953,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         match super::loop_limit() {
+            // (the environment BRDF table's programs: [`long_loops`])
+            LOOP_LIMIT if self.s.pixel && long_loops() => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
@@ -13985,8 +13998,34 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        // Filling a join may ask for lane-mask joins (a ballot), and filling those may read
+        // joins of numbers (a mask chosen by a scalar test): both until neither asks for more.
+        // Only then are the joins nothing reads filled, with zero where a path brings no DXIL
+        // value. No join of numbers comes up meanwhile (`data_phis` is filled as the blocks are
+        // lowered, before this): one is only marked read.
+        let mut joins = std::mem::take(&mut self.data_phis);
+        loop {
+            self.fill_mask_phis()?;
+            self.read_through_joins();
+            let (read, rest): (Vec<_>, Vec<_>) = joins
+                .into_iter()
+                .partition(|&(_, b, i)| self.read_phis.contains(&self.x.p.blocks[b].phis[i].value));
+            joins = rest;
+            if read.is_empty() {
+                break;
+            }
+            self.fill_data_phis(read)?;
+        }
+        self.fill_data_phis(joins)?;
+        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+            self.s.m.set_phi(phi, incoming);
+        }
+        Ok(())
+    }
+
+    fn fill_mask_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        // Lane-mask joins first (what an edge brings may ask for more joins,
+        // Lane-mask joins (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
         let st = self.x.st;
@@ -14006,6 +14045,12 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        Ok(())
+    }
+
+    /// Marks read the joins a read join reads (`VICTORY_STRICT_JOINS`).
+    fn read_through_joins(&mut self) {
+        let p = self.x.p;
         // A join that only another join reads is read wherever that one is. Left
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
@@ -14032,8 +14077,12 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+    }
+
+    fn fill_data_phis(&mut self, joins: Vec<(V, usize, usize)>) -> Result<(), Stop> {
+        let p = self.x.p;
         let mut retries: Vec<(Value, Why)> = Vec::new();
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        for (v, b, i) in joins {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             // A join of numbers with dead registers (`dead`): the paths that bring those
@@ -14142,9 +14191,6 @@ impl<'a> Lower<'a> {
         }
         if !retries.is_empty() {
             return Err(Stop::Retry(retries));
-        }
-        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
-            self.s.m.set_phi(phi, incoming);
         }
         Ok(())
     }

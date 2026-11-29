@@ -5570,7 +5570,7 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     let (from, to) = (address as usize, address.saturating_add(len) as usize);
     let pending = {
         let line = line();
-        line.settling || touches(&line.written, from, to)
+        (!relay() && line.settling) || touches(&line.written, from, to)
     };
     if !pending {
         return;
@@ -5580,7 +5580,7 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
         // in the air).
-        relay_wait(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
+        relay_wait(WHY_SYNC, |line| !touches(&line.written, from, to));
     } else {
         settle_now(WHY_SYNC);
     }

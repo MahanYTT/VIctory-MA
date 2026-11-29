@@ -214,9 +214,9 @@ fn watch(object: &ID3D12Object, id: u64) {
     // object takes its own.
     unsafe {
         let notice = IUnknown::from_raw(notice.cast());
-        if object.SetPrivateDataInterface(&KEY, &notice).is_err() {
-            std::mem::forget(notice);
-        }
+        // Success: SetPrivateDataInterface AddRefs; drop leaves the object's ref.
+        // Failure: drop frees Notice so release() removes the book entry.
+        let _ = object.SetPrivateDataInterface(&KEY, &notice);
     }
 }
 

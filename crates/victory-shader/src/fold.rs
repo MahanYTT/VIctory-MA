@@ -411,6 +411,20 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
     }
 }
 
+/// A DPP16 row mask for `half`: rows 0 and 1 of the host wave are the console's rows 2 and 3
+/// in the upper half's copy (all rows: all of them, which asks for no mask).
+fn dpp_rows(rows: u32, half: Half) -> u32 {
+    let here = if upper(half) { rows >> 2 } else { rows } & 3;
+    if here == 3 { 0xF } else { here }
+}
+
+/// A copy that writes EXEC (`v_cmpx`): its half's dword of it, which no other copy of the run
+/// may read after it (`v_mbcnt_lo_u32_b32 v5, exec_lo, 0` of the upper half reads E.lo).
+fn writes_exec(t: &mut Twin, side: &mut Side, half: Half) {
+    t.exec = true;
+    side.writes.push(mask_console(EXEC_LO, half));
+}
+
 /// The copy of VALU instruction `inst` for `half`.
 fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin) -> Result<Side, Why> {
     let Fields::Valu(v) = inst.fields(true) else {
@@ -446,10 +460,11 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                         if ext >> 15 & 1 == 1 {
                             return Err("an SDWA v_cmpx with a scalar destination");
                         }
-                        t.exec = true;
+                        writes_exec(t, &mut side, half);
                     } else if inst.encoding == Encoding::Vopc {
                         if ext >> 15 & 1 == 1 {
                             let d = (ext >> 8 & 0x7F) as u8;
+                            t.exec |= d == EXEC_LO;
                             if d != NULL {
                                 side.writes.push(mask_console(d, half));
                             }
@@ -467,6 +482,9 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                 0xFA | 0xE9 | 0xEA => {
                     let ext = w[1];
                     w[1] = ext & !0xFF | twin(ext & 0xFF, half, x)?;
+                    if src0 == 0xFA {
+                        w[1] = w[1] & !(0xF << 28) | dpp_rows(ext >> 28, half) << 28;
+                    }
                 }
                 _ => {
                     w[0] = w[0] & !0x1FF | source9(src0, dwords(0), half, x, &mut side)?;
@@ -484,7 +502,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
             match inst.encoding {
                 Encoding::Vopc if src0 != 0xF9 => {
                     if name.starts_with("v_cmpx") {
-                        t.exec = true;
+                        writes_exec(t, &mut side, half);
                     } else {
                         side.writes.push(mask_console(VCC_LO, half));
                     }
@@ -513,7 +531,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                     if d != EXEC_LO {
                         return Err("a VOP3 v_cmpx with another destination");
                     }
-                    t.exec = true;
+                    writes_exec(t, &mut side, half);
                     w[0] = w[0] & !0xFF | u32::from(mask(d, half, x));
                 } else {
                     if d == EXEC_LO {
@@ -1062,6 +1080,9 @@ impl Fold<'_> {
                 self.out.based(0, nb);
                 self.out.vop1("v_readfirstlane_b32", t1, vgpr(reg));
                 self.save(live);
+                // (EXEC 0: the console reads lane 0)
+                self.out.sopc("s_cmp_lg_u32", sgpr(e + 1), int(0));
+                self.out.sop2("s_cselect_b32", t1, sgpr(t1), sgpr(t0));
                 self.out.sopc("s_cmp_lg_u32", sgpr(e), int(0));
                 self.out.sop2("s_cselect_b32", d, sgpr(t0), sgpr(t1));
                 self.restore(live);
@@ -1573,10 +1594,18 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     for (i, inst) in list.iter().enumerate() {
         if leaders.contains(&inst.offset) {
             f.flush();
+            // (a jump may come here with EXEC as any run left it)
+            f.dirty = true;
         }
         at.insert(inst.offset, f.out.words.len());
         let name = inst.name().ok_or((inst.offset, "an unknown opcode"))?;
         let err = |w: Why| (inst.offset, w);
+        // (the registers past the program's count are the twins')
+        if let Some((r, w)) = crate::ir::machine_effects(inst, true, n)
+            && r.iter().chain(&w).any(|r| matches!(r, Reg::V(v) if *v >= n))
+        {
+            return Err(err("a VGPR past the program's count"));
+        }
         let dropped = matches!(name, "s_nop" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_sleep" | "v_nop")
             || name.starts_with("s_waitcnt");
         if dropped {

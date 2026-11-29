@@ -379,6 +379,35 @@ fn lds_bounds_exempt() -> bool {
     })
 }
 
+/// The pixel programs whose loops may run 4,096 iterations and not the 128 a pixel loop is cut
+/// at (`Lower::count_iteration`): `VICTORY_LONG_LOOPS` (a list of the 16 hex digits run logs
+/// name programs by; `0`: none), unset the title's three that fill the environment BRDF table
+/// (`PS_IntegrateEnvBRDF`, its `_Beckmann` and its `_ThinFilm`: `a467d848ace5810d`,
+/// `8992ac65c3b6b5eb`, `f9b6e2728e0628b0`). Each runs three loops of 1,024 samples a pixel over
+/// a small table, once; cut at 128 the table was never written and the indirect light came out
+/// at half to two thirds of the console's. Found by gtport646 (KyleS98/VIctory-Neo issue 3:
+/// with a cap of 4,096 the cell's paper went from 0.66/0.45/0.38 of the console's to
+/// 0.94/0.75/0.65, eight launches, no device lost). Named programs only: the cap is there
+/// because loops that read counts the host has not got yet ran to it in every lane and lost
+/// the card. Part of the translation: the shader cache keys on the switch.
+const LONG_LOOP_PROGRAMS: [&str; 3] = ["a467d848ace5810d", "8992ac65c3b6b5eb", "f9b6e2728e0628b0"];
+
+pub(super) fn long_loops() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LONG_LOOPS") {
+        Err(_) => LONG_LOOP_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect(),
+    });
+    !list.is_empty() && PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+    })
+}
+
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(in crate::emit) fn needs_every_lane(what: &str) -> bool {
