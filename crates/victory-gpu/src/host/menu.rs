@@ -414,15 +414,14 @@ fn build_restart_script(play: &str, args: &str, pid: u32, preload: bool) -> Stri
     let env = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
     let call = if args.is_empty() { format!("& {play}") } else { format!("& {play} {args}") };
     format!(
-        "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; {env}{call}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; {env}{call}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
     )
 }
 
 /// Completes a restart requested by [`Menu::frame`] AFTER the presenter lock has been
 /// released: launches the launcher (or this exe directly for `own_command`) in a new console
-/// waiting on our PID (via PowerShell `-EncodedCommand`), invokes the `before_restart` hook,
-/// saves the pipeline cache, drains the GPU and shuts down the swap chain / FSR / Streamline
-/// cleanly, then exits.
+/// waiting on our PID (via PowerShell `-EncodedCommand`), stops presentation and the GPU
+/// libraries, invokes the `before_restart` hook, saves the pipeline cache, then exits.
 pub(crate) fn finish_restart(preload: bool, own_command: bool) {
     let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
     let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
@@ -443,15 +442,16 @@ pub(crate) fn finish_restart(preload: bool, own_command: bool) {
         return;
     }
     tracing::info!(preload, own_command, "settings menu: restarting");
+    if let Err(error) = crate::streamline::shutdown() {
+        tracing::warn!(%error, "restarting with Streamline resources still owned by this process");
+    }
     if let Some(hook) = BEFORE_RESTART.get() {
         hook();
     }
     crate::pipeline::save_pipeline_cache();
-    let _ = crate::streamline::shutdown();
-    // All GPU work is drained, swap chain / FSR / Streamline are shut down, and caches
-    // are flushed. Terminate directly so live title threads cannot deadlock on CRT/DllMain
-    // loader locks during `std::process::exit`.
-    // SAFETY: this process, after full teardown of GPU, caches, and callbacks.
+    // Terminate directly so live title threads cannot deadlock on CRT/DllMain loader locks.
+    // If the FG pacer failed to drain, Windows reclaims resources with the process.
+    // SAFETY: this is the current process and the restart has been requested.
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         TerminateProcess(GetCurrentProcess(), 0);
@@ -1722,7 +1722,7 @@ mod tests {
             "'play;' 'Start-Process' 'calc.exe' '|' '$(whoami)'"
         );
         let script = build_restart_script("C:\\My $Dir\\victory's.exe", "play 'C:\\g.exe' --fps 60", 4242, true);
-        assert!(script.starts_with("Wait-Process -Id 4242 -Timeout 15 -ErrorAction SilentlyContinue; "));
+        assert!(script.starts_with("Wait-Process -Id 4242 -ErrorAction SilentlyContinue; "));
         assert!(script.contains("$env:VICTORY_PRELOAD='1'; "));
         assert!(script.contains("& 'C:\\My $Dir\\victory''s.exe' 'play' 'C:\\g.exe' --fps '60'"));
         let encoded = encode_powershell_command(&script);

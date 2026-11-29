@@ -553,6 +553,24 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes
 }
 
+thread_local! {
+    static TEXTURE_REUSE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn restrict_texture_growth(restrict: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEXTURE_REUSE_ONLY.set(self.0);
+        }
+    }
+    Restore(TEXTURE_REUSE_ONLY.replace(restrict || TEXTURE_REUSE_ONLY.get()))
+}
+
+pub(crate) fn texture_growth_restricted() -> bool {
+    TEXTURE_REUSE_ONLY.get()
+}
+
 /// The widest free range of the texture blocks now: a texture no wider is
 /// placed without a new block. Unlike [`texture_room`], pieces that rest are
 /// not in it, nor is free space split into ranges too small to use.
@@ -989,7 +1007,7 @@ pub(crate) unsafe fn texture(
     d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         // SAFETY: plain query on a live device with default alignment.
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
@@ -1009,8 +1027,7 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let make_block = || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1030,7 +1047,17 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    };
+    let align = info.Alignment.max(1);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = if texture_growth_restricted() {
+        let ripe = Ripe::now();
+        let mut pool = lock(&TEXTURES);
+        let (block, start) = pool.cut(info.SizeInBytes, align, now(), ripe)??;
+        pool.taken(block, start, info.SizeInBytes, ripe)?
+    } else {
+        take_from(&TEXTURES, info.SizeInBytes, align, Ripe::now, make_block)?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.

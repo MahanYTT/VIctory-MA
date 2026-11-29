@@ -2751,8 +2751,12 @@ impl HostHeap {
                 return Some(first);
             }
         }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+        use std::sync::atomic::Ordering::Relaxed;
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let refused = REFUSED.fetch_add(1, Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::warn!(n, refused, free = self.free.load(Relaxed), capacity = self.dynamic, "no free dynamic descriptor slots: a table is not made");
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
         None

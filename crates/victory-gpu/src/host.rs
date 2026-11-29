@@ -9440,6 +9440,20 @@ impl Batch {
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
 
+    fn update_chunk(ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], check_unchanged: bool) {
+        let mut unchanged = 0;
+        for (shadow, from, to) in ranges {
+            if check_unchanged && shadow.nothing_new(*from, *to - *from) {
+                unchanged += 1;
+            } else {
+                Self::update(shadow, *from, *to);
+            }
+        }
+        if unchanged != 0 {
+            FLUSHES[2].fetch_add(unchanged, Ordering::Relaxed);
+        }
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -9514,18 +9528,15 @@ impl Batch {
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
+        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |range| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            if range.start < due.len() {
+                for staging in &due[range] {
+                    staging.refresh();
+                }
                 return;
             }
-            Self::update(shadow, *from, *to);
+            Self::update_chunk(&spans[range.start - due.len()..range.end - due.len()], many);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9676,13 +9687,8 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
+                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |range| {
+                    Self::update_chunk(&refreshes[range], refreshes.len() > FEW);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -10968,6 +10974,9 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::streamline::shutting_down() {
+            return None;
+        }
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
@@ -10992,9 +11001,12 @@ impl Host {
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::streamline::resizing();
+            if let Err(error) = crate::streamline::resizing() {
+                tracing::warn!(%error, width, height, "swap chain resize postponed while frame generation is active");
+                return None;
+            }
             crate::streamline::fsr::resizing();
+            settle_now(WHY_SYNC);
             let resized = retry.attempt(Instant::now(), || {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
@@ -11065,7 +11077,27 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            let compose_slot = slot.map_or(0, |i| i + 1);
+            let ui = if crate::streamline::wants_combined_interface() {
+                planes.and_then(|(over, over_state, base_fmt, over_fmt)| {
+                    p.composer.as_mut()?.copy_interface(self, copy, compose_slot, (over, over_state), [base_fmt, over_fmt], [width, height])
+                })
+            } else {
+                None
+            };
+            let mut draw_interface = |target: &ID3D12Resource| {
+                p.panel.draw(self, copy, target, (width, height), format);
+                p.notice.draw(self, copy, target, (width, height), format);
+                p.advisor.draw(self, copy, target, (width, height), format, p.notice.showing());
+                p.menu.draw(self, copy, target, (width, height), format);
+            };
+            if let Some(ui) = &ui {
+                draw_interface(ui);
+            }
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+                let (over, over_state, over_fmt) = ui.as_ref().map_or((over, over_state, over_fmt), |ui| {
+                    (ui, D3D12_RESOURCE_STATE_COPY_DEST, DXGI_FORMAT_R8G8B8A8_UNORM)
+                });
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
@@ -11077,7 +11109,6 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -11169,10 +11200,9 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, (width, height), format);
-            p.notice.draw(self, copy, &back, (width, height), format);
-            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
-            p.menu.draw(self, copy, &back, (width, height), format);
+            if ui.is_none() {
+                draw_interface(&back);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11240,7 +11270,8 @@ impl Host {
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
+                    overlay: ui.as_ref().map(|ui| (ui, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)).or(overlay).filter(|_| composed),
+                    recompose_ui: ui.is_some() && composed,
                     size: [width, height],
                 },
                 video,
@@ -11277,14 +11308,6 @@ impl Host {
         };
         drop(presentation);
         if let Some((preload, own_command)) = restart {
-            // Clean teardown before restarting: turn off frame generation, drain in-flight
-            // GPU work, release the swap chain, shut down FSR 3, then launch the PID-waiting
-            // relauncher, flush caches/rumble, shut down Streamline, and exit.
-            crate::streamline::resizing();
-            crate::streamline::fsr::resizing();
-            settle_now(WHY_SYNC);
-            *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
-            crate::streamline::fsr::shutdown();
             menu::finish_restart(preload, own_command);
         }
         result
@@ -11293,9 +11316,14 @@ impl Host {
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
-    pub(crate) fn drop_presenter(&self) {
+    pub(crate) fn drop_presenter(&self) -> Result<(), crate::streamline::FrameGenStopError> {
+        crate::queue::before_sync();
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        crate::streamline::resizing()?;
+        crate::streamline::fsr::resizing();
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
+        *presentation = Presentation::default();
+        Ok(())
     }
 
     fn presenter(

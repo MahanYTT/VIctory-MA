@@ -285,6 +285,8 @@ struct Calls {
     /// the frame whose simulation began.
     framegen_on: bool,
     framegen_times: u32,
+    recompose_ui: bool,
+    last_present: Option<std::time::Instant>,
     simulating: Option<u32>,
 }
 
@@ -293,6 +295,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
+    recompose_ui: false,
+    last_present: None,
     simulating: None,
 });
 
@@ -695,6 +699,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: a NUL-terminated message for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    if text.contains("nv.sl.dlss_g.thread.pacer") && text.contains("timed out") {
+        FG_PACER_TIMEOUTS.fetch_add(1, Relaxed);
+    }
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
     match kind {
@@ -1298,6 +1305,9 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    if shutting_down() {
+        return Taken::No("Streamline is shutting down");
+    }
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
@@ -1775,6 +1785,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // Streamline with the upscaling.)
     let began = plan.framegen.then(std::time::Instant::now);
     let mut calls = calls();
+    if shutting_down() {
+        return Err("Streamline is shutting down".into());
+    }
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
@@ -1921,6 +1934,9 @@ pub fn upscaler_destroyed(context: usize) {
     crate::external::finish_submitted();
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
+    if shutting_down() {
+        return;
+    }
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
@@ -2155,8 +2171,20 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
+    pub recompose_ui: bool,
     pub size: [u32; 2],
 }
+
+pub(crate) fn wants_combined_interface() -> bool {
+    FG_READY.load(Acquire)
+        && SWAP_CHAIN_PROXIED.load(Acquire)
+        && framegen_wanted() > 0
+        && lock(&SUBMITTED).as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed))
+}
+
+const FG_INPUTS: [u32; 4] = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA];
+const FG_HISTORY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+static FG_HISTORY_GAPS: AtomicU64 = AtomicU64::new(0);
 
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
@@ -2198,6 +2226,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     };
     let began = std::time::Instant::now();
     let mut calls = calls();
+    let long_gap = calls.last_present.replace(began).is_some_and(|last| began.duration_since(last) >= FG_HISTORY_GAP);
     let frame = monotonic_token_index(frame as u32);
     let Some(token) = frame_token(sl, frame) else {
         once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
@@ -2224,42 +2253,57 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let overlay = planes.overlay.filter(|(texture, _)| {
+        // SAFETY: a live texture. The composer samples the entire plane.
+        let desc = unsafe { texture.GetDesc() };
+        desc.Width == u64::from(planes.size[0]) && desc.Height == planes.size[1]
+    });
+    let recompose_ui = planes.recompose_ui && overlay.is_some();
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
-        let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
-        // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+        let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        if long_gap && calls.framegen_on {
+            FG_HISTORY_GAPS.fetch_add(1, Relaxed);
         }
-        let mut resources = vec![
-            (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
-            (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
-        ];
+        constants.reset = abi::boolean(camera.reset || long_gap || !calls.framegen_on || calls.recompose_ui != recompose_ui);
+        // SAFETY: constants for this frame and viewport.
+        let constants_code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if constants_code != 0 {
+            once!(warn, "frame generation: slSetConstants: {} ({constants_code})", abi::result_name(constants_code));
+        }
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
-        if let Some((over, over_state)) = planes.overlay {
-            resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-            resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+        let (scene, ui) = if planes.overlay.is_some() {
+            let scene = abi::Resource::texture(planes.base.0.as_raw(), planes.base.1);
+            let ui = overlay.map(|(over, state)| abi::Resource::texture(over.as_raw(), state));
+            (Some(scene), ui)
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
             // destination; Streamline holds it until the tags of the frame
             // go).
-            resources.push((abi::Resource::texture(copy.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
-        } else if hudless_wanted() {
-            HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
-        }
-        let tags: Vec<abi::ResourceTag> = resources
-            .iter_mut()
-            .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
-            .collect();
+            (Some(abi::Resource::texture(copy.as_raw(), COPY_DEST)), None)
+        } else {
+            if hudless_wanted() {
+                HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
+            }
+            (None, None)
+        };
+        let (depth, motion) = (depth.tagged(), motion.tagged());
+        let (depth_state, motion_state) = (depth.state, motion.state);
+        let mut resources = [Some(depth), Some(motion), scene, ui];
+        let extents = [camera.render, camera.motion_size(), planes.size, planes.size];
+        let tags: [_; 4] = std::array::from_fn(|i| {
+            let resource = resources[i].as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            let extent = if resource.is_null() { abi::Extent::default() } else { abi::Extent::sized(extents[i]) };
+            abi::ResourceTag::new(resource, FG_INPUTS[i], abi::VALID_UNTIL_PRESENT, extent)
+        });
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -2272,9 +2316,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             output = ?camera.output,
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
+            interface_tag = overlay.is_some(),
+            recompose_ui,
             interface_free_copy = hudless.is_some(),
-            depth_state = format_args!("{:#x}", resources[0].0.state),
-            motion_state = format_args!("{:#x}", resources[1].0.state),
+            depth_state = format_args!("{depth_state:#x}"),
+            motion_state = format_args!("{motion_state:#x}"),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -2288,12 +2334,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         // billboard is playing (fullscreen Bink movies submit no 3D upscaling
         // and already take the `else` branch below, matching `fsr::before_present`).
         // Treat `OUT_OF_VRAM` (`39`) as non-fatal, matching `dlssg_set_options`.
-        code == 0 || code == OUT_OF_VRAM
+        evaluated(constants_code).is_some() && evaluated(code).is_some()
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
             // no longer hold what it did.
-            let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
+            let tags = FG_INPUTS
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
             // SAFETY: null tags.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -2315,8 +2361,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     }
     let wanted = framegen_wanted();
     let on = on && wanted != 0;
+    let recompose_ui = on && recompose_ui;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    if on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -2341,10 +2388,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         options.num_back_buffers = 2;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
+        options.enable_user_interface_recomposition = abi::boolean(recompose_ui);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        tracing::info!(frame, on, times = generated + 1, recompose_ui, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
@@ -2355,6 +2403,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
+            calls.recompose_ui = recompose_ui;
             if !on {
                 FG_PER.store(1, Relaxed);
             }
@@ -2535,23 +2584,51 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     spent(T_AFTER, began);
 }
 
+static FG_PACER_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub(crate) enum FrameGenStopError {
+    Sdk(i32),
+    PacerTimeout,
+}
+
+impl std::fmt::Display for FrameGenStopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sdk(code) => write!(f, "{} ({code})", abi::result_name(*code)),
+            Self::PacerTimeout => f.write_str("the DLSS-G pacer timed out while stopping"),
+        }
+    }
+}
+
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
-pub(crate) fn resizing() {
+pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return;
+        return Ok(());
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return Ok(()) };
     let mut calls = calls();
     if calls.framegen_on {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        let timeouts = FG_PACER_TIMEOUTS.load(Relaxed);
         // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
+        let code = unsafe { set_options(&viewport, &options) };
+        tracing::info!(code, result = abi::result_name(code), "DLSS Frame Generation: switched off for swap chain release or resize");
+        if FG_PACER_TIMEOUTS.load(Relaxed) != timeouts {
+            return Err(FrameGenStopError::PacerTimeout);
+        }
+        if evaluated(code).is_none() {
+            return Err(FrameGenStopError::Sdk(code));
+        }
         calls.framegen_on = false;
         calls.framegen_times = 0;
+        calls.recompose_ui = false;
+        calls.last_present = None;
         FG_PER.store(1, Relaxed);
     }
+    Ok(())
 }
 
 /// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
@@ -2574,16 +2651,18 @@ static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 /// [`shutdown`] has already run.
 static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn shutting_down() -> bool {
+    SHUT_DOWN.load(Acquire)
+}
+
 /// Tears down frame generation, the host presenter/swap chain, FSR, and Streamline
 /// cleanly (idempotent). Returns `slShutdown`'s result code if Streamline was loaded.
-pub(crate) fn shutdown() -> Option<i32> {
+pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
     if SHUT_DOWN.swap(true, AcqRel) {
-        return None;
+        return Ok(None);
     }
-    resizing();
-    fsr::resizing();
     if let Some(host) = crate::host::host() {
-        host.drop_presenter();
+        host.drop_presenter()?;
     }
     fsr::shutdown();
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
@@ -2598,9 +2677,12 @@ pub(crate) fn shutdown() -> Option<i32> {
             crate::host::retire(tex);
         }
     }
-    let sl = SL.get()?;
+    let Some(sl) = SL.get() else { return Ok(None) };
+    let _calls = calls();
     // SAFETY: initialised; nothing of it is in use or called from here on.
-    Some(unsafe { (sl.shutdown)() })
+    let code = unsafe { (sl.shutdown)() };
+    tracing::info!(code, result = abi::result_name(code), "Streamline shutdown returned");
+    Ok(Some(code))
 }
 
 /// The end of [`check`] with a device: frame generation off, our swap chain
@@ -2615,7 +2697,10 @@ fn shut_down() -> Option<String> {
     if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let code = shutdown()?;
+    let code = match shutdown() {
+        Ok(result) => result?,
+        Err(error) => return Some(format!("Streamline shutdown skipped: {error}")),
+    };
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
@@ -2754,35 +2839,38 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     if present && framegen {
         CHECKING.store(true, Relaxed);
         let (on, shown) = (FG_ON_ALL.load(Relaxed), FG_SHOWN_ALL.load(Relaxed));
-        // A stand-in for the colour without the interface, tagged as the
-        // copies in front of the title's interface composite are: ours, a
-        // copy's destination, of the back buffer's size and format.
-        let copy = {
+        // Match the title's two-plane path, with Victory's own overlays
+        // drawn into the same UI texture that is given to Streamline.
+        let interface = {
             use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-            texture(device, output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, COPY_DEST).ok()
+            let interface_size = output.map(|side| side.saturating_add(side / 2));
+            match texture(device, interface_size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 0) {
+                Ok(interface) => interface,
+                Err(error) => {
+                    lines.push(format!("could not make a separate interface for the present check: {error}"));
+                    return lines;
+                }
+            }
         };
-        let tagged = HUD_COUNTS[HUD_TAGGED].load(Relaxed);
         for frame in 1..=180u64 {
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
                 id,
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
-                camera,
-                frame_ms: 16.7,
+                camera: plan::Camera { reset: frame == 1, ..camera },
+                frame_ms: 42.0,
             });
-            if let Some(copy) = &copy {
-                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
-            }
-            host.present_planes(&base, 0, None, frame, false);
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            host.present_planes(&base, 0, Some((&interface, 0)), frame, false);
+            let interval = if frame == 90 { 120 } else { 42 };
+            std::thread::sleep(std::time::Duration::from_millis(interval));
         }
         crate::host::settle_for_fence();
         lines.push(format!(
-            "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
+            "frame generation: 180 presents, {} with it on, {} frames shown by it, UI recomposition {}, status {:#x} (0 is fine){}",
             FG_ON_ALL.load(Relaxed) - on,
             FG_SHOWN_ALL.load(Relaxed) - shown,
-            HUD_COUNTS[HUD_TAGGED].load(Relaxed) - tagged,
+            calls().recompose_ui,
             FG_STATUS.load(Relaxed),
             if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; the swap chain is NOT Streamline's proxy" }
         ));
@@ -2801,7 +2889,7 @@ const UNORDERED: u32 = 0x8;
 const COPY_DEST: u32 = 0x400;
 
 /// A stand-in texture for [`check`] (its contents are whatever the memory held).
-fn texture(
+pub(crate) fn texture(
     device: &ID3D12Device,
     size: [u32; 2],
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2878,6 +2966,10 @@ pub(crate) fn line(frames: f64) {
             FG_STATUS.load(Relaxed),
             if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
         );
+        let after_gap = FG_HISTORY_GAPS.swap(0, Relaxed);
+        if after_gap > 0 {
+            tracing::info!(presents = after_gap, "DLSS Frame Generation reset interpolation history after a long frame gap");
+        }
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
         if on + off > 0 {

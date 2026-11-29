@@ -49,6 +49,7 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    reported_missing: AtomicBool,
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
@@ -319,6 +320,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            reported_missing: AtomicBool::new(false),
         }
     }
 
@@ -358,7 +360,6 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
@@ -379,6 +380,13 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 failed.join(" + ")
             })
         }
+    }
+}
+
+fn report_failed_use(p: &Pending) {
+    if matches!(p.made.get(), Some(None)) && !p.reported_missing.swap(true, Ordering::Relaxed) {
+        let reason = missing(p).unwrap_or_default();
+        tracing::warn!(pipeline = p.key(), shaders = ?p.shaders, reason, "draw or dispatch requested a pipeline that failed to build");
     }
 }
 
@@ -461,6 +469,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait(p, crate::frame::current());
         }
     }
+    report_failed_use(p);
     p.made.get()?.as_ref()
 }
 
@@ -475,8 +484,12 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     match p.made.get() {
-        Some(made) => made.as_ref(),
+        Some(made) => {
+            report_failed_use(p);
+            made.as_ref()
+        }
         None => {
+            p.asked_frame.store(crate::frame::current(), Ordering::Relaxed);
             start(p, REQUESTED);
             None
         }
@@ -668,9 +681,9 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested passes over the screen: before all others.
     screen: VecDeque<Arc<Pending>>,
+    screen_early: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -683,6 +696,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            screen_early: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -708,6 +722,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if p.screen && screens_first() {
+            self.screen_early.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -720,8 +736,13 @@ impl Queue {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
+        if p.is_none() && screens_only {
+            p = unclaimed(&mut self.screen_early);
+        }
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested)
+                .or_else(|| unclaimed(&mut self.screen_early))
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -736,15 +757,15 @@ impl Queue {
     }
 }
 
-/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// Of the requested pipelines, the first
 /// one a draw of this frame or the one before asked for, else the oldest.
 /// In the order asked alone, a cold library had the world's requests waiting
 /// 10 to 175 s behind requests of scenes the title had already left, and the
-/// frame on screen got none of its own until those were made. Off: in the
-/// order asked, as before.
+/// frame on screen got none of its own until those were made.
+/// `VICTORY_PIPELINE_NOW_FIRST=0`: use the order asked.
 fn now_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_none_or(|v| v != "0"))
 }
 
 fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {

@@ -951,6 +951,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
+        // Keep the Streamline proxy ready during warm-up, with interpolation off until
+        // the relaunch reads the player's requested multiplier from the saved settings.
+        s.insert("VICTORY_FRAMEGEN_X".to_owned(), "0".to_owned());
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());

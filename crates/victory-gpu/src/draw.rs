@@ -1034,9 +1034,8 @@ fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
 /// The accounting in [`first_upload_reserve`], kept separate so a test can
 /// prove that small faces do not use a 64 MiB room-check floor as their cost.
 fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
-    if window.0 != now || now.wrapping_sub(window.0) > 1 {
-        *window = (now, bytes.min(cap));
-        return bytes <= cap;
+    if window.0 != now {
+        *window = (now, 0);
     }
     let spent = window.1.saturating_add(bytes);
     if spent <= cap {
@@ -1050,6 +1049,13 @@ fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -
 #[cfg(test)]
 mod first_upload_window_tests {
     use super::first_upload_spend;
+
+    #[test]
+    fn an_upload_too_large_for_a_new_window_does_not_spend_it() {
+        let mut window = (7, 2 << 20);
+        assert!(!first_upload_spend(&mut window, 8, 4 << 20, 2 << 20));
+        assert!(first_upload_spend(&mut window, 8, 1 << 20, 2 << 20));
+    }
 
     #[test]
     fn small_first_uploads_share_the_window_by_their_own_bytes() {
@@ -3439,7 +3445,7 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3481,6 +3487,7 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let mut widest_free = None;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
@@ -3781,7 +3788,7 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
+                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free))
                         // Both checks use the bytes this upload actually
                         // takes. The old 64 MiB floor let only two small
                         // faces through per window and could refuse a face
@@ -3831,6 +3838,8 @@ impl State {
                 served = false;
                 break;
             }
+            let reuse_only = first_upload && !baking && sync.is_none() && crate::resource::first_upload_reuse_only(memory);
+            let _texture_budget = crate::pool::restrict_texture_growth(reuse_only);
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -3874,6 +3883,11 @@ impl State {
                 served = false;
                 break;
             }
+            if reuse_only && view.is_none() && held.is_some() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most.min(8)));
+                continue;
+            }
             let resource = match placed.as_ref().or(view.as_deref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -3888,6 +3902,11 @@ impl State {
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if reuse_only && texture.is_none() && crate::resource::host_waits(resource) {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most.min(8)));
+                continue;
             }
             let title_fills = rest(6, || texture.as_ref().is_some_and(crate::texture::title_written));
             if !title_fills {
@@ -4055,7 +4074,7 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
-            let memory = rest(2, || {
+            let fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
@@ -4064,11 +4083,12 @@ impl State {
             since_asked += bytes;
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                memory = rest(6, || crate::host::host().and_then(|h| h.video_memory()));
+                room = rest(6, || crate::resource::room(memory));
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            tells.tell(index, write, match memory {
+            tells.tell(index, write, match fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
                 None => Told::Done(again),

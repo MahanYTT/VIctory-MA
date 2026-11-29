@@ -1876,7 +1876,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && !crate::pool::texture_growth_restricted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1919,7 +1919,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A temporary OOM must leave its views waiting for another upload.
+            if !crate::residency::upload_refused() && !crate::pool::texture_growth_restricted() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
@@ -2073,11 +2076,17 @@ fn whole_card_budget(budget: u64, framegen_active: bool) -> u64 {
     if framegen_active { budget / 100 * 92 } else { budget }
 }
 
+#[cfg(windows)]
+pub(crate) fn first_upload_reuse_only(memory: Option<[u64; 4]>) -> bool {
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    memory.is_some_and(|[budget, used, ..]| used >= whole_card_budget(budget, fg_active))
+}
+
 /// the card as a whole shuts it off.
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
 #[cfg(windows)]
-pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, widest_free: &mut Option<u64>) -> bool {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     // One look at the free part of the texture heaps: the same bytes are
@@ -2098,11 +2107,12 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         filled,
         counted,
         free_blocks,
-        // Only looked at over budget (issue #1496); a walk of every block's
-        // ranges under the pool's lock otherwise.
-        // ponytail: a scan per over-budget decision; keep a running widest in
-        // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        // The FG reserve can bind before the full DXGI budget does.
+        if memory.is_some_and(|[_, used, ..]| used >= card_budget) {
+            *widest_free.get_or_insert_with(crate::pool::texture_widest_free)
+        } else {
+            0
+        },
         card_budget,
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3050,7 +3060,15 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { idle_ms };
+    let slot_idle_ms = if flush != 0 {
+        flush_idle_ms(flush).1
+    } else if first_upload_reuse_only(memory) {
+        // RAM pressure may lengthen the sweep's cutoff. Keep the card's tighter
+        // cutoff for idle GPU copies while first uploads can only reuse blocks.
+        idle_ms.min(crate::host::vram_idle_ms(memory))
+    } else {
+        idle_ms
+    };
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
@@ -3766,6 +3784,9 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, false));
+    }
+    if fills(desc) && crate::pool::texture_growth_restricted() {
+        return None;
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -6400,6 +6421,21 @@ float4 lit() : SV_Target { return 1.0; }
         let fg_limit = super::whole_card_budget(budget, true);
         assert_eq!(fg_limit, budget / 100 * 92);
         assert_eq!(super::whole_card_budget(budget, false), budget);
+
+        // The last gameplay window was above the FG reserve, below the DXGI
+        // budget, and still had 1,621 MiB free in its allocated texture blocks.
+        let budget_now = 14_200 * MIB;
+        let used_now = 13_432 * MIB;
+        let free_now = 1_621 * MIB;
+        let card_limit = super::whole_card_budget(budget_now, true);
+        let decide = |largest| {
+            super::first_upload_decision_with_card_budget(
+                Some([budget_now, used_now, 0, 0]), MIB, false, false, 128,
+                5_415 * MIB, 0, free_now, largest, card_limit,
+            )
+        };
+        assert_eq!(decide(2 * MIB), super::FirstUpload::Allow);
+        assert_eq!(decide(MIB / 2), super::FirstUpload::WholeCard);
 
         let used = fg_limit - 10 * MIB;
         let free_blocks = 128 * MIB;

@@ -21,11 +21,11 @@ fn shadow_lift() -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-cbuffer Settings : register(b0) { float shadow_lift; };
+cbuffer Settings : register(b0) { float shadow_lift; uint interface_only; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -48,12 +48,13 @@ float3 clean(float3 x) {
     return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
 float4 ps(V v) : SV_Target {
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    if (interface_only != 0) return float4(clean(o.rgb), clean1(o.a));
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
@@ -69,8 +70,15 @@ pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
+    interfaces: Vec<InterfaceCopy>,
     step: u32,
     shadow_lift: f32,
+}
+
+#[derive(Default)]
+struct InterfaceCopy {
+    size: [u32; 2],
+    texture: Option<ID3D12Resource>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -135,11 +143,94 @@ impl Composer {
                 root,
                 pso,
                 views: Vec::new(),
+                interfaces: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 shadow_lift,
             })
         }
+    }
+
+    /// Put the title's interface in a writable plane the size of the back buffer.
+    /// Both the compositor and FG then read the same UI, including Victory's own.
+    pub(crate) fn copy_interface(
+        &mut self,
+        host: &Host,
+        copy: &crate::host::HostList,
+        slot: usize,
+        source: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+        formats: [DXGI_FORMAT; 2],
+        size: [u32; 2],
+    ) -> Option<ID3D12Resource> {
+        // A scene modified by shadow lift would no longer match the HUD-less tag.
+        if self.shadow_lift != 0.0 || formats[0] != DXGI_FORMAT_R8G8B8A8_UNORM {
+            return None;
+        }
+        // SAFETY: a live interface resource.
+        let desc = unsafe { source.0.GetDesc() };
+        let direct = desc.Width == u64::from(size[0])
+            && desc.Height == size[1]
+            && desc.MipLevels == 1
+            && formats[1] == DXGI_FORMAT_R8G8B8A8_UNORM;
+        // Constant-sized heaps for two draws: they must not overwrite each other's SRVs.
+        self.ensure_slot(host, slot * 2 + usize::from(!direct)).ok()?;
+        self.interfaces.resize_with(self.interfaces.len().max(slot + 1), InterfaceCopy::default);
+        let item = &mut self.interfaces[slot];
+        if item.size != size {
+            if let Some(old) = item.texture.take() {
+                crate::host::retire(old);
+            }
+            item.size = size;
+            match crate::streamline::texture(
+                &host.device, size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+            ) {
+                Ok(texture) => item.texture = Some(texture),
+                Err(error) => tracing::warn!(%error, ?size, "could not allocate the combined frame generation interface"),
+            }
+        }
+        let texture = item.texture.clone()?;
+        copy.keep(&texture);
+        copy.keep(source.0);
+        let list = &copy.list;
+        use crate::host::transition;
+        let read = if direct { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+        // SAFETY: live textures and an open list. The copy path has matching extents
+        // and formats. The caller reuses a slot after its previous flight finishes.
+        unsafe {
+            if source.1 != read {
+                list.ResourceBarrier(&[transition(source.0, source.1, read)]);
+            }
+            if direct {
+                list.CopyResource(&texture, source.0);
+            } else {
+                list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                self.draw(host, slot * 2 + 1, list, [(source.0, formats[1]); 2], (&texture, (size[0], size[1])), true);
+                list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                static SIZED: std::sync::Once = std::sync::Once::new();
+                SIZED.call_once(|| tracing::info!(source = ?[desc.Width, u64::from(desc.Height)], output = ?size, "scaled the interface plane to the frame generation output"));
+            }
+            if source.1 != read {
+                list.ResourceBarrier(&[transition(source.0, read, source.1)]);
+            }
+        }
+        Some(texture)
+    }
+
+    fn ensure_slot(&mut self, host: &Host, slot: usize) -> windows::core::Result<()> {
+        while self.views.len() <= slot {
+            // SAFETY: live D3D12 device with a valid descriptor heap description.
+            let heap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?
+            };
+            self.views.push(heap);
+        }
+        Ok(())
     }
 
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
@@ -152,21 +243,22 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        size: (u32, u32),
     ) -> windows::core::Result<()> {
-        while self.views.len() <= slot {
-            // SAFETY: live D3D12 device with a valid descriptor heap description.
-            let heap = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })?
-            };
-            self.views.push(heap);
-        }
+        self.ensure_slot(host, slot * 2)?;
+        self.draw(host, slot * 2, list, planes, (back, size), false);
+        Ok(())
+    }
+
+    fn draw(
+        &self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        (back, (width, height)): (&ID3D12Resource, (u32, u32)),
+        interface_only: bool,
+    ) {
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -200,6 +292,7 @@ impl Composer {
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
+            list.SetGraphicsRoot32BitConstant(1, u32::from(interface_only), 1);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -217,7 +310,6 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
-        Ok(())
     }
 }
 
@@ -380,6 +472,7 @@ mod tests {
                 l.SetPipelineState(&composer.pso);
                 l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
                 l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                l.SetGraphicsRoot32BitConstant(1, 0, 1);
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );

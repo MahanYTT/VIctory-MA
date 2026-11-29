@@ -692,12 +692,12 @@ pub fn wait_for_previous() {
 
 pub fn stop_for_restart() {
     crate::modules::gameinput::stop_rumble();
-    #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
 }
 
 fn end() {
     stop_for_restart();
+    #[cfg(windows)]
+    victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

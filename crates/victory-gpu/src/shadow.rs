@@ -857,14 +857,16 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // This also handles bursts of tens of thousands of tiny dirty ranges.
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -1963,7 +1965,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
-/// `VICTORY_WIDE_CHUNK=<n>` (1, the default: as before): a submission's
+/// `VICTORY_WIDE_CHUNK=<n>` (8 by default): a submission's
 /// refreshes of copies go to the kept threads `n` at a time, and a thread is
 /// woken for every `n` of them ([`wide_each_from`]).
 ///
@@ -1975,7 +1977,7 @@ pub(crate) fn wide_chunk() -> usize {
     static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
         let chunk =
-            std::env::var("VICTORY_WIDE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 256);
+            std::env::var("VICTORY_WIDE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 256);
         if chunk > 1 {
             tracing::info!(chunk, "refreshes of copies go to the kept threads several at a time (VICTORY_WIDE_CHUNK)");
         }
@@ -1987,14 +1989,19 @@ pub(crate) fn wide_chunk() -> usize {
 /// under `single` go one at a time (the long pieces: each may be a thread's
 /// whole share), the others `chunk` at a time, and no more threads take part
 /// than there are such shares. With `chunk` 1 it is [`wide_each`].
-pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(std::ops::Range<usize>) + Send + Sync + 'static) {
     let (single, chunk) = (single.min(n), chunk.max(1));
     if chunk == 1 {
-        return wide_each(n, work);
+        return wide_each(n, move |i| work(i..i + 1));
     }
     let threads = (wide_threads() + 1).min(shares(n, single, chunk));
     if threads < 2 {
-        (0..n).for_each(work);
+        if single != 0 {
+            work(0..single);
+        }
+        if n > single {
+            work(single..n);
+        }
         return;
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2004,7 +2011,7 @@ pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl F
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 while let Some((from, to)) = claim(&next, n, single, chunk) {
-                    (from..to).for_each(|i| work(i));
+                    work(from..to);
                 }
             }) as Job
         })
@@ -7245,8 +7252,10 @@ mod wide_chunk_tests {
         for (n, single, chunk) in [(0, 0, 8), (1, 0, 8), (7, 0, 8), (100, 0, 8), (1000, 3, 16), (300, 300, 4), (257, 1, 1), (9, 2, 256)] {
             let worked: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
             let counted = worked.clone();
-            wide_each_from(n, single, chunk, move |i| {
-                counted[i].fetch_add(1, Ordering::Relaxed);
+            wide_each_from(n, single, chunk, move |range| {
+                for i in range {
+                    counted[i].fetch_add(1, Ordering::Relaxed);
+                }
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
