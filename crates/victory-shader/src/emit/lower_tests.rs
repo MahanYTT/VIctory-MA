@@ -958,3 +958,92 @@ fn sdwa_16bit_reserved_dst_unused_is_refused() {
         );
     }
 }
+
+/// A program's constant table starts after its instructions, unless a
+/// load at a fixed offset reads below that.
+#[test]
+fn the_code_table_starts_after_the_instructions() {
+    // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+    let mut words = vec![0xBF80_0000, S_ENDPGM];
+    words.extend(0..1000u32);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).unwrap();
+    let at = |offset: u32, dynamic: bool| resource::Address {
+        param: resource::CODE,
+        offset,
+        dynamic: dynamic.then_some(ir::Value(0)),
+        dynamic2: None,
+    };
+    let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+    // A load at a computed offset from the code's start: the table is
+    // the constants only, not the whole program.
+    assert_eq!(super::code_table_start(&p, &[&computed], 0), 8);
+    assert_eq!(super::code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+    // A load at a fixed offset inside the instructions keeps the start.
+    assert_eq!(super::code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+    // Loads past the instructions only: from the lowest of them.
+    assert_eq!(super::code_table_start(&p, &[&fixed_after], 12), 12);
+}
+
+#[test]
+fn divergent_broadcast_quad_read_is_guarded() {
+    use super::Lower;
+
+    let words = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz the one-word divergent body
+        0x7E04_0282, // v_mov_b32 v2, 1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let all = super::all_lane_blocks(&st).expect("a structured program");
+    let divergent = all.iter().position(|&a| !a).expect("a divergent block");
+    let plain = all.iter().position(|&a| a).expect("a full-lane block");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+    let ballot = "dx.op.waveActiveBallot";
+
+    // A one-source broadcast in a block not every lane runs takes the guard.
+    l.cur_ir = divergent;
+    let x = l.s.m.i32(7);
+    l.quad_read(x, [1, 1, 1, 1]);
+    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the broadcast skipped the guard");
+
+    // The identity fast path in a block every lane runs stays unguarded.
+    l.cur_ir = plain;
+    let x = l.s.m.i32(7);
+    l.quad_read(x, [0, 1, 2, 3]);
+    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+}
