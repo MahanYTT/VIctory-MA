@@ -756,9 +756,14 @@ pub(crate) fn casting_support() -> (bool, bool) {
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    view_format_of(this, format)
+}
+
+/// The explicit view format when the caller already has the host format.
+pub(crate) fn view_format_of(this: This, format: u32) -> Option<u32> {
+    let own = pc_format(resource(this).desc.format);
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
 }

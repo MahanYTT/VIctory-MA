@@ -2144,7 +2144,7 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
-            let desc = record.depth_desc();
+            let desc = record.depth_desc(&texture);
             self.depth = record.resource as usize;
             self.depth_state = depth_state(&texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {

@@ -1252,9 +1252,16 @@ impl RtvRecord {
     #[cfg(windows)]
     pub(crate) fn depth_desc(
         &self,
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        if self.described != 0 {
+            return self.host_desc(TEXTURE_2D);
+        }
+        // SAFETY: the resource is live.
+        let desc = unsafe { texture.GetDesc() };
+        let format = crate::resource::view_format_of(self.resource, desc.Format.0 as u32)?;
+        default_depth_view(crate::resource::target_format(format), &desc)
     }
 
     /// The description words as a host type, the format as the host has it.
@@ -1279,6 +1286,79 @@ impl RtvRecord {
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
+    }
+}
+
+/// Recreates the default view of a typed depth texture whose host copy
+/// needs an explicit format. Defaults cover mip zero and all array slices.
+#[cfg(windows)]
+fn default_depth_view(
+    format: u32,
+    texture: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    let slices = u32::from(texture.DepthOrArraySize);
+    let mut view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    view.ViewDimension = match (texture.Dimension, texture.SampleDesc.Count > 1, slices) {
+        (_, _, 0) => return None,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false, 1) => D3D12_DSV_DIMENSION_TEXTURE1D,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false, _) => {
+            view.Anonymous.Texture1DArray =
+                D3D12_TEX1D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            D3D12_DSV_DIMENSION_TEXTURE1DARRAY
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, 1) => D3D12_DSV_DIMENSION_TEXTURE2D,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, _) => {
+            view.Anonymous.Texture2DArray =
+                D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, 1) => D3D12_DSV_DIMENSION_TEXTURE2DMS,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, _) => {
+            view.Anonymous.Texture2DMSArray =
+                D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: slices };
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY
+        }
+        _ => return None,
+    };
+    Some(view)
+}
+
+#[cfg(all(test, windows))]
+mod default_depth_view_tests {
+    use super::default_depth_view;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn implicit_depth_view_covers_all_array_slices() {
+        let mut texture = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 3,
+            MipLevels: 2,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let format = DXGI_FORMAT_D32_FLOAT.0 as u32;
+        let view = default_depth_view(format, &texture).unwrap();
+        assert_eq!(view.Format, DXGI_FORMAT_D32_FLOAT);
+        assert_eq!(view.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: ViewDimension was checked above.
+        let array = unsafe { view.Anonymous.Texture2DArray };
+        assert_eq!((array.MipSlice, array.FirstArraySlice, array.ArraySize), (0, 0, 3));
+
+        texture.SampleDesc.Count = 4;
+        texture.MipLevels = 1;
+        let view = default_depth_view(format, &texture).unwrap();
+        assert_eq!(view.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY);
+        // SAFETY: ViewDimension was checked above.
+        let array = unsafe { view.Anonymous.Texture2DMSArray };
+        assert_eq!((array.FirstArraySlice, array.ArraySize), (0, 3));
     }
 }
 

@@ -1965,7 +1965,7 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(&texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(&texture, record.depth_desc(&texture).as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
