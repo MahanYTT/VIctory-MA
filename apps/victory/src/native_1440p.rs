@@ -270,6 +270,46 @@ pub(super) fn prepare_series_s_gpu_pool(image: &mut PreparedImage) -> Result<()>
     Ok(())
 }
 
+/// The title's hang watchdog thread (`0x0221_5AF6..0x0221_5D80`) sleeps
+/// 1,000 ms per iteration and counts down `30` (`0x1e`) seconds before
+/// deliberately crashing (`0xC0000005` at `+0x23CF683`). Cold shader/PSO
+/// translation on the first 3D frame can exceed 30 s, so we raise the limit
+/// to 300 s.
+const STOCK_WATCHDOG_SECS: u32 = 30;
+const WATCHDOG_TIMEOUT_SECS: u32 = 300;
+const WATCHDOG_SITES: [(u32, u8); 9] = [
+    (0x0221_5acc, 0xbd),
+    (0x0221_5b3a, 0xbd),
+    (0x0221_5b62, 0xbd),
+    (0x0221_5bfd, 0xbd),
+    (0x0221_5c64, 0xbb),
+    (0x0221_5cde, 0xbd),
+    (0x0221_5d06, 0xbd),
+    (0x0221_5d67, 0xbd),
+    (0x0221_5d78, 0xb8),
+];
+
+/// Raises the title's 30-second hang watchdog timeout to 300 seconds so cold
+/// shader and PSO compilation bursts do not trigger an intentional crash.
+pub(super) fn prepare_watchdog_timeout(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the hang watchdog timeout is only known for the retail build {RETAIL_BUILD}"
+    );
+    let stock = STOCK_WATCHDOG_SECS.to_le_bytes();
+    for &(rva, op) in &WATCHDOG_SITES {
+        ensure!(
+            *field::<5>(image, rva)? == [op, stock[0], stock[1], stock[2], stock[3]],
+            "unexpected hang watchdog timeout at {rva:#x}"
+        );
+    }
+    let raised = WATCHDOG_TIMEOUT_SECS.to_le_bytes();
+    for &(rva, _) in &WATCHDOG_SITES {
+        field::<5>(image, rva)?[1..].copy_from_slice(&raised);
+    }
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image
@@ -379,5 +419,25 @@ mod tests {
         assert_eq!(*field::<8>(&mut image, SERIES_S_GPU_POOL).unwrap(), SERIES_X_GPU_POOL.to_le_bytes());
         assert_eq!(field::<5>(&mut image, SERIES_S_TRANSIENT_POOL).unwrap()[1..], SERIES_X_TRANSIENT_PAGES.to_le_bytes());
         assert!(prepare_series_s_gpu_pool(&mut image).is_err());
+    }
+
+    /// With the retail executable (as above): all 9 hang watchdog countdown
+    /// loads start at 30 s, become 300 s, and a second patch is refused.
+    #[test]
+    fn patches_watchdog_timeout() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        for &(rva, op) in &WATCHDOG_SITES {
+            let stock = STOCK_WATCHDOG_SECS.to_le_bytes();
+            assert_eq!(*field::<5>(&mut image, rva).unwrap(), [op, stock[0], stock[1], stock[2], stock[3]]);
+        }
+        prepare_watchdog_timeout(&mut image).unwrap();
+        for &(rva, _) in &WATCHDOG_SITES {
+            assert_eq!(field::<5>(&mut image, rva).unwrap()[1..], WATCHDOG_TIMEOUT_SECS.to_le_bytes());
+        }
+        assert!(prepare_watchdog_timeout(&mut image).is_err());
     }
 }

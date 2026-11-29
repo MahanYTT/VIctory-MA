@@ -165,6 +165,12 @@ pub fn run(
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
     apply_title_patches(&mut prepared, build, upscaler.is_none())?;
+    if hash.as_str() == native_1440p::RETAIL_BUILD {
+        match native_1440p::prepare_watchdog_timeout(&mut prepared) {
+            Ok(()) => println!("watchdog       title hang timeout raised from 30 s to 300 s (shader compilation)"),
+            Err(e) => println!("watchdog       title hang timeout was not raised: {e:#}"),
+        }
+    }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
