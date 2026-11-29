@@ -856,6 +856,48 @@ pub(crate) fn seed_later(view: This, source: This) {
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
+/// Array layers and the source and destination mip counts of an alias seed.
+fn seed_copy_shape(to: &D3D12_RESOURCE_DESC, from: &D3D12_RESOURCE_DESC) -> Option<(u32, u32, u32)> {
+    if to.Dimension != from.Dimension || to.DepthOrArraySize != from.DepthOrArraySize {
+        return None;
+    }
+    let levels_to = u32::from(to.MipLevels.max(1));
+    let levels_from = u32::from(from.MipLevels.max(1));
+    let layers = if to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        // A volume's depth slices all belong to the same mip subresource.
+        1
+    } else {
+        u32::from(to.DepthOrArraySize.max(1))
+    };
+    (levels_to <= levels_from).then_some((layers, levels_from, levels_to))
+}
+
+#[cfg(test)]
+mod seed_copy_shape_tests {
+    use super::*;
+
+    #[test]
+    fn volume_depth_does_not_add_seed_subresources() {
+        let from = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 3,
+            MipLevels: 3,
+            ..Default::default()
+        };
+        let to = D3D12_RESOURCE_DESC { MipLevels: 2, ..from };
+        assert_eq!(seed_copy_shape(&to, &from), Some((1, 3, 2)));
+
+        let from_array = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..from };
+        let to_array = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..to };
+        assert_eq!(seed_copy_shape(&to_array, &from_array), Some((3, 3, 2)));
+        assert_eq!(seed_copy_shape(&to, &from_array), None);
+
+        let shorter = D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..to };
+        assert_eq!(seed_copy_shape(&shorter, &from), None);
+        assert_eq!(seed_copy_shape(&from, &to), None);
+    }
+}
+
 /// If `view` is waiting for its levels ([`seed_later`]): they are copied
 /// now, through a buffer (the formats differ: a BC3 texture's blocks read as
 /// BC7). Whether something was recorded.
@@ -881,11 +923,9 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     };
     // SAFETY: live textures.
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
-    let layers = u32::from(of_to.DepthOrArraySize.max(1));
-    let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
-    if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+    let Some((layers, levels_from, levels_to)) = seed_copy_shape(&of_to, &of_from) else {
         return false;
-    }
+    };
     let mut parts = Vec::new();
     let mut at = 0u64;
     for layer in 0..layers {
