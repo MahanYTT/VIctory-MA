@@ -141,10 +141,11 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
+type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
-struct Checks {
+struct Checks<'a> {
+    pairs: &'a [(String, String)],
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
@@ -318,6 +319,7 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
+                            pairs: &pairs,
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
@@ -387,10 +389,23 @@ pub fn run(
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
+        let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
         for (v, p) in &pairs {
             let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
+                (Some((_, vs, source)), Some((_, ps, pixel_source))) => if vs.stage == HwStage::Ms
+                    && emit::mesh_link_enabled()
+                    && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
+                {
+                    emit::link_pixel(pixel_source).map_err(|e| e.to_string()).and_then(|mut ps| {
+                        let mut ms = emit::link_mesh(source, Some(&ps.dxil)).map_err(|e| e.to_string())?;
+                        if validate {
+                            let mut validator = Validator::load(dll.as_deref())?;
+                            validator.validate(&mut ps.dxil)?;
+                            validator.validate(&mut ms.dxil)?;
+                        }
+                        host.mesh_pipeline(&ms, &ps)
+                    })
+                } else if vs.stage == HwStage::Ms {
                     host.mesh_pipeline(vs, ps)
                 } else {
                     host.pipeline(vs, ps)
@@ -576,7 +591,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, &bytes, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -589,7 +604,14 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(
+    container: &Container,
+    bytes: &[u8],
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
@@ -665,7 +687,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                                 );
                             }
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, bytes, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -734,12 +756,30 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    let oversized = shader.stage == HwStage::Ms
+        && emit::mesh_link_enabled()
+        && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
     if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+        let name = label();
+        if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
+            lock(keep).push((name, shader.clone(), source.to_vec()));
+        }
+    }
+    if oversized && (checks.validator.is_some() || checks.host.is_some()) {
+        // The standalone check pairs the mesh with a pixel shader reading no
+        // varyings. VICTORY_PAIRS above checks the material-specific link.
+        match emit::link_mesh(source, None) {
+            Ok(linked) => shader = linked,
+            Err(e) => return t.fail(format!("mesh link: {e}"), label),
+        }
+        if t.list {
+            t.lines.push(format!("{}  linked (no pixel inputs)", label()));
+        }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.
@@ -898,16 +938,11 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
                 unreachable!("leaves are no phis, selects or per-lane choices")
             }
         };
-        // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
-        if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
+        // Heaps have no used entry; code tables and raw memory are not root parameters.
+        if let Some(param) = a.and_then(|a| p.layout.get(a.param))
+            && !matches!(param.root, RootType::ResourceHeap | RootType::SamplerHeap)
         {
-            traced.insert(p.layout[a.param].user_data);
+            traced.insert(param.user_data);
         }
     }
     // Root constants are listed as a CBV, read straight from the SGPRs.

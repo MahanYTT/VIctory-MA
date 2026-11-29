@@ -158,6 +158,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (EXPLAINED)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -174,7 +175,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -417,15 +418,22 @@ fn build_restart_script(play: &str, args: &str, pid: u32, preload: bool) -> Stri
 }
 
 /// Completes a restart requested by [`Menu::frame`] AFTER the presenter lock has been
-/// released: launches the launcher in a new console waiting on our PID (via PowerShell
-/// `-EncodedCommand`), invokes the `before_restart` hook, saves the pipeline cache,
-/// drains the GPU and shuts down the swap chain / FSR / Streamline cleanly, then exits.
-pub(crate) fn finish_restart(preload: bool) {
-    let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-        return;
+/// released: launches the launcher (or this exe directly for `own_command`) in a new console
+/// waiting on our PID (via PowerShell `-EncodedCommand`), invokes the `before_restart` hook,
+/// saves the pipeline cache, drains the GPU and shuts down the swap chain / FSR / Streamline
+/// cleanly, then exits.
+pub(crate) fn finish_restart(preload: bool, own_command: bool) {
+    let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
+    let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
+        Some(play) => (play.to_string_lossy().into_owned(), get("VICTORY_MENU_ARGS")),
+        None => {
+            let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                return;
+            };
+            let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
+            (exe.to_string_lossy().into_owned(), args.join(" "))
+        }
     };
-    let play = play.to_string_lossy();
-    let args = get("VICTORY_MENU_ARGS");
     let script = build_restart_script(&play, &args, std::process::id(), preload);
     let encoded = encode_powershell_command(&script);
     let cmdline = format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}");
@@ -433,7 +441,7 @@ pub(crate) fn finish_restart(preload: bool) {
         tracing::warn!(error = %e, "settings menu: restart failed");
         return;
     }
-    tracing::info!(preload, "settings menu: restarting");
+    tracing::info!(preload, own_command, "settings menu: restarting");
     if let Some(hook) = BEFORE_RESTART.get() {
         hook();
     }
@@ -637,9 +645,10 @@ pub(super) struct Menu {
     imports: Vec<String>,
     import_at: usize,
     picking: bool,
-    /// Pending restart requested by the menu or warm-up (`Some(preload)`), executed by
-    /// `finish_restart` once `Host::present_planes` releases its presenter lock.
-    pending_restart: Option<bool>,
+    /// Pending restart requested by the menu, warm-up, or save import
+    /// (`Some((preload, own_command))`), executed by `finish_restart` once
+    /// `Host::present_planes` releases its presenter lock.
+    pending_restart: Option<(bool, bool)>,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
 }
@@ -853,6 +862,7 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             _ => {}
         }
     }
@@ -916,11 +926,20 @@ impl Menu {
     /// Schedules the launcher restart (`finish_restart`) once the presenter lock is released.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
-        if std::env::var_os("VICTORY_MENU_PLAY").is_none() {
+        self.restart_as(preload, false);
+    }
+
+    /// [`Menu::restart`]; `own_command`: without the launcher's line (a start of victory.exe by
+    /// hand), with the command this process was started with (a save import, which must not
+    /// leave the game running; the settings' restarts keep asking for the launcher).
+    fn restart_as(&mut self, preload: bool, own_command: bool) {
+        if std::env::var_os("VICTORY_MENU_PLAY").is_none()
+            && !(own_command && std::env::current_exe().is_ok())
+        {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         }
-        self.pending_restart = Some(preload);
+        self.pending_restart = Some((preload, own_command));
         self.note = "RESTARTING...".to_owned();
     }
 
@@ -1022,10 +1041,12 @@ impl Menu {
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
-        if std::env::var_os("VICTORY_MENU_PLAY").is_some() {
-            self.restart(false);
-        } else {
-            self.note = "IMPORTED: CLOSE THE GAME AND START IT AGAIN".to_owned();
+        // At once, before an autosave of this run (the staged save replaces the live one at
+        // the start, so the import itself is safe either way). Back here only if it failed.
+        self.note.clear();
+        self.restart_as(false, true);
+        if !self.note.is_empty() {
+            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
         }
     }
 
@@ -1059,12 +1080,12 @@ impl Menu {
     }
 
     /// A frame was presented: handles keys pressed since the last frame and returns
-    /// `Some(preload)` if a restart was requested (to be executed by [`finish_restart`]
-    /// once the caller drops the presenter lock).
-    pub(super) fn frame(&mut self) -> Option<bool> {
+    /// `Some((preload, own_command))` if a restart was requested (to be executed by
+    /// [`finish_restart`] once the caller drops the presenter lock).
+    pub(super) fn frame(&mut self) -> Option<(bool, bool)> {
         self.warmup();
-        if let Some(preload) = self.pending_restart.take() {
-            return Some(preload);
+        if let Some(restart) = self.pending_restart.take() {
+            return Some(restart);
         }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {

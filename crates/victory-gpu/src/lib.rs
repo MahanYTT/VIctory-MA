@@ -18,6 +18,8 @@
 #![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+mod alias_rt;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -34,6 +36,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -57,6 +61,9 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
 mod indirect;
+#[cfg(windows)]
+mod hlsl;
+mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]

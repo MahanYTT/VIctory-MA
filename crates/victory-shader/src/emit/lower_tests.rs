@@ -6,6 +6,12 @@ use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+thread_local! {
+    pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+
 /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
 /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
 /// per wave. Without the branch marked, no meet is emitted in the divergent block.
@@ -121,6 +127,60 @@ fn half_meet_orders_a_128_thread_lds_region() {
             );
         }
     }
+}
+
+#[test]
+fn whole_wave_sections_reject_side_effects() {
+    let save = 0xBE86_3DC1; // s_or_saveexec_b32 s6, -1
+    let restore = 0xBEFE_0306; // s_mov_b32 exec_lo, s6
+    let barrier = [0xBF8A_0000]; // s_barrier
+    let store = [0xE070_0000, 0x8002_0000]; // buffer_store_dword v0, off, s[8:11], 0
+    let mov = 0x7E00_0301; // v_mov_b32 v0, v1
+    let load_lds = [0xE031_0000, 0x8002_0000]; // buffer_load_dword to LDS
+
+    for effect in [barrier.as_slice(), store.as_slice()] {
+        let outside = [&[mov, save, restore], effect].concat();
+        lowers_valu(&outside).unwrap();
+
+        let inside = [&[mov, save], effect, &[restore]].concat();
+        let error = lowers_valu(&inside).expect_err("the translator cannot preserve this effect");
+        assert!(
+            matches!(
+                error,
+                crate::ShaderError::Unsupported {
+                    offset: 36,
+                    what: "a side effect in a whole-wave section",
+                }
+            ),
+            "{error}"
+        );
+    }
+    assert!(matches!(
+        lowers_valu(&[mov, save, load_lds[0], load_lds[1], restore]),
+        Err(crate::ShaderError::Unsupported {
+            offset: 36,
+            what: "a side effect in a whole-wave section",
+        })
+    ));
+}
+
+#[test]
+fn global_loads_into_lds_are_side_effects() {
+    let words: [u32; 8] = [
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_3DC1, // s_or_saveexec_b32 s6, -1
+        0xDC30_A400,
+        0x0004_0002, // global_load_dword v2, s[4:5] inst_offset:1024 lds
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        S_ENDPGM,
+    ];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = crate::ir::build(&code, false, 256).unwrap();
+    let load = &program.blocks[0].insts[4];
+    assert!(matches!(load.fields, crate::gfx10::Fields::Flat { lds: true, .. }));
+    assert!(super::whole_wave_side_effect(load));
 }
 
 #[test]
@@ -339,10 +399,94 @@ fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     }
 }
 
+#[test]
+fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
+    // User data: table byte base 160, base index 2, soffset index 3.
+    INSPECT_OFFSETS.set(Some(|m| {
+        let slots: Vec<_> = m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|args| m.address_value(args[1], &[160, 2, 3]))
+            .collect();
+        assert_eq!(slots, [Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)]);
+    }));
+    lower_with(
+        &resource::tests::TWO_TERM_TABLE_LOAD,
+        vec![
+            root(RootType::Table, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 1, 1)
+            },
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
+fn global_load_adds_the_root_view_index_and_computed_vgpr_offset() {
+    let words = [
+        0x8F06_8202, // s_lshl_b32 s6, s2, 2
+        0x8004_0600, // s_add_u32 s4, s0, s6
+        0x8205_8001, // s_addc_u32 s5, s1, 0
+        0x7E02_0203, // v_mov_b32 v1, s3
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xDC30_800C,
+        0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:12
+        0xD834_0000,
+        0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let bytes: Vec<_> = m
+            .call_args("dx.op.rawBufferLoad.f32")
+            .map(|args| m.address_value(args[2], &[0, 0, 7, 11]))
+            .collect();
+        assert_eq!(bytes, [Some((7 << 2) + (11 << 2) + 12)]);
+    }));
+    let lowered = lower_with(
+        &words,
+        vec![
+            root(RootType::Descriptor, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 2, 1)
+            },
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(lowered.root_srvs, [0]);
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
 /// Lowers a one-thread compute program that copies four root constants
 /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
 /// descriptor table, so the vector instructions in `body` have an effect.
 fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    lower_valu(body).map(|_| ())
+}
+
+fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -375,7 +519,18 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
     )
-    .map(|_| ())
+}
+
+#[test]
+fn whole_wave_round_mode_changes_the_later_conversion() {
+    let save = 0xBE86_3DC1;
+    let restore = 0xBEFE_0306;
+    let convert = 0x7E00_1501; // v_cvt_f16_f32 v0, v1
+    let rtz = 0xBFA4_000C;
+    let nearest = 0xBFA4_0000;
+    let toward_zero = lower_valu(&[save, rtz, restore, convert]).unwrap().dxil;
+    let round_to_nearest = lower_valu(&[save, nearest, restore, convert]).unwrap().dxil;
+    assert_ne!(toward_zero, round_to_nearest);
 }
 
 #[test]
@@ -775,4 +930,31 @@ fn small_floats_widen_as_halves() {
     assert!(f10(0x3FF).is_nan());
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+}
+
+#[test]
+fn sdwa_16bit_reserved_dst_unused_is_refused() {
+    for dst_sel in [4u32, 5] {
+        // v_cvt_i16_f16_sdwa v1, v0 dst_sel:{WORD_0,WORD_1} dst_unused:3 (reserved);
+        // ds_write_b32 v0, v1 to keep v1 live.
+        let sdwa_ext = (dst_sel << 8) | (3 << 11) | (4 << 16);
+        let words = [
+            0x7E02_A6F9, // v_cvt_i16_f16 v1, sdwa
+            sdwa_ext,
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let err = lowers(&words, 1 << 15).expect_err("reserved dst_unused must fail");
+        assert!(
+            matches!(
+                err,
+                crate::ShaderError::Unsupported {
+                    what: "an SDWA destination of a 16-bit operation",
+                    ..
+                }
+            ),
+            "unexpected error for dst_sel={dst_sel}: {err}"
+        );
+    }
 }
