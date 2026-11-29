@@ -180,7 +180,9 @@ fn kept() -> u64 {
 /// when commit is critical (as the copy sources' spares are, `spare_trim_to`
 /// in `host.rs`). The sweep calls this with the others.
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    // Keep one hot 64 MiB submission buffer under non-critical pressure so
+    // heavy 50-60 MiB frames do not recreate it on the submitting thread every sweep.
+    let floor = if crate::residency::critical_commit() { 0 } else { 64 << 20 };
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
         spare.remove(0);

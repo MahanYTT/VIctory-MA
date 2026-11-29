@@ -793,6 +793,24 @@ fn memory_now(video: Option<[u64; 4]>) {
     );
 }
 
+/// Runs [`sweep`] asynchronously on a single non-overlapping background worker
+/// thread so idle-object scans never stall the submitting thread.
+fn sweep_background() {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-sweep".into())
+        .spawn(|| {
+            sweep();
+            RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -4313,7 +4331,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 
@@ -8838,17 +8856,16 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_ahead() && !upcheck::on() {
+            let now = now_ms();
+            if now > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
+                SWEPT.store(now, Ordering::Relaxed);
+                sweep_background();
+            }
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present()
-            && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms()
-            && sweep_ahead()
-            && !upcheck::on()
-        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
@@ -15497,7 +15514,7 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        const PRESSED_MS: u64 = 5_000;
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)

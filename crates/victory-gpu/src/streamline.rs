@@ -3046,7 +3046,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         set_reflex(functions, wanted != 0);
         calls.reflex_on = wanted != 0;
     }
-    let on = on && wanted != 0;
+    let rearm_off = FG_REARM_OFF.swap(false, Relaxed);
+    let on = on && wanted != 0 && !rearm_off;
     let recompose_ui = on && recompose_ui;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) {
@@ -3331,21 +3332,17 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     "DLSS Frame Generation still showed one frame a present after being switched again that many times in a row (the title's window without focus does so too): left as it is until it shows more again"
                 );
             }
-            if rearm && let Some(set_options) = functions.dlssg_set_options {
-                // Off now; the next present with an upscaling asks it on again, as after a resize.
-                let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-                // SAFETY: filled options for viewport 0, on the presenting thread.
-                let code = unsafe { set_options(&viewport, &options) };
-                calls.framegen_on = false;
-                calls.framegen_times = 0;
-                FG_PER.store(1, Relaxed);
+            if rearm && functions.dlssg_set_options.is_some() {
+                // Defer the `DLSSG_OFF` switch to the next frame's `before_present` so it
+                // runs with a fresh Streamline frame token instead of repeating
+                // `slDLSSGSetOptions` on the current frame (`defines.h:323`).
+                FG_REARM_OFF.store(true, Relaxed);
                 let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
                 tracing::warn!(
                     frame,
                     presents = rearm_after(),
                     rearms,
-                    code,
-                    "DLSS Frame Generation showed one frame a present that long with more asked (status 0): switched off to be asked on again"
+                    "DLSS Frame Generation showed one frame a present that long with more asked (status 0): scheduling off/on re-arm on the next present"
                 );
             }
         }
@@ -3376,6 +3373,8 @@ impl std::fmt::Display for FrameGenStopError {
 /// present - will skip the present" it stayed on with status 0 and showed one frame a
 /// present for minutes, until the next switch.
 static FG_STUCK: AtomicU32 = AtomicU32::new(0);
+/// Pending off-for-one-frame DLSS-G re-arm, consumed on the next frame's `before_present`.
+static FG_REARM_OFF: AtomicBool = AtomicBool::new(false);
 /// Times frame generation was switched off and on again for that.
 static FG_REARMS: AtomicU32 = AtomicU32::new(0);
 /// Of them, in a row since frame generation last showed more than one frame a present.

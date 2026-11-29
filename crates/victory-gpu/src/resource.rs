@@ -3105,7 +3105,7 @@ pub(crate) fn let_go_idle() {
     // while the sweep let go older copies still mapped and 9,224 of those were
     // made and uploaded again). A part of the table at each look.
     if sweep_unmapped_on() {
-        const PART: usize = 8192;
+        const PART: usize = 1024;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
@@ -3155,9 +3155,14 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first. Back off full-table sorts for 10 s
+    // after a zero-progress sweep so tens of thousands of descriptor-held textures
+    // are not sorted and ref-counted on every sweep.
+    static NEXT_BY_AGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_scan = crate::host::now_ms();
+    let skip_by_age = flush == 0 && most != u64::MAX && now_scan < NEXT_BY_AGE_MS.load(Relaxed);
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if most != u64::MAX && !skip_by_age {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3281,13 +3286,13 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    // Every 5 s, also reclaim placed render targets / UAVs whose title memory
+    // Every 15 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
     if now_ms >= next_rt
-        && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed).is_ok()
+        && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(15_000), Relaxed, Relaxed).is_ok()
     {
         let mut dead_rts = 0u64;
         let mut dead_bytes = 0u64;
@@ -3336,7 +3341,12 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
-    if most != u64::MAX {
+    if most != u64::MAX && !skip_by_age {
+        if went == 0 {
+            NEXT_BY_AGE_MS.store(crate::host::now_ms().saturating_add(10_000), Relaxed);
+        } else {
+            NEXT_BY_AGE_MS.store(0, Relaxed);
+        }
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
@@ -3631,6 +3641,17 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    // When a full descriptor-heap scan finds nothing evictable (e.g. `VICTORY_SAMPLED_EVICT=0`
+    // leaves indexed slots blocked), back off for 15 s unless VRAM climbs sharply or forced.
+    static NEXT_SLOT_SCAN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_EMPTY_USED_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let used_mb = video.map_or(0, |[_, used, ..]| used >> 20);
+    if !forced
+        && now_ms < NEXT_SLOT_SCAN_MS.load(Relaxed)
+        && used_mb < LAST_EMPTY_USED_MB.load(Relaxed).saturating_add(256)
+    {
+        return (0, 0);
+    }
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();
@@ -3736,7 +3757,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
     }
     if n > 0 {
+        NEXT_SLOT_SCAN_MS.store(0, Relaxed);
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
+    } else if !forced {
+        NEXT_SLOT_SCAN_MS.store(crate::host::now_ms().saturating_add(15_000), Relaxed);
+        LAST_EMPTY_USED_MB.store(used_mb, Relaxed);
     }
     (n, bytes)
 }

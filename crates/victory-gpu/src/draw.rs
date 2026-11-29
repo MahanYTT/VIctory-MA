@@ -4355,13 +4355,14 @@ impl State {
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; the pass
-                            // goes on, within a count that bounds one pass.
+                            // (`most`), or until the card has room; bound the
+                            // refused count tightly so a full card does not
+                            // churn the texture queue lock on every pass.
                             tells.tell(index, write, Told::Held(frame + most));
-                            if refused > 1024 {
+                            if refused >= 128 {
                                 break;
                             }
-                        } else if refused > 256 {
+                        } else if refused > 128 {
                             break;
                         }
                         continue;
