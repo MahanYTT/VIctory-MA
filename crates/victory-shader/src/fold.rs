@@ -395,6 +395,7 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
         128 => Ok(code),
         129..=192 | 255 if upper(half) => Ok(128),
         129..=192 | 255 => Ok(code),
+        193..=208 if upper(half) => Ok(193),
         193..=208 => Ok(code),
         _ => Err("a float or special constant as a lane mask"),
     }
@@ -1692,4 +1693,41 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     Ok((folded, Folded { console_vgprs: n, host_threads: host }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inline negative integers (`-1..=-16`, codes `193..=208`) sign-extend to
+    /// `-1` (`0xFFFF_FFFF`, code `193`) in the upper 32-bit mask half, while
+    /// positive inline integers and literals zero-extend (`0`, code `128`).
+    #[test]
+    fn mask9_sign_extends_negative_inline_constants_in_upper_half() {
+        let x = Spare {
+            n: 0,
+            e: 0,
+            save: 2,
+            swap: 3,
+            t: [4, 5, 6],
+            jp: 8,
+        };
+        let mut side = Side::default();
+
+        for half in [Half::A, Half::B, Half::BSwap] {
+            let is_upper = upper(half);
+            assert_eq!(mask9(128, half, &x, &mut side), Ok(128));
+            assert_eq!(mask9(129, half, &x, &mut side), Ok(if is_upper { 128 } else { 129 }));
+            assert_eq!(mask9(255, half, &x, &mut side), Ok(if is_upper { 128 } else { 255 }));
+            assert_eq!(mask9(193, half, &x, &mut side), Ok(193));
+            for code in 194..=208 {
+                assert_eq!(
+                    mask9(code, half, &x, &mut side),
+                    Ok(if is_upper { 193 } else { code }),
+                    "code {code} in {half:?}"
+                );
+            }
+        }
+        assert!(side.reads.is_empty());
+    }
 }
