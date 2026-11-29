@@ -1,4 +1,4 @@
-# One-click GTA VI on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution and frame
+# One-click GTA VI on MahanYTT/VIctory-MA (VIctory-NVIDIA / foxhound base): DLSS Super Resolution and frame
 # generation (DLSS's on RTX 40 and later, AMD's FSR 3 on the cards before it).
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)

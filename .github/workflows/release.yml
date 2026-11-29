@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional version tag override (default: vYYYY.MM.DD-next.N)'
+        description: 'Optional version tag override (default: vYYYY.MM.DD-ma.N)'
         required: false
         type: string
 
@@ -91,7 +91,7 @@ jobs:
           $dateDot = $now.ToString('yyyy.MM.dd')
           $version = $env:VERSION_OVERRIDE.Trim()
           if (-not $version) {
-            $prefix = "v$dateDot-next."
+            $prefix = "v$dateDot-ma."
             $refs = @(gh api "repos/$repo/git/matching-refs/tags/$prefix" --paginate --jq '.[].ref')
             if ($LASTEXITCODE -ne 0) { throw "gh api matching-refs failed" }
             $maxN = 0

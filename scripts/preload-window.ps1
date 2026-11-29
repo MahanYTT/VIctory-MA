@@ -170,7 +170,7 @@ public static class VictoryPreloadNative {
         $form.FormBorderStyle = 'None'
         $form.StartPosition = 'CenterScreen'
         $form.ClientSize = New-Object Drawing.Size($W, $H)
-        $form.Text = 'Victory: preloading shaders'
+        $form.Text = 'VIctory-MA: preloading shaders'
         $form.BackColor = $ink
         $form.KeyPreview = $true
         $form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($form, $true, $null)

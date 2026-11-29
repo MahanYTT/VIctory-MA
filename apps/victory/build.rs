@@ -34,7 +34,7 @@ fn main() {
     }
 
     // Match victory-gpu's VICTORY_BUILD so `victory --version` and the F3 panel
-    // report the same CalVer release tag (e.g. `v2026.11.29-next.1`) instead of
+    // report the same CalVer release tag (e.g. `v2026.11.29-ma.1`) instead of
     // Cargo.toml's static `0.1.0`.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
