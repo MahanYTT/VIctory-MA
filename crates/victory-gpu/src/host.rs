@@ -13798,19 +13798,27 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     if intervals.is_empty() {
         return;
     }
+    // How unevenly they came: the mean difference between one interval and the next (frames of
+    // 60 and 18 ms by turns have the mean of frames of 39 and none of their evenness).
+    let jitter = if intervals.len() > 1 {
+        intervals.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>() / (intervals.len() - 1) as f32
+    } else {
+        0.0
+    };
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
     tracing::info!(
         target: "victory_gpu::frame_times",
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms; one to the next differs by {jitter:.1} ms on average, shortest {:.1}",
         intervals.len(),
         at(0.5),
         at(0.95),
         at(0.99),
         intervals[intervals.len() - 1],
         over(50.0),
-        over(100.0)
+        over(100.0),
+        intervals[0]
     );
     intervals.clear();
 }
@@ -13837,8 +13845,94 @@ struct Meter {
     budget: pacing::Window,
     samples: Option<Vec<u128>>,
     intervals: Vec<f32>,
+    /// What the long frames' line remembers between presents ([`LongFrames`]).
+    long: LongFrames,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// A line for each frame that took much longer than the frames around it: what that one frame
+/// spent, where the frame-rate line only has the mean of its seconds
+/// (`victory_gpu::long_frame`; `VICTORY_LONG_FRAMES=0`: none). A frame is long at 1.6 times the
+/// usual interval and 45 ms or more; the usual interval is a running mean of the frames that
+/// were not long. At most 40 lines between two frame-rate lines.
+#[derive(Default)]
+struct LongFrames {
+    /// The counters as the last present found them: the submitting thread's preparing and
+    /// waiting for the card (us), copies (us, bytes), textures (us, bytes), copying back
+    /// (us, bytes), draws.
+    seen: [u64; 9],
+    usual: f32,
+    frames: u64,
+    said: u32,
+    /// The last present was a long frame that was said: the one after it is said too (a late
+    /// frame with a short one behind it is a picture shown late, not more work).
+    after: bool,
+    /// The two intervals before this one.
+    before: [f32; 2],
+}
+
+impl LongFrames {
+    fn present(&mut self, interval: f32) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let now = [
+            SUBMISSION_US[0].load(Ordering::Relaxed),
+            SUBMISSION_US[1].load(Ordering::Relaxed),
+            PREPARING[0].load(Ordering::Relaxed),
+            PREPARING[1].load(Ordering::Relaxed),
+            PREPARING[2].load(Ordering::Relaxed),
+            PREPARING[3].load(Ordering::Relaxed),
+            COPY_BACK[0].load(Ordering::Relaxed),
+            COPY_BACK[1].load(Ordering::Relaxed),
+            crate::draw::drawn(),
+        ];
+        // (The frame-rate line takes the first eight back to zero: a counter under what it was
+        // has only this frame's part in it.)
+        let d: [u64; 9] = std::array::from_fn(|i| if now[i] >= self.seen[i] { now[i] - self.seen[i] } else { now[i] });
+        self.seen = now;
+        self.frames += 1;
+        let long = self.frames > 120 && self.usual > 0.0 && interval >= (self.usual * 1.6).max(45.0);
+        let before = self.before;
+        self.before = [before[1], interval];
+        if std::mem::take(&mut self.after) {
+            tracing::info!(
+                target: "victory_gpu::long_frame",
+                "the frame after a long one: {interval:.1} ms ({:.1} preparing, {:.1} waiting for the card, {} draws)",
+                d[0] as f64 / 1000.0,
+                d[1] as f64 / 1000.0,
+                d[8]
+            );
+        }
+        if !long {
+            self.usual = if self.usual == 0.0 { interval } else { self.usual * 0.95 + interval * 0.05 };
+            return;
+        }
+        if self.said >= 40 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LONG_FRAMES").is_none_or(|v| v != "0")) {
+            return;
+        }
+        self.said += 1;
+        self.after = true;
+        let ms = |us: u64| us as f64 / 1000.0;
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        let ours = ms(d[0]) + ms(d[1]) + ms(d[6]);
+        tracing::info!(
+            target: "victory_gpu::long_frame",
+            "a long frame: {interval:.1} ms where {:.1} is usual: {:.1} preparing (copies {:.1} ms {:.1} MB, textures {:.1} ms {:.1} MB), {:.1} waiting for the card, {:.1} copying back {:.1} MB, {:.1} outside the submitting thread's count; {} draws; the two frames before it took {:.1} and {:.1} ms",
+            self.usual,
+            ms(d[0]),
+            ms(d[2]),
+            mb(d[3]),
+            ms(d[4]),
+            mb(d[5]),
+            ms(d[1]),
+            ms(d[6]),
+            mb(d[7]),
+            f64::from(interval) - ours,
+            d[8],
+            before[0],
+            before[1]
+        );
+    }
 }
 
 /// The length of each presented frame, in tenths of a millisecond (diagnostics builds):
@@ -13924,6 +14018,7 @@ impl Meter {
             budget: pacing::Window::default(),
             samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
+            long: LongFrames::default(),
             caption: None,
         }
     }
@@ -13995,8 +14090,10 @@ impl Meter {
         if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {
             samples.push(dt.as_nanos());
         }
-        self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
-        crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
+        let interval_ms = elapsed_frame.as_secs_f32() * 1000.0;
+        self.intervals.push(interval_ms);
+        self.long.present(interval_ms);
+        crate::hot::presented(interval_ms);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -14005,6 +14102,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
+        self.long.said = 0;
         self.report_budget();
         static TRACE_MEMORY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("VICTORY_MEMORY_TRACE").is_some_and(|v| v == "1")
