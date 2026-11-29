@@ -2083,9 +2083,10 @@ pub(crate) struct Presenting {
 
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
-/// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present, and the present is not a movie plane).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
+/// frame generation runs on it (it does when a fresh 3D upscaling was
+/// submitted since the last present; fullscreen videos with no 3D upscaling
+/// already take the `else` branch).
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -2199,9 +2200,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        // A movie plane was recorded for this present: the tags are kept in
-        // step, but generation must not interpolate the black bars.
-        if video { false } else { code == 0 }
+        // Fresh 3D depth/motion-vector inputs came from an active 3D frame:
+        // keep DLSS Frame Generation on even when an in-world Bink TV or
+        // billboard is playing (fullscreen Bink movies submit no 3D upscaling
+        // and already take the `else` branch below, matching `fsr::before_present`).
+        code == 0
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
