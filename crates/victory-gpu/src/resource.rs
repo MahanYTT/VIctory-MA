@@ -692,6 +692,59 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether D3D12 allows a direct texture-to-texture `CopyTextureRegion`
+/// (or `CopyResource`) between `a` and `b` without an intermediate buffer.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copy_compatible(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return true;
+    }
+    let pair = |p: fn(u32) -> bool, q: fn(u32) -> bool| (p(fa) && q(fb)) || (q(fa) && p(fb));
+    // BC1 (70) / BC4 (79) <-> R16G16B16A16 (9) / R32G32 (15)
+    let bc64 = |f| matches!(f, 70 | 79);
+    let raw64 = |f| matches!(f, 9 | 15);
+    // BC2 (73) / BC3 (76) / BC5 (82) / BC6H (94) / BC7 (97) <-> R32G32B32A32 (1)
+    let bc128 = |f| matches!(f, 73 | 76 | 82 | 94 | 97);
+    let raw128 = |f| f == 1;
+    // R9G9B9E5_SHAREDEXP (67) <-> R32 (39, excluding D32_FLOAT = 40)
+    let shared_exp = |f| f == 67;
+    let r32 = |f| f == 39;
+    let depth32 = a == 40 || b == 40;
+    pair(bc64, raw64) || pair(bc128, raw128) || (!depth32 && pair(shared_exp, r32))
+}
+
+/// Computes the intermediate buffer footprint `(width, height, depth, row_pitch, total_bytes)`
+/// for bouncing a cross-format texture copy of `copy_w x copy_h x copy_d` texels
+/// between `src_fmt` and `dst_fmt`, when both share the same element/block geometry.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copy_bounce_layout(
+    src_fmt: u32,
+    dst_fmt: u32,
+    copy_w: u64,
+    copy_h: u64,
+    copy_d: u64,
+) -> Option<(u32, u32, u32, u32, u64)> {
+    let (elem, block) = element(src_fmt)?;
+    if element(dst_fmt) != Some((elem, block)) || copy_w == 0 || copy_h == 0 || copy_d == 0 {
+        return None;
+    }
+    let fp_w = copy_w.next_multiple_of(block);
+    let fp_h = copy_h.next_multiple_of(block);
+    let blocks_x = fp_w / block;
+    let blocks_y = fp_h / block;
+    let row_bytes = blocks_x * elem;
+    let row_pitch = row_bytes.max(1).next_multiple_of(256);
+    let total_bytes = row_pitch.checked_mul(blocks_y)?.checked_mul(copy_d)?;
+    Some((
+        u32::try_from(fp_w).ok()?,
+        u32::try_from(fp_h).ok()?,
+        u32::try_from(copy_d).ok()?,
+        u32::try_from(row_pitch).ok()?,
+        total_bytes,
+    ))
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -820,7 +873,7 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
+    pub(crate) format: u32,
     width: u32,
     height: u32,
     depth: u32,
@@ -828,6 +881,12 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its format and its size in texels (width, height, depth).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn extent(&self) -> (u32, [u32; 3]) {
+        (self.format, [self.width, self.height, self.depth])
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block_width, block_height) = texel_block(self.format)?;
@@ -851,6 +910,19 @@ impl PlacedFootprint {
             ..*self
         };
         Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// A placeholder footprint carrying only a subresource index in `offset`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const fn subresource_index(index: u32) -> Self {
+        Self {
+            offset: index as u64,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            row_pitch: 0,
+        }
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -7639,5 +7711,36 @@ float4 lit() : SV_Target { return 1.0; }
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
         );
+    }
+
+    /// A title copy names its texture's subresources as the title has
+    /// them: on a host copy kept from level 2 they are 2 lower, and a copy
+    /// of level 0 or 1 gets a host copy of every level first, never an index
+    /// the host copy does not have (`crate::list::held_sub`; the game's
+    /// 736x538 level copied with its 784-wide box closed no list).
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_names_the_levels_a_held_copy_has() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        assert_eq!(host_copy(texture).unwrap().base, 2);
+        assert_eq!(crate::list::held_sub(texture, 2), Some(0));
+        assert_eq!(crate::list::held_sub(texture, 8), Some(6));
+        assert_eq!(host_copy(texture).unwrap().base, 2, "levels it holds keep the copy");
+        // Level 0: a copy of every level, and the title's index as it is.
+        assert_eq!(crate::list::held_sub(texture, 0), Some(0));
+        let copy = host_copy(texture).unwrap();
+        // SAFETY: a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        assert_eq!((copy.base, d.Width, d.MipLevels), (0, 256, 9));
     }
 }
