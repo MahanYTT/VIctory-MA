@@ -1187,6 +1187,18 @@ const GROW_PER_PASS: u64 = 64 << 20;
 /// the card short of room (`grow_small`).
 const GROW_KEEP_FREE: u64 = 512 << 20;
 
+/// Keep the uploaded small mips while the card needs the pool's free ranges
+/// for recovery. With some room left, upgrades may still use excess pool space.
+fn small_upgrade_budget(room: bool, memory: Option<[u64; 4]>, free_blocks: u64) -> u64 {
+    if memory.is_some_and(|[budget, used, ..]| crate::resource::texture_pool_over_budget(budget, used, free_blocks)) {
+        0
+    } else if room {
+        GROW_PER_PASS
+    } else {
+        free_blocks.saturating_sub(GROW_KEEP_FREE).min(GROW_PER_PASS)
+    }
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -4324,16 +4336,18 @@ impl State {
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
-                // And the textures made small for want of room get their
-                // levels, a part each pass (their copies are made at the
-                // next pass; the queue asks for room every 32 MiB).
-                crate::resource::grow_small(GROW_PER_PASS);
-            } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
-                // No room on the card, but blocks of the texture pool that
-                // are already the card's stand partly free (run lt6: 1.5 GB
-                // of 4.5 GB, for minutes): copies grown there take no more
-                // of it, and the small ones they replace go back there.
-                crate::resource::grow_small(free.min(GROW_PER_PASS));
+            }
+            // While paging, favour first uploads and leave small copies in
+            // their slots. Under the hard limit, a low-room pass can still
+            // schedule upgrades against spare pool capacity.
+            let free = if !room || memory.is_some_and(|[budget, used, ..]| used >= budget) {
+                crate::pool::texture_room()
+            } else {
+                0
+            };
+            let grow = small_upgrade_budget(room, memory, free);
+            if grow > 0 {
+                crate::resource::grow_small(grow);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -8395,6 +8409,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mip_upgrades_wait_until_free_pool_space_can_cover_the_card_overage() {
+        use super::{GROW_KEEP_FREE, GROW_PER_PASS, small_upgrade_budget};
+        const MIB: u64 = 1 << 20;
+        let budget = 14_491 * MIB;
+        let over = Some([budget, 17_463 * MIB, 0, 0]);
+        let near = Some([budget, budget + 100 * MIB, 0, 0]);
+        assert_eq!(small_upgrade_budget(false, over, GROW_KEEP_FREE + GROW_PER_PASS), 0);
+        assert_eq!(small_upgrade_budget(true, over, 29 * MIB), 0);
+        assert_eq!(small_upgrade_budget(false, near, GROW_KEEP_FREE + 3 * MIB), 3 * MIB);
+        assert_eq!(small_upgrade_budget(true, Some([budget, budget - MIB, 0, 0]), 0), GROW_PER_PASS);
+    }
+
     use super::{SharedTables, staging_budget_per_frame};
 
     #[test]

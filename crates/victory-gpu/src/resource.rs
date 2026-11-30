@@ -2983,6 +2983,13 @@ fn whole_card_budget(budget: u64, framegen_active: bool) -> u64 {
     if framegen_active { budget / 100 * 92 } else { budget }
 }
 
+/// Whether live card use would still be at the DXGI budget with every free
+/// texture-pool range returned. Filling those ranges delays recovery.
+#[cfg(any(windows, test))]
+pub(crate) fn texture_pool_over_budget(budget: u64, used: u64, free_blocks: u64) -> bool {
+    used.saturating_sub(free_blocks) >= budget
+}
+
 #[cfg(windows)]
 pub(crate) fn first_upload_reuse_only(memory: Option<[u64; 4]>) -> bool {
     let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
@@ -3181,6 +3188,13 @@ fn first_upload_decision_with_card_budget(
     // one that finds no usable range makes the pool ask for a new block. So
     // over budget an upload must fit in a free range that exists now
     // (`widest_free`).
+    // If even returning every free range would leave the card at its budget,
+    // let eviction recover those ranges instead of filling them again. A
+    // one-byte charge is the unknown-size sentinel, so it cannot prove the
+    // upload fits a pool range. (From KyleS98/VIctory-Neo d9e5d96c.)
+    if used >= budget && (reserve <= 1 || texture_pool_over_budget(budget, used, free_blocks)) {
+        return FirstUpload::WholeCard;
+    }
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
     if needs_new_block && used.saturating_add(new_card_bytes) >= whole_card_limit {
@@ -3236,6 +3250,9 @@ fn first_upload_headroom_with_card_budget(
     whole_card_limit: u64,
 ) -> u64 {
     let Some([budget, used, ..]) = memory else { return 0 };
+    if texture_pool_over_budget(budget, used, free_blocks) {
+        return 0;
+    }
     let ceiling = room_line(budget)
         .saturating_add(allowance_mb << 20)
         .min(budget / 100 * 80);
@@ -4944,7 +4961,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let forced = flush != 0;
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let over_budget = video.is_some_and(|[budget, used, ..]| used.saturating_sub(crate::pool::texture_room()) >= budget);
+    let over_budget = video.is_some_and(|[budget, used, ..]| texture_pool_over_budget(budget, used, crate::pool::texture_room()));
     let evict_idle_ms = if over_budget {
         3_000
     } else {
@@ -9579,10 +9596,10 @@ float4 lit() : SV_Target { return 1.0; }
     /// in texture copies. That free figure counts pieces still resting
     /// (pool.rs `REST`) and scattered small ranges, so a 256 KiB first upload
     /// "fit" and the pool made a new 64 MiB block for it: 71,820 allowed, 0
-    /// refused at the whole card. Over budget, an upload is admitted only
-    /// into a free range that exists now.
+    /// refused at the whole card. The live allocations alone exceed the
+    /// budget, so even an upload that fits an existing range must wait.
     #[test]
-    fn an_over_budget_card_refuses_faces_with_no_free_range_for_them() {
+    fn a_card_still_over_budget_after_free_ranges_waits_for_reclaim() {
         const MIB: u64 = 1 << 20;
         let budget = 14767 * MIB;
         let used = 17043 * MIB;
@@ -9604,8 +9621,22 @@ float4 lit() : SV_Target { return 1.0; }
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
-        // A range it fits in takes no new card memory: still admitted.
-        assert_eq!(decide(reserve), super::FirstUpload::Allow);
+        assert_eq!(decide(reserve), super::FirstUpload::WholeCard);
+        assert_eq!(super::first_upload_headroom_from(Some([budget, used, 0, 0]), 128, filled, 0, free_blocks), 0);
+    }
+
+    #[test]
+    fn only_a_known_placement_can_use_pool_space_over_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 14_491 * MIB;
+        let free = 750 * MIB;
+        let decide = |used, reserve| {
+            super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, 9_722 * MIB, 0, free, free, None)
+        };
+        assert_eq!(decide(17_463 * MIB, MIB), super::FirstUpload::WholeCard);
+        assert_eq!(decide(budget + MIB, 1), super::FirstUpload::WholeCard);
+        assert_eq!(decide(budget + MIB, MIB), super::FirstUpload::Allow);
+        assert_eq!(decide(budget - 2 * MIB, 1), super::FirstUpload::Allow);
     }
 
     /// After the stale reserve is gone, the fresh retest still held 25,717
