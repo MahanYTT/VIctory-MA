@@ -1191,6 +1191,13 @@ fn card_clock_line(frames: f64, ms: f64) {
     );
 }
 
+/// Since the last present, for the long frames' line: of the refreshes of copies of title
+/// memory that copied 256 KiB and more, those that copied their whole range (bytes, how many)
+/// and those that copied part of it (bytes, how many); and the largest (bytes copied, its
+/// range's length, its address). A whole range is a copy made anew, or memory written all
+/// over; parts are what the title changed.
+pub(crate) static BIG_COPIES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
@@ -12639,6 +12646,18 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        // For the long frames' line: the copies of 256 KiB and more, whole ranges and parts.
+        if copied >= 256 << 10 {
+            let whole = copied as u64 * 10 >= (to - from) as u64 * 9;
+            let at = if whole { 0 } else { 2 };
+            BIG_COPIES[at].fetch_add(copied as u64, Ordering::Relaxed);
+            BIG_COPIES[at + 1].fetch_add(1, Ordering::Relaxed);
+            if copied as u64 > BIG_COPIES[4].load(Ordering::Relaxed) {
+                BIG_COPIES[4].store(copied as u64, Ordering::Relaxed);
+                BIG_COPIES[5].store((to - from) as u64, Ordering::Relaxed);
+                BIG_COPIES[6].store(from as u64, Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -13891,6 +13910,7 @@ impl LongFrames {
         let d: [u64; 9] = std::array::from_fn(|i| if now[i] >= self.seen[i] { now[i] - self.seen[i] } else { now[i] });
         self.seen = now;
         self.frames += 1;
+        let big: [u64; 7] = std::array::from_fn(|i| BIG_COPIES[i].swap(0, Ordering::Relaxed));
         let long = self.frames > 120 && self.usual > 0.0 && interval >= (self.usual * 1.6).max(45.0);
         let before = self.before;
         self.before = [before[1], interval];
@@ -13931,6 +13951,17 @@ impl LongFrames {
             d[8],
             before[0],
             before[1]
+        );
+        tracing::info!(
+            target: "victory_gpu::long_frame",
+            "  its copies of 256 KiB and more: {:.1} MB in {} ranges copied whole (made anew, or written all over), {:.1} MB in {} copied in part; the largest {:.1} MB of {:.1} MB at {:#x}",
+            mb(big[0]),
+            big[1],
+            mb(big[2]),
+            big[3],
+            mb(big[4]),
+            mb(big[5]),
+            big[6]
         );
     }
 }

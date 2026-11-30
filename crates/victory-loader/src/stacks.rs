@@ -32,6 +32,7 @@ thread_local! {
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
+#[cfg(feature = "diagnostics")]
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("VICTORY_STACKS") else {
         return;
@@ -49,6 +50,7 @@ pub fn dump_stacks_on_schedule() {
 /// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
 /// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
 /// `1e20`) are left out instead of panicking the dump thread.
+#[cfg(any(feature = "diagnostics", test))]
 fn schedule(list: &str) -> Vec<std::time::Duration> {
     let mut times: Vec<_> = list
         .split(',')
