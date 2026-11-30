@@ -3636,6 +3636,17 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
+        // The global heap sync reads and resets the process's write-watch state.
+        const CHILD: &str = "VICTORY_RAW_DESCRIPTOR_SYNC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::tests::records_copied_as_bytes_are_made_at_the_next_sync"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated descriptor sync test failed");
+            return;
+        }
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         // SAFETY: reserving and committing one private write-watched page for the test.
         let memory = unsafe {

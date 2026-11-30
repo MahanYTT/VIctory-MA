@@ -347,6 +347,17 @@ mod tests {
 
     #[test]
     fn host_list_uav_pool_lifecycle_retire_trim_and_info_queue() {
+        // The assertions track exact pointers in the process-wide spare pool.
+        const CHILD: &str = "VICTORY_UAV_POOL_LIFECYCLE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::uav_pool::tests::host_list_uav_pool_lifecycle_retire_trim_and_info_queue"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated UAV pool lifecycle test failed");
+            return;
+        }
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
             return;
@@ -359,8 +370,7 @@ mod tests {
         drop(fresh64);
 
         // Source and destination buffers for `between` + `card_budget` + `indirect_scratch` + `batch_place`.
-        // Use 1 MiB / 2 MiB buckets alongside 64 KiB `card_budget` & `batch_place` so parallel tests
-        // sharing the 64 KiB bucket cannot steal the pointer-tracked buffers mid-assertion.
+        // Use separate buckets to assert reuse of each pointer independently.
         let src = host.uav_buffer_now(128 << 10).expect("src uav");
         let dst = host.uav_buffer_now(128 << 10).expect("dst uav");
         assert_eq!(unsafe { src.GetDesc() }.Width, 128 << 10);

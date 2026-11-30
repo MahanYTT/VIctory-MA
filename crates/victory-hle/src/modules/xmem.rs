@@ -5723,6 +5723,18 @@ mod tests {
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // Other tests can hold a whole-title remapping in this process.
+        // This test must observe only the two ranges it maps itself.
+        const CHILD: &str = "VICTORY_XMEM_RANGE_LOCK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated range-lock test failed");
+            return;
+        }
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
         let mut n = 6;
