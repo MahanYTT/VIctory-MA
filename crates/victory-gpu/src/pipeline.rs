@@ -581,6 +581,14 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines created or loaded from the library since the start: each is the display
+/// driver at its cache of compiled programs.
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

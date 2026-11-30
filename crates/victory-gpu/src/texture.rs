@@ -919,6 +919,10 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let (Some(to), Some(from), Some(host)) =
         (crate::resource::host_resource(view), crate::resource::host_resource(source), host())
     else {
+        if crate::resource::FirstUploadBudget::deferred() {
+            SEEDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)
+                .entry(view as usize).or_insert(source as usize);
+        }
         return false;
     };
     // SAFETY: live textures.

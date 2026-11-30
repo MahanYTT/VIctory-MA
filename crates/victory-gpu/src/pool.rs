@@ -1206,27 +1206,6 @@ pub(crate) unsafe fn texture(
     };
     let align = info.Alignment.max(1);
     let (pool, _) = pool_for(align, small_apart());
-    let make_block = || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident_soon(device, h, true)
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = if texture_growth_restricted() {
         let ripe = Ripe::now();
@@ -1234,7 +1213,33 @@ pub(crate) unsafe fn texture(
         let (block, start) = p.cut(info.SizeInBytes, align, now(), ripe)??;
         p.taken(block, start, info.SizeInBytes, ripe)?
     } else {
-        take_from(pool, info.SizeInBytes, align, Ripe::now, make_block)?
+        take_from_with_growth(pool, info.SizeInBytes, align, Ripe::now, || {
+            let growth = crate::resource::FirstUploadBudget::lock_growth();
+            if growth.is_some()
+                && !crate::resource::first_upload_growth_fits(crate::host::host().and_then(|h| h.video_memory()), BLOCK)
+            {
+                return BlockGrowth::Deferred;
+            }
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident_soon(device, h, true)
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return BlockGrowth::Attempted(None);
+            }
+            BlockGrowth::Attempted(heap)
+        })?
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1909,6 +1914,24 @@ mod tests {
         let (_, block, reused) = take_from(&POOL, 512, 512, || Ripe::ALL, || Some(7)).unwrap();
         assert_eq!(block, 7);
         assert!(!reused);
+    }
+
+    #[test]
+    fn first_upload_can_reuse_a_block_when_growth_is_deferred() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        let half = BLOCK / 2;
+        let align = 64 << 10;
+        let (first, _, _) = take_from(&POOL, half, align, || Ripe::ALL, || Some(7)).unwrap();
+        let (second, block, _) = take_from_with_growth(&POOL, half, align, || Ripe::ALL, || {
+            panic!("the existing block has room")
+        }).unwrap();
+        assert_eq!(block, 7);
+        assert_eq!(first.block, second.block);
+        assert_eq!(second.start, half);
+
+        assert!(take_from_with_growth(&POOL, align, align, || Ripe::ALL, || BlockGrowth::Deferred).is_none());
+        assert_eq!(lock(&POOL).retry_growth_at, 0);
+        assert_eq!(take_from(&POOL, align, align, || Ripe::ALL, || Some(8)).unwrap().1, 8);
     }
 
     /// A block is made with the pool's lock let go (making one waits for

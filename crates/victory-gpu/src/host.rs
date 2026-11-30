@@ -14331,17 +14331,21 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
+                if let Some(room) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
+                    let [budget, used, blocks, buffers, targets, line, effective, filled] = room;
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+                    let status = crate::resource::room_status(budget, used, filled, weighed < effective);
+                    let percent = line as f64 * 100.0 / budget.max(1) as f64;
+                    let [budget, used, blocks, buffers, targets, line, effective, filled] =
+                        room.map(|bytes| bytes >> 20);
+                    let weighed = weighed >> 20;
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB; {effective} MB after face headroom, {filled} MB in texture \
-                         copies): {}",
-                        line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < effective { "room" } else { "no room, new textures wait" }
+                         {line} MB ({percent:.1} % of a budget of {budget} MB; {effective} MB after face headroom, \
+                         {filled} MB in texture copies): {status}"
                     );
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);

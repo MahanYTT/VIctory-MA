@@ -246,6 +246,16 @@ pub(crate) struct Play {
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
+    /// (The default now; still taken.)
+    #[arg(long, conflicts_with = "keep_memory")]
+    low_memory: bool,
+    /// Leave the game's memory with it (`VICTORY_LOW_MEMORY=0`). Without this, the part of
+    /// the game's memory it does not touch is handed back to Windows when the PC runs
+    /// short and whenever the game holds more than two fifths of the PC's memory (20 GB at
+    /// most): 6 to 16 GB in memory where it was 40. It waits while the display driver
+    /// makes pipelines.
+    #[arg(long)]
+    keep_memory: bool,
     /// Make every shader before the title starts (`victory preload`, as the
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
@@ -534,6 +544,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     if let Some(keys) = o.keys.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         s.insert("VICTORY_PAD_KEYS".to_owned(), keys.to_owned());
+    }
+    // (Neither: handed back, the layer's default.)
+    if o.low_memory {
+        s.insert("VICTORY_LOW_MEMORY".to_owned(), "1".to_owned());
+    } else if o.keep_memory {
+        s.insert("VICTORY_LOW_MEMORY".to_owned(), "0".to_owned());
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
@@ -1157,6 +1173,36 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     ))
 }
 
+/// [`memory_warning`] where Windows manages the page file's size, which it says
+/// nothing of: programs can commit `limit` bytes now (RAM and the page file at its
+/// present size, `streamline::commit_limit`), and Windows makes the file larger
+/// only after a commit was refused, the moment the game stops. On a PC of 13.9 GB
+/// of RAM, an RTX 5060 Ti 8 GB and a system-managed page file the game stopped at
+/// 22.5 GB committed (0x8007000E, then the card removed, 2026-11-29); afterwards
+/// the file had grown to 20 GB and Windows allowed 33.9 GB. `None`: the size is
+/// not Windows' to manage ([`memory_warning`] speaks of it), or there is enough.
+fn managed_page_file_warning(ram: u64, files: &[String], limit: Option<u64>) -> Option<String> {
+    if page_files_most_mb(files).is_some() {
+        return None;
+    }
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let limit = limit?;
+    if gb(limit) >= MEMORY_NEEDED_GB as f64 {
+        return None;
+    }
+    let page_file = gb(limit.saturating_sub(ram));
+    let needed_mb = (MEMORY_NEEDED_GB as f64 - gb(ram)).ceil() * 1024.0;
+    Some(format!(
+        "Windows can give programs {:.0} GB of memory at the moment: {:.0} GB of RAM and a page file of {page_file:.0} GB that Windows sizes itself.\n\
+         While the game runs it can take about 48 GB, and Windows makes its page file larger only after memory has run out:\n\
+         that is the moment the game stops (\"Failed to allocate\", or 0x8007000E and a black screen).\n\
+         Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change.\n\
+         Untick \"Automatically manage\", pick the SSD, Custom size: initial and maximum {needed_mb:.0} MB, Set, then restart Windows.",
+        gb(limit),
+        gb(ram),
+    ))
+}
+
 /// Shader switches that alter translated DXIL output (`shader_cache::KEYED`).
 const WARMUP_SHADER_SWITCHES: [&str; 6] = [
     "VICTORY_BVH_BUILDER",
@@ -1274,6 +1320,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     check_shader_model()?;
     if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
+            .or_else(|| managed_page_file_warning(ram, &files, victory_hle::streamline::commit_limit()))
     {
         println!("{warning}");
     }
@@ -1485,6 +1532,12 @@ fn restart_args(o: &Play) -> String {
     if let Some(keys) = &o.keys {
         args.extend(["--keys".to_owned(), quoted(keys)]);
     }
+    if o.low_memory {
+        args.push("--low-memory".to_owned());
+    }
+    if o.keep_memory {
+        args.push("--keep-memory".to_owned());
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -1545,6 +1598,8 @@ mod tests {
             native_mouse: false,
             keys: None,
             more: Vec::new(),
+            low_memory: false,
+            keep_memory: false,
             preload: false,
         }
     }
@@ -1693,6 +1748,16 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        // Low-memory mode is the layer's default unless one of the two options says.
+        assert!(!s.contains_key("VICTORY_LOW_MEMORY") && !s.contains_key("VICTORY_TRIM_SET_MB"));
+        o.low_memory = true;
+        assert!(restart_args(&o).contains("--low-memory"));
+        assert_eq!(settings(&o, &[], Some(dir)).0.get("VICTORY_LOW_MEMORY").map(String::as_str), Some("1"));
+        (o.low_memory, o.keep_memory) = (false, true);
+        assert!(restart_args(&o).contains("--keep-memory"));
+        assert_eq!(settings(&o, &[], Some(dir)).0.get("VICTORY_LOW_MEMORY").map(String::as_str), Some("0"));
+        o.more.push("VICTORY_LOW_MEMORY=1".to_owned());
+        assert_eq!(settings(&o, &[], Some(dir)).0.get("VICTORY_LOW_MEMORY").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -2066,6 +2131,22 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    /// A page file Windows sizes: the warning reads what programs can have now, and asks
+    /// for a fixed size of what is missing to 52 GB.
+    #[test]
+    fn a_page_file_windows_sizes_is_warned_of_by_what_it_allows_now() {
+        let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let managed = files(&[r"C:\pagefile.sys 0 0"]);
+        let warning = managed_page_file_warning(14 * (1u64 << 30), &managed, Some(22 * (1u64 << 30))).expect("22 GB now");
+        assert!(warning.contains("22 GB of memory at the moment") && warning.contains("14 GB of RAM and a page file of 8 GB"), "{warning}");
+        assert!(warning.contains("initial and maximum 38912 MB"), "{warning}");
+        assert!(managed_page_file_warning(14 * (1u64 << 30), &files(&[r"?:\pagefile.sys"]), Some(22 * (1u64 << 30))).is_some());
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &managed, Some(60 * (1u64 << 30))), None, "enough now");
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &managed, None), None, "not read");
+        // A size of the player's own: `memory_warning` speaks of it.
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &files(&[r"C:\pagefile.sys 4096 8192"]), Some(22 * (1u64 << 30))), None);
     }
 
     #[test]

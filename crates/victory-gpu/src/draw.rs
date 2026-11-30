@@ -1159,11 +1159,18 @@ fn first_upload_window_bytes() -> u64 {
 
 static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
-fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
+fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> Option<(u64, u64)> {
     let now = crate::host::now_ms() / first_upload_window_ms();
     let cap = first_upload_window_cap(memory, reserve);
     let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    first_upload_spend(&mut window, now, bytes, cap)
+    first_upload_spend(&mut window, now, bytes, cap).then_some((now, bytes))
+}
+
+fn first_upload_refund((epoch, bytes): (u64, u64)) {
+    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if window.0 == epoch {
+        window.1 = window.1.saturating_sub(bytes);
+    }
 }
 
 /// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
@@ -4281,7 +4288,7 @@ impl State {
             let mut there = None;
             let mut placed_len = 1u64;
             let mut is_texture = false;
-            let mut first_upload = false;
+            let mut first_upload = None;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index)
@@ -4361,15 +4368,15 @@ impl State {
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    first_upload = visible
-                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free))
+                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free)) {
                         // Both checks use the bytes this upload actually
                         // takes. The old 64 MiB floor let only two small
                         // faces through per window and could refuse a face
                         // while hundreds of MiB were still under the hard
                         // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                        first_upload = first_upload_reserve(reserve, memory, reserve);
+                    }
+                    if first_upload.is_none() {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4413,8 +4420,11 @@ impl State {
                 served = false;
                 break;
             }
-            let reuse_only = first_upload && !baking && sync.is_none() && crate::resource::first_upload_reuse_only(memory);
+            let reuse_only = first_upload.is_some() && !baking && sync.is_none() && crate::resource::first_upload_reuse_only(memory);
             let _texture_budget = crate::pool::restrict_texture_growth(reuse_only);
+            let upload_budget = first_upload
+                .filter(|_| frame_pass && crate::toggled!("VICTORY_FIRST_UPLOAD_VRAM_GUARD"))
+                .map(|charge| (crate::resource::FirstUploadBudget::new(), charge));
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -4428,8 +4438,11 @@ impl State {
             let late = !shows_other
                 && !baking
                 && !sync_bake
-                && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+                // A budget deferral must leave the existing descriptor in
+                // place and its pending upload eligible for retry.
+                && (upload_budget.is_some()
+                    || (crate::descriptor::host::show_after()
+                        && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)))));
             let (view, upload_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
@@ -4477,7 +4490,24 @@ impl State {
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
-            let texture = timed(5, || crate::resource::host_resource(resource));
+            let texture = if crate::resource::FirstUploadBudget::deferred() {
+                None
+            } else {
+                timed(5, || crate::resource::host_resource(resource))
+            };
+            if let Some((_, charge)) = upload_budget
+                && crate::resource::FirstUploadBudget::deferred()
+            {
+                first_upload_refund(charge);
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 {
+                    break;
+                }
+                continue;
+            }
+            drop(upload_budget);
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -4663,7 +4693,7 @@ impl State {
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if first_upload || (room && since_asked >= 32 << 20) {
+            if first_upload.is_some() || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
                 // The next first-upload check and its window use this same budget sample.
                 (memory, room) = rest(6, || {

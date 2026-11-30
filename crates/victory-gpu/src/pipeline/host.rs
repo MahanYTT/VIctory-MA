@@ -665,6 +665,9 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                if crate::memguard::defer_oom(&e) {
+                    return None;
+                }
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("root signature", shaders, &e, &dxils);
                 return None;
@@ -707,6 +710,9 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    if crate::memguard::defer_oom(&e) {
+                        return None;
+                    }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
                     // SAFETY: as above.
@@ -792,6 +798,9 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    if crate::memguard::defer_oom(&e) {
+                        return None;
+                    }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
                     return None;
@@ -887,7 +896,10 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
+        if made.as_ref().is_err_and(crate::memguard::defer_oom) {
+            return None;
+        }
+        if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -898,6 +910,9 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                if crate::memguard::defer_oom(&e) {
+                    return None;
+                }
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("graphics", shaders, &e, &dxils);
                 if depth_bounds {

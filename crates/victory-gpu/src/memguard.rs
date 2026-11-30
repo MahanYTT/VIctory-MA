@@ -161,6 +161,26 @@ pub(crate) fn deferred() -> bool {
     DEFERRED.get()
 }
 
+/// Guard refusals and real allocation failures are transient, not evidence
+/// that the host cannot implement this pipeline. Keep them out of the
+/// permanent refusal table and let Pending retry after its cooldown.
+pub(crate) fn defer_oom(error: &windows::core::Error) -> bool {
+    if deferred() {
+        return true;
+    }
+    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
+        return false;
+    }
+    crate::residency::allocation_error(error);
+    DEFERRED.set(true);
+    static REAL_OOM: AtomicU64 = AtomicU64::new(0);
+    let n = REAL_OOM.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(so_far = n, "driver allocation failed: pipeline will be retried after memory cooldown");
+    }
+    true
+}
+
 /// The error a refused compile gives: what the driver itself gives when it
 /// finds no memory.
 pub(crate) fn refusal() -> windows::core::Error {
@@ -235,5 +255,15 @@ mod tests {
         assert!(super::deferred(), "looking does not take it");
         assert!(super::take_deferred(), "refused: told");
         assert!(!super::take_deferred(), "and taken");
+    }
+
+    #[test]
+    fn allocation_failure_is_retryable_but_invalid_argument_is_not() {
+        super::take_deferred();
+        let invalid = windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+        assert!(!super::defer_oom(&invalid));
+        assert!(!super::take_deferred());
+        assert!(super::defer_oom(&super::refusal()));
+        assert!(super::take_deferred());
     }
 }

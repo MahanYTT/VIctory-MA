@@ -638,6 +638,12 @@ pub(crate) fn framegen_available() -> bool {
     FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
 }
 
+/// Whether DLSS Frame Generation has presented: its resources are made, and
+/// kept while it is off (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`).
+pub(crate) fn framegen_made() -> bool {
+    FG_ON_ALL.load(Relaxed) > 0
+}
+
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
@@ -935,6 +941,20 @@ pub fn adapter_name_and_driver() -> Option<(String, i64)> {
 /// fetch AMD's FSR 3 files only where DLSS Frame Generation will not run).
 pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
+}
+
+/// How much memory Windows lets programs commit now, in bytes: the RAM and the
+/// page files at the size they have at this moment (`ullTotalPageFile`). Where
+/// Windows manages a page file's size this is the figure a run meets first: the
+/// file is made larger only once a commit was refused (#1915, #2453).
+pub fn commit_limit() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a structure of the size given, filled by the call.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPageFile)
+    }
 }
 
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce

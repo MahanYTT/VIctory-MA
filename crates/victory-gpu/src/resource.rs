@@ -2062,7 +2062,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         let Some(texture) = texture else {
             // A temporary OOM must leave its views waiting for another upload.
-            if !crate::residency::upload_refused() && !crate::pool::texture_growth_restricted() {
+            if !crate::residency::upload_refused()
+                && !crate::pool::texture_growth_restricted()
+                && !FirstUploadBudget::deferred()
+            {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -2139,6 +2142,62 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+#[cfg(any(windows, test))]
+fn below_texture_floor(filled: u64, budget: Option<u64>) -> bool {
+    filled < texture_floor_bytes(budget)
+}
+
+/// The cap on the bytes of host copies of title textures on a PC of under 24 GB
+/// of RAM (`residency::small_host_ram`), `VICTORY_TEXTURE_CAP_MB`: unset, 1024 MB
+/// there and none elsewhere; `0`, none; a number of MB, that. Not with
+/// `VICTORY_TEXTURE_BUDGET_MB`, whose limit is absolute.
+///
+/// There Windows lets the card share at most half the RAM, and past the card's
+/// own budget what the layer makes goes into that shared part. On a PC of
+/// 13.9 GB with an RTX 5060 Ti 8 GB (a shared budget of 6,502 MB) the textures
+/// took 3.4 GB of the card, the host copies of title buffers found it full
+/// ("no card copy for a title buffer"), 1,132 MB of them were on the card and
+/// some 4.4 GB in the shared memory, and the world's load grew them by 712 MB in
+/// 5.6 s: 0x8007000E at the end of the load in four starts of four, whatever
+/// the console, picture size or page file (2026-11-29). At the load's peak the
+/// card held 2.2 GB of textures, 2.1 GB of buffer copies and 2.4 GB of the rest,
+/// and each GB the textures give up the buffer copies take from the shared
+/// memory. Held to 2 GB (the face allowance, below, past it) four starts of four
+/// still stopped, the shared memory at 6.56 to 6.76 GB; to 1.5 GB one start
+/// passed the load with 32 MB to spare; to 1 GB four starts of five played the
+/// six minutes measured, the shared memory at most 5,666 to 6,108 MB (the fifth
+/// stopped at 6,644 MB, its buffer copies peaking 378 MB higher than a start
+/// that played on).
+#[cfg(any(windows, test))]
+fn texture_cap_for(small_ram: bool, setting: Option<&str>) -> Option<u64> {
+    const SMALL_HOST_CAP: u64 = 1 << 30;
+    match setting.map(str::trim) {
+        Some(mb) => mb.parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20),
+        None => small_ram.then_some(SMALL_HOST_CAP),
+    }
+}
+
+/// [`texture_cap_for`] this PC, said once.
+#[cfg(windows)]
+fn texture_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if texture_budget_limit().is_some() {
+            return None;
+        }
+        let setting = std::env::var("VICTORY_TEXTURE_CAP_MB").ok();
+        let cap = texture_cap_for(crate::residency::small_host_ram(), setting.as_deref());
+        if let Some(cap) = cap {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                "host copies of title textures held to a cap, so that the card keeps room for the copies of title buffers \
+                 (a PC of under 24 GB of RAM; VICTORY_TEXTURE_CAP_MB=0: none, =<MB>: that)"
+            );
+        }
+        cap
+    })
+}
+
 /// The byte limit on host copies of title textures, if
 /// `VICTORY_TEXTURE_BUDGET_MB` is set.
 #[cfg(windows)]
@@ -2180,8 +2239,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
+    // Before the floor: on a card of 8 GB the floor is a quarter of its budget,
+    // under the cap; a cap set lower than the floor is what was asked.
+    if texture_cap().is_some_and(|cap| filled >= cap) {
+        return false;
+    }
+    if below_texture_floor(filled, memory.map(|[budget, ..]| budget)) {
         return true;
     }
     match memory {
@@ -2207,7 +2270,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // risk TDRs.
             if real_budget_blocks(credited, budget, used) {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
-                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                let on = room_real();
                 if n == 1 || n.is_multiple_of(20_000) {
                     tracing::info!(
                         times = n,
@@ -2268,6 +2331,32 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
     credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
+#[cfg(windows)]
+fn room_real() -> bool {
+    crate::toggled!("VICTORY_ROOM_REAL")
+}
+
+/// The ordinary queue's answer for the byte counts in the room log. The
+/// log only samples the automatic budget, and first uploads have their own
+/// allowance and log line.
+#[cfg(windows)]
+pub(crate) fn room_status(budget: u64, used: u64, filled: u64, credited: bool) -> &'static str {
+    room_status_for(budget, used, filled, credited, room_real())
+}
+
+#[cfg(any(windows, test))]
+fn room_status_for(budget: u64, used: u64, filled: u64, credited: bool, guard_on: bool) -> &'static str {
+    if below_texture_floor(filled, Some(budget)) {
+        "room for ordinary uploads (under the automatic texture floor)"
+    } else if room_allowed(credited, budget, used, guard_on) {
+        "room for ordinary uploads"
+    } else if credited {
+        "no room for ordinary uploads (raw use near or over the DXGI budget)"
+    } else {
+        "no room for ordinary uploads"
+    }
+}
+
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
 /// allowance over the normal 72% line for slots that draw black until they
 /// have a host texture. 0 keeps the old strict line.
@@ -2281,6 +2370,57 @@ fn first_upload_allowance_mb() -> u64 {
             .unwrap_or(128)
             .clamp(0, 512)
     })
+}
+
+#[cfg(windows)]
+thread_local! {
+    static FIRST_UPLOAD_BUDGET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The background pass can admit a first upload based on the title's
+/// footprint and free space in the texture pool. Check again at allocation:
+/// placement can fail to find a usable range, and a new heap costs 64 MiB
+/// even if the texture fits in a few KiB (#3374).
+/// `VICTORY_FIRST_UPLOAD_VRAM_GUARD=0` restores the earlier admission for A/B runs.
+#[cfg(windows)]
+pub(crate) struct FirstUploadBudget(Option<bool>);
+
+#[cfg(windows)]
+impl FirstUploadBudget {
+    pub(crate) fn new() -> Self {
+        Self(FIRST_UPLOAD_BUDGET.replace(Some(false)))
+    }
+
+    /// Serialize first-upload budget checks with the allocations they admit.
+    pub(crate) fn lock_growth() -> Option<std::sync::MutexGuard<'static, ()>> {
+        static GROWTH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        FIRST_UPLOAD_BUDGET.get().is_some().then(|| GROWTH.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn deferred() -> bool {
+        FIRST_UPLOAD_BUDGET.get() == Some(true)
+    }
+
+    fn defer(bytes: u64) {
+        FIRST_UPLOAD_BUDGET.set(Some(true));
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1024) {
+            tracing::info!(bytes, deferred = n, "first texture uploads waiting for a new allocation to fit the video memory budget");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FirstUploadBudget {
+    fn drop(&mut self) {
+        FIRST_UPLOAD_BUDGET.set(self.0);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn first_upload_growth_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    memory.is_none_or(|[budget, used, ..]| bytes <= budget.saturating_sub(used))
 }
 
 /// A small, hard-capped allowance over the normal texture room line, spent
@@ -2334,6 +2474,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, wide
             0
         },
         card_budget,
+        texture_cap(),
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2378,6 +2519,7 @@ fn first_upload_decision(
     counted: u64,
     free_blocks: u64,
     widest_free: u64,
+    cap: Option<u64>,
 ) -> FirstUpload {
     let card_budget = memory.map_or(0, |[budget, ..]| budget);
     first_upload_decision_with_card_budget(
@@ -2391,6 +2533,7 @@ fn first_upload_decision(
         free_blocks,
         widest_free,
         card_budget,
+        cap,
     )
 }
 
@@ -2409,6 +2552,7 @@ fn first_upload_decision_with_card_budget(
     free_blocks: u64,
     widest_free: u64,
     whole_card_limit: u64,
+    cap: Option<u64>,
 ) -> FirstUpload {
     if room_ok {
         return FirstUpload::Allow;
@@ -2422,6 +2566,9 @@ fn first_upload_decision_with_card_budget(
         return FirstUpload::AllowanceOff;
     }
     let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    // A small host's cap ([`texture_cap`]) is a line of its own: a face may pass it
+    // by the same allowance it passes the card's line by, no more.
+    let ceiling = cap.map_or(ceiling, |cap| ceiling.min(cap.saturating_add(allowance_mb << 20)));
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23
@@ -2666,7 +2813,7 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, set
     }
 }
 
-/// What [`room`] weighs now, in MB, for the log: the card's budget, its
+/// What [`room`] weighs now, in bytes, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
 /// of title buffers and for render targets, and the line. `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
@@ -2677,23 +2824,21 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
         return None;
     }
     let [budget, used, ..] = memory?;
-    Some(
-        [
-            budget,
-            used,
-            crate::pool::texture_room(),
-            crate::shadow::card_room_kept(),
-            targets_room_kept(memory),
-            room_line(budget),
-            // What `room()` actually compares against, after the headroom
-            // kept inside the 72% line, and the texture bytes that count
-            // toward first uploads. Logging only the raw line made the
-            // starvation look like it began 20 seconds later than it did.
-            room_line(budget).saturating_sub(face_headroom_bytes()),
-            KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
-        ]
-        .map(|bytes| bytes >> 20),
-    )
+    let line = room_line(budget);
+    Some([
+        budget,
+        used,
+        crate::pool::texture_room(),
+        crate::shadow::card_room_kept(),
+        targets_room_kept(memory),
+        line,
+        // What `room()` actually compares against, after the headroom
+        // kept inside the 72% line, and the texture bytes that count
+        // toward first uploads. Logging only the raw line made the
+        // starvation look like it began 20 seconds later than it did.
+        line.saturating_sub(face_headroom_bytes()),
+        KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
+    ])
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2770,6 +2915,12 @@ fn fg_line_for(budget: u64, active: bool) -> u64 {
 /// [`fg_line_for`] when frame generation is live without an explicit reserve,
 /// else [`line_for`] it. An automatic frame-generation setting without an
 /// available backend caps this at 80 % to leave more room for other GPU work.
+/// The launcher's share for frame generation (`VICTORY_FRAMEGEN_ROOM_RESERVE`
+/// with its percent) holds until DLSS Frame Generation has presented: then
+/// the card's use holds its resources and the budget is the one with it on
+/// (RTX 5070 Ti, 1440p: use 10,689 to 11,029 MB, budget 15,227 to 14,033 MB
+/// at the first present), and the share would count it again. The line is
+/// then [`line_for`] the budget, as without frame generation.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2782,13 +2933,19 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     if percent.is_none() && !framegen_reserve && crate::streamline::framegen_live() {
         return fg_line_for(budget, crate::streamline::framegen_wanted() > 0);
     }
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    let framegen = (crate::streamline::framegen_available(), crate::streamline::framegen_made());
+    room_line_for(budget, percent, framegen_reserve, framegen)
 }
 
+/// [`room_line`]; `framegen`: whether a frame-generation backend is
+/// available, and whether DLSS Frame Generation has presented.
 #[cfg(any(windows, test))]
-fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
-    if framegen_reserve && !framegen_available {
+fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen: (bool, bool)) -> u64 {
+    if framegen_reserve && !framegen.0 {
         return budget / 100 * percent.unwrap_or(80).min(80);
+    }
+    if framegen_reserve && framegen.1 {
+        return line_for(budget);
     }
     if framegen_reserve
         && let Some(p) = percent
@@ -3604,19 +3761,29 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
 /// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
-/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
-/// goes on, at most `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep,
-/// until the card is under `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one
-/// less 10, 40 to the high one less 1). The high one, the low one and the
-/// cap in bytes.
+/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (50 to 97; unset, the
+/// texture queue's line, [`room_line`]) and goes on, at most
+/// `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep, until the card is
+/// under `VICTORY_SLOT_EVICT_LOW_PERCENT` (40 to the high one less 1;
+/// unset, the high one less 10 if that is set, else less 6). The high one
+/// and the low one (`None`: unset), and the cap in bytes.
+///
+/// A fixed 85 % under a queue line of 94 % lets go of textures in use while
+/// the queue still has room. RTX 5070 Ti, 1440p, frame generation, the
+/// intro's dialogue: shaders read 7,800 to 9,300 slots again after eviction
+/// put them to null with the frame-generation share (lines 78 and 72 %, 6
+/// runs); 1,800 to 2,000 with the queue's line after the first present (92
+/// and 86 %, 3 runs).
 #[cfg(windows)]
-fn slot_evict_settings() -> Option<(u64, u64, u64)> {
-    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+fn slot_evict_settings() -> Option<(Option<u64>, Option<u64>, u64)> {
+    static S: std::sync::OnceLock<Option<(Option<u64>, Option<u64>, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").map(|p| p.clamp(50, 97));
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT")
+                .or(high.map(|h| h.saturating_sub(10)))
+                .map(|p| p.clamp(40, high.unwrap_or(97) - 1));
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })
     })
@@ -3739,8 +3906,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         Some(((high, low, cap), [budget, used, ..])) => {
             let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(6).max(40));
+            let high = high.map_or(line_pct, |h| h.min(line_pct));
+            let low = low.unwrap_or(high).min(high.saturating_sub(6).max(40));
             // Counted as the texture queue counts it, what is kept for card
             // copies of buffers and for render targets included: else the
             // queue says "no room, new textures wait" while eviction, short
@@ -4461,6 +4628,17 @@ fn host_texture_as(
             )
         }
     } else {
+        let growth = if fills(desc) { FirstUploadBudget::lock_growth() } else { None };
+        if growth.is_some() {
+            // SAFETY: the host layout in `d` matches `D3D12_RESOURCE_DESC`.
+            let d3d_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+            // SAFETY: `host.device` is live and `d3d_desc` is a valid resource description.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(d3d_desc)) };
+            if info.SizeInBytes != u64::MAX && !first_upload_growth_fits(host.video_memory(), info.SizeInBytes) {
+                FirstUploadBudget::defer(info.SizeInBytes);
+                return None;
+            }
+        }
         // Never without zeros: unordered access (`VICTORY_NOT_ZEROED`).
         let level = if fills(desc) {
             1
@@ -7076,14 +7254,25 @@ float4 lit() : SV_Target { return 1.0; }
     fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
         const MIB: u64 = 1 << 20;
         let budget = 5_221 * MIB;
-        assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
-        assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
-        assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), true, (false, false)), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, (true, false)), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, (false, false)), budget / 100 * 86);
         // 16 GB class budget: fixed 1792 MiB reserve gives ~12.7 GB instead of flat 80% (~11.6 GB),
         // while a manual percent without `VICTORY_FRAMEGEN_ROOM_RESERVE` is obeyed verbatim.
         let budget_16g = 14_500 * MIB;
-        assert_eq!(room_line_for(budget_16g, Some(80), true, true), budget_16g - 1792 * MIB);
-        assert_eq!(room_line_for(budget_16g, Some(80), false, true), budget_16g / 100 * 80);
+        assert_eq!(room_line_for(budget_16g, Some(80), true, (true, false)), budget_16g - 1792 * MIB);
+        assert_eq!(room_line_for(budget_16g, Some(80), false, (true, false)), budget_16g / 100 * 80);
+    }
+
+    #[test]
+    fn the_frame_generation_share_goes_once_dlss_frame_generation_has_presented() {
+        const MIB: u64 = 1 << 20;
+        let budget = 14_033 * MIB;
+        assert_eq!(room_line_for(budget, Some(80), true, (true, false)), budget - 1792 * MIB);
+        assert_eq!(room_line_for(budget, Some(80), true, (true, true)), line_for(budget));
+        assert_eq!(room_line_for(budget, None, false, (true, true)), line_for(budget));
+        // A percent the player set (the launcher then sets no share) holds.
+        assert_eq!(room_line_for(budget, Some(80), false, (true, true)), budget / 100 * 80);
     }
 
     /// The room kept for render targets goes once the world's targets are
@@ -7190,6 +7379,34 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn first_upload_charges_the_actual_allocation() {
+        let mib = 1 << 20;
+        let budget = 7031 * mib;
+        let near = Some([budget, budget - 32 * mib, 0, 0]);
+        assert!(!super::first_upload_growth_fits(near, 64 * mib));
+        assert!(super::first_upload_growth_fits(near, mib));
+        let over = Some([budget, 8844 * mib, 0, 0]);
+        assert!(!super::first_upload_growth_fits(over, 64 * mib));
+        assert!(!super::first_upload_growth_fits(over, mib));
+        assert!(super::first_upload_growth_fits(None, 64 * mib));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_upload_deferral_does_not_mark_later_allocations() {
+        use super::FirstUploadBudget;
+        assert!(FirstUploadBudget::lock_growth().is_none());
+        {
+            let _budget = FirstUploadBudget::new();
+            FirstUploadBudget::defer(64 << 20);
+            assert!(FirstUploadBudget::deferred());
+        }
+        assert!(!FirstUploadBudget::deferred());
+        assert!(FirstUploadBudget::lock_growth().is_none());
+    }
+
     /// Once render targets settle, their reserve must stop vetoing the first
     /// upload of a slot that still draws black. The whole-card guard stays.
     #[test]
@@ -7216,7 +7433,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7258,7 +7476,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_old,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7272,7 +7491,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7290,7 +7510,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::WholeCard
         );
@@ -7322,7 +7543,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 free_blocks,
-                free_blocks
+                free_blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7364,6 +7586,7 @@ float4 lit() : SV_Target { return 1.0; }
                 0,
                 free_blocks,
                 widest,
+                None,
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
@@ -7391,6 +7614,37 @@ float4 lit() : SV_Target { return 1.0; }
         const { assert!(128 * MIB * 7 < 957 * MIB) };
     }
 
+    /// The cap on texture copies: 1 GB by default on a PC of under 24 GB of RAM,
+    /// none elsewhere; `VICTORY_TEXTURE_CAP_MB` sets it or (0, or not a number)
+    /// takes it off.
+    #[test]
+    fn small_hosts_hold_texture_copies_to_1_gb() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::texture_cap_for(true, None), Some(1024 * MIB));
+        assert_eq!(super::texture_cap_for(false, None), None);
+        assert_eq!(super::texture_cap_for(true, Some("0")), None);
+        assert_eq!(super::texture_cap_for(true, Some(" 3072 ")), Some(3072 * MIB));
+        assert_eq!(super::texture_cap_for(false, Some("1536")), Some(1536 * MIB), "asked on a large PC");
+        assert_eq!(super::texture_cap_for(true, Some("lots")), None);
+    }
+
+    /// A face over the card's line may pass the small host's cap by the allowance
+    /// and no more: the 2 GB cap, a face of 1 MiB, the card as 2026-11-29's run had it.
+    #[test]
+    fn a_first_upload_passes_the_cap_by_the_allowance_alone() {
+        const MIB: u64 = 1 << 20;
+        let memory = Some([6901 * MIB, 6612 * MIB, 6502 * MIB, 5562 * MIB]);
+        let cap = Some(2048 * MIB);
+        let decide = |filled: u64| super::first_upload_decision(memory, MIB, false, false, 128, filled, 0, 512 * MIB, 512 * MIB, cap);
+        assert_eq!(decide(2048 * MIB), super::FirstUpload::Allow, "at the cap: the allowance");
+        assert_eq!(decide(2175 * MIB), super::FirstUpload::FilledCeiling, "past the cap and its allowance");
+        // Without the cap the card's own ceiling (80 % of the budget) is the bound.
+        assert_eq!(
+            super::first_upload_decision(memory, MIB, false, false, 128, 2175 * MIB, 0, 512 * MIB, 512 * MIB, None),
+            super::FirstUpload::Allow
+        );
+    }
+
     /// Each guard that can refuse a never-uploaded slot is named, so a log
     /// can say whether the ceiling, the whole card, or a switch held it back.
     #[test]
@@ -7400,30 +7654,73 @@ float4 lit() : SV_Target { return 1.0; }
         let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
         let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0, None),
             super::FirstUpload::ExplicitBudget
         );
         assert_eq!(
-            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0, None),
             super::FirstUpload::NoMemory
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0, None),
             super::FirstUpload::AllowanceOff
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0, None),
             super::FirstUpload::FilledCeiling
         );
         // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
         // 7,051 MiB budget; a byte that fits in free blocks would not.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0, None),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0, None),
             super::FirstUpload::Allow
+        );
+    }
+
+    #[test]
+    fn the_room_log_honours_the_texture_floor() {
+        const MIB: u64 = 1 << 20;
+        let (budget, used) = (6_910 * MIB, 5_494 * MIB);
+        let credited = (5_494 - 873 + 115 + 629) * MIB < 5_272 * MIB;
+        assert!(!credited);
+        assert_eq!(
+            super::room_status_for(budget, used, 1_238 * MIB, credited, true),
+            "room for ordinary uploads (under the automatic texture floor)",
+        );
+        let floor = super::texture_floor_bytes(Some(budget));
+        assert_eq!(
+            super::room_status_for(budget, used, floor - 1, credited, true),
+            "room for ordinary uploads (under the automatic texture floor)",
+        );
+        assert_eq!(
+            super::room_status_for(budget, used, floor, credited, true),
+            "no room for ordinary uploads",
+        );
+    }
+
+    #[test]
+    fn the_room_log_honours_the_raw_budget_margin() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6_910 * MIB;
+        let used = budget - super::REAL_MARGIN;
+        let filled = 2_000 * MIB;
+        let credited = (used - 2_300 * MIB + 744 * MIB) < 5_272 * MIB;
+        assert!(credited);
+        assert_eq!(
+            super::room_status_for(budget, used - 1, filled, credited, true),
+            "room for ordinary uploads",
+        );
+        assert_eq!(
+            super::room_status_for(budget, used, filled, credited, true),
+            "no room for ordinary uploads (raw use near or over the DXGI budget)",
+        );
+        assert_eq!(
+            super::room_status_for(budget, used, filled, credited, false),
+            "room for ordinary uploads",
         );
     }
 
@@ -7444,7 +7741,7 @@ float4 lit() : SV_Target { return 1.0; }
         let decide = |largest| {
             super::first_upload_decision_with_card_budget(
                 Some([budget_now, used_now, 0, 0]), MIB, false, false, 128,
-                5_415 * MIB, 0, free_now, largest, card_limit,
+                5_415 * MIB, 0, free_now, largest, card_limit, None,
             )
         };
         assert_eq!(decide(2 * MIB), super::FirstUpload::Allow);
@@ -7468,6 +7765,7 @@ float4 lit() : SV_Target { return 1.0; }
                 free_blocks,
                 64 * MIB,
                 fg_limit,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7485,6 +7783,7 @@ float4 lit() : SV_Target { return 1.0; }
                 free_blocks,
                 free_blocks,
                 fg_limit,
+                None,
             ),
             super::FirstUpload::WholeCard
         );

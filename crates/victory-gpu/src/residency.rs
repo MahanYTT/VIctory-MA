@@ -32,6 +32,17 @@ fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
+/// A possible future pagefile expansion is not usable memory for a driver
+/// compile now. On constrained hosts use the same current commit headroom
+/// as memguard; otherwise texture admission can consume its entire reserve.
+fn admission_commit(current: u64, projected: u64, limited: bool) -> u64 {
+    if limited { current } else { projected.max(current) }
+}
+
+fn commit_for_admission(status: &MEMORYSTATUSEX) -> u64 {
+    admission_commit(status.ullAvailPageFile, available_commit(status), limited_host_ram())
+}
+
 /// How much more the system's commit limit can grow: Windows grows a
 /// system-managed pagefile (the default) when commit reaches the limit, up to
 /// three times the RAM (at least 4 GB) and an eighth of its volume, and a
@@ -207,7 +218,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(commit_for_admission(&status), Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -288,7 +299,9 @@ pub(crate) fn small_host_ram() -> bool {
 /// The default of a switch whose size follows [`small_host_ram`]: the value
 /// read decides when given, else the small host's value or the large one's.
 pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
-    scaled_default_with(small_host_ram(), found, small, large)
+    // The speculative L0 pools compete with compiler commit on 32 GiB too.
+    // Apply the small cache sizes without changing placement of live resources.
+    scaled_default_with(limited_host_ram(), found, small, large)
 }
 
 /// [`scaled_default`] with the host size a parameter, so a test can replay it.
@@ -307,8 +320,10 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+    let (physical, commit) = (status.ullAvailPhys, commit_for_admission(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    trim::look(physical, status.ullTotalPhys);
+    cache_files::look();
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -386,11 +401,18 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// Reclaim optional storage before the compiler is starved of current
+/// commit on limited hosts. This does not lower the compiler's safety floor.
+fn critical_floor(limited: bool, compile_floor: u64) -> u64 {
+    if limited { compile_floor.max(1536 * MIB) } else { 1536 * MIB }
+}
+
+/// True when commit is critically low or an allocation just failed with
+/// `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < critical_floor(limited_host_ram(), crate::memguard::floors().commit)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -405,9 +427,441 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// The process's cold memory is handed back to Windows when the PC runs short of memory, and
+/// for the process's size.
+///
+/// **On unless turned off**, on every PC: `VICTORY_LOW_MEMORY=0` (`victory play
+/// --keep-memory`) turns it off. For a day (30 November 2026) it was on by itself only where
+/// less than 48 GiB was installed. That was taken back: the session that stood still for
+/// 16.8 s (below) was on a PC of 64 GB with other programs open, so what counts is the memory
+/// free at the time, which the lines below go by, not the memory installed. Stand-ins for PCs
+/// with 32 and 16 GB needed it to get through the world's load at all (free memory at 263 and
+/// 144 MB). What it can do to the display driver, and what is done about that, is in
+/// [`quiet`] below. A line given outright (`VICTORY_TRIM_MB`, `VICTORY_TRIM_SET_MB`) is an
+/// ask of its own, also with it off; `VICTORY_TRIM=0` turns everything off.
+///
+/// When the PC runs short: below `VICTORY_TRIM_MB` MB free, or unless that is given below a
+/// tenth of the PC's memory, 3 GiB at least and 8 GiB at most.
+///
+/// Most of what the process holds in memory it does not touch. Measured on 2026-11-29 (RTX 3090
+/// Ti, 64 GB, the prologue at 2560x1440 with frame generation): a working set of 40.0 GB with
+/// 5.0 GB of the PC's memory left; emptied once from outside, 2.3 GB, and 3.8 GB half a minute
+/// later with the game running on, the PC's available memory at 24.5 GB and no frame of the
+/// seconds after over 62 ms (as before it). What lay there: 13.1 GB of the display driver's own
+/// shader cache files, mapped by it and read at the start; the title's heaps and pages as it
+/// left them; our own heaps; windows of title memory nothing reads again.
+///
+/// Windows takes such pages itself when memory runs out, but late, and then from every program
+/// at once: on that PC a play session with more held by other programs ran down to 2.6 GB free
+/// and stood still for 16.8 s. So the layer does it for its own process first, on a thread of
+/// its own: what is taken stays valid (a page touched again comes back without the disk while
+/// it is still in memory), pages locked for the card are not taken, and nothing the title or
+/// the layer reads changes.
+///
+/// It is done again no sooner than half a minute later, and two minutes later when the last
+/// one gave back less than 512 MB (the memory is then held by others, or in use).
+///
+/// **For its size too** (`VICTORY_TRIM_SET_MB`; `auto` unless turned off): whenever the
+/// process holds more than that in memory, whatever the PC has free, and then no sooner than
+/// two minutes after the last time. `auto` is two fifths of the PC's memory, 6 GiB at least
+/// and 20 at most. With the whole working set emptied every 30 s
+/// for a run the process stayed between 2 and 17 GB and the frames came as without (6.4 ms
+/// from one to the next and 58 over 50 ms, against 7.2 and 47). What Windows does with what it
+/// is handed: pages of files are free at once; pages the process had written stay in memory
+/// until something else wants the room, and only then go to the page file. With memory to
+/// spare the page file's use did not move through runs with this on (2,031 to 2,051 MB before,
+/// during and after); on a stand-in for a 16 GB PC it rose by 2.1 GB, pages of other programs.
+/// What the game committed is given back when it ends.
+///
+/// **Not while the display driver makes pipelines** ([`quiet`]). Three runs of thirty in which
+/// the working set was emptied in the first minute and a half stood still about 101 s in,
+/// where the game's world begins and its pipelines are first drawn, and the title ended itself
+/// as it does after a frame of half a minute (two of some 340 runs without did the same). The
+/// stacks of one (`run.rs`, the stall watch) have a thread of Direct3D's inside NVIDIA's
+/// `NvMemMapStoragex.dll`, the driver's store of compiled programs in mapped files, holding the
+/// driver's lock, and thirteen of our pipeline threads and one that translates a list waiting
+/// for it. The pages of those files had been taken out of the process shortly before. So for
+/// its size the working set is emptied only when no pipeline has been made or loaded for a
+/// minute and none waits to be; when the PC is short of memory, after ten seconds of that, or
+/// at once below a third of the line.
+mod trim {
+    use super::{GIB, MIB};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// When the last one ended (coarse ms; 0: none yet), and what it gave back, bytes.
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The line in bytes under which memory is short on a PC of `total` bytes; `None`: off.
+    pub(super) fn line(total: u64, off: bool, mb: Option<u64>) -> Option<u64> {
+        if off {
+            return None;
+        }
+        Some(mb.map_or((total / 10).clamp(3 * GIB, 8 * GIB), |mb| mb * MIB))
+    }
+
+    /// The size in bytes over which the process's memory is handed back whatever the PC has
+    /// free, on a PC of `total` bytes: a number of MB, or `auto` (two fifths of the PC's
+    /// memory, 6 GiB at least and 20 at most). `None`: not for its size.
+    pub(super) fn set_line(total: u64, off: bool, spec: Option<&str>) -> Option<u64> {
+        match spec.map(str::trim) {
+            _ if off => None,
+            None | Some("") | Some("0") => None,
+            Some("auto") => Some((total / 5 * 2).clamp(6 * GIB, 20 * GIB)),
+            Some(v) => v.parse::<u64>().ok().filter(|mb| *mb > 0).map(|mb| mb * MIB),
+        }
+    }
+
+    /// Whether the hand-backs are on (`VICTORY_LOW_MEMORY`): unless it is `0`.
+    pub(super) fn handing_back(spec: Option<&str>) -> bool {
+        spec.map(str::trim) != Some("0")
+    }
+
+    /// The two lines of a PC of `total` bytes: free memory under which, and the process's
+    /// size over which. `on`: the hand-backs are on ([`handing_back`]); `mb` and `set`:
+    /// lines given outright, which hold with them off too; `off`: nothing at all.
+    pub(super) fn lines(total: u64, on: bool, off: bool, mb: Option<u64>, set: Option<&str>) -> (Option<u64>, Option<u64>) {
+        let short = if on || mb.is_some() { line(total, off, mb) } else { None };
+        let size = match set {
+            Some(spec) => set_line(total, off, Some(spec)),
+            None if on => set_line(total, off, Some("auto")),
+            None => None,
+        };
+        (short, size)
+    }
+
+    /// The two lines here, as the switches give them (read once, and said once).
+    fn asked(total: u64) -> (Option<u64>, Option<u64>) {
+        static ASKED: OnceLock<(bool, Option<u64>, Option<String>, Option<String>)> = OnceLock::new();
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let (off, mb, set, low) = ASKED.get_or_init(|| {
+            (
+                std::env::var_os("VICTORY_TRIM").is_some_and(|v| v == "0"),
+                std::env::var("VICTORY_TRIM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()),
+                std::env::var("VICTORY_TRIM_SET_MB").ok(),
+                std::env::var("VICTORY_LOW_MEMORY").ok(),
+            )
+        });
+        let on = handing_back(low.as_deref());
+        let lines = lines(total, on, *off, *mb, set.as_deref());
+        if total != 0 && !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "handing the process's untouched memory back to Windows is {} ({}; the PC has {} MB installed): it is handed back {}",
+                if on { "on" } else { "off" },
+                if on { "the default; victory play --keep-memory turns it off" } else { "turned off: --keep-memory or VICTORY_LOW_MEMORY=0" },
+                total / MIB,
+                match lines {
+                    (None, None) => "never".to_owned(),
+                    (short, size) => format!(
+                        "{}{}",
+                        short.map_or(String::new(), |l| format!("below {} MB free", l / MIB)),
+                        size.map_or(String::new(), |l| format!("{}above {} MB held", if short.is_some() { ", and " } else { "" }, l / MIB)),
+                    ),
+                }
+            );
+        }
+        lines
+    }
+
+    /// How long after a trim that gave back `gave` bytes the next may come, ms.
+    pub(super) fn rest(gave: u64) -> u64 {
+        if gave < 512 * MIB { 120_000 } else { 30_000 }
+    }
+
+    fn working_set() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.WorkingSetSize as u64
+    }
+
+    /// Asked once a second with the PC's free and whole memory.
+    pub(super) fn look(physical: u64, total: u64) {
+        let (line, set) = asked(total);
+        let quiet = super::quiet();
+        let short = line.filter(|line| physical < *line && (quiet >= 10_000 || physical < *line / 3));
+        // (The process's size is asked for only where the PC is not short already.)
+        let large = if short.is_none() && quiet >= 60_000 { set.filter(|set| working_set() >= *set) } else { None };
+        if short.is_none() && large.is_none() {
+            return;
+        }
+        let now = crate::host::coarse_ms();
+        let last = LAST[0].load(Ordering::Relaxed);
+        let wait = rest(LAST[1].load(Ordering::Relaxed)).max(if short.is_some() { 0 } else { 120_000 });
+        if last != 0 && now.saturating_sub(last) < wait {
+            return;
+        }
+        if BUSY.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || {
+            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let (set, began) = (working_set(), std::time::Instant::now());
+            // SAFETY: our own process; the call takes pages out of its working set and changes
+            // nothing they hold.
+            let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+            let took = began.elapsed().as_millis();
+            let free = super::physical_free();
+            let gave = free.saturating_sub(physical);
+            let why = match (short, large) {
+                (Some(line), _) => {
+                    format!("the PC ran short of memory ({} MB free, under the line of {} MB)", physical / MIB, line / MIB)
+                }
+                (None, Some(line)) => {
+                    format!("the process held {} MB, over the line of {} MB (play --keep-memory: left with it)", set / MIB, line / MIB)
+                }
+                (None, None) => String::new(),
+            };
+            tracing::warn!(
+                target: "victory_gpu::memory",
+                "{why}: the process's memory it does not touch was handed back in {took} ms (VICTORY_TRIM=0: not done): \
+                 {} -> {} MB in the working set, {} MB free now{}",
+                set / MIB,
+                working_set() / MIB,
+                free / MIB,
+                if ok { "" } else { "; Windows refused" }
+            );
+            LAST[1].store(gave, Ordering::Relaxed);
+            LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+            BUSY.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long the display driver has been left alone, ms: since a host pipeline was last made or
+/// loaded, 0 while one waits to be made. Asked once a second (the sweep), which is how fine it
+/// is.
+fn quiet() -> u64 {
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::coarse_ms().max(1);
+    let made = crate::pipeline::made_so_far();
+    if crate::pipeline::making() > 0 || SEEN[0].swap(made, Ordering::Relaxed) != made || SEEN[1].load(Ordering::Relaxed) == 0 {
+        SEEN[1].store(now, Ordering::Relaxed);
+        return 0;
+    }
+    now.saturating_sub(SEEN[1].load(Ordering::Relaxed))
+}
+
+/// The display driver's shader cache files can be taken out of the process's memory once the
+/// driver has read them (`VICTORY_CACHE_FILES=1`; off unless asked for, see the end).
+///
+/// NVIDIA's driver keeps what it compiled in files of its own (`*.nvph`, in its `DXCache`
+/// folder) and maps them whole into the process that uses them. For this title they are large:
+/// one of 16 GB and one of 4 GB on the test PC, of 57 GB in that folder, because a pipeline
+/// kept in the layer's own library is only a short record there and the compiled programs are
+/// in the driver's files. Making the title's pipelines at the start reads most of them, and
+/// what was read stays in the process's memory for the run: 13.1 GB of the 40 GB the process
+/// held (10.1 of the 16 and 3.1 of the 4, by `QueryWorkingSetEx`), not touched again unless a
+/// new pipeline is made.
+///
+/// They are pages of a file, unchanged: taken out of the working set they are free memory at
+/// once (nothing is written anywhere), and a page the driver reads again comes back from
+/// Windows' own cache of the file. So they are taken out a minute and a half after the first
+/// sweep and every five minutes from then on (the driver reads more of them as pipelines are
+/// made), on a thread of its own. The mappings are looked for above the title's own addresses
+/// only (its page pool is slow to ask about, and none of this is there), by the name of the
+/// file behind them. Other drivers' files are left alone: not measured.
+///
+/// Measured on 2026-11-29: a pass takes 0.8 to 1.0 s on its thread and the frames around it
+/// are as without (three runs with a pass every 6 s, 111 passes: 6.7 and 7.2 ms from one frame
+/// to the next, 41 and 62 frames over 50 ms; without, 7.2 to 7.3 ms and 47 to 48); in a run it
+/// took 33,049 to 27,144 MB, in another 16,555 to 737 MB. It is off by default for one run of
+/// the seven: its game stood still 7 s after its only pass, as pipelines were first bound, and
+/// the title ended itself as it does after any long stall. That end is in 3 of 363 runs of
+/// those two days, on builds without this too, and 111 passes went by without it; so most
+/// likely chance, and not known. These are pages Windows takes first and for nothing when
+/// memory runs short ([`trim`] does it for the whole process), so nothing is lost by waiting
+/// for more runs.
+mod cache_files {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// When the next pass is due (coarse ms; 0: the first sweep has not been).
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// After the first sweep, and between passes, ms (`VICTORY_CACHE_FILES_S=<first>,<every>`
+    /// in seconds names others: a test).
+    const FIRST: u64 = 90_000;
+    const EVERY: u64 = 300_000;
+
+    fn times() -> (u64, u64) {
+        static TIMES: OnceLock<(u64, u64)> = OnceLock::new();
+        *TIMES.get_or_init(|| {
+            let asked = std::env::var("VICTORY_CACHE_FILES_S").ok();
+            let mut parts = asked.iter().flat_map(|v| v.split(',')).map(|p| p.trim().parse::<u64>().ok());
+            match (parts.next().flatten(), parts.next().flatten()) {
+                (Some(first), Some(every)) if every >= 1 => (first * 1000, every * 1000),
+                _ => (FIRST, EVERY),
+            }
+        })
+    }
+    /// Mappings smaller than this are not asked about.
+    const SMALLEST: usize = 64 << 20;
+    /// The title's memory lies below this, everything of the host's far above.
+    const HOST_FROM: usize = 1 << 40;
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_FILES").is_some_and(|v| v == "1"))
+    }
+
+    /// Whether a mapped file of that name is a shader cache of the display driver.
+    pub(super) fn is_cache(name: &str) -> bool {
+        name.rsplit(['\\', '/']).next().is_some_and(|file| file.len() > 5 && file.to_ascii_lowercase().ends_with(".nvph"))
+    }
+
+    /// Asked once a second.
+    pub(super) fn look() {
+        if !on() {
+            return;
+        }
+        let now = crate::host::coarse_ms().max(1);
+        let next = NEXT.load(Ordering::Relaxed);
+        if next == 0 {
+            NEXT.store(now + times().0, Ordering::Relaxed);
+            return;
+        }
+        // (Not while the driver is at these files: see `trim`.)
+        if now < next || super::quiet() < 60_000 || BUSY.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        NEXT.store(now + times().1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new().name("victory-cache-files".into()).spawn(|| {
+            pass();
+            BUSY.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn working_set() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.WorkingSetSize as u64
+    }
+
+    fn pass() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock};
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let began = std::time::Instant::now();
+        let before = working_set();
+        let (mut files, mut bytes) = (0u32, 0u64);
+        let mut at = HOST_FROM;
+        // SAFETY: questions about our own address space, and for a mapping of
+        // a cache file `VirtualUnlock` takes pages which are not locked out of the working set
+        // (it changes nothing they hold; a page read again comes back).
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            while VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+                let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+                if info.State == MEM_COMMIT && info.Type == MEM_MAPPED && size >= SMALLEST {
+                    let mut name = [0u16; 520];
+                    let n = K32GetMappedFileNameW(GetCurrentProcess(), base as *const _, name.as_mut_ptr(), name.len() as u32) as usize;
+                    if n > 0 && is_cache(&String::from_utf16_lossy(&name[..n.min(name.len())])) {
+                        files += 1;
+                        bytes += size as u64;
+                        // In pieces, so that no other thread's memory call waits long behind one.
+                        let mut piece = base;
+                        while piece < base + size {
+                            let len = (base + size - piece).min(64 << 20);
+                            VirtualUnlock(piece as *mut _, len);
+                            piece += len;
+                        }
+                    }
+                }
+                let Some(next) = base.checked_add(size.max(0x1000)) else { break };
+                at = next;
+            }
+        }
+        if files > 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let after = working_set();
+            // The first pass, and later ones that gave back a gigabyte or more.
+            if SAID.fetch_add(1, Ordering::Relaxed) == 0 || before.saturating_sub(after) >= 1 << 30 {
+                tracing::info!(
+                    target: "victory_gpu::memory",
+                    "the display driver's shader cache files ({files} mapped, {} MB) taken out of the process's memory in {} ms \
+                     (VICTORY_CACHE_FILES=1): {} -> {} MB in the working set, {} MB of the PC's memory free now",
+                    bytes >> 20,
+                    began.elapsed().as_millis(),
+                    before >> 20,
+                    after >> 20,
+                    super::physical_free() >> 20
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_hosts_do_not_spend_unallocated_pagefile_growth() {
+        assert_eq!(admission_commit(2 * GIB, 90 * GIB, true), 2 * GIB);
+        assert_eq!(admission_commit(2 * GIB, 90 * GIB, false), 90 * GIB);
+        assert_eq!(critical_floor(true, 4 * GIB), 4 * GIB);
+        assert_eq!(critical_floor(false, 4 * GIB), 1536 * MIB);
+        assert_eq!(critical_floor(true, 0), 1536 * MIB);
+    }
+
+    #[test]
+    fn memory_is_short_below_a_tenth_of_the_pc_within_three_and_eight_gib() {
+        use super::trim::{line, rest};
+        assert_eq!(line(64 * GIB, false, None), Some(64 * GIB / 10));
+        assert_eq!(line(16 * GIB, false, None), Some(3 * GIB));
+        assert_eq!(line(128 * GIB, false, None), Some(8 * GIB));
+        assert_eq!(line(64 * GIB, false, Some(12_000)), Some(12_000 * MIB));
+        assert_eq!(line(64 * GIB, true, Some(12_000)), None);
+        // For its size: not unless asked; `auto` by the PC's memory; a number is MB.
+        use super::trim::set_line;
+        assert_eq!(set_line(64 * GIB, false, None), None);
+        assert_eq!(set_line(64 * GIB, false, Some("0")), None);
+        assert_eq!(set_line(64 * GIB, false, Some("auto")), Some(20 * GIB));
+        assert_eq!(set_line(32 * GIB, false, Some("auto")), Some(32 * GIB / 5 * 2));
+        assert_eq!(set_line(8 * GIB, false, Some("auto")), Some(6 * GIB));
+        assert_eq!(set_line(64 * GIB, false, Some(" 24000 ")), Some(24_000 * MIB));
+        assert_eq!(set_line(64 * GIB, true, Some("auto")), None);
+        // On unless turned off, whatever the PC has installed; and what that turns on.
+        use super::trim::{handing_back, lines};
+        assert!(handing_back(None) && handing_back(Some("1")) && handing_back(Some("auto")) && handing_back(Some("")));
+        assert!(!handing_back(Some("0")) && !handing_back(Some(" 0 ")));
+        assert_eq!(lines(64 * GIB, false, false, None, None), (None, None));
+        assert_eq!(lines(64 * GIB, true, false, None, None), (Some(64 * GIB / 10), Some(20 * GIB)));
+        assert_eq!(lines(16 * GIB, true, false, None, None), (Some(3 * GIB), Some(16 * GIB / 5 * 2)));
+        // A line given outright holds with them off; nothing does with everything off.
+        assert_eq!(lines(64 * GIB, false, false, Some(20_000), None), (Some(20_000 * MIB), None));
+        assert_eq!(lines(64 * GIB, false, false, None, Some("auto")), (None, Some(20 * GIB)));
+        assert_eq!(lines(16 * GIB, true, true, Some(20_000), Some("auto")), (None, None));
+        // A trim that gave back little is not repeated for two minutes.
+        assert_eq!(rest(100 * MIB), 120_000);
+        assert_eq!(rest(4 * GIB), 30_000);
+    }
+
+    #[test]
+    fn the_drivers_shader_cache_files_are_told_by_their_name() {
+        use super::cache_files::is_cache;
+        assert!(is_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\0002a9ddd953f4b6.nvph"));
+        assert!(is_cache("33CBA9DDD953F4B6.NVPH"));
+        assert!(!is_cache(r"\Device\HarddiskVolume3\cache\host-pipelines.bin"));
+        assert!(!is_cache(r"\Device\HarddiskVolume3\a.nvph\shaders.rpf"));
+        assert!(!is_cache(".nvph"));
+        assert!(!is_cache(""));
+    }
 
     #[test]
     fn pagefile_entries_say_their_volume_and_largest_size() {
