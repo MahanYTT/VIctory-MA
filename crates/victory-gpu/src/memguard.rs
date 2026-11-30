@@ -23,6 +23,16 @@
 //! refused for that alone, compiles are let start one at a time. A floor of
 //! 3072 refused 4,182 compiles in one run.
 //!
+//! The commit left is counted as `crate::residency` counts it: the limit of
+//! the moment plus what the pagefiles may still grow by
+//! (`residency::available_commit`, `VICTORY_COMMIT_GROWTH=0` for the limit
+//! alone). Counted from the limit of the moment alone (`ullAvailPageFile`),
+//! a system-managed pagefile kept the guard at its floor through the whole
+//! world load: 1,325 to 1,354 compiles put off in each of three runs (RTX
+//! 5080, 32 GB, Series X, 1440p and 4K), the draws of those pipelines dropped
+//! and the game at 0.1 to 0.2 fps, with 3.9 GB left under the limit of the
+//! moment while the residency pass saw 83 GB that could still be committed.
+//!
 //! shortcut: the figures are the system's, read when asked, with no
 //! reservation: two threads that ask together can both be let through. The
 //! floors are large against any one compile, which covers that.
@@ -40,7 +50,8 @@ pub(crate) struct Figures {
     pub(crate) physical: u64,
     /// Physical memory available now.
     pub(crate) free_physical: u64,
-    /// Commit that can still be promised (the commit limit less the commit).
+    /// Commit that can still be promised: the commit limit less the commit,
+    /// plus what the pagefiles may still grow by.
     pub(crate) free_commit: u64,
 }
 

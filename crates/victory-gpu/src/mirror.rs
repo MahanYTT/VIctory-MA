@@ -261,7 +261,7 @@ impl Pass {
 /// nothing was recorded.
 pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> bool {
     let multiple = level();
-    if multiple == 0.0 || crate::pipeline::builder_runs() {
+    if multiple == 0.0 || crate::pipeline::rays_found() {
         return false;
     }
     let Some((cells, points, share, constant)) = crate::ambient::around() else {
@@ -306,7 +306,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let rtv = host.rtv(Some(&target), None);
+    let rtv = host.rtv(Some(target), None);
     let words = [level.to_bits(), decode.to_bits(), constant.to_bits(), 0];
     list.keep(cells);
     list.keep(points);
@@ -317,7 +317,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
     // the list); the buffer is the stand-in's, always in the unordered
     // access state.
     unsafe {
-        host.device.CreateShaderResourceView(&source, Some(&srv), cpu);
+        host.device.CreateShaderResourceView(source, Some(&srv), cpu);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetGraphicsRootSignature(&pass.root);
         l.SetPipelineState(&pipeline);

@@ -229,7 +229,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 }
 # AMD's FidelityFX DLLs: where VICTORY_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else victory.exe's.
 $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
-    @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $homeDir 'amd-fidelityfx')) |
+    @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
         Where-Object { (Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll')) -and
             ($FgType -ne 'fsr4' -or (Test-Path (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll'))) } | Select-Object -First 1
 }
@@ -237,13 +237,14 @@ if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
 # -FgType fsr4: AMD's PC upscaler takes the title's upscalings, as `victory play --fg-type fsr4` sets it up
 # (play.rs). Its scene at -Dlss's size, quality where that is off: with frame generation and no mode named the
-# layer keeps the scene at the output's size, with nothing upscaled.
+# layer keeps the scene at the output's size, which on an RX 9070 XT (2026-11-29) rendered 2560x1440 with
+# nothing upscaled and fell from about 22 to 3 fps once a save was loaded.
 if ($FgType -eq 'fsr4') {
     $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
     $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
-        Write-Host '85 MB, once). Without them the title upscales on its own.'
+        Write-Host '30 MB, once). Without them the title upscales on its own.'
     }
 }
 # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
@@ -313,7 +314,9 @@ if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
     $bindings = Join-Path $mnkHome 'bindings.ini'
     if (-not (Test-Path -LiteralPath $bindings)) {
         New-Item -ItemType Directory -Force -Path $mnkHome | Out-Null
-        Copy-Item -LiteralPath (Join-Path $repo 'bindings.ini') -Destination $bindings -ErrorAction SilentlyContinue
+        # A copy that fails when the file is there, so the player's own keys are never written over
+        # (a file made since the check above, or one the check could not see); as play.rs does it.
+        try { [System.IO.File]::Copy((Join-Path $repo 'bindings.ini'), $bindings, $false) } catch { }
     }
     if (Test-Path -LiteralPath $bindings) {
         $settings.VICTORY_MNK_BINDINGS = $bindings

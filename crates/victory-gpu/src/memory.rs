@@ -389,6 +389,20 @@ mod timing {
     }
 }
 
+/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
+/// free at once.
+#[allow(dead_code)]
+fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    match MEMORY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _waited = timing::Timed::new(&timing::WAIT);
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
 /// Per-list deduplication keys for [`ready`].
 const READ: usize = usize::MAX - 0x6d;
 

@@ -190,7 +190,7 @@ pub(super) fn create(
             }),
         );
     // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
-    // elsewhere): the log is the only place that says.
+    // elsewhere): the log is the only place that says (port of RB-404/VIctory-NVIDIA-AMD 0061fa29).
     let provider = provider_version(api, context);
     tracing::info!(
         render = ?asked.max_render,
@@ -211,14 +211,7 @@ fn provider_version(api: &Api, context: *mut *mut c_void) -> Option<String> {
         name: *const std::ffi::c_char,
     }
     const _: () = assert!(size_of::<ProviderVersion>() == 32);
-    let mut asked = ProviderVersion {
-        header: Header {
-            kind: GET_PROVIDER_VERSION,
-            next: null_mut(),
-        },
-        id: 0,
-        name: null(),
-    };
+    let mut asked = ProviderVersion { header: Header { kind: GET_PROVIDER_VERSION, next: null_mut() }, id: 0, name: null() };
     // SAFETY: a live context just made and a descriptor to fill, as ffx_api.h gives them.
     if unsafe { (api.query)(context, &mut asked.header) } != OK || asked.name.is_null() {
         return None;

@@ -618,6 +618,10 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u32 0, u32 0, u8 0x40,
+        // u8 first user-data dword, u8 count of 0x41 records, u8 0; records
+        // from +0x18 (compute, issue 3831).
+        0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1716,6 +1720,27 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
         v2.push(0);
         assert!(loose_metadata(&v2).is_err());
+    }
+
+    /// Synthetic version-`0x403` metadata (compute header + four resource bindings).
+    #[test]
+    fn loose_metadata_reads_version_0x403() {
+        let mut meta = vec![0u8; 0x18];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&0x60u32.to_le_bytes());
+        meta[20..24].copy_from_slice(&[0x40, 4, 4, 0]);
+        meta.extend(record(0x41, 1, 4, 0, 3, 4, 0, 11));
+        meta.extend(record(0x41, 0, 3, 0, 266, 8, 4, 0));
+        meta.extend(record(0x41, 3, 3, 8, 23, 8, 4, 0));
+        meta.extend(record(0x41, 2, 3, 16, 27, 4, 4, 0));
+        meta.extend(record(0x42, 0, 0, 0, 266, 0, 0, 0));
+        meta.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 4));
+        assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
     }
 
     #[test]

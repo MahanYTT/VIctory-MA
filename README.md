@@ -129,12 +129,15 @@ Matches the first hardware adapter containing the string (case-insensitive). Ver
 
 | Key | Action |
 | --- | --- |
-| **F1** | Open/close the settings menu (DLSS, Frame Gen, FPS cap, console profile, Gray Shadow Lift, controls, save export/import, key bindings). Lines marked `LIVE` apply immediately; **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
+| **F1** | Open/close the settings menu (arrow keys + Enter, or mouse hover/click/scroll; controller nav via `VICTORY_MENU_PAD=menu` or `1` for L3+R3). Configures DLSS, Frame Gen, FPS cap, console profile, Gray Shadow Lift, `VEHICLE AUTO-CENTER`, controls, save export/import, and key bindings. **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
 | **F3** | Toggle the live telemetry overlay (FPS, FG FPS, frame times, draws, GPU/CPU busy %, RAM/VRAM). |
-| **F8** | Toggle vehicle camera auto-center bypass live (`VICTORY_VEHICLE_AUTO_CENTER=1` re-enables stock centering). |
+| **F8** | Toggle vehicle camera auto-center bypass live (`VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables stock centering). |
 | **F9** | Manually toggle mouse cursor capture. |
 | **`[` / `]`** | Decrease / increase mouse sensitivity by 15%. |
 | **Alt + Enter** | Toggle borderless fullscreen. |
+
+- **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 DualSense/DualShock pads, and generic HID / DirectInput pads (buttons configurable via `victory.exe pads` and `VICTORY_PAD_BUTTONS=`; `VICTORY_GENERIC_PADS=0` / `VICTORY_DUALSENSE=0` disable them).
+- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by default; `=0` falls back to `VICTORY_MOUSE_CAPTURE` / **F1 > MOUSE AND KEYBOARD** with `bindings.ini`). Full reference below.
 
 <details>
 <summary><strong>Full Mouse, Keyboard, DualSense, HID Pad & F1 Controller Navigation Reference</strong></summary>
@@ -239,7 +242,7 @@ cargo build --release --locked -p victory
 
 Check [docs/troubleshooting.md](docs/troubleshooting.md) and [docs/windows-memory.md](docs/windows-memory.md) first. When opening an issue on [VIctory-MA Issues](https://github.com/MahanYTT/VIctory-MA/issues), please state your **GPU**, **Windows version**, **release version** (`victory.exe --version`), and attach **both logs**:
 
-1. **Play log**: `%LOCALAPPDATA%\victory\logs\` — newest `victory-nvidia-play-<date>-<time>-<pid>.log` (or `victory-nvidia-<date>-<time>.log` from the script launcher; printed on the `Log:` startup line).
+1. **Play log**: `%LOCALAPPDATA%\victory\logs\` — newest `victory-ma-play-<date>-<time>-<pid>.log` (or `victory-ma-<date>-<time>.log` from the script launcher; printed on the `Log:` startup line).
 2. **Crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` and the newest `victory-<date>-<time>-<pid>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` (run `victory.exe config` if you use `VICTORY_HOME`).
 
 ---
@@ -252,6 +255,7 @@ Check [docs/troubleshooting.md](docs/troubleshooting.md) and [docs/windows-memor
 | [docs/dlss.md](docs/dlss.md) | NVIDIA Streamline, DLSS Super Resolution, Frame Generation, and env switches |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common startup, driver, black-screen, and runtime fixes |
 | [docs/windows-memory.md](docs/windows-memory.md) | Commit budget, pagefile, and 8 GB VRAM / 32 GB RAM tuning |
+| [docs/unified-memory-classes.md](docs/unified-memory-classes.md) | Copy-back by memory class (opt-in switches skipping unread write-back) |
 | [docs/rig-launcher.md](docs/rig-launcher.md) | `Play-MyRig.cmd` auto-tuning wrapper and log summarizer |
 | [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | Ray tracing status and indirect light/reflection estimates |
 | [docs/findings.md](docs/findings.md) | Measured frame-time and GPU/CPU optimization findings |

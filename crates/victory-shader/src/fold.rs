@@ -51,6 +51,11 @@ const EXEC_HI: u8 = 127;
 const SCC: u8 = 253;
 /// VGPRs past the twins the rewrite uses itself.
 const TEMP_VGPRS: u16 = 2;
+const HOST_MAX_REGS: u16 = 255;
+
+pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
+    2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
+}
 
 /// Whether console wave64 compute programs that a 32-lane host cannot run in
 /// another exact form are folded: only with `VICTORY_WAVE_FOLDED=1`. Off by
@@ -1659,9 +1664,18 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
                 if !f.independent(inst, name) {
                     f.flush();
                 }
-                f.settle(live_in[i]);
+                let effects = crate::ir::machine_effects(inst, true, n);
+                let overwrites_exec = effects.as_ref().is_some_and(|(r, w)| {
+                    !r.contains(&Reg::S(EXEC_LO))
+                        && !r.contains(&Reg::S(EXEC_HI))
+                        && w.contains(&Reg::S(EXEC_LO))
+                        && w.contains(&Reg::S(EXEC_HI))
+                });
+                if !overwrites_exec {
+                    f.settle(live_in[i]);
+                }
                 f.scalar_inst(i, name, live[i], flows[i]).map_err(err)?;
-                let writes_exec = crate::ir::machine_effects(inst, true, n)
+                let writes_exec = effects
                     .is_some_and(|(_, w)| w.contains(&Reg::S(EXEC_LO)) || w.contains(&Reg::S(EXEC_HI)));
                 if writes_exec {
                     f.dirty = true;
