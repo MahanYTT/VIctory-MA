@@ -818,7 +818,18 @@ fn counted(piece: Piece, small: u64, made: bool) {
 
 /// The log's line of [`stats_on`].
 fn stats() {
-    let c = lock(&TEXTURES).census();
+    let mut c = lock(&TEXTURES).census();
+    let s = lock(&SMALL).census();
+    c.blocks += s.blocks;
+    c.empty += s.empty;
+    c.free += s.free;
+    c.ranges += s.ranges;
+    c.largest = c.largest.max(s.largest);
+    c.wide += s.wide;
+    c.resting += s.resting;
+    for (dst, src) in c.full.iter_mut().zip(s.full) {
+        *dst += src;
+    }
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
@@ -861,7 +872,12 @@ fn stats() {
 /// For the memory line: texture blocks by how full they are ([`Pool::fullness`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn texture_fullness() -> [u64; 4] {
-    lock(&TEXTURES).fullness()
+    let mut out = lock(&TEXTURES).fullness();
+    let small = lock(&SMALL).fullness();
+    for (dst, src) in out.iter_mut().zip(small) {
+        *dst += src;
+    }
+    out
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.

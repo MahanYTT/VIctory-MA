@@ -32,6 +32,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// What `name` is set to by the file now, if it is. Costs one atomic load
 /// when `VICTORY_HOT_AB` is unset.
 pub(crate) fn over(name: &str) -> Option<String> {
+    let _ = run();
     if !ACTIVE.load(Relaxed) {
         return None;
     }
@@ -143,7 +144,7 @@ fn run() -> &'static Mutex<Option<Run>> {
             let now = Instant::now();
             ACTIVE.store(true, Relaxed);
             tracing::info!("hot-ab: following {}", PathBuf::from(&path).display());
-            Run {
+            let mut r = Run {
                 path: path.into(),
                 seen: None,
                 checked: now - CHECK_EVERY,
@@ -153,7 +154,9 @@ fn run() -> &'static Mutex<Option<Run>> {
                 began: now,
                 logged: now,
                 frames: Vec::new(),
-            }
+            };
+            r.reload(now);
+            r
         });
         Mutex::new(run)
     })

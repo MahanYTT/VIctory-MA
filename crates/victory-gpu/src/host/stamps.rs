@@ -68,9 +68,10 @@ pub(crate) fn timeline_stamps() -> Vec<(u64, u64)> {
 
 /// The stamps are used from the first again, for the next timeline.
 pub(crate) fn timeline_restart() {
+    crate::host::settle_for_fence();
     if let Some(Some(stamps)) = STAMPS.get() {
-        // SAFETY: the mapping holds twice `MOST` tick counts; the card wrote
-        // them some frames ago.
+        // SAFETY: the mapping holds twice `MOST` tick counts; the fence above
+        // settled all GPU timestamp writes from the previous timeline.
         unsafe { std::ptr::write_bytes(stamps.back as *mut u8, 0, 16 * MOST) };
     }
     NEXT.store(0, Ordering::Relaxed);

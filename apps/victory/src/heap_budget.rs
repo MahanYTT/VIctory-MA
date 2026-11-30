@@ -35,7 +35,7 @@
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
-use super::native_1440p::{RETAIL_BUILD, same};
+use super::native_1440p::{RETAIL_BUILD, allow_modded, same};
 
 /// The Series X's table: its total, then nine heap sizes.
 const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
@@ -55,7 +55,7 @@ pub(super) fn rt_heap_asked() -> Option<u64> {
 /// Patches `image`: heap 2 is `bytes` long and the total grows by as much.
 pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the render-target heap is only known for the retail build {RETAIL_BUILD}"
     );
     let total = u64::from_le_bytes(*field::<8>(image, SERIES_X_TABLE)?);
@@ -88,7 +88,7 @@ pub(super) fn scene_pool_asked() -> Option<u32> {
 /// per-unit array lies in a section of its own, whose RVA is returned.
 pub(super) fn prepare_scene_pool(image: &mut PreparedImage, units: u32) -> Result<u32> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the scene pool is only known for the retail build {RETAIL_BUILD}"
     );
     ensure!(units > STOCK_UNITS && units <= 0xffff, "the scene pool asked for is not bigger than the stock one");

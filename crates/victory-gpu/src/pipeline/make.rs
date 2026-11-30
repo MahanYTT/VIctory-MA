@@ -1910,7 +1910,8 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// the cache saved (at most every 20 s).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
-    if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+    let peak = PEAK.swap(0, Ordering::Relaxed);
+    if peak >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -1920,7 +1921,7 @@ fn drained() {
         );
     }
     super::refused::summary(false);
-    super::library::save(false);
+    super::library::save(peak >= 64);
 }
 
 #[cfg(test)]

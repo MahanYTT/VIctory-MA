@@ -4835,7 +4835,7 @@ impl HostHeap {
     /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
     /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
     /// A slot being made is in use, so it is not one to let go.
-    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize, cutoff: u64) -> Option<bool> {
         if self.id != slot.heap_id {
             return None;
         }
@@ -4847,6 +4847,10 @@ impl HostHeap {
             return (self.raw_in(index) != Some(raw)).then_some(false);
         }
         if key != slot.key || self.raw_in(index) != Some(raw) {
+            return None;
+        }
+        // A readback may have landed between the eviction scan and this reset.
+        if crate::sampled::sampled_since(index, cutoff) == Some(true) {
             return None;
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)

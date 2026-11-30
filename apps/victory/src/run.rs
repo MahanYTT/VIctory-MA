@@ -473,7 +473,8 @@ pub fn run(
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
     apply_title_patches(&mut prepared, build, upscaler.is_none())?;
-    if hash.as_str() == native_1440p::RETAIL_BUILD {
+    let title_watchdog = std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1");
+    if !title_watchdog && (native_1440p::allow_modded() || hash.as_str() == native_1440p::RETAIL_BUILD) {
         match native_1440p::prepare_watchdog_timeout(&mut prepared) {
             Ok(()) => println!("watchdog       title hang timeout raised from 30 s to 300 s (shader compilation)"),
             Err(e) => println!("watchdog       title hang timeout was not raised: {e:#}"),

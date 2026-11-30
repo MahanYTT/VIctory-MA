@@ -204,40 +204,6 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
-    let dot = u16::from(b'.');
-    let has_parent = tail
-        .split(|c| SEPARATORS.contains(c))
-        .any(|part| part == [dot, dot]);
-    let mut out = root.to_vec();
-    if has_parent {
-        // Clamp `..` at the virtual drive root so `G:\..\secret` stays inside `root`.
-        let backslash = u16::from(b'\\');
-        while out.len() > 3 && out.last().is_some_and(|c| SEPARATORS.contains(c)) {
-            out.pop();
-        }
-        if out.len() == 3 && out[1] == u16::from(b':') && SEPARATORS.contains(&out[2]) {
-            out.pop();
-        }
-        let mut parts: Vec<&[u16]> = Vec::new();
-        for part in tail.split(|c| SEPARATORS.contains(c)) {
-            match part {
-                [] => {}
-                [d] if *d == dot => {}
-                [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-                _ => parts.push(part),
-            }
-        }
-        if parts.is_empty() {
-            out.push(backslash);
-        } else {
-            for part in parts {
-                out.push(backslash);
-                out.extend_from_slice(part);
-            }
-        }
-        out.push(0);
-        return Some(out);
-    }
     // `..` stops at the drive's root, as it does on the console and in the
     // verbatim form above. The host's own clean-up of a plain path clamps
     // `..` at the host volume's root instead, so a title path with enough of
@@ -246,12 +212,26 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if let Some((parts, trailing)) = clean_path(tail) {
         let mut out = prefix.to_vec();
         out.extend_from_slice(root);
-        for part in parts {
-            out.push(b'\\'.into());
-            out.extend_from_slice(part);
+        let prefix_len = prefix.len();
+        while out.len() > prefix_len + 3 && out.last().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.pop();
         }
-        if trailing {
+        if out.len() == prefix_len + 3
+            && out[prefix_len + 1] == u16::from(b':')
+            && SEPARATORS.contains(&out[prefix_len + 2])
+        {
+            out.pop();
+        }
+        if parts.is_empty() {
             out.push(b'\\'.into());
+        } else {
+            for part in parts {
+                out.push(b'\\'.into());
+                out.extend_from_slice(part);
+            }
+            if trailing {
+                out.push(b'\\'.into());
+            }
         }
         out.push(0);
         return Some(out);
@@ -1332,13 +1312,17 @@ fn bounced_read(
         unsafe { *read = total };
     }
     if !overlapped.is_null() {
-        // The title's OVERLAPPED says it is done, with how much.
-        // SAFETY: its Internal (status) and InternalHigh (bytes).
+        // The title's OVERLAPPED says it is done, with how much, and signals its event if set.
+        // SAFETY: its Internal (status), InternalHigh (bytes), and hEvent (HANDLE at +24).
         unsafe {
             (overlapped as *mut u64).write_unaligned(0);
             (overlapped as *mut u64)
                 .add(1)
                 .write_unaligned(u64::from(total));
+            let event = (overlapped as *const u64).add(3).read_unaligned() as usize;
+            if (event & !1) != 0 {
+                windows_sys::Win32::System::Threading::SetEvent((event & !1) as *mut c_void);
+            }
         }
     }
     1

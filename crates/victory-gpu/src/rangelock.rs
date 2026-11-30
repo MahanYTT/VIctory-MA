@@ -23,8 +23,10 @@ pub(crate) const ALL: Range = (0, usize::MAX);
 
 pub(crate) struct RangeLock {
     state: Mutex<State>,
-    /// A reader went, or the writer went.
-    changed: Condvar,
+    /// A reader left: only a waiting writer cares.
+    writer_cv: Condvar,
+    /// A writer finished: blocked readers care.
+    readers_cv: Condvar,
     /// Held by the one writer.
     writer: Mutex<()>,
 }
@@ -72,7 +74,8 @@ impl RangeLock {
     pub(crate) const fn new() -> Self {
         RangeLock {
             state: Mutex::new(State { writing: Vec::new(), reading: Vec::new(), next: 0 }),
-            changed: Condvar::new(),
+            writer_cv: Condvar::new(),
+            readers_cv: Condvar::new(),
             writer: Mutex::new(()),
         }
     }
@@ -87,7 +90,7 @@ impl RangeLock {
         let r = (r.0, r.1.max(r.0.saturating_add(1)));
         let mut s = self.state();
         while meets_any(&s.writing, r) {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = self.readers_cv.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         self.enter(s, r)
     }
@@ -118,7 +121,7 @@ impl RangeLock {
         debug_assert!(s.writing.is_empty());
         s.writing = ranges;
         while s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r)) {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = self.writer_cv.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         drop(s);
         RangeWrite { lock: self, _writer: writer }
@@ -139,18 +142,17 @@ pub(crate) struct RangeRead<'a> {
 impl Drop for RangeRead<'_> {
     fn drop(&mut self) {
         let mut s = self.lock.state();
-        // Only a writer waits for readers. An unrelated reader cannot make
-        // that writer's predicate true, so don't wake it (or the readers
-        // waiting behind it) for traffic outside its ranges.
+        // Only the writer waits for readers; notify only `writer_cv` once no conflicting reader remains.
         let wake = if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
             let (r, _) = s.reading.swap_remove(i);
             meets_any(&s.writing, r)
+                && !s.reading.iter().any(|&(rem, _)| meets_any(&s.writing, rem))
         } else {
             false
         };
         drop(s);
         if wake {
-            self.lock.changed.notify_all();
+            self.lock.writer_cv.notify_one();
         }
     }
 }
@@ -163,7 +165,7 @@ pub(crate) struct RangeWrite<'a> {
 impl Drop for RangeWrite<'_> {
     fn drop(&mut self) {
         self.lock.state().writing.clear();
-        self.lock.changed.notify_all();
+        self.lock.readers_cv.notify_all();
         // `_writer` goes after this: the next writer begins.
     }
 }

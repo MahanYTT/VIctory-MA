@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
+/// Direct dispatch statistics for face-relocation compute shader `CS_DefragHeap_ComputeRelocations`.
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
 static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -2076,9 +2076,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         crate::descriptor::host::clear_list_views();
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, true);
         }
@@ -2737,21 +2736,6 @@ impl State {
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
-        // The tracking of what the host list already has (`host_roots` and the
-        // rest) is valid for one recording of one host list: another list, or
-        // the same list after a reset began a new recording, has none of it
-        // bound, so the tracking is cleared when either changed. Without
-        // this, a pipeline whose root signature the previous recording bound
-        // skipped `Set*RootSignature` on the new recording, whose draws the
-        // driver refused at `Close` (0x80070057).
-        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
-        if self.host_list != list_now {
-            self.host_list = list_now;
-            self.host_pipeline = 0;
-            self.host_roots = [0; 2];
-            self.host_heaps = [0; 2];
-            self.host_heaps_set = false;
-        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2864,6 +2848,16 @@ impl State {
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
+        // Reset cached per-recording host bindings when switching lists or epochs,
+        // including compute dispatches that call `bind` without `prepare_for`.
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3996,11 +3990,8 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
+        let new_frame = FRAME.load(Ordering::Relaxed) != frame;
+        if !is_bake && !(new_frame && early_ms > 0) {
             return;
         }
         let Some(heap) = self
@@ -4015,6 +4006,13 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        if first {
+            BAKED_MS.store(0, Ordering::Relaxed);
+        }
+        if !is_bake && !(first && early_ms > 0) {
+            return;
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -4313,6 +4311,14 @@ impl State {
                 return false;
             }
         }
+        before(1, || {
+            // The slots of textures whose first level with memory (levels
+            // on demand), or whose host copy for one with more levels,
+            // changed since the last pass are made again from it; those
+            // whose new view's upload has run are made from that.
+            host.texture_views_remade();
+            host.texture_slots_flip();
+        });
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -4336,14 +4342,6 @@ impl State {
                 host.texture_slots_bake_written(frame);
             }
             host.texture_slots_short(frame);
-        });
-        before(1, || {
-            // The slots of textures whose first level with memory (levels
-            // on demand), or whose host copy for one with more levels,
-            // changed since the last pass are made again from it; those
-            // whose new view's upload has run are made from that.
-            host.texture_views_remade();
-            host.texture_slots_flip();
         });
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
@@ -4610,14 +4608,10 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut small_made_here = false;
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = None;
-            // Pre-checked for `View::Placed` on a full card so slots with no
-            // host copy that cannot be admitted as a first upload skip the
-            // kernel `VirtualQuery` (`mapped_bytes`) and `away` lock.
-            let mut made_checked: Option<bool> = None;
-            let mut room_first_checked: Option<(bool, bool)> = None;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index)
@@ -4630,28 +4624,6 @@ impl State {
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
-                if !room {
-                    let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                    made_checked = Some(made);
-                    if !made {
-                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                        let room_first = visible && rest(6, || crate::resource::room_for_first_upload(memory, len, &mut widest_free));
-                        if !room_first {
-                            refused += 1;
-                            outcome(slot_outcome::HELD);
-                            if full_card_pass() {
-                                tells.tell(index, write, Told::Held(held_due_frame(frame, most, visible)));
-                                if refused >= 128 {
-                                    break;
-                                }
-                            } else if refused > 128 {
-                                break;
-                            }
-                            continue;
-                        }
-                        room_first_checked = Some((visible, true));
-                    }
-                }
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -4710,9 +4682,7 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room && is_texture {
-                let made = made_checked.unwrap_or_else(|| {
-                    rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
-                });
+                let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
                     // A slot with no host texture at all is the black face:
@@ -4720,11 +4690,9 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    let (visible, room_first) = room_first_checked.unwrap_or_else(|| {
-                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                        let ok = visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free));
-                        (visible, ok)
-                    });
+                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                    let room_first = visible
+                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free));
                     if room_first {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         let (admission, epoch) = first_upload_reserve(reserve, memory, has_commit);
@@ -4775,6 +4743,7 @@ impl State {
                         };
                     if small {
                         small_made += 1;
+                        small_made_here = true;
                     } else if first_upload.is_none() {
                         refused += 1;
                         outcome(slot_outcome::HELD);
@@ -4818,7 +4787,12 @@ impl State {
                 served = false;
                 break;
             }
-            let reuse_only = first_upload.is_some() && !baking && sync.is_none() && crate::resource::first_upload_reuse_only(memory);
+            let reuse_only = !baking
+                && sync.is_none()
+                && ((first_upload.is_some()
+                    && (crate::resource::first_upload_reuse_only(memory)
+                        || !crate::resource::dynamic_texture_cap_fits(memory, placed_len)))
+                    || (small_made_here && !crate::resource::small_under_ceiling(memory)));
             let _texture_budget = crate::pool::restrict_texture_growth(reuse_only);
             let upload_budget = first_upload
                 .filter(|_| frame_pass && crate::toggled!("VICTORY_FIRST_UPLOAD_VRAM_GUARD"))

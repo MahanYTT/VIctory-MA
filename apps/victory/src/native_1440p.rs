@@ -36,7 +36,7 @@ pub(super) fn same(bytes: &[u8], hash: &str) -> bool {
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const ALLOW_MODDED_ENV: &str = "VICTORY_ALLOW_MODDED";
 
-fn allow_modded() -> bool {
+pub(super) fn allow_modded() -> bool {
     std::env::var(ALLOW_MODDED_ENV).as_deref() == Ok("1")
 }
 
@@ -280,8 +280,8 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// temporal resolve, 1.6 ms).
 pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "the renderer selection is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the renderer selection is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90];
@@ -350,8 +350,8 @@ const SERIES_X_TRANSIENT_PAGES: u32 = 0x2c60;
 /// preventing early `Game Init` OOM (`int3` at `+0x2219650` and `+0x2473e88`).
 pub(super) fn prepare_series_s_gpu_pool(image: &mut PreparedImage) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "the Series S GPU pool is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the Series S GPU pool is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     // Validate both stock sites before writing either.
     ensure!(
@@ -391,8 +391,8 @@ const WATCHDOG_SITES: [(u32, u8); 9] = [
 /// shader and PSO compilation bursts do not trigger an intentional crash.
 pub(super) fn prepare_watchdog_timeout(image: &mut PreparedImage) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "the hang watchdog timeout is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the hang watchdog timeout is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     let stock = STOCK_WATCHDOG_SECS.to_le_bytes();
     for &(rva, op) in &WATCHDOG_SITES {
@@ -416,8 +416,8 @@ pub(super) fn prepare_watchdog_timeout(image: &mut PreparedImage) -> Result<()> 
 /// stock value first.
 pub(super) fn prepare_native_scene(image: &mut PreparedImage) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "the full-size scene is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the full-size scene is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");

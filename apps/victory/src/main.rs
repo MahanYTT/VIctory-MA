@@ -630,8 +630,10 @@ fn main() -> Result<()> {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
             // An explicit request also runs when the automatic preload already completed.
-            if preload || ready.warmup_mark.is_some() {
-                play::preload(&ready.exe, ready.warmup_mark.as_deref());
+            // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
+            let mark = play::preload_needed(&ready, clear);
+            if preload || mark.is_some() {
+                play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -649,10 +651,16 @@ fn main() -> Result<()> {
         }
         return done;
     }
-    // Their shader cache key and pipelines must be the ones a start uses.
+    // Their shader cache key and pipelines must be the ones a start uses,
+    // and standalone shaders/warm/preload clear stale translator artifacts and
+    // stamp `translator.txt` so the next `victory play` keeps what they built.
     #[cfg(windows)]
     if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         play::apply_defaults();
+        if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
+            play::clear_stale_shaders(named_cache);
+        }
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -770,25 +778,14 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
-            // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
-            // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
-            // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
-            // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
-            // game. Only a start that runs the title loads it (`victory run` without `--execute`
-            // binds the image and stops).
-            // (A DLL the launcher names wins: one MFG Unlocker, not two.)
+            // The script launcher shares `play`'s MFG setup before the device and Streamline.
             #[cfg(windows)]
             if execute {
-                if std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
-                    play::load_mfg();
-                } else {
-                    play::load_mfg_from_menu();
-                }
+                play::load_mfg();
             }
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
+            #[cfg(windows)]
             play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -979,6 +976,7 @@ mod tests {
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    #[cfg(windows)]
     #[test]
     fn windows_is_not_wine() {
         assert!(!super::on_wine());

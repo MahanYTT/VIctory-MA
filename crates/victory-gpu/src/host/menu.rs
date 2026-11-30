@@ -220,6 +220,17 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
+/// The name a row is shown under: the DLSS row says so when AMD's own upscaler runs in
+/// DLSS's place (`--fg-type fsr4` / `VICTORY_PC_FSR=1`), where it read plain "DLSS < OFF >".
+fn label_of(item: &Item) -> &'static str {
+    static FSR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if item.var == "VICTORY_MENU_DLSS" && *FSR.get_or_init(|| std::env::var_os("VICTORY_PC_FSR").is_some_and(|v| v == "1")) {
+        "DLSS (AMD FSR IS ON)"
+    } else {
+        item.label
+    }
+}
+
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
@@ -1303,7 +1314,7 @@ impl Menu {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                format!("{cursor} {:<27} < {shown} >{mark}", label_of(item))
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };

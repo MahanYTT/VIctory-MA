@@ -521,12 +521,29 @@ impl HostList {
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         let narrow = narrow_place() && enhanced_barriers(host);
+        let self_direct = narrow
+            && own.as_ref().is_some_and(|from| {
+                if from.buffer.as_raw() != to.buffer.as_raw() {
+                    return false;
+                }
+                let src_off = from.offset(src as u64);
+                let bytes = len as u64;
+                src_off.saturating_add(bytes) <= at || at.saturating_add(bytes) <= src_off
+            });
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         if narrow {
             let mut pre = Vec::with_capacity(2);
             if let Some(from) = &own {
-                if from.buffer.as_raw() == to.buffer.as_raw() {
+                if self_direct {
+                    pre.push(buf_barrier(
+                        &to.buffer,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    ));
+                } else if from.buffer.as_raw() == to.buffer.as_raw() {
                     pre.push(buf_barrier(
                         &to.buffer,
                         D3D12_BARRIER_SYNC_ALL,
@@ -574,7 +591,7 @@ impl HostList {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
-                if from.buffer.as_raw() == to.buffer.as_raw() {
+                if from.buffer.as_raw() == to.buffer.as_raw() && !self_direct {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
                     };
@@ -634,7 +651,11 @@ impl HostList {
                 &to.buffer,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_SYNC_ALL,
-                D3D12_BARRIER_ACCESS_COPY_DEST,
+                if self_direct {
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST
+                } else {
+                    D3D12_BARRIER_ACCESS_COPY_DEST
+                },
                 D3D12_BARRIER_ACCESS_COMMON,
             ));
             // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).

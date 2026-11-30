@@ -112,11 +112,13 @@ mod occlusion {
         }
 
         pub(crate) fn publish(&self, kind: u32, value: u64) {
-            self.0[kind as usize].store(value, Release);
+            if let Some(slot) = self.0.get(kind as usize) {
+                slot.store(value, Release);
+            }
         }
 
         pub(crate) fn result(&self, kind: u32) -> Option<u64> {
-            let value = self.0[kind as usize].load(Acquire);
+            let value = self.0.get(kind as usize)?.load(Acquire);
             (value != UNAVAILABLE).then_some(value)
         }
     }
@@ -228,6 +230,9 @@ mod occlusion {
 
         pub(crate) fn begin(&mut self, list: &crate::host::HostList, heap: This, ty: u32, index: u32, direct: bool) {
             use crate::queue::Written;
+            if ty >= 2 {
+                return;
+            }
             let Some(title) = occlusion_heap(heap, index) else { return };
             let slot = self.hold_slot(title, index);
             list.defer_write(slot as *mut u8, Written::InvalidateOcclusion, size_of::<Slot>());
@@ -245,6 +250,9 @@ mod occlusion {
 
         pub(crate) fn end(&mut self, list: &crate::host::HostList, heap: This, ty: u32, index: u32) {
             use crate::queue::Written;
+            if ty >= 2 {
+                return;
+            }
             let Some(slot) = self.result_slot(heap, index) else { return };
             let Some(open) = self.open.remove(&(slot, index)) else {
                 list.defer_write(slot as *mut u8, Written::InvalidateOcclusion, size_of::<Slot>());
@@ -314,6 +322,8 @@ mod occlusion {
             slot.publish(0, 17);
             assert_eq!(slot.result(0), Some(17));
             assert_eq!(slot.result(1), None);
+            slot.publish(2, 99);
+            assert_eq!(slot.result(2), None);
             slot.invalidate();
             assert_eq!(slot.result(0), None);
             slot.publish(1, 0);

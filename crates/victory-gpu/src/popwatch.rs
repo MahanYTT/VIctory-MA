@@ -160,7 +160,20 @@ pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, text
     if !on() || WAITING.load(Relaxed) > 8 {
         return None;
     }
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { texture.GetDesc() };
+    let free = {
+        let mut pool = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched = None;
+        while let Some(candidate) = pool.pop() {
+            let fp = candidate.footprint.Footprint;
+            if u64::from(fp.Width) == desc.Width && fp.Height == desc.Height && fp.Format == desc.Format {
+                matched = Some(candidate);
+                break;
+            }
+        }
+        matched
+    };
     let Some(taken) = free else {
         let (buffer, footprint) = crate::capture::read_back(device, list, texture)?;
         return Some(Taken { buffer, footprint });

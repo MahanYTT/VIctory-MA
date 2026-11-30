@@ -233,25 +233,27 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<(ID3D12Resource, bool)>, counted: &AtomicU64)
+    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, bool)>
 {
     let host = host()?;
     if CardCpu::private_enabled() {
-        if let Some(gpu) = make_card(size) {
+        if let Some((gpu, was_counted)) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu)));
+                return Some((gpu, data, Some(cpu), was_counted));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
+            if was_counted {
+                counted.fetch_sub(size, Ordering::Relaxed);
+            }
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
-        return Some((buffer, data, None));
+        return Some((buffer, data, None, false));
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
-        None => (buffer, data, None),
+        Some((gpu, was_counted)) => (gpu, data, Some(CardCpu::Shared(buffer)), was_counted),
+        None => (buffer, data, None, false),
     })
 }
 
@@ -287,19 +289,23 @@ struct Card {
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
-    /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
-    arena: Arena,
+    /// Which counter tracks `size` on drop so fallback buffers never underflow an unrelated counter.
+    account: CardAccount,
 }
 
-/// What a [`Card`] is of the ray-tracing arenas of title memory by address.
+/// Which global byte counter tracks a [`Card`]'s card-side resource.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Arena {
-    /// Not an arena's.
-    No,
-    /// An arena's, its card side in the card's memory.
-    OnCard,
-    /// An arena's, its card side in the PC's memory: nothing of the card's.
-    Spilled,
+enum CardAccount {
+    /// Not charged to any card-byte counter (e.g. a shared-memory fallback or test fixture).
+    None,
+    /// Charged to `CARD_BYTES[0]`.
+    Card,
+    /// Charged to `WINDOW_CARD_BYTES`.
+    Window,
+    /// An arena with its card side in device-local memory (`ARENA_CARD_BYTES`).
+    ArenaOnCard,
+    /// An arena whose card side spilled to PC memory (`ARENA_SPILLED_BYTES`).
+    ArenaSpilled,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -572,10 +578,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+fn card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
+    if let Some(there) = card_room_for(size) {
+        return Some((there, true));
+    }
+    if !card_all() || size >= 1 << 30 {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -584,7 +592,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, true))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -871,11 +879,14 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
+/// be there ([`window_card_most`]), together with whether `WINDOW_CARD_BYTES`
+/// was incremented.
+fn window_card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
+    if let Some(there) = window_room_for(size) {
+        return Some((there, true));
+    }
+    if !windows_own() || !cards() {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -883,9 +894,9 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // The second side is system memory: it is counted in the placement ledger, not against
-    // the windows' device-local budget.
+    // the windows' device-local budget or `CARD_BYTES[0]`.
     let (buffer, _) = host.shared_buffer(size)?;
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -1127,7 +1138,7 @@ fn card_late_windows() {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
-            arena: Arena::No,
+            account: CardAccount::Window,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -5189,16 +5200,20 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if card.arena == Arena::OnCard {
-                ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else if card.arena == Arena::Spilled {
-                ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else if window && self.fallback.0 == 0 {
-                // Only a device-local side is charged to the windows' budget: a window whose
-                // second side is system memory is in the placement ledger instead.
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            match card.account {
+                CardAccount::None => {}
+                CardAccount::Card => {
+                    CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                }
+                CardAccount::Window => {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
+                CardAccount::ArenaOnCard => {
+                    ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
+                CardAccount::ArenaSpilled => {
+                    ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -6140,6 +6155,9 @@ impl Shadow {
         let _ = pipeline;
         if self.place.is_some() {
             list.note_batch_write(address, len);
+            self.written.store(true, Ordering::Relaxed);
+            let len = len.min(self.left(address));
+            list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
@@ -8130,7 +8148,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
-                arena: Arena::No,
+                account: CardAccount::None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -8354,7 +8372,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
-            arena: super::Arena::No,
+            account: super::CardAccount::None,
         });
         Some(shadow)
     }
@@ -9075,7 +9093,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu, was_counted)) = buffer_sides(size, card_for_counted, &CARD_BYTES[0]) else {
             return BufferHit::Found(None);
         };
         let card = cpu.map(|staging| {
@@ -9102,7 +9120,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size,
-                arena: Arena::No,
+                account: if was_counted { CardAccount::Card } else { CardAccount::None },
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -9492,12 +9510,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     } else {
         None
     };
-    let (buffer, arena) = match on_card {
-        Some(buffer) => (buffer, Arena::OnCard),
+    let (buffer, account) = match on_card {
+        Some(buffer) => (buffer, CardAccount::ArenaOnCard),
         None => {
             let buffer = host.shared_buffer(len)?.0;
             ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
-            (buffer, Arena::Spilled)
+            (buffer, CardAccount::ArenaSpilled)
         }
     };
     if let Some(cpu) = staging.shared() { crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side")); }
@@ -9517,7 +9535,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
-        arena,
+        account,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9650,9 +9668,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<ID3D12Resource> =
-        |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let card_side: fn(u64) -> Option<(ID3D12Resource, bool)> =
+        |len| if card_late() > 0 && !windows_own() { None } else { window_card_for_counted(len) };
+    let (buffer, data, cpu, was_counted) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -9667,7 +9685,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
-            arena: Arena::No,
+            account: if was_counted { CardAccount::Window } else { CardAccount::None },
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }

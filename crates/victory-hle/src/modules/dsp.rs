@@ -93,6 +93,8 @@ struct SubmitState {
     last: u32,
     /// Set for a stream whose convolution is computed.
     convolver: Option<convolve::Convolver>,
+    scratch_in: Vec<f32>,
+    scratch_out: Vec<f32>,
 }
 
 pub struct Stream {
@@ -191,7 +193,14 @@ pub extern "system" fn XDspActivate(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
+    let convolver = if convolve_on()
+        && kind == CONVOLUTION
+        && channels == 1
+        && frames == 0x400
+        && !ir.is_null()
+        && ir_floats > 0
+        && ir_floats.is_multiple_of(2048)
+    {
         let mut ir_copy = vec![0f32; ir_floats as usize];
         // SAFETY: the title's description says the impulse response holds `ir_floats` floats;
         // copying as raw bytes tolerates any pointer alignment in the packed `StreamDesc`.
@@ -228,7 +237,12 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        submit: Mutex::new(SubmitState { last: 0, convolver }),
+        submit: Mutex::new(SubmitState {
+            last: 0,
+            convolver,
+            scratch_in: Vec::new(),
+            scratch_out: Vec::new(),
+        }),
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
@@ -291,24 +305,25 @@ pub extern "system" fn XDspSubmitCommand(
     submit.last = next;
     stream.status.submitted.store(next, Ordering::Release);
     let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = submit.convolver.as_mut() {
-        let mut input = vec![0f32; samples];
-        let mut output = vec![0f32; samples];
+    let SubmitState { convolver, scratch_in, scratch_out, .. } = &mut *submit;
+    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = convolver.as_mut() {
+        scratch_in.resize(samples, 0.0);
+        scratch_out.resize(samples, 0.0);
         // SAFETY: copying via raw bytes tolerates unaligned title buffers and
         // overlapping/in-place `command.input == command.output` without aliasing UB.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 command.input.cast::<u8>(),
-                input.as_mut_ptr().cast::<u8>(),
+                scratch_in.as_mut_ptr().cast::<u8>(),
                 samples * size_of::<f32>(),
             );
         }
-        convolver.process(&input, &mut output, gain());
-        ramp(&mut output, stream.frames, stream.channels, command.gains);
+        convolver.process(&scratch_in[..samples], &mut scratch_out[..samples], gain());
+        ramp(&mut scratch_out[..samples], stream.frames, stream.channels, command.gains);
         // SAFETY: `command.output` holds `samples` f32 values; byte copy tolerates any alignment.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                output.as_ptr().cast::<u8>(),
+                scratch_out.as_ptr().cast::<u8>(),
                 command.output.cast::<u8>(),
                 samples * size_of::<f32>(),
             );

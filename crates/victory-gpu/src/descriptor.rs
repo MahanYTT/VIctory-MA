@@ -2301,6 +2301,11 @@ fn can_evict_texture(
     !seen && (!blocked || (!other && ((trusted && !sampled) || (emergency && !sampled_cold))))
 }
 
+#[cfg(any(windows, test))]
+fn slot_used_recently(tabled: bool, sampled: Option<bool>) -> bool {
+    tabled || sampled == Some(true)
+}
+
 /// A host descriptor observed by the eviction scan.
 #[cfg(windows)]
 pub(crate) struct EvictionSlot {
@@ -2315,10 +2320,11 @@ pub(crate) struct EvictionSlot {
 /// pointer to title texture), those shown only by title slots a draw makes
 /// again by itself (`HostHeap::slots_showing`), with their descriptor identities.
 /// A texture any other slot shows is left out (the third result
-/// counts them). So is one any of whose slots a draw's table showed after
-/// frame `cutoff` (the second result counts them): a texture drawn through
-/// a table every frame never asks for its host copy again, so its last use
-/// is old although it is on screen. The fourth result: with
+/// counts them). So is one any of whose slots a draw's table or shader used
+/// after frame `cutoff` (the second result counts the otherwise eligible ones).
+/// A slot once read through a table can later be picked by index, and a
+/// shader reading it by index does not refresh its resource's last use.
+/// The fourth result: with
 /// `VICTORY_SAMPLED_MARKS=1`, the textures left out for the third reason
 /// that no shader marked since `cutoff` through any of their slots, and no
 /// table showed (`crate::sampled`): those eviction could take if it trusted
@@ -2353,10 +2359,11 @@ pub(crate) fn evictable_slots(
                 continue;
             };
             for (index, raw, key, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
-                if lately {
+                let marked = crate::sampled::sampled_since(index, cutoff);
+                if slot_used_recently(lately, marked) {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                if marked.unwrap_or(true) {
                     sampled.insert(raw);
                 }
                 if let Some(cold_cut) = cold_cutoff
@@ -2424,11 +2431,12 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
         if !heaps.iter().any(|&(_, _, h)| h == at) {
             return false;
         }
-        if indexed {
-            let unsampled = |cut| crate::sampled::sampled_since(slot.index, cut) == Some(false);
-            if !(trusted && unsampled(cutoff) || cold_cutoff.is_some_and(unsampled)) {
-                return false;
-            }
+        let marked = crate::sampled::sampled_since(slot.index, cutoff);
+        if slot_used_recently(false, marked)
+            || indexed && !(trusted && marked == Some(false)
+                || cold_cutoff.is_some_and(|cut| crate::sampled::sampled_since(slot.index, cut) == Some(false)))
+        {
+            return false;
         }
         // SAFETY: a registered heap, live while the lock is held.
         let heap = unsafe { &*(at as *const Heap) };
@@ -2445,7 +2453,7 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
 /// Returns how many slots were reset and whether a slot was busy or had
 /// changed ([`HostHeap::texture_slot_evicted`]). In that case the copy stays.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -> (u64, bool) {
+pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot], cutoff: u64) -> (u64, bool) {
     let (mut n, mut changed) = (0, false);
     for slot in slots {
         let EvictionSlot { heap: at, index, indexed, .. } = *slot;
@@ -2459,7 +2467,7 @@ pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        let Some(evicted) = host.texture_slot_evicted(slot, raw) else {
+        let Some(evicted) = host.texture_slot_evicted(slot, raw, cutoff) else {
             changed = true;
             continue;
         };
@@ -4275,6 +4283,15 @@ mod dynamic_slots_tests {
         // while any texture sampled within 30 s (`sampled_cold=true`) remains protected.
         assert!(can_evict_texture(true, false, false, false, true, true, false));
         assert!(!can_evict_texture(true, false, false, false, true, true, true));
+    }
+
+    #[test]
+    fn a_recent_shader_sample_protects_a_slot_once_drawn_through_a_table() {
+        use super::{can_evict_texture, slot_used_recently};
+        let evict = |mark| can_evict_texture(false, false, slot_used_recently(false, mark), false, false, false, false);
+        assert!(!evict(Some(true)));
+        assert!(evict(Some(false)));
+        assert!(evict(None));
     }
 }
 

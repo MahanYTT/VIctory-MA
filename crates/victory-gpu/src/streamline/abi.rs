@@ -549,6 +549,7 @@ pub type FrameToken = c_void;
 pub type SlInit = unsafe extern "C" fn(*const Preferences, u64) -> i32;
 pub type SlShutdown = unsafe extern "C" fn() -> i32;
 pub type SlIsFeatureSupported = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
+pub type SlIsFeatureLoaded = unsafe extern "C" fn(u32, *mut bool) -> i32;
 pub type SlSetFeatureLoaded = unsafe extern "C" fn(u32, bool) -> i32;
 pub type SlEvaluateFeature =
     unsafe extern "C" fn(u32, *const FrameToken, *const *const BaseStructure, u32, *mut c_void) -> i32;

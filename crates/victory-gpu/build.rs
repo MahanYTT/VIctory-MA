@@ -50,17 +50,22 @@ fn code(text: &str) -> String {
                 }
             }
             out.push(b' ');
-        } else if c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && !ident(b, i) {
+        } else if (c == b'r' || (c == b'c' && b.get(i + 1) == Some(&b'r')))
+            && !ident(b, i)
+            && {
+                let mut k = i + if c == b'c' { 2 } else { 1 };
+                while b.get(k) == Some(&b'#') {
+                    k += 1;
+                }
+                b.get(k) == Some(&b'"')
+            }
+        {
             let start = i;
-            i += 1;
+            i += if c == b'c' { 2 } else { 1 };
             let mut hashes = 0;
             while b.get(i) == Some(&b'#') {
                 hashes += 1;
                 i += 1;
-            }
-            if b.get(i) != Some(&b'"') {
-                out.extend_from_slice(&b[start..i]);
-                continue;
             }
             i += 1;
             while i < b.len() {
@@ -120,12 +125,18 @@ fn untested(code: &str) -> String {
     let mut out = String::with_capacity(code.len());
     let mut i = 0;
     while i < lines.len() {
+        let mut mod_idx = i + 1;
+        while test_cfg(lines[i].trim())
+            && lines.get(mod_idx).is_some_and(|l| l.trim_start().starts_with("#["))
+        {
+            mod_idx += 1;
+        }
         let open = test_cfg(lines[i].trim())
             && lines
-                .get(i + 1)
+                .get(mod_idx)
                 .is_some_and(|l| l.trim_start().starts_with("mod ") && l.ends_with('{'));
-        if open && let Some(end) = block_end(&lines[i + 1..]) {
-            i += 2 + end;
+        if open && let Some(end) = block_end(&lines[mod_idx..]) {
+            i = mod_idx + 1 + end;
             continue;
         }
         out.push_str(lines[i]);

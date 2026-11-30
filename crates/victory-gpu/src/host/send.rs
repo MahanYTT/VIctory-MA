@@ -925,7 +925,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
-    if summary.used == 0 {
+    if summary.used == 0 || summary.used > u64::from(u32::MAX) {
         return None;
     }
     let memory = memory(host, summary.used)?;

@@ -1634,12 +1634,50 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// How many of the largest of `levels` levels of a `width` x `height`
+/// texture to leave out so that no side passes `max`; the last level stays.
+fn cap_skip(width: u64, height: u64, levels: u32, max: u64) -> u32 {
+    let mut skip = 0;
+    while skip + 1 < levels && (width >> skip > max || height >> skip > max) {
+        skip += 1;
+    }
+    skip
+}
+
+/// `VICTORY_TEXTURE_MAX` (`victory play --texture-max`): the most texels a
+/// side of a placed texture's host copy has (unset or 0: no cap).
+#[cfg(windows)]
+pub(crate) fn texture_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("VICTORY_TEXTURE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The largest levels a placed block-compressed texture's host copy leaves
+/// out so that no side passes [`texture_max`] texels (none without it).
+/// Colour formats only: BC4 and BC5 (79 to 84) hold normals, masks and data,
+/// often read at an explicit level, which a shortened copy would shift.
+/// Other formats stay whole.
+#[cfg(windows)]
+fn over_cap(desc: &ResourceDesc) -> u32 {
+    let max = texture_max();
+    if max == 0 || !element(desc.format).is_some_and(|(_, block)| block == 4) || (79..=84).contains(&desc.format) {
+        return 0;
+    }
+    cap_skip(desc.width, u64::from(desc.height), u32::from(desc.mip_levels), max)
+}
+
+/// Since the start: host copies that leave out levels a view shows
+/// ([`over_cap`]), and about the bytes left out.
+#[cfg(windows)]
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The level a host copy begins at for views that start at `first`: one the
-/// host can have as a texture's level 0 ([`read_from`]; block-compressed
-/// formats in whole blocks).
+/// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
+/// block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(over_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1877,7 +1915,7 @@ pub(crate) fn make_small(this: This) -> bool {
     if r.host.creation.load(Relaxed) == CREATION_REFUSED {
         return why(5);
     }
-    if r.host.small.load(Relaxed) != 0 {
+    if r.host.small.load(Relaxed) != 0 || r.host.grown.load(Relaxed) {
         return true;
     }
     let base = small_base(&r.desc, small_copy_most());
@@ -1944,6 +1982,12 @@ pub(crate) fn grow_small(most: u64) -> usize {
                     continue;
                 }
             };
+            if made.as_ref().is_some_and(|(host, _)| {
+                crate::pool::fresh(&host.texture) || crate::texture::ahead::is_pending(host)
+            }) {
+                keep.push(at);
+                continue;
+            }
             r.host.small.store(0, Relaxed);
             SMALL_COUNTS[1].fetch_add(1, Relaxed);
             // (A copy that holds the levels its views asked for, as one made
@@ -1985,19 +2029,38 @@ fn remade_due(r: &Resource) {
 }
 
 
+#[cfg(any(windows, test))]
+fn small_under_ceiling_for(memory: Option<[u64; 4]>, free_blocks: u64) -> bool {
+    match memory {
+        Some([budget, used, ..]) => used.saturating_sub(free_blocks) < budget / 100 * 97,
+        None => true,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn small_room_for(memory: Option<[u64; 4]>, free_blocks: u64, widest_free: u64, small_max: u64) -> bool {
+    small_under_ceiling_for(memory, free_blocks) || widest_free >= small_max
+}
+
+#[cfg(windows)]
+pub(crate) fn small_under_ceiling(memory: Option<[u64; 4]>) -> bool {
+    small_under_ceiling_for(memory, crate::pool::texture_room())
+}
+
 /// Whether the card may still take small copies ([`make_small`]) while it has
 /// no room for whole ones: what is in use, less the free part of the texture
 /// blocks (a small copy is cut from those first: `crate::pool`), under 97
 /// hundredths of its budget (past the budget the system moves the card's
-/// memory into the PC's). Counted without the blocks' free part, the card
-/// in play stood at 99 % of its budget with 1.7 GB free in them, and not one
-/// small copy was made (run lt3).
+/// memory into the PC's), or an already-allocated pool block has a contiguous
+/// free range large enough for a small copy (zero new VRAM committed).
 #[cfg(windows)]
 pub(crate) fn small_room(memory: Option<[u64; 4]>) -> bool {
-    match memory {
-        Some([budget, used, ..]) => used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 97,
-        None => true,
-    }
+    small_room_for(
+        memory,
+        crate::pool::texture_room(),
+        crate::pool::texture_widest_free(),
+        small_copy_most(),
+    )
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2433,12 +2496,19 @@ fn hosted_with(
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
+        // Levels views show that the copy leaves out ([`over_cap`]).
+        let mut capped = 0;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
+                capped = base.saturating_sub(first);
+            } else if texture_max() > 0 {
+                // No view is known yet: the cap holds for those too.
+                base = base_level(&r.desc, 0);
+                capped = base;
             }
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is).
@@ -2451,6 +2521,11 @@ fn hosted_with(
         };
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
+            Ok(None) if fills(&r.desc) && (crate::pool::texture_growth_restricted() || FirstUploadBudget::deferred()) => {
+                // Reusing existing pool blocks or deferring block growth is
+                // temporary budget pressure, never a permanent format refusal.
+                return Err(TextureDeferred);
+            }
             Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&error);
                 r.host.creation.store(CREATION_PRESSURED, Relaxed);
@@ -2472,6 +2547,11 @@ fn hosted_with(
             (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
+        if capped > 0 {
+            // About: each larger level is four times the one below it.
+            CAPPED[0].fetch_add(1, Relaxed);
+            CAPPED[1].fetch_add(host.bytes.saturating_mul((1u64 << (2 * capped.min(15))) - 1), Relaxed);
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2774,18 +2854,58 @@ fn keep_free_bytes() -> u64 {
 
 /// The bytes of host texture copies the dynamic reserve leaves room for:
 /// the card's budget less \`VICTORY_TEXTURE_KEEP_FREE_MB\` and the bytes the
-/// title holds on the card that are not host copies (render targets,
-/// buffers, scratch). \`None\` with the reserve off or no card query.
-#[cfg(windows)]
-fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
-    let keep = keep_free_bytes();
+/// title holds on the card that are not host copies or free texture-pool
+/// blocks (render targets, buffers, scratch). \`None\` with the reserve off or
+/// no card query.
+#[cfg(any(windows, test))]
+fn dynamic_texture_cap_for(
+    memory: Option<[u64; 4]>,
+    keep: u64,
+    total: u64,
+    free_blocks: u64,
+) -> Option<u64> {
     if keep == 0 {
         return None;
     }
     let [budget, used, ..] = memory?;
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
+    let others = used
+        .saturating_sub(free_blocks)
+        .saturating_sub(total);
     Some(budget.saturating_sub(keep).saturating_sub(others))
+}
+
+#[cfg(windows)]
+fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
+    dynamic_texture_cap_for(
+        memory,
+        keep_free_bytes(),
+        HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::pool::texture_room(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn dynamic_texture_cap_allows(
+    memory: Option<[u64; 4]>,
+    keep: u64,
+    total: u64,
+    free_blocks: u64,
+    reserve: u64,
+    widest_free: impl FnOnce() -> u64,
+) -> bool {
+    let Some(cap) = dynamic_texture_cap_for(memory, keep, total, free_blocks) else {
+        return true;
+    };
+    if total.saturating_add(reserve) <= cap {
+        return true;
+    }
+    reserve <= free_blocks && reserve <= widest_free()
+}
+
+#[cfg(windows)]
+pub(crate) fn dynamic_texture_cap_fits(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    dynamic_texture_cap(memory).is_none_or(|cap| total.saturating_add(reserve) <= cap)
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -2890,26 +3010,31 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, wide
             return false;
         }
     }
-    // A card that runs out of its budget mid-frame has the driver refuse a
-    // command list and the run ends there (2026-11-30: 8 GiB card, texture
-    // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
-    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (1 GiB by
-    // default, 0: off as before) of the card's budget free: the cap for the
-    // host copies is what the budget leaves after the other card bytes
-    // (render targets, buffers, scratch) and that reserve, so it moves with
-    // the scene instead of a fixed byte count.
-    if let Some(cap) = dynamic_texture_cap(memory) {
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-        if total.saturating_add(reserve) > cap {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
-        }
-    }
     // One look at the free part of the texture heaps: the same bytes are
     // subtracted from `used` below, and are what a placed texture takes before
     // a new block is asked for (pool.rs `texture_room`).
     let free_blocks = crate::pool::texture_room();
+    // A card that runs out of its budget mid-frame has the driver refuse a
+    // command list and the run ends there (2026-11-30: 8 GiB card, texture
+    // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
+    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (512 MiB by
+    // default, 0: off as before) of the card's budget free: the cap for the
+    // host copies is what the budget leaves after the other card bytes
+    // (render targets, buffers, scratch) and that reserve, so it moves with
+    // the scene instead of a fixed byte count.
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    if !dynamic_texture_cap_allows(
+        memory,
+        keep_free_bytes(),
+        total,
+        free_blocks,
+        reserve,
+        || *widest_free.get_or_insert_with(crate::pool::texture_widest_free),
+    ) {
+        FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
@@ -3854,14 +3979,13 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         const PART: usize = 1024;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0usize, 0usize);
-        // Bounded: within half the budget, the rest left to the part below.
-        let half = called + time_budget / 2;
+        let unmapped_deadline = called + time_budget / 3;
         let mut timed_out = false;
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
             if bounded_walks
                 && looked > 0
                 && looked.is_multiple_of(crate::sweeping::CLOCK_EVERY)
-                && std::time::Instant::now() >= half
+                && std::time::Instant::now() >= unmapped_deadline
             {
                 // On from this one next time.
                 timed_out = true;
@@ -3936,8 +4060,9 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     let now_coarse = crate::host::coarse_ms();
     static WINDOW_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut window_next = 0usize;
+    let walk_began = std::time::Instant::now();
     if limited {
-        let half = called + time_budget / 2;
+        let half = walk_began + time_budget / 2;
         let walked = crate::sweeping::walk(
             all.range(WINDOW_FROM.load(Relaxed)..).copied(),
             crate::sweeping::PART,
@@ -3982,7 +4107,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     };
     let from = if part == PART { from } else { 0 };
     let mut looked = 0usize;
-    let deadline = called + time_budget;
+    let deadline = walk_began + time_budget;
     let held_until = now_coarse + crate::sweeping::HELD_MS;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -3997,11 +4122,6 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             if part == PART {
                 // On from this one next time.
                 FROM.store(at, Relaxed);
-            }
-            if limited {
-                // The next window begins at the first copy not reached
-                // (`looked` of `by_age` were), to come to them first.
-                window_next = by_age[looked..].iter().map(|&(_, at)| at).min().unwrap_or(window_next);
             }
             break;
         }
@@ -4420,7 +4540,7 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
     // Tenths of a second, summed over the textures made again.
     let away = if back == 0 { 0.0 } else { away as f64 / 10.0 / back as f64 };
     Some(format!(
-        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them)",
+        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a slot was used or changed meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw or shader used them lately, {blocked} not to be taken (a slot shaders pick by index shows them)",
         bytes as f64 / 1e6,
         FAST_BACK_MS / 1000,
         if on != 0 { "yes" } else { "no" },
@@ -4479,6 +4599,11 @@ fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool,
         0 => (false, 0),
         need => (true, need.min(cap)),
     }
+}
+
+#[cfg(any(windows, test))]
+fn emergency_cold_enabled(over_budget: bool, warmed: bool, switch_on: bool) -> bool {
+    over_budget && warmed && switch_on
 }
 
 /// In the automatic budget's counted path, the queue's byte line can be
@@ -4819,15 +4944,17 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let forced = flush != 0;
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
+    let over_budget = video.is_some_and(|[budget, used, ..]| used.saturating_sub(crate::pool::texture_room()) >= budget);
     let evict_idle_ms = if over_budget {
         3_000
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
-    let emergency_cold = (over_budget || first_upload_reuse_only(video))
-        && crate::sampled::warmed()
-        && crate::toggled!("VICTORY_OVERBUDGET_SAMPLED_EVICT");
+    let emergency_cold = emergency_cold_enabled(
+        over_budget,
+        crate::sampled::warmed(),
+        crate::toggled!("VICTORY_OVERBUDGET_SAMPLED_EVICT"),
+    );
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     let cold_cutoff = emergency_cold
         .then(|| record_frame_ring(frame, now_ms, 30_000))
@@ -5242,7 +5369,7 @@ fn slot_apply(
         let SlotVictim { at, raw, slots } = victim;
         // Keep the texture if a slot is busy or has changed, even if some
         // of its other slots were already reset.
-        let (reset, changed) = crate::descriptor::evict_slots(at, raw, &slots);
+        let (reset, changed) = crate::descriptor::evict_slots(at, raw, &slots, job.cutoff);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         if changed {
             SLOT_EVICT[6].fetch_add(1, Relaxed);
@@ -7251,9 +7378,9 @@ mod tests {
                 host.make_again(0);
                 assert!(!host.made(0));
                 assert_eq!(host.shows(0, &texture.texture), Some(true));
-                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, std::slice::from_ref(&current)), (0, true));
+                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, std::slice::from_ref(&current), 0), (0, true));
                 assert!(host.mirror(0, handle, true).is_some());
-                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, &[current]), (1, false));
+                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, &[current], 0), (1, false));
                 assert!(!host.made(0));
                 (result, preserved)
             });
@@ -7542,6 +7669,33 @@ mod tests {
         assert!(layout.bytes_from(read_from(layout, base)) <= 256 << 10);
         assert!(small_base(&desc, 64 << 10) >= base, "less room, smaller copy");
         assert_eq!(small_base(&texture(2048, 2048, BC7, 1), 256 << 10), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_grown_small_texture_is_not_shrunk_again_before_its_copy_is_made() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !small_when_full() {
+            return;
+        }
+        let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xc_0001, 98, 1, 0, 0x105, 0, 0];
+        let tex = texture_at(0x77_0000_0000, &desc).unwrap();
+        let r = resource(tex);
+        r.host.small.store(0, Relaxed);
+        r.host.grown.store(true, Relaxed);
+        assert!(make_small(tex));
+        assert_eq!(r.host.small.load(Relaxed), 0, "grown texture must stay at full levels");
+        r.host.grown.store(false, Relaxed);
+    }
+
+    /// The largest levels left out so that no side passes the cap; the last level stays.
+    #[test]
+    fn a_cap_on_a_texture_s_size_leaves_out_its_largest_levels() {
+        assert_eq!(cap_skip(4096, 4096, 13, 1024), 2);
+        assert_eq!(cap_skip(2048, 1024, 12, 1024), 1);
+        assert_eq!(cap_skip(1024, 1024, 11, 1024), 0);
+        assert_eq!(cap_skip(4096, 4096, 2, 1024), 1);
+        assert_eq!(cap_skip(4096, 4096, 1, 1024), 0);
     }
 
     fn heap(size: u64) -> This {
@@ -9485,6 +9639,54 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(super::texture_cap_for(true, Some(" 3072 ")), Some(3072 * MIB));
         assert_eq!(super::texture_cap_for(false, Some("1536")), Some(1536 * MIB), "asked on a large PC");
         assert_eq!(super::texture_cap_for(true, Some("lots")), None);
+    }
+
+    /// Replays the 2026-11-30 17:59:58 driving room line: 14,287 MiB in use of
+    /// a 14,420 MiB budget with 1,865 MiB free in already-allocated texture
+    /// blocks. Charging free pool space to non-texture card memory (`others`)
+    /// collapsed the dynamic cap below `total` and refused 15,960–30,543 first
+    /// uploads per 5 s as `ExplicitBudget`.
+    #[test]
+    fn dynamic_texture_cap_excludes_free_texture_pool_blocks_from_others() {
+        const MIB: u64 = 1 << 20;
+        let memory = Some([14_420 * MIB, 14_287 * MIB, 0, 0]);
+        let keep = 512 * MIB;
+        let total = 5_800 * MIB;
+        let free_blocks = 1_865 * MIB;
+        let cap = super::dynamic_texture_cap_for(memory, keep, total, free_blocks).unwrap();
+        assert!(cap > total + 1_000 * MIB, "cap {cap} should admit first uploads into free pool blocks");
+        let exhausted = super::dynamic_texture_cap_for(memory, keep, total, 100 * MIB).unwrap();
+        assert!(exhausted < total, "when live allocations leave under 512 MiB, cap {exhausted} binds below {total}");
+        assert_eq!(super::dynamic_texture_cap_for(memory, 0, total, free_blocks), None);
+    }
+
+    /// Replays the 2026-11-30 21:31:44 line: 14,127 MiB in use of 14,173 MiB
+    /// budget, 314 MiB free in pool blocks, 4,997 MiB texture copies. Both
+    /// first-upload pool reuse and small-mip fallbacks must remain admissible
+    /// when a free pool block holds them at zero new VRAM cost, and sampled
+    /// cold eviction must wait until live VRAM actually exceeds budget.
+    #[test]
+    fn pool_reuse_and_cold_eviction_avoid_texture_lockout_under_tight_vram() {
+        const MIB: u64 = 1 << 20;
+        let memory = Some([14_173 * MIB, 14_127 * MIB, 0, 0]);
+        let free_blocks = 314 * MIB;
+        let total = 4_997 * MIB;
+        let keep = 512 * MIB;
+
+        // Upload fits in existing widest_free block -> allowed at zero new VRAM.
+        assert!(super::dynamic_texture_cap_allows(memory, keep, total, free_blocks, 4 * MIB, || 16 * MIB));
+        // Upload needs a new pool block -> still blocked by keep_free reserve.
+        assert!(!super::dynamic_texture_cap_allows(memory, keep, total, free_blocks, 4 * MIB, || 2 * MIB));
+
+        // Past 97% (13,812 >= 13,747 MiB): small copies still fit inside a free pool range.
+        assert!(!super::small_under_ceiling_for(memory, free_blocks));
+        assert!(super::small_room_for(memory, free_blocks, 16 * MIB, 256 << 10));
+        assert!(!super::small_room_for(memory, free_blocks, 128 << 10, 256 << 10));
+
+        // Under budget (`used - free_blocks < budget`): emergency cold eviction stays off.
+        assert!(!super::emergency_cold_enabled(false, true, true));
+        assert!(super::emergency_cold_enabled(true, true, true));
+        assert!(!super::emergency_cold_enabled(true, true, false));
     }
 
     /// A face over the card's line may pass the small host's cap by the allowance

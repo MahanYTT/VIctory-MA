@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const LINES: u32 = 14;
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -752,6 +752,10 @@ fn first_start_of_build() -> bool {
     true
 }
 
+/// Pipelines compiling at once that auto-show the explainer banner even when
+/// `VICTORY_ADVISOR=1` is not set, so a long startup/load stall is visibly explained.
+const COMPILE_AUTO_THRESHOLD: u64 = 4;
+
 /// What a half second of play said, for [`advice`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Sample {
@@ -760,8 +764,9 @@ struct Sample {
     ms: f64,
     gpu_ms: f64,
     wait_ms: f64,
-    /// Pipelines being made, and draws a frame skipped for want of one.
+    /// Pipelines being made, pipelines already made/loaded, and draws a frame skipped for want of one.
     making: u64,
+    ready: u64,
     dropped: f64,
     /// Video memory in use and the budget, in GB.
     vram: f64,
@@ -775,7 +780,14 @@ struct Sample {
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    let headline = if s.fps <= 0.0 && s.making > 0 {
+        "LOADING - COMPILING SHADERS, NOT FROZEN".to_owned()
+    } else if s.making >= COMPILE_AUTO_THRESHOLD {
+        format!("{:.0} FPS  ({:.1} MS) - COMPILING SHADERS, NOT FROZEN", s.fps, s.ms)
+    } else {
+        format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)
+    };
+    let mut out = vec![headline];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
@@ -797,10 +809,10 @@ fn advice(s: &Sample) -> Vec<String> {
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
-            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+            format!("LIMIT: {} SHADERS STILL COMPILING ({} READY)", s.making, s.ready),
+            "WAIT - IT CLEARS BY ITSELF. DO NOT CLOSE THE GAME",
         );
-        if gpu {
+        if gpu && s.fps > 0.0 {
             add(gpu_line("ALSO"), gpu_help);
         }
     } else if capped {
@@ -831,9 +843,17 @@ fn advice(s: &Sample) -> Vec<String> {
     out
 }
 
+/// Banner lines shown immediately on frame 1 when a compile batch starts
+/// before the 500 ms sampling interval has elapsed.
+fn compile_banner_lines(making: u64, ready: u64) -> Vec<String> {
+    advice(&Sample { making, ready, ..Sample::default() })
+}
+
 /// The explainer at the top in the middle (`VICTORY_ADVISOR=1`, or F1): what limits the frame
 /// rate now (shaders being made, video memory, the card, the processor or the cap) and what
-/// helps, made again twice a second from the stats panel's counters.
+/// helps, made again twice a second from the stats panel's counters. Also auto-shows while a
+/// batch of shaders (`COMPILE_AUTO_THRESHOLD` or more) is compiling so black/loading screens
+/// explain what the game is doing.
 pub(super) struct Advisor {
     since: Instant,
     frames: u32,
@@ -846,12 +866,14 @@ pub(super) struct Advisor {
     /// from when it is first drawn, whether it is asked for.
     first: bool,
     first_since: Option<Instant>,
+    /// Auto-shown while `crate::pipeline::making() >= COMPILE_AUTO_THRESHOLD`.
+    compiling: bool,
 }
 
 impl Advisor {
-    /// Whether it is shown now: asked for, or the first start's minute.
+    /// Whether it is shown now: asked for, the first start's minute, or actively compiling shaders.
     fn on(&self) -> bool {
-        advisor_shown().load(Ordering::Relaxed) || self.first
+        advisor_shown().load(Ordering::Relaxed) || self.first || self.compiling
     }
 
     pub(super) fn new() -> Advisor {
@@ -865,6 +887,7 @@ impl Advisor {
             failed: false,
             first: first_start_of_build(),
             first_since: None,
+            compiling: false,
         }
     }
 
@@ -881,8 +904,15 @@ impl Advisor {
             self.first = false;
             self.changed = true;
         }
+        let making = crate::pipeline::making();
+        let was_compiling = self.compiling;
+        self.compiling = making >= COMPILE_AUTO_THRESHOLD;
         if !self.on() {
             self.frames = 0;
+            if was_compiling {
+                self.lines.clear();
+                self.changed = true;
+            }
             return;
         }
         let now = Instant::now();
@@ -892,6 +922,10 @@ impl Advisor {
         self.frames += 1;
         let elapsed = now - self.since;
         if elapsed < EVERY || self.frames < 2 {
+            if self.compiling && (!was_compiling || self.lines.is_empty()) {
+                self.lines = compile_banner_lines(making, crate::pipeline::made_so_far());
+                self.changed = true;
+            }
             return;
         }
         let Some(host) = super::host() else { return };
@@ -912,12 +946,15 @@ impl Advisor {
             ms,
             gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
-            making: crate::pipeline::making(),
+            making,
+            ready: crate::pipeline::made_so_far(),
             dropped: c[8],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
-            rays: std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+            rays: crate::hwrt::active()
+                || (!crate::hwrt::requested()
+                    && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")),
             dlss,
             framegen: crate::streamline::shown_per_frame(),
         };
@@ -927,7 +964,8 @@ impl Advisor {
     }
 
     /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the top in the middle;
-    /// not while the start's notice has that place.
+    /// when `notice_bottom > 0`, ordinary advice defers to the start's notice while an active
+    /// shader compile batch renders directly beneath it so users see progress even on frame 1.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -935,9 +973,17 @@ impl Advisor {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-        notice: bool,
+        notice_bottom: u32,
     ) {
-        if notice || !self.on() || self.lines.is_empty() || self.failed {
+        let making = crate::pipeline::making();
+        if making >= COMPILE_AUTO_THRESHOLD {
+            self.compiling = true;
+            if self.lines.is_empty() {
+                self.lines = compile_banner_lines(making, crate::pipeline::made_so_far());
+                self.changed = true;
+            }
+        }
+        if (!self.compiling && notice_bottom > 0) || !self.on() || self.lines.is_empty() || self.failed {
             return;
         }
         if self.first && self.first_since.is_none() {
@@ -947,7 +993,9 @@ impl Advisor {
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                crate::host::retire(old);
+            }
             self.buffers = Buffers::new(host, ADVISOR, format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
@@ -963,14 +1011,20 @@ impl Advisor {
             buffers.write(&lines, &[]);
         }
         let (w, _) = size(ADVISOR, scale);
-        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+        let y = if self.compiling { notice_bottom } else { 0 };
+        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, y), (width, height));
     }
 }
 
 impl Notice {
-    /// Whether the start's notice is still due.
-    pub(super) fn showing(&self) -> bool {
-        !self.done
+    /// Bottom Y coordinate of the notice box on a `height`-tall picture, or 0 when not showing.
+    pub(super) fn bottom(&self, height: u32) -> u32 {
+        if self.done {
+            0
+        } else {
+            let scale = scale(height);
+            24 * scale + size(self.shape, scale).1 + 4 * scale
+        }
     }
 }
 
@@ -1143,10 +1197,12 @@ mod tests {
         assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
-        let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
-        assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
+        let compiling = advice(&Sample { making: 247, ready: 1234, gpu_ms: 39.0, ..base });
+        assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && compiling[1].contains("1234 READY") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
+        let initial = compile_banner_lines(900, 42);
+        assert!(initial[0].contains("COMPILING SHADERS") && initial[1].starts_with("LIMIT: 900 SHADERS"), "{initial:?}");
         let first = FIRST_START.map(str::to_owned);
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&initial).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }

@@ -218,12 +218,15 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+mod mfg;
+
+pub use mfg::loaded as mfg_loaded;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
     fn drop(&mut self) {
-        // SAFETY: this owns the reference LoadLibraryExW took.
+        // SAFETY: this owns a reference taken by the Windows loader.
         unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
     }
 }
@@ -238,6 +241,7 @@ struct Sl {
     _library: Library,
     init: abi::SlInit,
     is_feature_supported: abi::SlIsFeatureSupported,
+    is_feature_loaded: abi::SlIsFeatureLoaded,
     evaluate_feature: abi::SlEvaluateFeature,
     free_resources: abi::SlFreeResources,
     set_tag_for_frame: abi::SlSetTagForFrame,
@@ -399,17 +403,6 @@ static TOKEN_FRAME: AtomicU32 = AtomicU32::new(0);
 static LAST_DLSS_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
-/// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
-/// generation is what may make DLSS Frame Generation run on a card the driver says has none.
-/// The launcher's variable alone proves nothing — the DLL can fail to load, and the launcher
-/// only reports that on the console.
-static MFG_LOADED: AtomicBool = AtomicBool::new(false);
-
-/// Whether MFG Unlocker actually loaded here ([`load_mod`]).
-pub fn mfg_loaded() -> bool {
-    MFG_LOADED.load(Acquire)
-}
-
 /// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
 static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 
@@ -461,7 +454,7 @@ fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool 
 }
 
 pub fn init(asked: &Asked) -> Available {
-    let mfg_loaded = mfg_loaded();
+    let mfg_loaded = asked.framegen && mfg_loaded();
     let outcome = if !asked.any() {
         InitOutcome::default()
     } else {
@@ -813,21 +806,28 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         (false, None)
     } else if !framegen_asked {
         (false, Some(NoDlssFg::NeedsSubmissionLine))
-    } else if mfg_loaded {
-        // MFG Unlocker is in: it answers for DLSS Frame Generation itself, so the card's own answer
-        // for it is not the one to go by (an RTX 20 or 30 says no, and the mod makes it run anyway).
-        // Reflex is still asked of the driver: frame generation needs its markers either way.
-        let card = supported(abi::FEATURE_DLSS_G);
-        tracing::info!(
-            card_says = card.err().map_or("supported".to_owned(), |code| format!("{code:?}")),
-            "MFG Unlocker is loaded: DLSS Frame Generation is asked for whatever the card answers"
-        );
-        match report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl) {
-            Ok(()) => (true, None),
-            Err(code) => (false, Some(NoDlssFg::from_code(code))),
-        }
     } else {
-        match report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl) {
+        let card = supported(abi::FEATURE_DLSS_G);
+        let fg = match card {
+            Err(Some(abi::RESULT_NO_SUPPORTED_ADAPTER_FOUND | abi::RESULT_ADAPTER_NOT_SUPPORTED | abi::RESULT_FEATURE_NOT_SUPPORTED))
+                if mfg_loaded =>
+            {
+                // The unlocker can keep the plug-in enabled even when Streamline rejects the
+                // adapter. Prefer that evidence to the adapter name, which a DXGI proxy can spoof.
+                let mut enabled = false;
+                // SAFETY: the out pointer is a C++ bool, written during this call.
+                let code = unsafe { (sl.is_feature_loaded)(abi::FEATURE_DLSS_G, &mut enabled) };
+                if code == abi::RESULT_OK && enabled {
+                    tracing::info!(?card, "MFG Unlocker kept Streamline's DLSS Frame Generation plug-in enabled");
+                    Ok(())
+                } else {
+                    tracing::warn!(?card, enabled, code, "MFG Unlocker is active but Streamline did not enable its DLSS Frame Generation plug-in");
+                    card
+                }
+            }
+            _ => card,
+        };
+        match report("DLSS Frame Generation", abi::FEATURE_DLSS_G, fg, sl) {
             Err(code) => (false, Some(NoDlssFg::from_code(code))),
             Ok(()) => match report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl) {
                 Ok(()) => (true, None),
@@ -1171,7 +1171,7 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
         tracing::warn!(dll = %full.display(), code, "{what}: did not load");
         Err(code)
     } else {
-        MFG_LOADED.store(true, Release);
+        mfg::observe(module, full.display());
         tracing::info!(dll = %full.display(), "{what}: loaded");
         Ok(())
     }
@@ -1364,6 +1364,7 @@ fn load(path: &Path) -> Result<Sl, String> {
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
+        is_feature_loaded: get!(c"slIsFeatureLoaded", abi::SlIsFeatureLoaded),
         evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
         free_resources: get!(c"slFreeResources", abi::SlFreeResources),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),

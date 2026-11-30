@@ -329,6 +329,11 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
+            if kept.drawn.len() >= MOST_DRAWN {
+                drop(kept);
+                warn_once(Warning::TooManyMovies);
+                return None;
+            }
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);

@@ -615,56 +615,106 @@ fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
 
+/// Reads a NUL-terminated ASCII/UTF-8 string from process memory safely.
+fn read_cstr(at: usize) -> Option<String> {
+    if at == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut cur = at as u64;
+    for _ in 0..256 {
+        let mut b = [0u8; 1];
+        if !read_memory(cur, &mut b) {
+            return None;
+        }
+        if b[0] == 0 {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b[0]);
+        cur = cur.checked_add(1)?;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_u32(at: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    (at != 0 && read_memory(at as u64, &mut buf)).then(|| u32::from_le_bytes(buf))
+}
+
+fn read_usize(at: usize) -> Option<usize> {
+    let mut buf = [0u8; size_of::<usize>()];
+    (at != 0 && read_memory(at as u64, &mut buf)).then(|| usize::from_ne_bytes(buf))
+}
+
+fn write_stderr(text: &str) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    // SAFETY: `STD_ERROR_HANDLE` returns the process stderr handle or null/INVALID_HANDLE_VALUE.
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut off = 0;
+    while off < bytes.len() {
+        let chunk = (bytes.len() - off).min(u32::MAX as usize) as u32;
+        let mut written = 0u32;
+        // SAFETY: `bytes[off..off + chunk]` is valid for `WriteFile` with a valid stderr handle.
+        if unsafe { WriteFile(handle, bytes.as_ptr().add(off), chunk, &mut written, null_mut()) } == 0
+            || written == 0
+        {
+            break;
+        }
+        off += written as usize;
+    }
+}
+
 /// What a C++ throw threw: the decorated name of its type, then its value
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
 /// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
+fn thrown(p: &[usize]) -> String {
     if p.len() < 4 || p[2] == 0 || p[3] == 0 {
         return "rethrow".into();
     }
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types_rva = rva(p[2] + 12);
-        if types_rva == 0 {
-            return "rethrow".into();
-        }
-        let types = p[3] + types_rva;
-        let count = rva(types);
-        if count == 0 {
-            return "rethrow".into();
-        }
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if p[1] != 0 && (0..count.min(32)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char)
-                    .add(1)
-                    .read_unaligned();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+    let Some(types_rva) = read_u32(p[2].saturating_add(12)) else {
+        return "rethrow".into();
+    };
+    if types_rva == 0 {
+        return "rethrow".into();
     }
+    let types = p[3].saturating_add(types_rva as usize);
+    let Some(count) = read_u32(types).map(|c| c as usize) else {
+        return "rethrow".into();
+    };
+    if count == 0 {
+        return "rethrow".into();
+    }
+    let name = |i: usize| -> Option<String> {
+        let entry_rva = read_u32(types.checked_add(4 + 4 * i)?)? as usize;
+        let desc_rva = read_u32(p[3].checked_add(entry_rva)?.checked_add(4)?)? as usize;
+        let descriptor = p[3].checked_add(desc_rva)?;
+        read_cstr(descriptor.checked_add(16)?)
+    };
+    let Some(first) = name(0) else {
+        return "rethrow".into();
+    };
+    let value = match &*first {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => read_u32(p[1])
+            .map(|v| format!(" = {v:#010x}"))
+            .unwrap_or_default(),
+        // std::exception keeps its message after the table pointer.
+        _ if p[1] != 0 && (0..count.min(32)).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            p[1].checked_add(size_of::<usize>())
+                .and_then(read_usize)
+                .and_then(read_cstr)
+                .map(|msg| format!(": {msg}"))
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    format!("{first}{value}")
 }
 
 /// # Safety
@@ -683,8 +733,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         };
         format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        format!(" (C++ {} thrown)", thrown(&p))
     } else if let Some(label) = faulting_instruction_label(code)
         && let Some(bytes) = instruction_bytes(at)
     {
@@ -692,11 +741,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
+    // Printed line by line via `WriteFile(STD_ERROR_HANDLE)` (avoids `std::io::Stderr`
+    // locking inside the VEH if the faulting thread died holding it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        write_stderr(&l);
+        write_stderr("\n");
         text.push_str(&l);
         text.push('\n');
     };
@@ -732,7 +782,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
+        write_stderr(&said);
         text.push_str(&said);
         append_to_log(&text);
     }
@@ -741,10 +791,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+        let msg = format!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
             file.display()
         );
+        write_stderr(&msg);
     }
 }
 

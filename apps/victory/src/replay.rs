@@ -374,20 +374,16 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     let mut watched = Vec::new();
     for text in &r.watch {
-        let mut n = text
-            .split(':')
-            .map(|p| u64::from_str_radix(p.trim_start_matches("0x"), 16));
+        let mut n = text.split(':').map(|p| {
+            let hex = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")).unwrap_or(p);
+            u64::from_str_radix(hex, 16)
+        });
         let mut next = || {
             n.next()
                 .and_then(Result::ok)
                 .with_context(|| format!("--watch {text}"))
         };
-        let id = text
-            .split(':')
-            .next()
-            .and_then(|p| p.parse().ok())
-            .with_context(|| format!("--watch {text}"))?;
-        let _ = next();
+        let id = u32::try_from(next()?).with_context(|| format!("--watch {text}: resource ID is out of range"))?;
         watched.push((id, next()?, next()?));
     }
     if let Some(runs) = r

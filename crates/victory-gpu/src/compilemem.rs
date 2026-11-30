@@ -164,9 +164,23 @@ impl State {
             Verdict::Allow
         };
         // Short of free physical memory (a soft floor): compiles go one at a
-        // time, never refused for that alone.
-        if verdict == Verdict::Throttle && self.running.is_empty() {
-            verdict = Verdict::Allow;
+        // time, never refused for that alone. Once compile cost is learned at
+        // the 256 MB floor and commit headroom remains above the 4 GB throttle
+        // band, allow up to 4 concurrent compiles so Windows standby file-cache
+        // usage does not serialize 1,500+ startup shaders onto 1 thread.
+        if verdict == Verdict::Throttle {
+            let expected = self.estimator.expected();
+            let commit_plentiful = !just_failed
+                && self.estimator.samples >= TRUSTED_AFTER
+                && expected <= LEAST
+                && self.running.len() < 4
+                && figures.is_some_and(|f| {
+                    let needed = (self.running.len() as u64 + 1).saturating_mul(expected);
+                    f.free_commit.saturating_sub(needed) >= floors.commit.max(4096 * MB)
+                });
+            if self.running.is_empty() || commit_plentiful {
+                verdict = Verdict::Allow;
+            }
         }
         let id = self.next_id;
         if verdict == Verdict::Allow {

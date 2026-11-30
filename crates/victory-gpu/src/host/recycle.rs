@@ -1,5 +1,5 @@
 //! Buffers a list uses for one recording, taken again instead of made anew
-//! (`VICTORY_BUFFER_POOL=1`; off by default).
+//! (`VICTORY_BUFFER_RECYCLE=1`; off by default).
 //!
 //! While a place streams in, a list's own buffers are made by the thousand:
 //! its upload buffers (one per copy, [`super::HostList::upload`]) and the
@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-/// Whether the recycler is on (`VICTORY_BUFFER_POOL=1`).
+/// Whether the recycler is on (`VICTORY_BUFFER_RECYCLE=1`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_RECYCLE").is_some_and(|v| v == "1"))
 }
 
 /// Milliseconds a buffer stays unheld before it is handed out again.
@@ -89,12 +89,12 @@ pub(crate) fn take(kind: Kind, class: u64) -> Option<(ID3D12Resource, *mut u8)> 
         }
         if k.unheld_since == 0 {
             k.unheld_since = now;
-        } else if now - k.unheld_since >= IDLE_MS {
+        } else if now.saturating_sub(k.unheld_since) >= IDLE_MS {
             let k = pool.kept.swap_remove(i);
             gone += k.class;
             COUNTS[kind as usize][3].fetch_add(1, Relaxed);
             continue;
-        } else if found.is_none() && k.class == class && now - k.unheld_since >= REST_MS {
+        } else if found.is_none() && k.class == class && now.saturating_sub(k.unheld_since) >= REST_MS {
             k.unheld_since = 0;
             found = Some((k.buffer.clone(), k.data as *mut u8));
         }
@@ -134,7 +134,7 @@ fn say(kind: Kind) {
         let_go = c[3].load(Relaxed),
         kept = pool.kept.len(),
         kept_mb = pool.bytes >> 20,
-        "a list's buffers taken again instead of made (VICTORY_BUFFER_POOL=1)"
+        "a list's buffers taken again instead of made (VICTORY_BUFFER_RECYCLE=1)"
     );
 }
 

@@ -1392,12 +1392,14 @@ pub unsafe fn apply(
             w[0].2, w[0].3, w[1].2, w[1].3
         ));
     }
-    // The mirror of the heap's place (16 bytes), the call, then the stubs.
+    // Keep the 16-byte mirror on its own RW page (page 0) and emit slow/stubs starting at
+    // page 1 (`place + 4096`), then mark code pages RX before patching title jumps.
+    const PAGE: usize = 4096;
     let place = room(base, AREA).ok_or("no room for code near the title's")?;
     let mirror = place;
-    let slow_at = place + 64;
+    let slow_at = place + PAGE;
     let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
-    let mut used = (64 + slow.len()).next_multiple_of(16);
+    let mut used = (PAGE + slow.len()).next_multiple_of(16);
     let mut made: Vec<(Hooked, Vec<u8>, [u8; 5])> = Vec::new();
     for site in sites {
         let at = base + site.window + site.span;
@@ -1439,28 +1441,49 @@ pub unsafe fn apply(
             jump,
         ));
     }
-    // SAFETY: our own code memory, which nothing runs yet.
+    // SAFETY: our own RW code memory, which nothing runs yet.
     unsafe { std::ptr::copy_nonoverlapping(slow.as_ptr(), slow_at as *mut u8, slow.len()) };
     for (hooked, body, _) in &made {
         // SAFETY: as above.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), hooked.stub as *mut u8, body.len()) };
     }
-    for (site, (hooked, _, jump)) in sites.iter().zip(&made) {
+    let code_bytes = used.saturating_sub(PAGE);
+    if code_bytes > 0 {
+        use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
+        let mut old = 0;
+        // SAFETY: code pages start at `slow_at`, separated from RW `mirror` page 0.
+        unsafe {
+            if VirtualProtect(slow_at as *const _, code_bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+                return Err("Windows would not mark heap hook stubs executable".into());
+            }
+            FlushInstructionCache(GetCurrentProcess(), slow_at as *const _, code_bytes);
+        }
+    }
+    let mut restored: Vec<(usize, usize, u32)> = Vec::with_capacity(sites.len());
+    for (site, (hooked, _, _)) in sites.iter().zip(&made) {
         let (at, len) = (base + hooked.span, site.span_len());
         let mut old = 0;
-        // SAFETY: the span, in the title's code, which nothing runs yet; made
-        // writable for this and put back.
-        unsafe {
-            if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                // (Those before stay hooked: the image is not run.)
-                return Err(format!(
-                    "{}: Windows would not make the title's code writable",
-                    site.name
-                ));
+        // SAFETY: make every span writable first so no partial patching occurs on failure.
+        if unsafe { VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            for (prev_at, prev_len, prev_old) in restored.into_iter().rev() {
+                let mut unused = 0;
+                // SAFETY: restoring previously changed page protection on the title's image.
+                unsafe { VirtualProtect(prev_at as *const _, prev_len, prev_old, &mut unused) };
             }
+            return Err(format!(
+                "{}: Windows would not make the title's code writable",
+                site.name
+            ));
+        }
+        restored.push((at, len, old));
+    }
+    for ((at, len, old), (_, _, jump)) in restored.into_iter().zip(&made) {
+        let mut unused = 0;
+        // SAFETY: all spans were made writable above and nothing of the title runs yet.
+        unsafe {
             std::ptr::write_bytes(at as *mut u8, 0x90, len);
             std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-            VirtualProtect(at as *const _, len, old, &mut old);
+            VirtualProtect(at as *const _, len, old, &mut unused);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
     }
@@ -1546,9 +1569,10 @@ pub unsafe fn apply_pools(
     if !std::is_x86_feature_detected!("avx") {
         return Err("the CPU has no AVX, which the stubs keep the vector registers with".into());
     }
+    const PAGE: usize = 4096;
     let place = room(base, 1 << 20).ok_or("no room for code near the title's")?;
     let mirror = place;
-    let slow_at = place + 64;
+    let slow_at = place + PAGE;
     let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
     let tramp = (slow_at + slow.len()).next_multiple_of(16);
     // mov rax, copy ; jmp rax
@@ -1603,39 +1627,59 @@ pub unsafe fn apply_pools(
         return Err("no room for code near the title's".into());
     }
     for (at, body) in &code {
-        // SAFETY: our own code memory, which nothing runs yet.
+        // SAFETY: our own RW code memory, which nothing runs yet.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), *at as *mut u8, body.len()) };
     }
-    // SAFETY (all below): the title's code and its table, which nothing runs
-    // yet, each made writable for this and put back.
-    let write = |at: usize, bytes: &[u8], protect: u32| -> Result<(), String> {
+    let code_bytes = used.saturating_sub(4096);
+    if code_bytes > 0 {
+        use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
         let mut old = 0;
-        // SAFETY: `at..at + bytes.len()` lies in the title's code/table before any title thread runs;
-        // protection is restored and the instruction cache flushed before returning.
+        // SAFETY: code pages start at `slow_at`, separated from RW `mirror` page 0.
         unsafe {
-            if VirtualProtect(at as *const _, bytes.len(), protect, &mut old) == 0 {
-                return Err(format!(
-                    "Windows would not make title+{:#x} writable",
-                    at - base
-                ));
+            if VirtualProtect(slow_at as *const _, code_bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+                return Err("Windows would not mark pool hook stubs executable".into());
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+            FlushInstructionCache(GetCurrentProcess(), slow_at as *const _, code_bytes);
         }
-        Ok(())
-    };
+    }
+    let mut patches: Vec<(usize, Vec<u8>, u32)> = Vec::with_capacity(spans.len() + entries.len() + 1);
     for (at, len, jump) in spans {
         let mut bytes = vec![0x90; len];
         bytes[..5].copy_from_slice(&jump);
-        write(at, &bytes, PAGE_EXECUTE_READWRITE)?;
+        patches.push((at, bytes, PAGE_EXECUTE_READWRITE));
     }
     for (at, rel) in entries {
-        write(at, &rel.to_le_bytes(), PAGE_READWRITE)?;
+        patches.push((at, rel.to_le_bytes().to_vec(), PAGE_READWRITE));
     }
     let mut call_bytes = vec![0xe8];
     call_bytes.extend(rel.to_le_bytes());
-    write(call_at, &call_bytes, PAGE_EXECUTE_READWRITE)?;
+    patches.push((call_at, call_bytes, PAGE_EXECUTE_READWRITE));
+    let mut restored: Vec<(usize, usize, u32)> = Vec::with_capacity(patches.len());
+    for (at, bytes, protect) in &patches {
+        let mut old = 0;
+        // SAFETY: make every target writable upfront so a failure leaves the image untouched.
+        if unsafe { VirtualProtect(*at as *const _, bytes.len(), *protect, &mut old) } == 0 {
+            for (prev_at, prev_len, prev_old) in restored.into_iter().rev() {
+                let mut unused = 0;
+                // SAFETY: restoring previously changed page protection on the title's image.
+                unsafe { VirtualProtect(prev_at as *const _, prev_len, prev_old, &mut unused) };
+            }
+            return Err(format!(
+                "Windows would not make title+{:#x} writable",
+                at - base
+            ));
+        }
+        restored.push((*at, bytes.len(), old));
+    }
+    for ((at, bytes, _), (_, _, old)) in patches.iter().zip(restored) {
+        let mut unused = 0;
+        // SAFETY: all spans were made writable above and nothing of the title runs yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), *at as *mut u8, bytes.len());
+            VirtualProtect(*at as *const _, bytes.len(), old, &mut unused);
+            FlushInstructionCache(GetCurrentProcess(), *at as *const _, bytes.len());
+        }
+    }
     tracing::info!(
         stubs = stubs.len(),
         code = used,
@@ -1652,7 +1696,7 @@ const AREA: usize = 4 << 20;
 #[cfg(windows)]
 fn room(at: usize, len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
     let at = at & !0xffff;
     (0x100_0000..0x6000_0000)
@@ -1660,13 +1704,13 @@ fn room(at: usize, len: usize) -> Option<usize> {
         .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
         .flatten()
         .find_map(|place| {
-            // SAFETY: reserves free memory at that address or fails.
+            // SAFETY: reserves free RW memory at that address; stub pages transition to RX before hooking.
             let got = unsafe {
                 VirtualAlloc(
                     place as *const _,
                     len,
                     MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
+                    PAGE_READWRITE,
                 )
             } as usize;
             (got != 0).then_some(got)

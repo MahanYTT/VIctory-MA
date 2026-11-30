@@ -186,7 +186,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     // A shared mark means "stored in the library": without the library's file it is not trusted.
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
-    let library_there = library_dir.join(LIBRARY_FILE).is_file();
+    let library_there = has_library_file(&library_dir);
     if shared && !library_there {
         println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
     }
@@ -261,8 +261,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                if count.is_multiple_of(1000) {
+                                if count == 100 || count.is_multiple_of(500) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
+                                    set_console_title(&format!(
+                                        "VIctory-MA: Preloading shaders {count}/{total} ({:.0}s)...",
+                                        began.elapsed().as_secs_f64()
+                                    ));
                                 }
                                 drop(state);
                                 // One with no host pipeline was left out (a
@@ -334,6 +338,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &names, &marks, &made, &done_out)?;
         }
     }
+    set_console_title("VIctory-MA");
     Ok(())
 }
 
@@ -348,6 +353,18 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => pipelines.to_path_buf(),
     }
+}
+
+fn has_library_file(library_dir: &Path) -> bool {
+    if library_dir.join(LIBRARY_FILE).is_file() {
+        return true;
+    }
+    std::fs::read_dir(library_dir.join("adapters"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().join(LIBRARY_FILE).is_file())
 }
 
 /// `VICTORY_WARM_SHARED=0` disables shared pipeline-library marks; on by default
@@ -423,6 +440,11 @@ fn fill_library(
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
                         if c.is_multiple_of(250) {
                             println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
+                            set_console_title(&format!(
+                                "VIctory-MA: Saving pipeline library {c}/{} ({:.0}s)...",
+                                made.len(),
+                                began.elapsed().as_secs_f64()
+                            ));
                         }
                         if c.is_multiple_of(SAVE_EVERY) {
                             flush();
@@ -472,7 +494,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let shared_fp = mark_fingerprint(&known::fingerprint(), "", &card, true);
     let bad = bad_keys(&bad, &shared_fp);
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
-    let library_there = library_dir.join(LIBRARY_FILE).is_file();
+    let library_there = has_library_file(&library_dir);
     let mut done: HashSet<&str> = HashSet::new();
     if library_there && shared_on() {
         for line in listed_done.lines() {
@@ -498,6 +520,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     }
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
+    set_console_title(&format!("VIctory-MA: Building pipeline library ({} pipelines)...", all.len()));
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -512,12 +535,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                        set_console_title(&format!(
+                            "VIctory-MA: Building pipeline library {n}/{total} ({:.0}s)...",
+                            began.elapsed().as_secs_f64()
+                        ));
                     }
                 });
             });
         }
     });
     known::keep_library();
+    set_console_title("VIctory-MA");
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),
@@ -525,6 +553,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn set_console_title(title: &str) {
+    unsafe extern "system" {
+        fn SetConsoleTitleW(title: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string and `SetConsoleTitleW` reads it synchronously.
+    unsafe {
+        let _ = SetConsoleTitleW(wide.as_ptr());
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

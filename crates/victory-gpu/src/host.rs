@@ -1373,6 +1373,15 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Submissions sent and the host lists in them, since the start (the long frames' line).
+static SENT: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn sent(lists: usize) {
+    SENT[0].fetch_add(1, Ordering::Relaxed);
+    SENT[1].fetch_add(lists as u64, Ordering::Relaxed);
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -10669,6 +10678,7 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            sent(runs.len());
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -10765,6 +10775,7 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            sent(runs.len());
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -10846,6 +10857,7 @@ impl Host {
         let _ = &firsts;
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        sent(runs.len());
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -16191,8 +16203,145 @@ struct Meter {
     intervals: Vec<f32>,
     /// What the long frames' line remembers between presents ([`LongFrames`]).
     long: LongFrames,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        caption::detach(self.hwnd);
+    }
+}
+
+/// Asynchronous window-title updater: shows FPS/frametime in normal play and live
+/// shader-compilation progress whenever pipelines are compiling (even before frame 1
+/// presents or when `Present` stalls on `VICTORY_PIPELINE_WAIT_ALL`).
+mod caption {
+    use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, SetWindowTextW};
+    use windows::core::PCWSTR;
+
+    struct State {
+        hwnd: usize,
+        base: Vec<u16>,
+        rate: String,
+        rate_at: Option<Instant>,
+    }
+
+    static TARGET: Mutex<Option<State>> = Mutex::new(None);
+    static SETTER: Once = Once::new();
+
+    pub(super) fn format_suffix(rate: &str, stalled: bool, making: u64, made: u64) -> String {
+        if making >= 4 || (making > 0 && stalled) {
+            if stalled || rate.is_empty() {
+                format!(" | VIctory-MA: compiling shaders ({made} ready, {making} queued) - please wait...")
+            } else {
+                format!("{rate} | compiling {making} shaders ({made} ready)")
+            }
+        } else {
+            rate.to_owned()
+        }
+    }
+
+    fn read_title(hwnd: HWND) -> Vec<u16> {
+        let mut buffer = vec![0u16; 512];
+        // SAFETY: a window handle and a buffer of that length.
+        let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+        buffer.truncate(n.max(0) as usize);
+        buffer
+    }
+
+    fn ensure_thread() {
+        SETTER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-caption".into())
+                .spawn(|| {
+                    let mut last_hwnd = 0usize;
+                    let mut last_sent: Vec<u16> = Vec::new();
+                    loop {
+                        let next = {
+                            let guard = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().map(|s| {
+                                let stalled = s.rate.is_empty()
+                                    || s.rate_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
+                                (s.hwnd, s.base.clone(), s.rate.clone(), stalled)
+                            })
+                        };
+                        if let Some((hwnd, base, rate, stalled)) = next {
+                            if hwnd != last_hwnd {
+                                last_hwnd = hwnd;
+                                last_sent.clear();
+                            }
+                            let making = crate::pipeline::making();
+                            let made = crate::pipeline::made_so_far();
+                            let suffix = format_suffix(&rate, stalled, making, made);
+                            let mut text: Vec<u16> = base.into_iter().chain(suffix.encode_utf16()).collect();
+                            text.push(0);
+                            if text != last_sent {
+                                // SAFETY: a live window handle attached by `Presenter` and a NUL-terminated text.
+                                unsafe {
+                                    let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                }
+                                last_sent = text;
+                            }
+                        } else {
+                            last_hwnd = 0;
+                            last_sent.clear();
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                });
+        });
+    }
+
+    pub(super) fn attach(hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let base = read_title(hwnd);
+        {
+            let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+            *target = Some(State {
+                hwnd: hwnd.0 as usize,
+                base,
+                rate: String::new(),
+                rate_at: None,
+            });
+        }
+        ensure_thread();
+    }
+
+    pub(super) fn set_rate(hwnd: HWND, text: String) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        {
+            let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+            let key = hwnd.0 as usize;
+            let same = target.as_ref().is_some_and(|s| s.hwnd == key);
+            if !same {
+                let base = read_title(hwnd);
+                *target = Some(State {
+                    hwnd: key,
+                    base,
+                    rate: text,
+                    rate_at: Some(Instant::now()),
+                });
+            } else if let Some(state) = target.as_mut() {
+                state.rate = text;
+                state.rate_at = Some(Instant::now());
+            }
+        }
+        ensure_thread();
+    }
+
+    pub(super) fn detach(hwnd: HWND) {
+        let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if target.as_ref().is_some_and(|s| s.hwnd == hwnd.0 as usize) {
+            *target = None;
+        }
+    }
 }
 
 /// A line for each frame that took much longer than the frames around it: what that one frame
@@ -16214,6 +16363,9 @@ struct LongFrames {
     after: bool,
     /// The two intervals before this one.
     before: [f32; 2],
+    /// [`SENT`] as the last present found it, and the usual submissions and lists of a frame.
+    sent: [u64; 2],
+    usual_sent: [f32; 2],
 }
 
 impl LongFrames {
@@ -16235,6 +16387,9 @@ impl LongFrames {
         let d: [u64; 9] = std::array::from_fn(|i| if now[i] >= self.seen[i] { now[i] - self.seen[i] } else { now[i] });
         self.seen = now;
         self.frames += 1;
+        let sent_now = [SENT[0].load(Ordering::Relaxed), SENT[1].load(Ordering::Relaxed)];
+        let sent: [u64; 2] = std::array::from_fn(|i| sent_now[i] - self.sent[i]);
+        self.sent = sent_now;
         let big: [u64; 7] = std::array::from_fn(|i| BIG_COPIES[i].swap(0, Ordering::Relaxed));
         let long = self.frames > 120 && self.usual > 0.0 && interval >= (self.usual * 1.6).max(45.0);
         let before = self.before;
@@ -16242,14 +16397,21 @@ impl LongFrames {
         if std::mem::take(&mut self.after) {
             tracing::info!(
                 target: "victory_gpu::long_frame",
-                "the frame after a long one: {interval:.1} ms ({:.1} preparing, {:.1} waiting for the card, {} draws)",
+                "the frame after a long one: {interval:.1} ms ({:.1} preparing, {:.1} waiting for the card, {} draws, \
+                 {} submissions of {} lists)",
                 d[0] as f64 / 1000.0,
                 d[1] as f64 / 1000.0,
-                d[8]
+                d[8],
+                sent[0],
+                sent[1]
             );
         }
         if !long {
             self.usual = if self.usual == 0.0 { interval } else { self.usual * 0.95 + interval * 0.05 };
+            for i in 0..2 {
+                let now = sent[i] as f32;
+                self.usual_sent[i] = if self.usual_sent[i] == 0.0 { now } else { self.usual_sent[i] * 0.95 + now * 0.05 };
+            }
             return;
         }
         if self.said >= 40 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LONG_FRAMES").is_none_or(|v| v != "0")) {
@@ -16262,7 +16424,7 @@ impl LongFrames {
         let ours = ms(d[0]) + ms(d[1]) + ms(d[6]);
         tracing::info!(
             target: "victory_gpu::long_frame",
-            "a long frame: {interval:.1} ms where {:.1} is usual: {:.1} preparing (copies {:.1} ms {:.1} MB, textures {:.1} ms {:.1} MB), {:.1} waiting for the card, {:.1} copying back {:.1} MB, {:.1} outside the submitting thread's count; {} draws; the two frames before it took {:.1} and {:.1} ms",
+            "a long frame: {interval:.1} ms where {:.1} is usual: {:.1} preparing (copies {:.1} ms {:.1} MB, textures {:.1} ms {:.1} MB), {:.1} waiting for the card, {:.1} copying back {:.1} MB, {:.1} outside the submitting thread's count; {} draws; {} submissions of {} lists where {:.1} of {:.1} are usual; the two frames before it took {:.1} and {:.1} ms",
             self.usual,
             ms(d[0]),
             ms(d[2]),
@@ -16274,6 +16436,10 @@ impl LongFrames {
             mb(d[7]),
             f64::from(interval) - ours,
             d[8],
+            sent[0],
+            sent[1],
+            self.usual_sent[0],
+            self.usual_sent[1],
             before[0],
             before[1]
         );
@@ -16375,7 +16541,6 @@ impl Meter {
             samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
             long: LongFrames::default(),
-            caption: None,
         }
     }
 
@@ -16865,6 +17030,15 @@ impl Meter {
                     );
                 }
             }
+            if crate::resource::texture_max() > 0 {
+                tracing::info!(
+                    "textures' host copies no larger than {} texels a side (VICTORY_TEXTURE_MAX), since the start: {} copies \
+                     leave out levels a view shows, about {} MB left out",
+                    crate::resource::texture_max(),
+                    crate::resource::CAPPED[0].load(Ordering::Relaxed),
+                    crate::resource::CAPPED[1].load(Ordering::Relaxed) >> 20,
+                );
+            }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
@@ -16894,8 +17068,8 @@ impl Meter {
                 tracing::info!(
                     "textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: {} textures ({} MB), \
                      {} slots put back to waiting, {} made again ({} of them within 2 s, away {:.1} s on average), {} given up \
-                     as a draw used them meanwhile; the last look: {}, of {} idle-looking textures {} kept as a table showed \
-                     them lately and {} not to be taken (a slot shaders pick by index shows them)",
+                     as a slot was used or changed meanwhile; the last look: {}, of {} idle-looking textures {} kept as a draw \
+                     or shader used them lately and {} not to be taken (a slot shaders pick by index shows them)",
                     e[0],
                     e[1] >> 20,
                     e[2],
@@ -17029,44 +17203,12 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
             1 => format!(" | VIctory-MA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | VIctory-MA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
+        caption::set_rate(hwnd, text);
     }
 }
 
@@ -17304,7 +17446,7 @@ impl Host {
             let mut draw_interface = |target: &ID3D12Resource| {
                 p.panel.draw(self, copy, target, (width, height), format);
                 p.notice.draw(self, copy, target, (width, height), format);
-                p.advisor.draw(self, copy, target, (width, height), format, p.notice.showing());
+                p.advisor.draw(self, copy, target, (width, height), format, p.notice.bottom(height));
                 p.menu.draw(self, copy, target, (width, height), format);
             };
             if let Some(ui) = &ui {
@@ -17786,6 +17928,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            caption::attach(hwnd);
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -20475,6 +20618,25 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    #[test]
+    fn window_caption_shows_shader_compilation_even_before_fps_arrives() {
+        use super::caption::format_suffix;
+        // Normal play with no compiling batch: plain FPS text.
+        assert_eq!(format_suffix(" | VIctory-MA 60 fps", false, 0, 500), " | VIctory-MA 60 fps");
+        // Small background compile (1-3) while presenting normally: unobtrusive.
+        assert_eq!(format_suffix(" | VIctory-MA 60 fps", false, 2, 500), " | VIctory-MA 60 fps");
+        // Active batch while stalled or before frame 1 presents: clear message.
+        assert_eq!(
+            format_suffix("", true, 1200, 42),
+            " | VIctory-MA: compiling shaders (42 ready, 1200 queued) - please wait..."
+        );
+        // Active batch while presenting frames: appends live counts.
+        assert_eq!(
+            format_suffix(" | VIctory-MA 15 fps", false, 250, 900),
+            " | VIctory-MA 15 fps | compiling 250 shaders (900 ready)"
+        );
     }
 
     /// The hashing a submission does for textures in physical-page memory,

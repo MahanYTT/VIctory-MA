@@ -529,6 +529,17 @@ pub(crate) fn there(resource: This) -> bool {
     crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
 }
 
+/// Whether an upload on this queue is still on its way for `copy`.
+/// Checked on the already-held copy without calling back into
+/// `resource::made_copy`, since `grow_small` already holds `r.host.made`.
+pub(crate) fn is_pending(copy: &HostTexture) -> bool {
+    is_pending_state(copy.ahead.load(Relaxed))
+}
+
+fn is_pending_state(state: u8) -> bool {
+    state == PENDING
+}
+
 /// The state of [`HostTexture::ahead`] of a new host copy.
 pub(crate) fn fresh() -> AtomicU8 {
     AtomicU8::new(NONE)
@@ -583,6 +594,14 @@ mod tests {
         assert_eq!(remaining_gap(100, Some(100), gap), gap);
         assert_eq!(remaining_gap(33_099, Some(100), gap), 1);
         assert_eq!(remaining_gap(33_100, Some(100), gap), 0);
+    }
+
+    #[test]
+    fn only_pending_ahead_state_blocks_grow_small() {
+        assert!(!is_pending_state(NONE));
+        assert!(is_pending_state(PENDING));
+        assert!(!is_pending_state(DONE));
+        assert!(!is_pending_state(LISTED));
     }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
