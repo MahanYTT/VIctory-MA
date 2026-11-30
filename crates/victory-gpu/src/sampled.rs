@@ -299,14 +299,15 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mode = if evict_on() { "VICTORY_SAMPLED_EVICT=1" } else { "over-budget 30s-cold fallback" };
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
              {cold} were marked by no shader within its idle time ({} MB){}",
             bytes >> 20,
-            if evict_on() {
+            if evict_on() || noted > 0 {
                 format!(
-                    "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
+                    "; let go with them ({mode}), since the start: {noted} slots picked by index put back to null, \
                      {queued} of them queued again as a shader read them, {waiting} null now"
                 )
             } else {
@@ -316,10 +317,22 @@ fn consume_readback(m: &Marks, frame: u64) {
     }
 }
 
+/// Whether `VICTORY_SAMPLED_MARKS=1` is active and at least one GPU->CPU readback
+/// frame has completed so slot visibility history is trustworthy.
+pub(crate) fn warmed() -> bool {
+    MARKS
+        .get()
+        .and_then(|o| o.as_ref())
+        .is_some_and(|m| m.last_copy_frame.load(Relaxed) > 0)
+}
+
 /// Whether a shader marked slot `index` in frame `cutoff` or later; `None`
-/// without marks.
+/// without marks or before the first readback completes.
 pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
     let m = MARKS.get()?.as_ref()?;
+    if m.last_copy_frame.load(Relaxed) == 0 {
+        return None;
+    }
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
 

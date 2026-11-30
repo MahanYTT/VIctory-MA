@@ -4098,7 +4098,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
-    let cutoff = {
+    let emergency_cold = (over_budget || first_upload_reuse_only(video))
+        && crate::sampled::warmed()
+        && crate::toggled!("VICTORY_OVERBUDGET_SAMPLED_EVICT");
+    let (cutoff, cold_cutoff) = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
@@ -4107,7 +4110,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
+        let cutoff = frame_at(&ring, now_ms.saturating_sub(evict_idle_ms));
+        let cold_cutoff = emergency_cold
+            .then(|| frame_at(&ring, now_ms.saturating_sub(30_000)))
+            .flatten();
+        (cutoff, cold_cutoff)
     };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -4228,7 +4235,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     let evicted = slot_evict_copies(
-        copies, raws, frame, cutoff, need, evict_idle_ms, frames,
+        copies, raws, frame, cutoff, cold_cutoff, need, evict_idle_ms, frames,
         bounded.then_some(began + time_budget),
     );
     if bounded {
@@ -4260,8 +4267,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
 /// [`slot_evict`]'s letting go: of `copies` (address, last use, bytes) whose
 /// host textures are `raws` (raw pointer to address), the oldest that slots
 /// alone hold, by [`crate::descriptor::evictable_slots`] with `frame` and
-/// `cutoff`. With a deadline, renewed copies do not count toward `need` and
-/// the pass reports whether the clock left candidates untried.
+/// `cutoff`. When `cold_cutoff` is `Some`, textures not sampled since
+/// `cold_cutoff` are also evictable over VRAM budget. With a deadline,
+/// renewed copies do not count toward `need` and the pass reports whether the
+/// clock left candidates untried.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn slot_evict_copies(
@@ -4269,6 +4278,7 @@ fn slot_evict_copies(
     raws: std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    cold_cutoff: Option<u64>,
     need: u64,
     evict_idle_ms: u64,
     frames: u64,
@@ -4278,7 +4288,7 @@ fn slot_evict_copies(
     if copies.is_empty() {
         return crate::sweeping::Evicted::default();
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff, cold_cutoff);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);

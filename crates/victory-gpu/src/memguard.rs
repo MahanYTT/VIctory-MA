@@ -13,14 +13,15 @@
 //! happening: before the driver is asked to compile, the commit the PC can
 //! still promise is looked at (`crate::compilemem`).
 //!
-//! Commit is the hard limit: when it is exhausted allocations fail for the
-//! whole process (`VICTORY_COMMIT_FLOOR_MB`, default 4096: commit that must
-//! remain; `0` turns that check off). Free physical memory is not: Windows
-//! trims working sets and pages to the pagefile, and the title itself commits
-//! some 17 GB, so on a 31 GB PC what is free sits near 3 GB in every run. It
-//! is a soft throttle (`VICTORY_MEMORY_FLOOR_MB`, default 1024; `0` off):
-//! under it nothing is refused for that alone, compiles are let start one at
-//! a time. A floor of 3072 refused 4,182 compiles in one run.
+//! Commit is the hard limit (`VICTORY_COMMIT_FLOOR_MB`, default 1024: commit
+//! that must remain; `0` turns that check off). Between that hard floor and
+//! `COMMIT_THROTTLE_MB` (4096 MB) compiles serialize one at a time via
+//! [`Verdict::Throttle`] instead of hard-refusing every shader when a PC's
+//! system-managed pagefile has not yet grown or commit sits in the 1–4 GB
+//! band. Free physical memory is also a soft throttle
+//! (`VICTORY_MEMORY_FLOOR_MB`, default 1024; `0` off): under it nothing is
+//! refused for that alone, compiles are let start one at a time. A floor of
+//! 3072 refused 4,182 compiles in one run.
 //!
 //! shortcut: the figures are the system's, read when asked, with no
 //! reservation: two threads that ask together can both be let through. The
@@ -29,7 +30,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHYSICAL_FLOOR_MB: u64 = 1024;
-const COMMIT_FLOOR_MB: u64 = 4096;
+const COMMIT_FLOOR_MB: u64 = 1024;
+const COMMIT_THROTTLE_MB: u64 = 4096;
 
 /// What the system says is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +71,7 @@ impl Verdict {
     fn text(self) -> &'static str {
         match self {
             Verdict::Allow => "allowed",
-            Verdict::Throttle => "free physical memory would fall under its soft floor",
+            Verdict::Throttle => "free physical memory or commit would fall under its soft floor",
             Verdict::Commit => "the commit left would fall under its floor",
         }
     }
@@ -89,8 +91,14 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     let Some(f) = figures else {
         return Verdict::Allow;
     };
-    if floors.commit > 0 && f.free_commit.saturating_sub(size) < floors.commit {
-        return Verdict::Commit;
+    if floors.commit > 0 {
+        let left = f.free_commit.saturating_sub(size);
+        if left < floors.commit {
+            return Verdict::Commit;
+        }
+        if left < floors.commit.max(COMMIT_THROTTLE_MB * (1 << 20)) {
+            return Verdict::Throttle;
+        }
     }
     if floors.physical > 0 && f.free_physical.saturating_sub(size) < floors.physical {
         return Verdict::Throttle;
@@ -98,10 +106,16 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     Verdict::Allow
 }
 
-/// The system's figures now (`crate::residency`'s own query).
+/// The system's figures now (`crate::residency`'s own query), counting up to
+/// 512 MiB of growable system-managed pagefile headroom so compiles are not
+/// needlessly blocked right before Windows expands the pagefile.
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: m.ullAvailPageFile.saturating_add(crate::residency::commit_growth_now(&m).min(512 << 20)),
+    })
 }
 
 /// The floors of this run.
@@ -112,10 +126,16 @@ pub(crate) fn floors() -> Floors {
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
         );
+        let commit_throttle = if floors.commit > 0 {
+            floors.commit.max(COMMIT_THROTTLE_MB * (1 << 20))
+        } else {
+            0
+        };
         tracing::info!(
             physical_mb = floors.physical >> 20,
             commit_mb = floors.commit >> 20,
-            "memory guard: a driver compile starts one at a time while free physical memory is under the first floor, and is put off while it would leave commit under the second (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
+            commit_throttle_mb = commit_throttle >> 20,
+            "memory guard: a driver compile starts one at a time while free physical memory is under the first floor or free commit is under the soft throttle band, and is put off while it would leave commit under the hard commit floor (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
         );
         floors
     })
@@ -203,8 +223,8 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_one_gb_of_memory_and_four_of_commit() {
-        assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB });
+    fn the_defaults_are_one_gb_of_memory_and_commit_with_four_gb_throttle() {
+        assert_eq!(floors(), Floors { physical: GB, commit: GB });
         assert_eq!(floors_of(Some(" 1024 "), Some("0")), Floors { physical: GB, commit: 0 });
         assert_eq!(floors_of(Some("many"), Some("")), floors(), "what is not a number is the default");
     }
@@ -212,8 +232,12 @@ mod tests {
     #[test]
     fn plenty_of_room_lets_a_compile_through() {
         assert_eq!(decide(GB, figures(20 * GB, 40 * GB), floors()), Verdict::Allow);
-        // Just on the floors: what remains is the floor, which is allowed.
+        // Just over the 4 GB soft commit throttle: allowed.
         assert_eq!(decide(GB, figures(2 * GB, 5 * GB), floors()), Verdict::Allow);
+        // Inside the 1–4 GB commit band: throttled (1 at a time), never refused.
+        assert_eq!(decide(GB, figures(20 * GB, 3 * GB), floors()), Verdict::Throttle);
+        assert_eq!(decide(0, figures(12 * GB, 3553 * MB), floors()), Verdict::Throttle);
+        assert!(!decide(0, figures(12 * GB, 3553 * MB), floors()).refuses());
     }
 
     #[test]
@@ -232,8 +256,9 @@ mod tests {
 
     #[test]
     fn commit_under_its_floor_refuses_even_with_free_memory() {
-        assert_eq!(decide(0, figures(20 * GB, 4 * GB - 1), floors()), Verdict::Commit);
-        assert_eq!(decide(GB, figures(20 * GB, 4 * GB + GB - 1), floors()), Verdict::Commit);
+        assert_eq!(decide(0, figures(20 * GB, GB - 1), floors()), Verdict::Commit);
+        assert_eq!(decide(GB, figures(20 * GB, GB + GB - 1), floors()), Verdict::Commit);
+        assert_eq!(decide(GB, figures(20 * GB, 2 * GB), floors()), Verdict::Throttle);
         assert_eq!(decide(GB, figures(20 * GB, 5 * GB), floors()), Verdict::Allow);
     }
 
@@ -244,7 +269,8 @@ mod tests {
         assert_eq!(decide(40 * GB, None, floors()), Verdict::Allow);
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
-        assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
+        assert_eq!(decide(0, figures(0, 3 * GB), commit_only), Verdict::Throttle);
+        assert_eq!(decide(40 * GB, figures(40 * GB, 0), commit_only), Verdict::Commit);
     }
 
     #[test]

@@ -9,9 +9,8 @@
 //! together the NVIDIA compiler once found no memory and ended the process
 //! (`ptxas fatal: Memory allocation failure`). A compile in a driver library
 //! cannot be caught, so it must not *start* unless the memory is there: it
-//! starts only when the commit the PC can still promise, less what the
-//! compiles already running are expected to take, stays above the commit
-//! floor (`crate::memguard`, 4096 MB, the hard limit).
+//! waits under the 4096 MB soft commit throttle (one compile at a time) and
+//! only refuses under the hard commit floor (`crate::memguard`, 1024 MB).
 //!
 //! The expected cost of a compile is learned. Each compile is measured by the
 //! process's private bytes (sampled four times a second while any compile
@@ -418,8 +417,10 @@ mod tests {
     fn none_running_asks_only_the_floors() {
         assert_eq!(admit(figures(GB, 40 * GB), floors(), 0, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
-        // Commit is the hard limit.
-        assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
+        // Between 1 GB and 4 GB free commit: soft throttle, not refused.
+        assert_eq!(admit(figures(40 * GB, 3 * GB), floors(), 0, GB, false), Verdict::Throttle);
+        // Under 1 GB hard commit floor: refused.
+        assert_eq!(admit(figures(40 * GB, GB - 1), floors(), 0, GB, false), Verdict::Commit);
     }
 
     #[test]
@@ -430,10 +431,12 @@ mod tests {
         // Dearer compiles, fewer at once.
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 3, 3 * GB, false), Verdict::Throttle);
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 2, 3 * GB, false), Verdict::Allow);
-        // Commit is held to its floor the same way: 7 GB over a 4 GB floor
-        // leaves room for three of 1 GB, not four.
+        // Commit is held to the 4 GB throttle band and 1 GB hard floor:
+        // 7 GB free commit - 3 * 1 GB = 4 GB (Allow); - 4 * 1 GB = 3 GB (Throttle);
+        // - 7 * 1 GB = 0 GB (Commit).
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
-        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Throttle);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 7, GB, false), Verdict::Commit);
     }
 
     #[test]
@@ -480,8 +483,16 @@ mod tests {
         let second = start(&mut low, "b", short, 0);
         assert_eq!(second, Verdict::Throttle);
         assert!(!second.refuses());
-        // Out of commit it is refused.
-        assert!(start(&mut State::default(), "c", figures(40 * GB, GB), 0).refuses());
+        // Low commit in the 1–4 GB band (3.5 GB with 12 GB free physical):
+        // first compile runs alone; second serializes via Throttle without refusal.
+        let mut mid = State::default();
+        let mid_commit = figures(12 * GB, 3584 * MB);
+        assert_eq!(start(&mut mid, "a", mid_commit, 0), Verdict::Allow);
+        let second_mid = start(&mut mid, "b", mid_commit, 0);
+        assert_eq!(second_mid, Verdict::Throttle);
+        assert!(!second_mid.refuses());
+        // Out of commit (< 1 GB) it is refused.
+        assert!(start(&mut State::default(), "c", figures(40 * GB, GB / 2), 0).refuses());
         // With nothing running and room over the floor, one goes ahead
         // however dear the compiles are expected to be.
         let mut dear = State::default();

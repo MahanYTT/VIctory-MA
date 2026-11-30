@@ -107,6 +107,11 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     GROWTH.load(Ordering::Relaxed)
 }
 
+/// Cached amount by which active pagefiles can still grow before exhaustion.
+pub(crate) fn commit_growth_now(status: &MEMORYSTATUSEX) -> u64 {
+    commit_growth(status)
+}
+
 /// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
 /// (`None`: system-managed).
 struct Pagefile {

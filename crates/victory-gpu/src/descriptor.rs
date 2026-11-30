@@ -2117,6 +2117,20 @@ pub(crate) fn make_waiting() {
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 
+/// Whether a bindless/table-shown texture may be evicted by [`evictable_slots`].
+#[inline]
+fn can_evict_texture(
+    blocked: bool,
+    other: bool,
+    seen: bool,
+    trusted: bool,
+    sampled: bool,
+    emergency: bool,
+    sampled_cold: bool,
+) -> bool {
+    !seen && (!blocked || (!other && ((trusted && !sampled) || (emergency && !sampled_cold))))
+}
+
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
 /// again by itself (`HostHeap::slots_showing`), with those slots as (heap,
@@ -2131,13 +2145,16 @@ pub(crate) fn make_waiting() {
 /// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
 /// other slots are all a draw's to make again: their slots picked by index
 /// come with the others, flagged (the third field), and are queued again
-/// once a shader reads them (`crate::sampled::evicted`).
+/// once a shader reads them (`crate::sampled::evicted`). When `cold_cutoff`
+/// is `Some(c)` (over VRAM budget with warmed marks), bindless textures not
+/// sampled since `c` are also evictable even when `VICTORY_SAMPLED_EVICT=0`.
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    cold_cutoff: Option<u64>,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
@@ -2146,6 +2163,7 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    let mut sampled_cold = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2160,6 +2178,11 @@ pub(crate) fn evictable_slots(
                 }
                 if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
                     sampled.insert(raw);
+                }
+                if let Some(cold_cut) = cold_cutoff
+                    && crate::sampled::sampled_since(index, cold_cut).unwrap_or(true)
+                {
+                    sampled_cold.insert(raw);
                 }
                 if ok || indexed {
                     by_texture.entry(raw).or_default().push((at, index, indexed));
@@ -2180,8 +2203,17 @@ pub(crate) fn evictable_slots(
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
     let trusted = crate::sampled::evict_on();
+    let emergency = cold_cutoff.is_some();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        can_evict_texture(
+            blocked.contains(raw),
+            other.contains(raw),
+            seen.contains(raw),
+            trusted,
+            sampled.contains(raw),
+            emergency,
+            sampled_cold.contains(raw),
+        )
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
@@ -3755,5 +3787,21 @@ mod dynamic_slots_tests {
 
         release(h2);
         release(h1);
+    }
+
+    #[test]
+    fn can_evict_texture_respects_emergency_cold_fallback() {
+        use super::can_evict_texture;
+        // Never evict a texture seen by a table recently or held by non-indexed/pinned slots.
+        assert!(!can_evict_texture(false, false, true, false, false, true, false));
+        assert!(!can_evict_texture(true, true, false, true, false, true, false));
+        // Unblocked (not bindless/pinned) textures are always evictable when not seen.
+        assert!(can_evict_texture(false, false, false, false, true, false, true));
+        // Under VRAM budget with VICTORY_SAMPLED_EVICT=0 (`trusted=false`, `emergency=false`): blocked bindless textures stay.
+        assert!(!can_evict_texture(true, false, false, false, false, false, false));
+        // Over VRAM budget (`emergency=true`): 30 s unsampled bindless textures (`sampled_cold=false`) are evictable,
+        // while any texture sampled within 30 s (`sampled_cold=true`) remains protected.
+        assert!(can_evict_texture(true, false, false, false, true, true, false));
+        assert!(!can_evict_texture(true, false, false, false, true, true, true));
     }
 }
