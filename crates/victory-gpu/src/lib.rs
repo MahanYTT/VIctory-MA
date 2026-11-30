@@ -252,6 +252,16 @@ fn world_reached(before: u64, drawn: u64) -> bool {
     drawn.saturating_sub(before) >= 500
 }
 
+/// Whether renderer port 1 is on (`VICTORY_PORT_CONSTANTS`; unset: on an AMD
+/// card only): the one answer, read once, for this crate and
+/// for `xmem`, which lays the title's 32-bit graphics heap out for it. (The
+/// two had answers of their own: unset was on here and off there, so the
+/// port asked for a heap that was never laid out for it.)
+#[cfg(windows)]
+pub fn constants_port_on() -> bool {
+    port::on()
+}
+
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
@@ -261,7 +271,7 @@ pub use shadow::{
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_by_range, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
+    title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write, Remapping,
 };

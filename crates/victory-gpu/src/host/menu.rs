@@ -284,7 +284,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
+    // Unset is on on an AMD card only (`crate::port::on`): OFF stores "0", which is what turns it
+    // off (an empty value, the OFF this row had, left it on on such a card).
+    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: &[("", "AUTO (ON ON AMD CARDS)"), ("1", "ON"), ("0", "OFF")], live: false },
     // THIN records the title's list calls on our threads: switches for it and for what goes with it.
     // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
     // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
@@ -487,8 +489,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_PORT_CONSTANTS" => [
             "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
-            "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "MEMORY IN PLACE, NOT AS COPIES. AUTO: ON AMD CARDS,",
+            "WHERE IT WAS FASTER. OFF IF THE PICTURE BREAKS.",
         ],
         "VICTORY_THIN" => [
             "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",

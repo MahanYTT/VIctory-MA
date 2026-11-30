@@ -1,5 +1,6 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
-//! memory (`VICTORY_PORT_CONSTANTS`, off by default).
+//! memory (`VICTORY_PORT_CONSTANTS`: `1` on, `0` off, unset on an AMD
+//! card only; [`on`]).
 //!
 //! What the title does (game_scarlett_master.exe, the routine at image
 //! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
@@ -10,8 +11,16 @@
 //! protection (`XMemVirtualAlloc`, kind 0x20406000, flags 0x27); then ONE
 //! `XMemAllocatePhysicalPages` for all their pages and five
 //! `XMemMapPhysicalPages`, in order, each from the next page of that one
-//! array. `xmem` makes one section of all the pages, so the whole
-//! reservation is one stretch of one section: views that follow one
+//! array. `xmem` makes one section of all the pages. The title maps the
+//! pieces in another order than their addresses (the buffer's second and
+//! third pieces first, from the array's start, its first piece last), so as
+//! the array gives them the buffer is three views of the section in a
+//! scattered order (its first 0x1b00000 bytes at the section's end) and was
+//! never one stretch ("not one stretch of a section: Scattered", every run).
+//! `xmem` gives each page mapped into this reservation the section's slice
+//! at its offset in the reservation while the slices are fresh (`arrange`
+//! there; `VICTORY_XMEM_ADDRESS_ORDER`, which follows this switch), so the
+//! whole reservation is one stretch of one section: views that follow one
 //! another in memory and in the section alike. The title's 174 MB buffer at
 //! 0x34e10000 (where its ring of constants lies, and what the skinning
 //! passes write through one view of all of it) is in it; it is never
@@ -49,6 +58,15 @@
 //! the air writes there: in place nothing tells the flights' writes, so
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
+//!
+//! Measured (2026-11-29, the prison, Series X, ray tracing off, RX 7900
+//! XTX, `VICTORY_PORT_CONSTANTS=1` set, so that `xmem` laid the heap out):
+//! one region of 185 MB in place, 9,521 fills a frame read out of it on the
+//! CPU, no device loss; a frame of 45 ms became 36.7 and 37.6 ms in two runs,
+//! the card idle 1.8 ms of a frame instead of 10, and the captured frames
+//! looked right. Without the variable set the port was on here and `xmem`'s
+//! half off, so the heap stayed scattered and nothing was placed: both now
+//! ask [`on`] (`crate::constants_port_on`).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,8 +88,9 @@ const MOST: u64 = 512 << 20;
 
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// memory that is one stretch of a section, used in place); `0`: off,
+/// everything as before; unset or anything else: on on an AMD card, off on
+/// any other ([`resolve_port_mode`]).
 fn parse_mode(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on") => Some(true),
@@ -80,35 +99,46 @@ fn parse_mode(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn is_ampere_adapter_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
-        return true;
-    }
-    if lower.contains("nvidia") {
-        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
-            if lower.contains(token) {
-                return true;
-            }
-        }
-    }
-    false
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// What the switch's value `raw` asks for; unset, on only where it was
+/// measured to help: an AMD card (RX 7900 XTX: a frame of 45 ms became 37).
+/// On NVIDIA cards the heap in place measured slower than its copy in the
+/// card's memory (RTX 4070 Ti SUPER: 61 ms a frame against 42; an RTX 5080
+/// Laptop GPU: 136 to 178 ms of card time a frame against 18 to 27; RTX 30
+/// cards were off by default already), and Intel's was never measured. Until
+/// both halves asked [`on`], `xmem` left the heap scattered in a run without
+/// the switch, so nothing was placed there on any card: off elsewhere is
+/// what such runs did.
+fn resolve_port_mode(raw: Option<&str>, vendor: Option<u32>) -> bool {
+    parse_mode(raw).unwrap_or(vendor == Some(AMD))
 }
 
-fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
-    match parse_mode(raw) {
-        Some(explicit) => explicit,
-        None => !adapter_name.is_some_and(is_ampere_adapter_name),
-    }
-}
-
+/// Whether renderer port 1 is on. Read once, here, for this crate and for
+/// `xmem` (`crate::constants_port_on`), whichever asks first: `xmem` asks
+/// at the title's first mapping into its 32-bit graphics heap, which may
+/// come before the host device is made. The card is the one the host device
+/// is made on (`hardware_adapter`, which reads `VICTORY_ADAPTER`; the
+/// launcher sets that before the title starts, and nothing changes it
+/// while it runs).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
-        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
-        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+        let adapter = victory_shader::emit::host::hardware_adapter();
+        // SAFETY: plain DXGI adapter query.
+        let vendor = adapter.as_ref().and_then(|(adapter, _, _)| unsafe { adapter.GetDesc1() }.ok()).map(|d| d.VendorId);
+        let adapter_name = adapter.map(|(_, name, _)| name);
+        let on = resolve_port_mode(raw.as_deref(), vendor);
+        tracing::info!(
+            on,
+            asked = raw.as_deref().unwrap_or("(unset: on on AMD cards)"),
+            adapter = adapter_name.as_deref().unwrap_or("(none)"),
+            vendor = format_args!("{:#x}", vendor.unwrap_or(0)),
+            "renderer port 1 (VICTORY_PORT_CONSTANTS): the title's 32-bit graphics heap in place"
+        );
+        on
     })
 }
 
@@ -452,11 +482,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
-        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
-        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
-        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
-        assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
-        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
+    fn resolve_port_mode_defaults_on_only_on_amd_and_honors_explicit_override() {
+        const NVIDIA: u32 = 0x10de;
+        const INTEL: u32 = 0x8086;
+        assert!(resolve_port_mode(None, Some(AMD)));
+        assert!(resolve_port_mode(Some("auto"), Some(AMD)));
+        assert!(!resolve_port_mode(None, Some(NVIDIA)));
+        assert!(!resolve_port_mode(Some("auto"), Some(NVIDIA)));
+        assert!(!resolve_port_mode(None, Some(INTEL)));
+        assert!(!resolve_port_mode(None, None));
+        assert!(resolve_port_mode(Some("1"), Some(NVIDIA)));
+        assert!(resolve_port_mode(Some("on"), None));
+        assert!(!resolve_port_mode(Some("0"), Some(AMD)));
     }
 }
