@@ -378,9 +378,11 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-/// Writes the library [`use_library`] filled.
+/// Writes the library [`use_library`] filled, marked as a preload's for the
+/// translations of now: a run's end leaves it whole (#3883).
 pub fn keep_library() {
     super::library::save(true);
+    super::library::note_preloaded();
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

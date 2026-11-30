@@ -1202,6 +1202,33 @@ fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
     keep != 0 && bytes > keep && used >= COMPACT_LEAST
 }
 
+/// Beside the library's file: the translations (`shader_cache::translation`)
+/// of the last preload that filled it ([`note_preloaded`]).
+const PRELOADED_FILE: &str = "host-pipelines.preloaded";
+
+/// The translations as the marker names them.
+fn translation_text() -> String {
+    blake3::Hash::from_bytes(crate::shader_cache::translation()).to_hex().to_string()
+}
+
+/// After `victory preload` saved the library: it holds every pipeline of the
+/// title for these translations ([`compact`] leaves it whole).
+pub(crate) fn note_preloaded() {
+    let Some(dir) = library_dir() else { return };
+    if let Err(e) = std::fs::write(dir.join(PRELOADED_FILE), translation_text()) {
+        tracing::warn!(error = %e, "the pipeline library is not marked as preloaded");
+    }
+}
+
+/// Whether a library is a preload's for the translations of now (`current`),
+/// by the marker it was saved with (`marked`): its names are those this run
+/// makes, not stale ones of an earlier translator, so [`compact`] keeps it.
+/// After a translator change, or a preload run with other switches (#3884),
+/// the marker names other translations and the library is rebuilt as before.
+fn preload_kept(marked: Option<&str>, current: &str) -> bool {
+    marked.is_some_and(|m| m.trim() == current)
+}
+
 /// What [`rebuild`] put in the new library: pipelines kept, names that
 /// came again (a pipeline the title made twice is loaded twice), and
 /// pipelines the new library refused.
@@ -1262,6 +1289,20 @@ fn compact() {
         }
         return;
     }
+    // A preload's library for these translations holds every place's
+    // pipelines: rebuilt from one walk's, it kept 2,225 of 5,658 (1,158 MB
+    // to 164 MB) and the places that walk did not visit compiled again in
+    // play, 566-1,023 ms a pipeline (#3883).
+    let marker = library_dir().map(|d| d.join(PRELOADED_FILE));
+    let marked = marker.as_ref().and_then(|m| std::fs::read_to_string(m).ok());
+    if preload_kept(marked.as_deref(), &translation_text()) {
+        tracing::info!(
+            bytes = before,
+            used = live.len(),
+            "host pipeline library not rebuilt: a preload filled it for these translations ({PRELOADED_FILE})"
+        );
+        return;
+    }
     let _call = call("rebuild", "the whole library");
     let written = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string())).and_then(|(fresh, rebuilt)| {
         // SAFETY: a plain query.
@@ -1277,6 +1318,10 @@ fn compact() {
     match written {
         Ok((Rebuilt { kept, again, refused }, size)) => {
             COMPACTED.store(true, Ordering::Relaxed);
+            // No longer the preload's: a marker of other translations goes.
+            if let Some(marker) = &marker {
+                let _ = std::fs::remove_file(marker);
+            }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             tracing::info!(
@@ -1515,6 +1560,17 @@ mod tests {
         assert!(!compacts(gb / 2, 2700, gb), "small enough");
         assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
         assert!(!compacts(5 * gb, 2700, 0), "switched off");
+    }
+
+    /// A preload's library is kept whole while the translations are those it
+    /// was made with (#3883), and rebuilt as before once they change.
+    #[test]
+    fn a_preloaded_library_is_kept_while_its_translations_are_current() {
+        assert!(preload_kept(Some("abc123"), "abc123"));
+        assert!(preload_kept(Some("abc123\r\n"), "abc123"), "a line ending written by hand");
+        assert!(!preload_kept(Some("abc123"), "def456"), "the translator changed since");
+        assert!(!preload_kept(None, "abc123"), "never preloaded");
+        assert!(!preload_kept(Some(""), "abc123"));
     }
 
     /// A rebuilt library holds what it was given, each name once, and
