@@ -72,8 +72,11 @@
 //! [`SWEEP`] frames.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -165,6 +168,10 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// Incremented whenever the page's arena bytes are updated ([`Memory::bring`],
+    /// [`Memory::take`], [`Memory::apply_look_again`]) so an off-lock sweep
+    /// never overwrites fresher data.
+    generation: u64,
 }
 
 /// A packed structure the builder came to.
@@ -212,6 +219,9 @@ struct Memory {
     heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
+    /// Monotonic stamp assigned on every page hold or arena byte update so an
+    /// off-lock sweep detects release + re-map ABA as well as concurrent writes.
+    next_generation: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
@@ -225,7 +235,6 @@ struct Memory {
 #[derive(Default)]
 struct Stats {
     from: Option<(std::time::Instant, u64)>,
-    uses: [u64; 2],
     faults: u64,
     unknown: u64,
     back: u64,
@@ -307,9 +316,17 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
 
 fn take() -> Taken {
-    let asked = std::time::Instant::now();
-    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
+    let guard = match MEMORY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let asked = std::time::Instant::now();
+            let _waited = timing::Timed::new(&timing::WAIT);
+            let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
+            guard
+        }
+    };
     Taken(guard, std::time::Instant::now())
 }
 
@@ -372,18 +389,328 @@ mod timing {
     }
 }
 
-/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
-/// free at once.
-#[allow(dead_code)]
-fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
-    match MEMORY.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _waited = timing::Timed::new(&timing::WAIT);
-            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+/// Per-list deduplication keys for [`ready`].
+const READ: usize = usize::MAX - 0x6d;
+
+#[inline]
+fn named_key(kind: usize, at: u64) -> usize {
+    usize::MAX - (kind << 26) - (at / PAGE) as usize
+}
+
+#[inline]
+fn land_key(at: u64) -> usize {
+    usize::MAX - (3 << 33) - (at >> 8) as usize
+}
+
+#[inline]
+fn written_key(at: u64) -> usize {
+    usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize
+}
+
+#[inline]
+fn small_key(start: u64) -> usize {
+    usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize
+}
+
+#[inline]
+fn bring_up_key(copies: usize) -> usize {
+    usize::MAX - (6 << 33) - copies
+}
+
+/// Per-list deduplication surface used by [`prefilter_dispatch`] and
+/// [`ReadyFastState::try_ready`].
+trait ListTracker {
+    fn first_use(&self, key: usize) -> bool;
+    fn used(&self, key: usize) -> bool;
+}
+
+impl ListTracker for HostList {
+    #[inline]
+    fn first_use(&self, key: usize) -> bool {
+        HostList::first_use(self, key)
+    }
+
+    #[inline]
+    fn used(&self, key: usize) -> bool {
+        HostList::used(self, key)
+    }
+}
+
+/// Constant GPU virtual addresses of the initialized [`Memory`] instance.
+#[derive(Clone, Copy)]
+struct FixedState {
+    directory_gpu: u64,
+    faults_gpu: u64,
+}
+
+/// Lock-free / read-mostly snapshot of [`Memory`] hot-path metadata so steady-state
+/// calls to [`ready`] avoid acquiring the global [`MEMORY`] mutex.
+///
+/// Every mutator (`set_frame`, `set_copies_len`, `set_page_counts`, `set_heap_run`,
+/// `remove_heap_run`) runs while holding [`MEMORY`].
+struct ReadyFastState {
+    fixed: OnceLock<FixedState>,
+    current_frame: AtomicU64,
+    copies_len: AtomicUsize,
+    free_pages: AtomicUsize,
+    total_pages: AtomicUsize,
+    another_failed_frame: AtomicU64,
+    uses: [AtomicU64; 2],
+    /// Mirror of `Memory::heaps`: `(heap_key, base, made)`.
+    /// Typically 1-4 live heaps, so a small linear `Vec` under an `RwLock`
+    /// avoids hashing and fits in a single cache line.
+    heap_runs: RwLock<Vec<(usize, u32, u32)>>,
+}
+
+impl ReadyFastState {
+    const fn new() -> Self {
+        Self {
+            fixed: OnceLock::new(),
+            current_frame: AtomicU64::new(u64::MAX),
+            copies_len: AtomicUsize::new(0),
+            free_pages: AtomicUsize::new(0),
+            total_pages: AtomicUsize::new(0),
+            another_failed_frame: AtomicU64::new(u64::MAX),
+            uses: [const { AtomicU64::new(0) }; 2],
+            heap_runs: RwLock::new(Vec::new()),
         }
     }
+
+    fn fixed(&self) -> Option<&FixedState> {
+        self.fixed.get()
+    }
+
+    fn set_fixed(&self, directory_gpu: u64, faults_gpu: u64) {
+        let _ = self.fixed.set(FixedState { directory_gpu, faults_gpu });
+    }
+
+    fn set_frame(&self, frame: u64) {
+        self.current_frame.store(frame, Release);
+    }
+
+    fn set_copies_len(&self, len: usize) {
+        self.copies_len.store(len, Release);
+    }
+
+    fn set_page_counts(&self, free: usize, total: usize) {
+        self.free_pages.store(free, Relaxed);
+        self.total_pages.store(total, Relaxed);
+    }
+
+    fn set_heap_run(&self, key: usize, base: u32, made: u32) {
+        let mut runs = self.heap_runs.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = runs.iter_mut().find(|e| e.0 == key) {
+            *entry = (key, base, made);
+        } else {
+            runs.push((key, base, made));
+        }
+    }
+
+    fn remove_heap_run(&self, key: usize) {
+        let mut runs = self.heap_runs.write().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|e| e.0 != key);
+    }
+
+    fn note_use(&self, builds: bool) {
+        self.uses[usize::from(builds)].fetch_add(1, Relaxed);
+    }
+
+    fn take_uses(&self) -> [u64; 2] {
+        [self.uses[0].swap(0, Relaxed), self.uses[1].swap(0, Relaxed)]
+    }
+
+    /// Steady-state fast path for [`ready`] when `prefilter_dispatch` produced
+    /// zero new work for this list. Returns `Some(Ready)` without touching
+    /// [`MEMORY`] if the frame, spare-page reserve, heap UAV run, and list
+    /// refresh state are all already up to date.
+    fn try_ready(
+        &self,
+        frame: u64,
+        builds: bool,
+        heap_key: usize,
+        list: &impl ListTracker,
+        diagnostics_on: bool,
+    ) -> Option<Ready> {
+        let fixed = self.fixed()?;
+        if diagnostics_on || self.current_frame.load(Acquire) != frame {
+            return None;
+        }
+        if builds
+            && self.free_pages.load(Relaxed) < SPARE
+            && self.total_pages.load(Relaxed) < MOST
+            && self.another_failed_frame.load(Relaxed) != frame
+        {
+            return None;
+        }
+        if !list.used(READ) {
+            return None;
+        }
+        let (base, made) = {
+            let runs = self.heap_runs.read().unwrap_or_else(|e| e.into_inner());
+            runs.iter()
+                .find(|&&(k, _, _)| k == heap_key)
+                .map(|&(_, base, made)| (base, made))?
+        };
+        let copies_len = self.copies_len.load(Acquire);
+        if made as usize != copies_len || !list.used(bring_up_key(copies_len)) {
+            return None;
+        }
+        self.note_use(builds);
+        Some(Ready {
+            directory: fixed.directory_gpu,
+            faults: fixed.faults_gpu,
+            base,
+        })
+    }
+}
+
+static FAST: ReadyFastState = ReadyFastState::new();
+
+#[cfg(feature = "diagnostics")]
+fn diagnostics_active() -> bool {
+    trace::on() || dump::folder().is_some()
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn diagnostics_active() -> bool {
+    false
+}
+
+/// Whether the per-page `named(2, at)` pass should run for an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named2 {
+    Skip,
+    Run,
+    /// Deferred until inside `MEMORY` because `do_land` on this address (or an
+    /// earlier address on the same 64 KiB page in the same slice) may detect a
+    /// packed structure and short-circuit `named(2, at)`.
+    CheckIfNotPacked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AddrWork {
+    at: u64,
+    in_buf: Option<(u64, u64)>,
+    do_land: bool,
+    do_written: bool,
+    do_small: bool,
+    named2: Named2,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct DispatchPlan {
+    constants: Vec<u64>,
+    addresses: Vec<AddrWork>,
+}
+
+impl DispatchPlan {
+    fn is_empty(&self) -> bool {
+        self.constants.is_empty() && self.addresses.is_empty()
+    }
+}
+
+/// Runs list-local deduplication and `shadow::in_buffer` resolution outside
+/// [`MEMORY`], returning only the work that actually needs the global state.
+fn prefilter_dispatch(
+    list: &impl ListTracker,
+    addresses: &[u64],
+    written: &[u64],
+    constants: &[u32],
+    use_: Use,
+    in_buffer: impl Fn(u64) -> Option<(u64, u64)>,
+) -> DispatchPlan {
+    let builds = use_ != Use::Reads;
+    let mut plan = DispatchPlan::default();
+    for (i, &c) in constants.iter().enumerate() {
+        if let Some(&high) = constants.get(i + 1)
+            && (1..=0x1F).contains(&high)
+            && c >= 0x1_0000
+        {
+            let at = u64::from(c) | u64::from(high) << 32;
+            if list.first_use(named_key(1, at)) {
+                plan.constants.push(at);
+            }
+        }
+        if builds && (0x0100_0000..0x2000_0000).contains(&c) {
+            let at = u64::from(c) << 8;
+            if list.first_use(named_key(1, at)) {
+                plan.constants.push(at);
+            }
+        }
+    }
+    for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        let land_hit = builds && list.first_use(land_key(at));
+        let written_hit = builds && written.contains(&at) && list.first_use(written_key(at));
+        let pending_same_page = plan
+            .addresses
+            .iter()
+            .any(|w| w.named2 == Named2::CheckIfNotPacked && w.at / PAGE == at / PAGE);
+        if land_hit {
+            let in_buf = in_buffer(at);
+            if in_buf.is_none() {
+                let named2 = if !pending_same_page && list.used(named_key(2, at)) {
+                    Named2::Skip
+                } else {
+                    Named2::CheckIfNotPacked
+                };
+                plan.addresses.push(AddrWork {
+                    at,
+                    in_buf: None,
+                    do_land: true,
+                    do_written: written_hit,
+                    do_small: false,
+                    named2,
+                });
+                continue;
+            }
+            let named2 = if pending_same_page {
+                Named2::CheckIfNotPacked
+            } else if list.first_use(named_key(2, at)) {
+                Named2::Run
+            } else {
+                Named2::Skip
+            };
+            if !written_hit && named2 == Named2::Skip {
+                continue;
+            }
+            let do_small = written_hit
+                && use_ == (Use::Builds { back: true })
+                && in_buf.is_some_and(|(start, len)| len <= BACK && list.first_use(small_key(start)));
+            plan.addresses.push(AddrWork {
+                at,
+                in_buf,
+                do_land: false,
+                do_written: written_hit,
+                do_small,
+                named2,
+            });
+        } else {
+            let named2 = if pending_same_page {
+                Named2::CheckIfNotPacked
+            } else if list.first_use(named_key(2, at)) {
+                Named2::Run
+            } else {
+                Named2::Skip
+            };
+            if !written_hit && named2 == Named2::Skip {
+                continue;
+            }
+            let in_buf = in_buffer(at);
+            let do_small = written_hit
+                && use_ == (Use::Builds { back: true })
+                && in_buf.is_some_and(|(start, len)| len <= BACK && list.first_use(small_key(start)));
+            plan.addresses.push(AddrWork {
+                at,
+                in_buf,
+                do_land: false,
+                do_written: written_hit,
+                do_small,
+                named2,
+            });
+        }
+    }
+    plan
 }
 
 /// What a draw binds.
@@ -410,6 +737,7 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
+        FAST.set_fixed(directory.gpu(directory.span().0), gpu);
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
             directory: (entries as *mut u32, directory),
@@ -430,6 +758,7 @@ impl Memory {
             fault_held: Faults::default(),
             heaps: HashMap::new(),
             frame: u64::MAX,
+            next_generation: 0,
             refused: Default::default(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
@@ -493,7 +822,12 @@ impl Memory {
         self.copies.push(shadow);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
+        FAST.set_copies_len(self.copies.len());
         Some(n)
+    }
+
+    fn sync_page_counts(&self) {
+        FAST.set_page_counts(self.free.len(), self.pages.len() + self.free.len());
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
@@ -579,16 +913,15 @@ impl Memory {
     /// not be made is given back, not left behind.
     fn another(&mut self) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
         static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
         let frame = crate::frame::current();
-        if FAILED.load(Relaxed) == frame {
+        if FAST.another_failed_frame.load(Relaxed) == frame {
             return false;
         }
         let _timed = timing::Timed::new(&timing::ANOTHER);
         let arenas = self.arenas.len();
         let failed = |why: usize| {
-            FAILED.store(frame, Relaxed);
+            FAST.another_failed_frame.store(frame, Relaxed);
             let n = WHY[why].fetch_add(1, Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::warn!(
@@ -619,25 +952,45 @@ impl Memory {
         self.arenas.push((n, at));
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.sync_page_counts();
         true
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.pages.insert(
+            page,
+            Held {
+                at,
+                copy,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                owners: 0,
+                theirs: false,
+                generation: self.next_generation,
+            },
+        );
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        self.sync_page_counts();
     }
 
     /// Returns arena pages whose in-flight GPU submissions have completed to `self.free`.
     fn reclaim_retired(&mut self) {
         let finished = crate::host::submissions().1;
+        let mut reclaimed = false;
         while let Some(&(submitted, copy, at)) = self.retiring.front() {
             if submitted > finished {
                 break;
             }
             self.retiring.pop_front();
             self.free.push((copy, at));
+            reclaimed = true;
+        }
+        if reclaimed {
+            self.sync_page_counts();
         }
     }
 
@@ -650,6 +1003,7 @@ impl Memory {
         self.retiring.push_back((retired_at, held.copy, held.at));
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        self.sync_page_counts();
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -720,13 +1074,27 @@ impl Memory {
         }
     }
 
-    /// Looks at some of the pages and packed structures again.
-    fn look_again(&mut self) {
+    /// Snapshots this frame's sweep slice of pages and packed structures while
+    /// holding [`MEMORY`] so the expensive write-watch / `VirtualQuery` / copy
+    /// probes run off-lock ([`probe_look_again`]) before [`Self::apply_look_again`]
+    /// commits any changes under generation validation.
+    fn plan_look_again(&mut self) -> Option<SweepPlan> {
+        let mut pages = Vec::new();
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+            if let Some(held) = self.pages.get(&page) {
+                if held.looked != self.frame && !pages.iter().any(|p: &SweepPage| p.page == page) {
+                    pages.push(SweepPage {
+                        page,
+                        at: held.at,
+                        copy: held.copy,
+                        born: held.born,
+                        taken: held.taken,
+                        looked: held.looked,
+                        generation: held.generation,
+                    });
+                }
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
@@ -734,16 +1102,104 @@ impl Memory {
                 }
             }
         }
+        let mut packed = Vec::new();
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
-            if !self.packed.contains_key(&address) {
+            if let Some(p) = self.packed.get(&address) {
+                if !packed.iter().any(|s: &SweepPacked| s.address == address) {
+                    packed.push(SweepPacked {
+                        address,
+                        header: p.header,
+                        frame: p.frame,
+                    });
+                }
+            } else {
                 self.packed_order.swap_remove(self.packed_sweep);
                 if self.packed_order.is_empty() {
                     break;
                 }
-            } else if !self.there(address) {
-                self.gone(address);
+            }
+        }
+        if pages.is_empty() && packed.is_empty() {
+            None
+        } else {
+            Some(SweepPlan { pages, packed })
+        }
+    }
+
+    /// Commits off-lock sweep results from [`probe_look_again`] after checking
+    /// that each page/packed entry was not released, replaced, or updated while
+    /// [`MEMORY`] was unlocked.
+    fn apply_look_again(&mut self, frame: u64, results: SweepResults) {
+        for probe in results.pages {
+            match probe {
+                PageProbe::PutOff { snap } => {
+                    if self.pages.get(&snap.page).is_some_and(|h| sweep_page_valid(h, &snap, frame)) {
+                        self.stats.put_off += 1;
+                    }
+                }
+                PageProbe::Clean { snap, asked_us, micros_us } => {
+                    self.stats.asked += asked_us;
+                    self.stats.micros += micros_us;
+                    let Some(held) = self.pages.get_mut(&snap.page) else {
+                        continue;
+                    };
+                    if !sweep_page_valid(held, &snap, frame) {
+                        continue;
+                    }
+                    held.looked = frame;
+                    self.stats.looked += 1;
+                }
+                PageProbe::Dirty { snap, now, data, asked_us, micros_us } => {
+                    self.stats.asked += asked_us;
+                    self.stats.micros += micros_us;
+                    self.next_generation = self.next_generation.wrapping_add(1);
+                    let next_gen = self.next_generation;
+                    let Some(held) = self.pages.get_mut(&snap.page) else {
+                        continue;
+                    };
+                    if !sweep_page_valid(held, &snap, frame) {
+                        continue;
+                    }
+                    let merge_started = std::time::Instant::now();
+                    held.looked = frame;
+                    self.stats.looked += 1;
+                    let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+                    held.generation = next_gen;
+                    let held_at = held.at;
+                    let copy = held.copy;
+                    let shadow = &self.copies[copy];
+                    let base = held_at - shadow.span().0 as usize;
+                    let mut wrote = (usize::MAX, 0);
+                    for piece in (0..PAGE as usize).step_by(PIECE) {
+                        let title: &[u8; PIECE] = data[piece..piece + PIECE].try_into().unwrap();
+                        // SAFETY: a page of an arena of ours, under the mutex.
+                        let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
+                        let changed = merge(title, ours, never);
+                        if changed != 0 {
+                            wrote = (wrote.0.min(piece), piece + PIECE);
+                        }
+                        self.stats.changed += changed as u64 * 4;
+                    }
+                    if wrote.0 < wrote.1 {
+                        crate::watch::owner_wrote(held_at + wrote.0, wrote.1 - wrote.0);
+                    }
+                    if never {
+                        shadow.resend(base, base + PAGE as usize);
+                    }
+                    self.stats.micros += merge_started.elapsed().as_micros() as u64;
+                }
+            }
+        }
+        for p in results.gone_packed {
+            if self
+                .packed
+                .get(&p.address)
+                .is_some_and(|cur| cur.header == p.header && cur.frame == p.frame)
+                && !self.there(p.address)
+            {
+                self.gone(p.address);
             }
         }
     }
@@ -805,6 +1261,8 @@ impl Memory {
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         self.stats.asked += started.elapsed().as_micros() as u64;
         for page in first..end {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            let next_gen = self.next_generation;
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
             };
@@ -822,6 +1280,7 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            held.generation = next_gen;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -937,19 +1396,23 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
-        let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let next_gen = self.next_generation;
+        let Some(held) = self.pages.get_mut(&page) else { return };
+        held.generation = next_gen;
+        let (copy, held_at) = (held.copy, held.at);
+        let shadow = &self.copies[copy];
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::owner_wrote(held.at + at, n);
+                crate::watch::owner_wrote(held_at + at, n);
             }
             at += n;
         }
@@ -1062,6 +1525,7 @@ impl Memory {
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
         let _timed = timing::Timed::new(&timing::BRING_UP);
+        list.first_use(bring_up_key(self.copies.len()));
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
         for shadow in &self.copies {
@@ -1079,6 +1543,7 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let uses = FAST.take_uses();
         let (on_card, spilled, most) = crate::shadow::arena_bytes();
         let ms = |(_, nanos): (u64, u64)| nanos as f64 / 1e6 / frames;
         let calls = |(calls, _): (u64, u64)| calls as f64 / frames;
@@ -1103,8 +1568,8 @@ impl Memory {
             most >> 20,
             spilled >> 20,
             self.copies.len(),
-            s.uses[0] as f64 / frames,
-            s.uses[1] as f64 / frames,
+            uses[0] as f64 / frames,
+            uses[1] as f64 / frames,
             s.faults as f64 / frames,
             s.unknown as f64 / frames,
             s.back as f64 / frames,
@@ -1256,6 +1721,120 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+struct SweepPlan {
+    pages: Vec<SweepPage>,
+    packed: Vec<SweepPacked>,
+}
+
+#[derive(Clone, Copy)]
+struct SweepPage {
+    page: u64,
+    at: usize,
+    copy: usize,
+    born: u64,
+    taken: u64,
+    looked: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SweepPacked {
+    address: u64,
+    header: u64,
+    frame: u64,
+}
+
+enum PageProbe {
+    PutOff {
+        snap: SweepPage,
+    },
+    Clean {
+        snap: SweepPage,
+        asked_us: u64,
+        micros_us: u64,
+    },
+    Dirty {
+        snap: SweepPage,
+        now: u64,
+        data: Vec<u8>,
+        asked_us: u64,
+        micros_us: u64,
+    },
+}
+
+struct SweepResults {
+    pages: Vec<PageProbe>,
+    gone_packed: Vec<SweepPacked>,
+}
+
+/// Validates that `held` has not been re-mapped, updated, or already looked at
+/// since `snap` was recorded before dropping [`MEMORY`].
+fn sweep_page_valid(held: &Held, snap: &SweepPage, frame: u64) -> bool {
+    held.looked != frame
+        && held.looked == snap.looked
+        && held.generation == snap.generation
+        && held.at == snap.at
+        && held.copy == snap.copy
+        && held.born == snap.born
+        && held.taken == snap.taken
+}
+
+fn packed_still_there(address: u64, expected_header: u64) -> bool {
+    let mut header = [0u8; 8];
+    crate::texture::committed(address as *const u8, 8) && {
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+        u64::from_le_bytes(header) == expected_header
+    }
+}
+
+/// Runs this frame's write-watch queries, dirty-page reads, and packed-header
+/// presence checks without holding [`MEMORY`].
+fn probe_look_again(plan: SweepPlan) -> SweepResults {
+    let mut pages = Vec::with_capacity(plan.pages.len());
+    let no_wait_on = no_wait();
+    for snap in plan.pages {
+        let start = (snap.page * PAGE) as usize;
+        let end = ((snap.page + 1) * PAGE) as usize;
+        let never = snap.taken == 0;
+        if !never && no_wait_on && crate::watch::would_wait(start, end, true) {
+            pages.push(PageProbe::PutOff { snap });
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let answer = crate::watch::writes_since(start, end, true, snap.taken);
+        let asked_us = started.elapsed().as_micros() as u64;
+        let now = answer.map_or(1, |(n, _)| n);
+        let stale = never || answer.is_none_or(|(_, newer)| newer);
+        if !stale {
+            pages.push(PageProbe::Clean {
+                snap,
+                asked_us,
+                micros_us: started.elapsed().as_micros() as u64,
+            });
+            continue;
+        }
+        let mut data = vec![0u8; PAGE as usize];
+        for piece in (0..PAGE as usize).step_by(PIECE) {
+            let from = start + piece;
+            crate::host::copy_mapped(data[piece..piece + PIECE].as_mut_ptr(), from as *const u8, PIECE, false);
+        }
+        pages.push(PageProbe::Dirty {
+            snap,
+            now,
+            data,
+            asked_us,
+            micros_us: started.elapsed().as_micros() as u64,
+        });
+    }
+    let mut gone_packed = Vec::new();
+    for p in plan.packed {
+        if !packed_still_there(p.address, p.header) {
+            gone_packed.push(p);
+        }
+    }
+    SweepResults { pages, gone_packed }
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1272,26 +1851,54 @@ pub(crate) fn ready(
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let _timed = timing::Timed::new(&timing::READY);
+    let builds = use_ != Use::Reads;
+    let frame = crate::frame::current();
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    let diagnostics_on = diagnostics_active();
+    let plan = prefilter_dispatch(list, addresses, written, constants, use_, |at| {
+        crate::shadow::in_buffer(at, 1)
+    });
+    if plan.is_empty()
+        && let Some(ready) = FAST.try_ready(frame, builds, heap_key, list, diagnostics_on)
+    {
+        if builds && sizes_wait() && asks_size(written, constants, threads) {
+            list.first_use(SIZES);
+        }
+        if builds && crate::host::place::by_address_sources() && asks_size(written, constants, threads) {
+            size_page(written[0]);
+        }
+        return Some(ready);
+    }
+
     let mut guard = take();
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
-    let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        m.look_again();
-        m.report();
+        let sweep = m.plan_look_again();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+        FAST.set_frame(frame);
+        if let Some(sweep_plan) = sweep {
+            drop(guard);
+            let results = probe_look_again(sweep_plan);
+            guard = take();
+            let m = guard.as_mut()?;
+            m.apply_look_again(frame, results);
+            m.report();
+        } else {
+            m.report();
+        }
     }
+    let m = guard.as_mut()?;
     #[cfg(feature = "diagnostics")]
-    if use_ != Use::Reads {
+    if builds {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
-    let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
@@ -1299,43 +1906,18 @@ pub(crate) fn ready(
         size_page(written[0]);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
-    m.stats.uses[usize::from(builds)] += 1;
-    // Once per list and page named: the builder dispatches hundreds of times
-    // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
-    let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
-    // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units (the builder's alone). A constant that only
-    // looks like one names memory nothing reads; one that is not the title's
-    // memory is refused.
+    FAST.note_use(builds);
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0x1F).contains(&high)
-            && c >= 0x1_0000
-        {
-            let at = u64::from(c) | u64::from(high) << 32;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
-        }
-        if builds && (0x0100_0000..0x2000_0000).contains(&c) {
-            let at = u64::from(c) << 8;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
-        }
+    for &at in &plan.constants {
+        m.ready(at, 1);
     }
-    let mut came = [held(m) - before, 0, 0, 0];
-    for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+    let mut came = [held(m).saturating_sub(before), 0, 0, 0];
+    for work in &plan.addresses {
+        let at = work.at;
         // (Several structures to a page.)
         let mut packed = false;
-        if builds
-            && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
-            && m.possible(at / PAGE)
-        {
+        if work.do_land && m.possible(at / PAGE) {
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
@@ -1351,24 +1933,27 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            list.defer_host(move || {
-                let _timed = timing::Timed::new(&timing::LAND);
-                if let Some(m) = take().as_mut() {
-                    m.land(at);
-                }
+            list.defer_memory_land(at, |batch| {
+                Box::new(move || {
+                    let _timed = timing::Timed::new(&timing::LAND);
+                    let addrs = batch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(m) = take().as_mut() {
+                        for at in addrs {
+                            m.land(at);
+                        }
+                    }
+                })
             });
             m.bring_up(list);
         }
-        if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
-            if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
-                && len <= BACK
-                && use_ == (Use::Builds { back: true })
-                && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
+        if work.do_written {
+            if work.do_small
+                && let Some((start, len)) = work.in_buf
             {
                 m.small(list, start, len);
             }
             m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+            if !packed && work.in_buf.is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
@@ -1379,11 +1964,16 @@ pub(crate) fn ready(
                 came[1] += held(m).saturating_sub(before);
             }
         }
-        if packed || !named(2, at) {
+        let run_named2 = match work.named2 {
+            Named2::Skip => false,
+            Named2::Run => !packed,
+            Named2::CheckIfNotPacked => !packed && list.first_use(named_key(2, at)),
+        };
+        if !run_named2 {
             continue;
         }
         let before = held(m);
-        match crate::shadow::in_buffer(at, 1) {
+        match work.in_buf {
             Some(_) => {
                 m.ready(at, 1);
                 m.named_in_upload(at);
@@ -1398,9 +1988,9 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let had_heap = m.heaps.get(&heap_key).copied();
+    let (base, made) = match had_heap {
+        Some(run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
@@ -1415,7 +2005,11 @@ pub(crate) fn ready(
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    let copies_now = m.copies.len() as u32;
+    if had_heap != Some((base, copies_now)) {
+        m.heaps.insert(heap_key, (base, copies_now));
+        FAST.set_heap_run(heap_key, base, copies_now);
+    }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1423,7 +2017,7 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    if list.first_use(bring_up_key(m.copies.len())) {
         m.bring_up(list);
     }
     if first_read {
@@ -1449,12 +2043,21 @@ pub(crate) fn release_heap(key: usize) {
     if let Some(m) = guard.as_mut() {
         m.heaps.remove(&key);
     }
+    FAST.remove_heap_run(key);
 }
 
 #[cfg(test)]
 pub(crate) fn has_heap(key: usize) -> bool {
     let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+    let in_fast = FAST
+        .heap_runs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(k, _, _)| k == key);
+    let in_mem = guard.as_ref().is_some_and(|m| m.heaps.contains_key(&key));
+    debug_assert_eq!(in_mem, in_fast);
+    in_mem
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
@@ -1502,7 +2105,7 @@ mod trace {
     const SUMMARY: u64 = 600;
     const NEAR: u64 = 10;
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1"))
     }
@@ -1658,7 +2261,7 @@ mod dump {
         }
     }
 
-    fn folder() -> Option<&'static std::path::PathBuf> {
+    pub(super) fn folder() -> Option<&'static std::path::PathBuf> {
         static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         FOLDER.get_or_init(|| std::env::var_os("VICTORY_MEMORY_DUMP").map(Into::into)).as_ref()
     }
@@ -1827,5 +2430,623 @@ mod tests {
         assert_eq!(gone, [2]);
         assert_eq!(held.len(), 1);
         assert!(held.live.contains(&5));
+    }
+
+    #[derive(Default)]
+    struct MockList(std::cell::RefCell<HashSet<usize>>);
+
+    impl ListTracker for MockList {
+        fn first_use(&self, key: usize) -> bool {
+            self.0.borrow_mut().insert(key)
+        }
+
+        fn used(&self, key: usize) -> bool {
+            self.0.borrow().contains(&key)
+        }
+    }
+
+    #[test]
+    fn prefilter_dispatch_deduplicates_constants_and_addresses() {
+        let list = MockList::default();
+        // Pair (0x0002_0100, 0x1) -> 0x1_0002_0100 (page 0x1_0002).
+        // Pair (0x0002_0800, 0x1) -> same page 0x1_0002, deduplicated.
+        // Shifted 0x0200_0040 -> 0x2_0000_4000 (page 0x2_0000), builder-only.
+        let constants = [0x0002_0100u32, 0x1, 0x0002_0800, 0x1, 0x0200_0040];
+        let reads_plan = prefilter_dispatch(&list, &[], &[], &constants, Use::Reads, |_| None);
+        assert_eq!(reads_plan.constants, [0x1_0002_0100]);
+
+        // Builder pass picks up the shifted 256B constant, while page 0x1_0002 is already recorded.
+        let builds_plan = prefilter_dispatch(
+            &list,
+            &[0x3_0000_0000, 0x0000_8000],
+            &[],
+            &constants,
+            Use::Builds { back: false },
+            |_| None,
+        );
+        assert_eq!(builds_plan.constants, [0x2_0000_4000]);
+        assert_eq!(builds_plan.addresses.len(), 1);
+        assert_eq!(builds_plan.addresses[0].at, 0x3_0000_0000);
+        assert!(builds_plan.addresses[0].do_land);
+        assert_eq!(builds_plan.addresses[0].named2, Named2::CheckIfNotPacked);
+        // Simulate unpacked resolution claiming `named_key(2, at)`.
+        assert!(list.first_use(named_key(2, 0x3_0000_0000)));
+
+        // Repeating the exact same dispatch on the warm list produces an empty plan and
+        // never queries `in_buffer`.
+        let in_buf_queries = std::cell::Cell::new(0usize);
+        let warm_plan = prefilter_dispatch(
+            &list,
+            &[0x3_0000_0000],
+            &[],
+            &constants,
+            Use::Builds { back: false },
+            |_| {
+                in_buf_queries.set(in_buf_queries.get() + 1);
+                None
+            },
+        );
+        assert!(warm_plan.is_empty());
+        assert_eq!(in_buf_queries.get(), 0);
+    }
+
+    #[test]
+    fn prefilter_dispatch_defers_same_page_named2_until_packed_check() {
+        let list = MockList::default();
+        let (a1, a2) = (0x4_0000_0000u64, 0x4_0000_0400u64);
+        let plan = prefilter_dispatch(
+            &list,
+            &[a1, a2],
+            &[],
+            &[],
+            Use::Builds { back: false },
+            |_| None,
+        );
+        assert_eq!(plan.addresses.len(), 2);
+        assert_eq!(plan.addresses[0].named2, Named2::CheckIfNotPacked);
+        assert_eq!(plan.addresses[1].named2, Named2::CheckIfNotPacked);
+        assert!(!list.used(named_key(2, a1)));
+
+        // If `a1` turns out to be a packed structure, `ready` skips `named(2)` on `a1`,
+        // leaving `a2` (unpacked on the same 64 KiB page) free to claim `named(2)`.
+        let packed_flags = [true, false];
+        let mut named2_ran = Vec::new();
+        for (work, is_packed) in plan.addresses.iter().zip(packed_flags) {
+            let run = match work.named2 {
+                Named2::Skip => false,
+                Named2::Run => !is_packed,
+                Named2::CheckIfNotPacked => !is_packed && list.first_use(named_key(2, work.at)),
+            };
+            if run {
+                named2_ran.push(work.at);
+            }
+        }
+        assert_eq!(named2_ran, [a2]);
+
+        // When an in-buffer address on a page already claimed `named(2)`, a following
+        // outside-buffer address on the same page skips `named(2)` immediately.
+        let list2 = MockList::default();
+        let (buf_addr, arena_addr) = (0x5_0000_0000u64, 0x5_0000_2000u64);
+        let plan2 = prefilter_dispatch(
+            &list2,
+            &[buf_addr, arena_addr],
+            &[],
+            &[],
+            Use::Builds { back: false },
+            |at| (at == buf_addr).then_some((buf_addr, 4096)),
+        );
+        assert_eq!(plan2.addresses.len(), 2);
+        assert_eq!(plan2.addresses[0].named2, Named2::Run);
+        assert_eq!(plan2.addresses[1].named2, Named2::Skip);
+    }
+
+    #[test]
+    fn prefilter_dispatch_tracks_written_and_small_buffers() {
+        let list = MockList::default();
+        let small_start = 0x6_0000_0000u64;
+        let (w1, w2) = (small_start + 0x100, small_start + 0x200);
+        let big_start = 0x7_0000_0000u64;
+
+        let plan = prefilter_dispatch(
+            &list,
+            &[w1, w2, big_start],
+            &[w1, w2, big_start],
+            &[],
+            Use::Builds { back: true },
+            |at| {
+                if at < big_start {
+                    Some((small_start, BACK))
+                } else {
+                    Some((big_start, BACK + 4096))
+                }
+            },
+        );
+        assert_eq!(plan.addresses.len(), 3);
+        // First written address in `small_start` triggers `do_small`; second in same buffer does not.
+        assert!(plan.addresses[0].do_written && plan.addresses[0].do_small);
+        assert!(plan.addresses[1].do_written && !plan.addresses[1].do_small);
+        // Buffer larger than `BACK` never triggers `do_small`.
+        assert!(plan.addresses[2].do_written && !plan.addresses[2].do_small);
+
+        // `back: false` never sets `do_small`.
+        let list_no_back = MockList::default();
+        let plan_no_back = prefilter_dispatch(
+            &list_no_back,
+            &[w1],
+            &[w1],
+            &[],
+            Use::Builds { back: false },
+            |_| Some((small_start, 4096)),
+        );
+        assert!(plan_no_back.addresses[0].do_written && !plan_no_back.addresses[0].do_small);
+    }
+
+    #[test]
+    fn fast_state_hits_when_warm_and_invalidates_on_every_guard() {
+        let fast = ReadyFastState::new();
+        let list = MockList::default();
+        let heap_key = 0xCAFE_1000usize;
+
+        // Uninitialized fixed state -> miss.
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+
+        fast.set_fixed(0xDEAD_0000, 0xBEEF_0000);
+        fast.set_frame(7);
+        fast.set_copies_len(3);
+        fast.set_page_counts(SPARE, SPARE + 16);
+        fast.set_heap_run(heap_key, 64, 3);
+
+        // Fresh list without `READ` or `bring_up_key(3)` -> miss.
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+        list.first_use(READ);
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+        list.first_use(bring_up_key(3));
+
+        // Warm hit for both `Reads` and `Builds`.
+        let r0 = fast.try_ready(7, false, heap_key, &list, false).expect("warm read hit");
+        assert_eq!((r0.directory, r0.faults, r0.base), (0xDEAD_0000, 0xBEEF_0000, 64));
+        let r1 = fast.try_ready(7, true, heap_key, &list, false).expect("warm build hit");
+        assert_eq!(r1.base, 64);
+        assert_eq!(fast.take_uses(), [1, 1]);
+        assert_eq!(fast.take_uses(), [0, 0]);
+
+        // Diagnostics active -> miss.
+        assert!(fast.try_ready(7, false, heap_key, &list, true).is_none());
+        // New frame -> miss.
+        assert!(fast.try_ready(8, false, heap_key, &list, false).is_none());
+        // Unknown heap -> miss.
+        assert!(fast.try_ready(7, false, heap_key + 1, &list, false).is_none());
+
+        // Low `free_pages` invalidates `Builds` (to allocate an arena), unless `another` already failed this frame;
+        // `Reads` still hits.
+        fast.set_page_counts(SPARE - 1, SPARE + 16);
+        assert!(fast.try_ready(7, true, heap_key, &list, false).is_none());
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_some());
+        fast.another_failed_frame.store(7, Relaxed);
+        assert!(fast.try_ready(7, true, heap_key, &list, false).is_some());
+        fast.set_page_counts(SPARE, SPARE + 16);
+
+        // Growing `copies_len` invalidates until both heap UAVs and list `bring_up` catch up.
+        fast.set_copies_len(4);
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+        fast.set_heap_run(heap_key, 64, 4);
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+        list.first_use(bring_up_key(4));
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_some());
+
+        // Releasing the heap invalidates.
+        fast.remove_heap_run(heap_key);
+        assert!(fast.try_ready(7, false, heap_key, &list, false).is_none());
+    }
+
+    #[test]
+    fn sweep_page_valid_rejects_concurrent_updates_and_aba_remaps() {
+        let base_held = || Held {
+            at: 0x2000_0000,
+            copy: 2,
+            taken: 15,
+            looked: 19,
+            born: 4,
+            owners: 0,
+            theirs: false,
+            generation: 11,
+        };
+        let snap = SweepPage {
+            page: 0x1_0042,
+            at: 0x2000_0000,
+            copy: 2,
+            born: 4,
+            taken: 15,
+            looked: 19,
+            generation: 11,
+        };
+        assert!(sweep_page_valid(&base_held(), &snap, 20));
+
+        // Concurrent `take` or dirty `bring` bumps `generation`.
+        let mut bumped = base_held();
+        bumped.generation = 12;
+        assert!(!sweep_page_valid(&bumped, &snap, 20));
+
+        // Concurrent clean `bring` updates `looked` to `frame` without bumping `generation`.
+        let mut looked_this_frame = base_held();
+        looked_this_frame.looked = 20;
+        assert!(!sweep_page_valid(&looked_this_frame, &snap, 20));
+
+        // Concurrent frame advance + `bring` on frame 21 must not be rolled back by frame 20's sweep.
+        let mut looked_later_frame = base_held();
+        looked_later_frame.looked = 21;
+        assert!(!sweep_page_valid(&looked_later_frame, &snap, 20));
+
+        // ABA release + re-hold onto the exact same `(copy, at)` gets a fresh monotonic `generation`.
+        let mut aba_reheld = base_held();
+        aba_reheld.generation = 13;
+        assert!(!sweep_page_valid(&aba_reheld, &snap, 20));
+    }
+
+    #[test]
+    fn defer_memory_land_batches_addresses_and_splits_across_title_written() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_batch = |events: &Arc<Mutex<Vec<String>>>| {
+            let events = Arc::clone(events);
+            move |batch: Arc<Mutex<Vec<u64>>>| -> Box<dyn Fn() + Send + 'static> {
+                Box::new(move || {
+                    let addrs = batch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    events.lock().unwrap_or_else(|e| e.into_inner()).push(format!("land:{addrs:x?}"));
+                })
+            }
+        };
+
+        // Three dispatches in the same epoch share a single deferred batch in recorded order.
+        list.defer_memory_land(0x1_0000_0100, make_batch(&events));
+        list.defer_memory_land(0x1_0000_0200, make_batch(&events));
+        list.defer_memory_land(0x1_0000_0300, make_batch(&events));
+
+        // `HostList::defer` invokes `Deferred::title_written`, splitting the batch.
+        {
+            let events = Arc::clone(&events);
+            list.defer(move || {
+                events.lock().unwrap_or_else(|e| e.into_inner()).push("title_write".into());
+            });
+        }
+
+        // Subsequent dispatches start a second batch after the title write.
+        list.defer_memory_land(0x1_0000_0400, make_batch(&events));
+        list.defer_memory_land(0x1_0000_0500, make_batch(&events));
+
+        list.run_host_steps_for_test();
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                "land:[100000100, 100000200, 100000300]",
+                "title_write",
+                "land:[100000400, 100000500]",
+            ]
+        );
+
+        // Repeatable execution before reset sees the exact same batches without draining them.
+        events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        list.run_host_steps_for_test();
+        assert_eq!(events.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+
+        list.close();
+        list.reset();
+        events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        list.run_host_steps_for_test();
+        assert!(events.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    #[ignore = "synthetic multi-threaded contention benchmark"]
+    fn bench_memory_ready_multithreaded_contention() {
+        use std::sync::Barrier;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const THREADS: usize = 4;
+        const DISPATCHES_PER_THREAD: usize = 150;
+        const SYNTH_PAGES: usize = 512;
+        const WARMUP_FRAMES: usize = 10;
+        const BENCH_FRAMES: usize = 120;
+
+        struct SynthAlloc {
+            base: usize,
+            pages: usize,
+        }
+        impl Drop for SynthAlloc {
+            fn drop(&mut self) {
+                let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = guard.as_mut() {
+                    let first = self.base as u64 / PAGE;
+                    for p in first..first + self.pages as u64 {
+                        m.release(p);
+                    }
+                    m.order.retain(|&p| p < first || p >= first + self.pages as u64);
+                }
+                drop(guard);
+                // SAFETY: synthetic allocation owned exclusively by this benchmark.
+                unsafe {
+                    VirtualFree(self.base as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping benchmark: no D3D12 host adapter");
+            return;
+        };
+
+        // Reserve 512 synthetic write-watched 64 KiB pages inside `[4 GiB, 128 GiB)`.
+        let mut base = 0usize;
+        for gb in 8u64..120 {
+            let hint = (gb << 30) as *const core::ffi::c_void;
+            // SAFETY: probing unused high virtual address hints with `VirtualAlloc`.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    hint,
+                    SYNTH_PAGES * PAGE as usize,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            if ptr >= (1usize << 32)
+                && ptr + SYNTH_PAGES * PAGE as usize <= (u64::from(MEMORY_PAGES - 1) * PAGE) as usize
+                && ptr.is_multiple_of(PAGE as usize)
+            {
+                base = ptr;
+                break;
+            }
+            if ptr != 0 {
+                // SAFETY: freeing non-matching allocation immediately.
+                unsafe {
+                    VirtualFree(ptr as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+        assert_ne!(base, 0, "failed to allocate synthetic write-watched pages in 4..120 GiB");
+        let synth = SynthAlloc { base, pages: SYNTH_PAGES };
+
+        let owned_heap = HostHeap::new(false, 16_384).expect("host view heap");
+        let host_heap = &owned_heap;
+
+        // Warm `Memory` and map all 512 synthetic pages into arenas so every frame's sweep
+        // inspects `SYNTH_PAGES / SWEEP = 4` pages.
+        let first_page = synth.base as u64 / PAGE;
+        let warm_addr = synth.base as u64;
+        let warm_list = host.new_list().expect("host list");
+        assert!(ready(&warm_list, host_heap, &[warm_addr], &[], &[], Use::Builds { back: false }, None).is_some());
+        {
+            let mut guard = take();
+            let m = guard.as_mut().expect("memory initialized");
+            for p in first_page..first_page + SYNTH_PAGES as u64 {
+                assert!(m.map(p));
+            }
+            m.bring(first_page, first_page + SYNTH_PAGES as u64);
+        }
+        warm_list.close();
+        warm_list.reset();
+
+        // Per-thread synthetic dispatch arguments (4 root views + 6 root constants naming already-mapped pages).
+        let thread_args: Vec<([u64; 4], [u64; 1], [u32; 6])> = (0..THREADS)
+            .map(|t| {
+                let p = synth.base as u64 + (t as u64 * 16) * PAGE;
+                let addrs = [p, p + PAGE, p + 2 * PAGE, p + 3 * PAGE];
+                let written = [p + 4 * PAGE];
+                let c_addr = p + 5 * PAGE;
+                let constants = [
+                    c_addr as u32,
+                    (c_addr >> 32) as u32,
+                    ((p + 6 * PAGE) >> 8) as u32,
+                    0,
+                    0,
+                    0,
+                ];
+                (addrs, written, constants)
+            })
+            .collect();
+
+        // 1. Measure legacy lock-per-call + in-lock `look_again` baseline on the identical workload.
+        let barrier = Barrier::new(THREADS + 1);
+        let mut legacy_wall = std::time::Duration::ZERO;
+        std::thread::scope(|s| {
+            for &(addrs, written, constants) in &thread_args {
+                let barrier = &barrier;
+                s.spawn(move || {
+                    let list = crate::host::host().unwrap().new_list().expect("worker host list");
+                    for f in 0..(WARMUP_FRAMES + BENCH_FRAMES) {
+                        list.close();
+                        list.reset();
+                        if f == WARMUP_FRAMES {
+                            barrier.wait();
+                        }
+                        barrier.wait();
+                        let frame = crate::frame::current();
+                        for _ in 0..DISPATCHES_PER_THREAD {
+                            let _timed = timing::Timed::new(&timing::READY);
+                            let mut guard = take();
+                            let m = guard.as_mut().unwrap();
+                            if m.frame != frame {
+                                m.frame = frame;
+                                m.refused.clear();
+                                m.take_faults();
+                                for _ in 0..m.order.len().div_ceil(SWEEP) {
+                                    m.sweep = (m.sweep + 1) % m.order.len();
+                                    let page = m.order[m.sweep];
+                                    if m.pages.contains_key(&page) {
+                                        m.bring(page, page + 1);
+                                    }
+                                }
+                            }
+                            for (i, &c) in constants.iter().enumerate() {
+                                if let Some(&high) = constants.get(i + 1)
+                                    && (1..=0x1F).contains(&high)
+                                    && c >= 0x1_0000
+                                {
+                                    let at = u64::from(c) | u64::from(high) << 32;
+                                    if list.first_use(named_key(1, at)) {
+                                        m.ready(at, 1);
+                                    }
+                                }
+                                if (0x0100_0000..0x2000_0000).contains(&c) {
+                                    let at = u64::from(c) << 8;
+                                    if list.first_use(named_key(1, at)) {
+                                        m.ready(at, 1);
+                                    }
+                                }
+                            }
+                            for &at in &addrs {
+                                let _ = list.first_use(land_key(at));
+                                if written.contains(&at) && list.first_use(written_key(at)) {
+                                    m.opens(at);
+                                }
+                                if list.first_use(named_key(2, at)) {
+                                    m.ready(at, VIEW);
+                                }
+                            }
+                            let _ = list.first_use(READ);
+                            let _ = list.first_use(bring_up_key(m.copies.len()));
+                            std::hint::black_box(m.faults.2);
+                        }
+                        barrier.wait();
+                    }
+                    list.close();
+                    list.reset();
+                });
+            }
+            for f in 0..(WARMUP_FRAMES + BENCH_FRAMES) {
+                // Dirty 2 synthetic pages per frame so the frame sweep merges real writes too.
+                let dirty_a = synth.base + ((f * 7) % SYNTH_PAGES) * PAGE as usize;
+                let dirty_b = synth.base + ((f * 7 + 1) % SYNTH_PAGES) * PAGE as usize;
+                // SAFETY: within `synth` committed region.
+                unsafe {
+                    (dirty_a as *mut u64).write_volatile(f as u64 + 1);
+                    (dirty_b as *mut u64).write_volatile(f as u64 + 2);
+                }
+                let _ = crate::frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
+                if f == WARMUP_FRAMES {
+                    let _ = timing::take(&timing::READY);
+                    let _ = timing::take(&timing::WAIT);
+                    HELD.store(0, Relaxed);
+                    WAITED.store(0, Relaxed);
+                    barrier.wait();
+                }
+                let t0 = std::time::Instant::now();
+                barrier.wait();
+                barrier.wait();
+                if f >= WARMUP_FRAMES {
+                    legacy_wall += t0.elapsed();
+                }
+            }
+        });
+        let (leg_calls, leg_ready_ns) = timing::take(&timing::READY);
+        let (leg_waits, _) = timing::take(&timing::WAIT);
+        let leg_held_ns = HELD.swap(0, Relaxed);
+        let leg_waited_ns = WAITED.swap(0, Relaxed);
+
+        // 2. Measure optimized `memory::ready()` on the identical 4 threads x 150 dispatches/frame workload.
+        let mut opt_wall = std::time::Duration::ZERO;
+        std::thread::scope(|s| {
+            for &(addrs, written, constants) in &thread_args {
+                let barrier = &barrier;
+                s.spawn(move || {
+                    let list = crate::host::host().unwrap().new_list().expect("worker host list");
+                    for f in 0..(WARMUP_FRAMES + BENCH_FRAMES) {
+                        list.close();
+                        list.reset();
+                        if f == WARMUP_FRAMES {
+                            barrier.wait();
+                        }
+                        barrier.wait();
+                        for _ in 0..DISPATCHES_PER_THREAD {
+                            let r = ready(
+                                &list,
+                                host_heap,
+                                &addrs,
+                                &written,
+                                &constants,
+                                Use::Builds { back: false },
+                                None,
+                            )
+                            .expect("ready");
+                            std::hint::black_box(r.base);
+                        }
+                        barrier.wait();
+                    }
+                    list.close();
+                    list.reset();
+                });
+            }
+            for f in 0..(WARMUP_FRAMES + BENCH_FRAMES) {
+                let dirty_a = synth.base + ((f * 7) % SYNTH_PAGES) * PAGE as usize;
+                let dirty_b = synth.base + ((f * 7 + 1) % SYNTH_PAGES) * PAGE as usize;
+                // SAFETY: within `synth` committed region.
+                unsafe {
+                    (dirty_a as *mut u64).write_volatile((f + 10_000) as u64);
+                    (dirty_b as *mut u64).write_volatile((f + 20_000) as u64);
+                }
+                let _ = crate::frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
+                if f == WARMUP_FRAMES {
+                    let _ = timing::take(&timing::READY);
+                    let _ = timing::take(&timing::WAIT);
+                    HELD.store(0, Relaxed);
+                    WAITED.store(0, Relaxed);
+                    barrier.wait();
+                }
+                let t0 = std::time::Instant::now();
+                barrier.wait();
+                barrier.wait();
+                if f >= WARMUP_FRAMES {
+                    opt_wall += t0.elapsed();
+                }
+            }
+        });
+        let (opt_calls, opt_ready_ns) = timing::take(&timing::READY);
+        let (opt_waits, _) = timing::take(&timing::WAIT);
+        let opt_held_ns = HELD.swap(0, Relaxed);
+        let opt_waited_ns = WAITED.swap(0, Relaxed);
+
+        release_heap(std::ptr::from_ref(host_heap) as usize);
+
+        let frames = BENCH_FRAMES as f64;
+        let leg_wall_ms = legacy_wall.as_secs_f64() * 1e3 / frames;
+        let opt_wall_ms = opt_wall.as_secs_f64() * 1e3 / frames;
+        eprintln!(
+            "\n=== Synthetic memory::ready() Contention Benchmark ({THREADS} threads x {DISPATCHES_PER_THREAD} dispatches = {} calls/frame, {BENCH_FRAMES} frames, {SYNTH_PAGES} mapped pages) ===",
+            THREADS * DISPATCHES_PER_THREAD
+        );
+        eprintln!(
+            "Legacy serialized : wall {:7.3} ms/f | ready CPU {:7.3} ms/f ({:.0} calls/f) | waits {:6.1}/f | waited {:7.3} ms/f | held {:7.3} ms/f",
+            leg_wall_ms,
+            leg_ready_ns as f64 / 1e6 / frames,
+            leg_calls as f64 / frames,
+            leg_waits as f64 / frames,
+            leg_waited_ns as f64 / 1e6 / frames,
+            leg_held_ns as f64 / 1e6 / frames,
+        );
+        eprintln!(
+            "Optimized Phase 2 : wall {:7.3} ms/f | ready CPU {:7.3} ms/f ({:.0} calls/f) | waits {:6.1}/f | waited {:7.3} ms/f | held {:7.3} ms/f",
+            opt_wall_ms,
+            opt_ready_ns as f64 / 1e6 / frames,
+            opt_calls as f64 / frames,
+            opt_waits as f64 / frames,
+            opt_waited_ns as f64 / 1e6 / frames,
+            opt_held_ns as f64 / 1e6 / frames,
+        );
+        eprintln!(
+            "Improvement       : wall {:.2}x faster | ready CPU {:.2}x lower | mutex waits -{:.1}% | mutex waited -{:.1}%",
+            leg_wall_ms / opt_wall_ms.max(1e-6),
+            (leg_ready_ns as f64) / (opt_ready_ns.max(1) as f64),
+            (1.0 - (opt_waits as f64) / (leg_waits.max(1) as f64)) * 100.0,
+            (1.0 - (opt_waited_ns as f64) / (leg_waited_ns.max(1) as f64)) * 100.0,
+        );
+        assert_eq!(opt_calls as usize, THREADS * DISPATCHES_PER_THREAD * BENCH_FRAMES);
+        assert!(opt_waits < leg_waits, "expected fewer mutex waits ({opt_waits} vs {leg_waits})");
     }
 }

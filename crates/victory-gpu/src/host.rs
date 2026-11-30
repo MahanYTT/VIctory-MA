@@ -3970,6 +3970,9 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Addresses batched for the current epoch's deferred `memory::land` step,
+    /// split on [`Self::title_written`] and cleared on [`Self::clear`].
+    memory_lands: Option<std::sync::Arc<Mutex<Vec<u64>>>>,
 }
 
 impl Deferred {
@@ -3989,6 +3992,21 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
+        self.memory_lands = None;
+    }
+
+    fn defer_memory_land(
+        &mut self,
+        address: u64,
+        make: impl FnOnce(std::sync::Arc<Mutex<Vec<u64>>>) -> Box<dyn Fn() + Send + 'static>,
+    ) {
+        if let Some(batch) = &self.memory_lands {
+            batch.lock().unwrap_or_else(|e| e.into_inner()).push(address);
+            return;
+        }
+        let batch = std::sync::Arc::new(Mutex::new(vec![address]));
+        self.memory_lands = Some(std::sync::Arc::clone(&batch));
+        self.copies.push(Step::Host(make(batch), (0, 0)));
     }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
@@ -4023,6 +4041,7 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.memory_lands = None;
     }
 }
 
@@ -11527,6 +11546,27 @@ impl HostList {
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+    }
+
+    /// Appends `address` to this list's current deferred `memory::land` batch
+    /// (split across title writes and resets), registering `make` once per
+    /// batch so submission lands every address in the batch under one lock.
+    pub(crate) fn defer_memory_land(
+        &self,
+        address: u64,
+        make: impl FnOnce(std::sync::Arc<Mutex<Vec<u64>>>) -> Box<dyn Fn() + Send + 'static>,
+    ) {
+        self.deferred().defer_memory_land(address, make);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_host_steps_for_test(&self) {
+        let deferred = self.deferred();
+        for step in &deferred.copies {
+            if let Step::Host(work, _) | Step::Run(work) = step {
+                work();
+            }
+        }
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
