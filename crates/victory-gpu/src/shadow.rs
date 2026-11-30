@@ -7282,7 +7282,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
