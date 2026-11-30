@@ -617,8 +617,15 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        // ("play-": the name before 2026-11-27; it sorts first, so goes first.)
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LOG_PREFIX) || n.to_string_lossy().starts_with("play-")))
+        // ("victory-nvidia-play-", "play-": earlier names; rotated with the new ones.)
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with(LOG_PREFIX)
+                    || n.starts_with("victory-nvidia-play-")
+                    || n.starts_with("play-")
+            })
+        })
         .collect();
     old.sort();
     for gone in old.iter().rev().skip(9) {
@@ -629,8 +636,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
-/// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "victory-nvidia-play-";
+/// are `victory-ma-<date>-<time>.log`, kept apart from these).
+const LOG_PREFIX: &str = "victory-ma-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1456,7 +1463,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
+    std::fs::write(
+        &log,
+        format!("# version={} console={console} build=release switches: {}\n{mods_line}{note_lines}", env!("VICTORY_BUILD"), line.join(" ")),
+    )
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -2183,5 +2193,20 @@ VICTORY_MENU_S_RES=360
         assert!(has_legacy_warmed_mark(&warmed));
         std::fs::write(warmed.join("translator-0123456789abcdef"), b"translator").unwrap();
         assert!(!has_legacy_warmed_mark(&warmed));
+    }
+
+    #[test]
+    fn log_file_uses_victory_ma_prefix_and_rotates_legacy_nvidia_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+        for i in 0..6 {
+            std::fs::write(logs.join(format!("victory-nvidia-play-2026010{i}-000000-1.log")), b"old").unwrap();
+            std::fs::write(logs.join(format!("victory-ma-play-2026020{i}-000000-1.log")), b"new").unwrap();
+        }
+        let chosen = log_file(logs).unwrap();
+        let name = chosen.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("victory-ma-play-") && name.ends_with(".log"), "{name}");
+        let kept = std::fs::read_dir(logs).unwrap().count();
+        assert_eq!(kept, 9);
     }
 }
