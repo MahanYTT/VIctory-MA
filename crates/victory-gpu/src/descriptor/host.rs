@@ -1321,8 +1321,25 @@ const FLAG_MAPPED: u8 = 1 << 1;
 /// ([`TextureQueue::changed_soon`]): taken with the slots looked at before,
 /// the first of a pass.
 const FLAG_SOON: u8 = 1 << 2;
+/// Entry flag: the slot is held back for lack of room on the card and is
+/// present in [`TextureQueue::held`] with its current write.
+const FLAG_HELD: u8 = 1 << 3;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
+
+/// Whether a held entry waiting indefinitely (`due == u64::MAX`, off-screen
+/// when refused) should wake now because a shader sampled it recently.
+/// Entries held with a finite cooldown (`due < u64::MAX`, already tried while
+/// visible and refused) are not re-woken early by this check, preventing a
+/// per-pass busy loop on a full card while still waking newly visible slots
+/// immediately.
+#[inline]
+fn held_sampled_wake(e: &Entry, frame: u64, sampled: impl FnOnce(u32) -> Option<bool>) -> bool {
+    e.due == u64::MAX
+        && frame < u64::MAX
+        && e.flags & FLAG_HELD != 0
+        && sampled(e.index) == Some(true)
+}
 
 /// Hot per-slot record in [`TextureQueue::entries`]: packed to 32 bytes so
 /// scanning the queue for due slots touches half as many cache lines, with
@@ -1341,7 +1358,7 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`] and [`FLAG_SOON`].
+    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`], [`FLAG_SOON`] and [`FLAG_HELD`].
     flags: u8,
 }
 
@@ -1680,53 +1697,46 @@ impl DueBuckets {
         &self,
         frame: u64,
         checked_map: &FastMap<u32, Checked>,
-        held: &FastMap<u32, u64>,
         due: &mut Due,
+        mut sampled: impl FnMut(u32) -> Option<bool>,
     ) -> [u64; 6] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
+        let mut push = |e: &Entry, c: &mut [u64; 6]| {
+            let mapped = e.flags & FLAG_MAPPED != 0;
+            let again = e.flags & FLAG_CHECKED != 0;
+            if !again {
+                c[4] = c[4].max(frame.saturating_sub(e.written));
+            }
+            if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+                let checked_pos = if again {
+                    if let Some(&checked) = checked_map.get(&e.index) {
+                        let pos = due.checked.len() as u32;
+                        due.checked.push(checked);
+                        pos
+                    } else {
+                        NO_CHECKED
+                    }
+                } else {
+                    NO_CHECKED
+                };
+                due.again.push((e.index, e.write, checked_pos));
+            } else {
+                due.fresh.push((e.index, e.write));
+            }
+        };
         for (_, bucket) in self.by_due.range(..=frame) {
             c[1] += bucket.len() as u64;
             for e in bucket {
-                let mapped = e.flags & FLAG_MAPPED != 0;
-                let again = e.flags & FLAG_CHECKED != 0;
-                if !again {
-                    c[4] = c[4].max(frame.saturating_sub(e.written));
-                }
-                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-                    let checked_pos = if again {
-                        if let Some(&checked) = checked_map.get(&e.index) {
-                            let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
-                            pos
-                        } else {
-                            NO_CHECKED
-                        }
-                    } else {
-                        NO_CHECKED
-                    };
-                    due.again.push((e.index, e.write, checked_pos));
-                } else {
-                    due.fresh.push((e.index, e.write));
-                }
+                push(e, &mut c);
             }
         }
-        if !held.is_empty() {
-            for (&index, &write) in held {
-                let Some(e) = self.entry(index) else {
-                    continue;
-                };
-                if e.due <= frame || e.write != write || e.flags & (FLAG_CHECKED | FLAG_MAPPED) != 0 {
-                    continue;
-                }
-                if crate::sampled::sampled_lately(index, 24) != Some(true) {
-                    continue;
-                }
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(e.written));
-                if e.looks > 0 || e.flags & FLAG_SOON != 0 {
-                    due.again.push((e.index, e.write, NO_CHECKED));
-                } else {
-                    due.fresh.push((e.index, e.write));
+        if frame < u64::MAX
+            && let Some(held) = self.by_due.get(&u64::MAX)
+        {
+            for e in held {
+                if held_sampled_wake(e, frame, &mut sampled) {
+                    c[1] += 1;
+                    push(e, &mut c);
                 }
             }
         }
@@ -1783,7 +1793,7 @@ pub(crate) struct TextureQueue {
     mapped: FastMap<u32, u64>,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
-    /// held as.
+    /// held as; contains `index` iff the entry's [`FLAG_HELD`] bit is set.
     held: FastMap<u32, u64>,
     writes: u64,
     /// What the queue holds, for reading without the lock (the host heap
@@ -1824,9 +1834,10 @@ impl TextureQueue {
         }
     }
 
+    /// Removes `index` from `self.held` and updates `marks.has_held`.
     #[inline]
     fn clear_held(&mut self, index: u32) {
-        if !self.held.is_empty() && self.held.remove(&index).is_some() && self.held.is_empty() {
+        if self.held.remove(&index).is_some() && self.held.is_empty() {
             self.marks.set_held(false);
         }
     }
@@ -1835,7 +1846,6 @@ impl TextureQueue {
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
         debug_assert_eq!(entry.flags, 0);
-        self.clear_held(index);
         self.marks.set(index, entry.write);
         if let Some(buckets) = &mut self.due_buckets {
             let old_flags = buckets.put(index, entry);
@@ -1844,6 +1854,9 @@ impl TextureQueue {
             }
             if old_flags & FLAG_MAPPED != 0 {
                 self.mapped.remove(&index);
+            }
+            if old_flags & FLAG_HELD != 0 {
+                self.clear_held(index);
             }
             return;
         }
@@ -1856,6 +1869,9 @@ impl TextureQueue {
             }
             if old_flags & FLAG_MAPPED != 0 {
                 self.mapped.remove(&index);
+            }
+            if old_flags & FLAG_HELD != 0 {
+                self.clear_held(index);
             }
         } else {
             let pos = self.entries.len() as u32;
@@ -1888,7 +1904,9 @@ impl TextureQueue {
         if removed.flags & FLAG_MAPPED != 0 {
             self.mapped.remove(&index);
         }
-        self.clear_held(index);
+        if removed.flags & FLAG_HELD != 0 {
+            self.clear_held(index);
+        }
         self.marks.set(index, 0);
         true
     }
@@ -1940,8 +1958,17 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
+        self.collect_due_and_census_with(frame, due, |index| crate::sampled::sampled_lately(index, 24))
+    }
+
+    fn collect_due_and_census_with(
+        &self,
+        frame: u64,
+        due: &mut Due,
+        mut sampled: impl FnMut(u32) -> Option<bool>,
+    ) -> [u64; 6] {
         if let Some(buckets) = &self.due_buckets {
-            return buckets.collect_due_and_census(frame, &self.checked, &self.held, due);
+            return buckets.collect_due_and_census(frame, &self.checked, due, sampled);
         }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
         for e in &self.entries {
@@ -1954,12 +1981,7 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            let sampled_wake = e.due > frame
-                && !again
-                && !mapped
-                && self.held.get(&e.index) == Some(&e.write)
-                && crate::sampled::sampled_lately(e.index, 24) == Some(true);
-            if e.due <= frame || sampled_wake {
+            if e.due <= frame || held_sampled_wake(e, frame, &mut sampled) {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
@@ -2239,18 +2261,24 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         let mut clear_checked = false;
-        if self.update_same(index, write, |e| {
+        let mut clear_held = false;
+        self.update_same(index, write, |e| {
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 clear_checked = true;
             }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !FLAG_HELD;
+                clear_held = true;
+            }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
-        }) {
-            self.clear_held(index);
-        }
+        });
         if clear_checked {
             self.checked.remove(&index);
+        }
+        if clear_held {
+            self.clear_held(index);
         }
     }
 
@@ -2264,8 +2292,17 @@ impl TextureQueue {
     /// reached: the ones whose host copy exists and only wants bringing up
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
+    ///
+    /// A slot held indefinitely (`due == u64::MAX`, off-screen when refused)
+    /// may be woken early by [`held_sampled_wake`] when a shader samples it;
+    /// if first-upload admission still refuses it, re-holding with a finite
+    /// `due < u64::MAX` replaces `u64::MAX` with that cooldown so it is not
+    /// re-woken on every subsequent pass.
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if self.update_same(index, write, |e| e.due = e.due.max(due)) {
+        if self.update_same(index, write, |e| {
+            e.due = if e.due == u64::MAX { due } else { e.due.max(due) };
+            e.flags |= FLAG_HELD;
+        }) {
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -2281,7 +2318,10 @@ impl TextureQueue {
         self.marks.set_held(false);
         let mut back = 0;
         for (index, write) in held {
-            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
+            if self.update_same(index, write, |e| {
+                e.due = e.due.min(frame);
+                e.flags &= !FLAG_HELD;
+            }) {
                 back += 1;
             }
         }
@@ -2293,20 +2333,27 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         // A whole-upload fingerprint cannot describe a partial upload.
         let mut clear_checked = false;
+        let mut clear_held = false;
         if self.update_same(index, write, |e| {
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 clear_checked = true;
             }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !FLAG_HELD;
+                clear_held = true;
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
         }) {
-            self.clear_held(index);
             self.mapped.insert(index, mapped.max(1));
         }
         if clear_checked {
             self.checked.remove(&index);
+        }
+        if clear_held {
+            self.clear_held(index);
         }
     }
 
@@ -2318,12 +2365,17 @@ impl TextureQueue {
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         let mut clear_mapped = false;
         let mut clear_checked = false;
+        let mut clear_held = false;
         if self.update_same(index, write, |e| {
             e.due = due;
             e.looks = 1;
             if e.flags & FLAG_MAPPED != 0 {
                 e.flags &= !FLAG_MAPPED;
                 clear_mapped = true;
+            }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !FLAG_HELD;
+                clear_held = true;
             }
             if print != 0 {
                 e.flags |= FLAG_CHECKED;
@@ -2332,7 +2384,6 @@ impl TextureQueue {
                 clear_checked = true;
             }
         }) {
-            self.clear_held(index);
             if clear_mapped {
                 self.mapped.remove(&index);
             }
@@ -2340,6 +2391,9 @@ impl TextureQueue {
                 self.checked.insert(index, (at.0, at.1, print, looks, uploaded));
             } else if clear_checked {
                 self.checked.remove(&index);
+            }
+            if clear_held {
+                self.clear_held(index);
             }
         }
     }
@@ -9392,6 +9446,7 @@ void main() {
             assert_eq!(q.marks.has_held(), !q.held.is_empty());
             let mut checked_count = 0usize;
             let mut mapped_count = 0usize;
+            let mut held_count = 0usize;
             for (pos, e) in q.entries.iter().enumerate() {
                 assert_eq!(q.by_slot.get(&e.index), Some(&(pos as u32)));
                 assert_eq!(q.marks.get(e.index), Some(e.write));
@@ -9409,9 +9464,16 @@ void main() {
                 } else {
                     assert!(!q.mapped.contains_key(&e.index));
                 }
+                if e.flags & FLAG_HELD != 0 {
+                    held_count += 1;
+                    assert_eq!(q.held.get(&e.index), Some(&e.write), "FLAG_HELD must match held map");
+                } else {
+                    assert!(!q.held.contains_key(&e.index));
+                }
             }
             assert_eq!(q.checked.len(), checked_count);
             assert_eq!(q.mapped.len(), mapped_count);
+            assert_eq!(q.held.len(), held_count);
             for at in [0, 5, 10, 25, u64::MAX] {
                 assert_eq!(q.due_and_census(at).1, q.census(at));
             }
@@ -9693,6 +9755,7 @@ void main() {
             let mut counts = [0u64; 3];
             let mut checked_count = 0usize;
             let mut mapped_count = 0usize;
+            let mut held_count = 0usize;
             for (&due_frame, bucket) in &b.by_due {
                 assert!(!bucket.is_empty(), "empty bucket left in by_due at frame {due_frame}");
                 for (pos, e) in bucket.iter().enumerate() {
@@ -9715,12 +9778,19 @@ void main() {
                     } else {
                         assert!(!q.mapped.contains_key(&e.index));
                     }
+                    if e.flags & FLAG_HELD != 0 {
+                        held_count += 1;
+                        assert_eq!(q.held.get(&e.index), Some(&e.write));
+                    } else {
+                        assert!(!q.held.contains_key(&e.index));
+                    }
                 }
             }
             assert_eq!(total, b.len);
             assert_eq!(counts, b.counts);
             assert_eq!(checked_count, q.checked.len());
             assert_eq!(mapped_count, q.mapped.len());
+            assert_eq!(held_count, q.held.len());
             assert_eq!(q.marks.writes(), q.writes);
             assert_eq!(q.marks.has_held(), !q.held.is_empty());
         };
@@ -9829,6 +9899,72 @@ void main() {
             }
         }
         check_invariants(&idx);
+    }
+
+    /// Off-screen slots held indefinitely (`due == u64::MAX`) stay asleep
+    /// across frames until either room returns or a shader samples them; once
+    /// sampled and refused with a finite cooldown, `hold` lowers `due` from
+    /// `u64::MAX` to that cooldown so `held_sampled_wake` does not spin on
+    /// every pass. Both flat and `due_buckets` storage agree, and overwriting
+    /// or removing a held slot cleans up `self.held` and `marks.has_held()`.
+    #[test]
+    fn indefinite_held_slots_wake_when_sampled_and_cooldown_prevents_spin() {
+        for indexed in [false, true] {
+            let marks = std::sync::Arc::new(QueueMarks::new(64));
+            let mut q = TextureQueue::with_marks_and_index(marks.clone(), indexed);
+            q.written(10, 1, 0, false);
+            q.written(20, 1, 0, false);
+            let w10 = q.entry(10).unwrap().write;
+            let w20 = q.entry(20).unwrap().write;
+
+            // Off-screen slots held until room returns or a shader samples them.
+            q.hold(10, w10, u64::MAX);
+            q.hold(20, w20, u64::MAX);
+            assert!(marks.has_held());
+            assert_eq!(q.held.len(), 2);
+
+            let due_with = |q: &TextureQueue, frame: u64, sampled_slot: Option<u32>| -> Vec<u32> {
+                let mut due = Due::default();
+                let _ = q.collect_due_and_census_with(frame, &mut due, |i| Some(sampled_slot == Some(i)));
+                due.order(100).into_iter().map(|(i, _)| i).collect()
+            };
+
+            // Neither slot wakes while unsampled, even many frames later.
+            assert!(due_with(&q, 500, None).is_empty(), "indexed={indexed}");
+
+            // Slot 10 becomes visible: wakes immediately while slot 20 sleeps.
+            assert_eq!(due_with(&q, 500, Some(10)), vec![10], "indexed={indexed}");
+
+            // First-upload refused for visible slot 10: re-held with finite
+            // cooldown `500 + 60 = 560`, which lowers `due` from `u64::MAX`
+            // so subsequent passes before 560 do not busy-loop even while sampled.
+            q.hold(10, w10, 560);
+            assert_eq!(q.entry(10).unwrap().due, 560);
+            assert!(due_with(&q, 500, Some(10)).is_empty(), "must not spin on same frame (indexed={indexed})");
+            assert!(due_with(&q, 559, Some(10)).is_empty(), "must not spin during cooldown (indexed={indexed})");
+            assert_eq!(due_with(&q, 560, Some(10)), vec![10], "wakes at cooldown expiry (indexed={indexed})");
+
+            // Overwriting held slot 20 clears its held state without leaking `self.held`.
+            q.written(20, 561, 561, false);
+            assert_eq!(q.entry(20).unwrap().flags & FLAG_HELD, 0);
+            assert!(!q.held.contains_key(&20));
+            assert!(marks.has_held());
+
+            // Room returns: remaining held slot 10 (held past frame 562) wakes immediately and clears `marks.has_held()`.
+            q.hold(10, w10, 600);
+            assert_eq!(q.room(562), 1);
+            assert!(!marks.has_held());
+            assert!(q.held.is_empty());
+            assert_eq!(q.entry(10).unwrap().flags & FLAG_HELD, 0);
+            assert_eq!(q.entry(10).unwrap().due, 562);
+
+            // Removing the last held slot also clears `marks.has_held()`.
+            q.hold(10, w10, u64::MAX);
+            assert!(marks.has_held());
+            assert!(q.take_out(10));
+            assert!(!marks.has_held());
+            assert!(q.held.is_empty());
+        }
     }
 
     #[test]

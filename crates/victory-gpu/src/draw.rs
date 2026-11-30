@@ -1267,6 +1267,13 @@ mod first_upload_window_tests {
         assert_eq!(crate::resource::placed_bytes(&buf), None);
         assert_ne!(buf[0], tex2d[0]);
     }
+
+    #[test]
+    fn held_due_frame_sleeps_offscreen_and_bounds_visible_retry() {
+        assert_eq!(super::held_due_frame(500, 120, false), u64::MAX);
+        assert_eq!(super::held_due_frame(500, 120, true), 620);
+        assert_eq!(super::held_due_frame(u64::MAX - 5, 120, true), u64::MAX);
+    }
 }
 
 /// The look count of a slot a look found changed with nothing told of it
@@ -1344,6 +1351,23 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+}
+
+/// The `due` frame a slot refused for lack of card room is held until
+/// ([`crate::descriptor::host::Told::Held`]).
+///
+/// Off-screen slots (`visible == false`, when `VICTORY_SAMPLED_MARKS=1` says
+/// no shader sampled them) cannot be admitted by `first_upload` while the card
+/// has no room: holding them until `u64::MAX` stops tens of thousands of
+/// off-screen slots from waking every four seconds and churning the texture
+/// queue lock (in a 4-hour 6 GB RTX 3060 Laptop run, 121.5 M of 124.7 M slots
+/// taken were re-held for room, waiting 546 ms median / up to 1,794 ms per 5 s
+/// on the queue lock). `TextureQueue::room` still wakes them as soon as room
+/// returns, and `held_sampled_wake` wakes them as soon as a shader samples
+/// them. Visible slots keep the finite `frame + most` cooldown so first-upload
+/// admission retries without spinning on every pass.
+fn held_due_frame(frame: u64, most: u64, visible: bool) -> u64 {
+    if visible { frame.saturating_add(most) } else { u64::MAX }
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -4289,6 +4313,11 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = None;
+            // Pre-checked for `View::Placed` on a full card so slots with no
+            // host copy that cannot be admitted as a first upload skip the
+            // kernel `VirtualQuery` (`mapped_bytes`) and `away` lock.
+            let mut made_checked: Option<bool> = None;
+            let mut room_first_checked: Option<(bool, bool)> = None;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index)
@@ -4301,6 +4330,28 @@ impl State {
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
+                if !room {
+                    let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                    made_checked = Some(made);
+                    if !made {
+                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                        let room_first = visible && rest(6, || crate::resource::room_for_first_upload(memory, len, &mut widest_free));
+                        if !room_first {
+                            refused += 1;
+                            outcome(slot_outcome::HELD);
+                            if full_card_pass() {
+                                tells.tell(index, write, Told::Held(held_due_frame(frame, most, visible)));
+                                if refused >= 128 {
+                                    break;
+                                }
+                            } else if refused > 128 {
+                                break;
+                            }
+                            continue;
+                        }
+                        room_first_checked = Some((visible, true));
+                    }
+                }
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -4359,7 +4410,9 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room && is_texture {
-                let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                let made = made_checked.unwrap_or_else(|| {
+                    rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                });
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
                     // A slot with no host texture at all is the black face:
@@ -4367,8 +4420,12 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free)) {
+                    let (visible, room_first) = room_first_checked.unwrap_or_else(|| {
+                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                        let ok = visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free));
+                        (visible, ok)
+                    });
+                    if room_first {
                         // Both checks use the bytes this upload actually
                         // takes. The old 64 MiB floor let only two small
                         // faces through per window and could refuse a face
@@ -4380,11 +4437,10 @@ impl State {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
-                            // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; bound the
-                            // refused count tightly so a full card does not
-                            // churn the texture queue lock on every pass.
-                            tells.tell(index, write, Told::Held(frame + most));
+                            // Off-screen slots wait until room returns or a
+                            // shader samples them; visible ones retry after
+                            // about four seconds (`most`).
+                            tells.tell(index, write, Told::Held(held_due_frame(frame, most, visible)));
                             if refused >= 128 {
                                 break;
                             }
