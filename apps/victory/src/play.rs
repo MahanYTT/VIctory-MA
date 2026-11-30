@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! there is to start. What `scripts\play-nvidia.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -154,14 +154,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_CARD_CPU_FILE", "1"),
-    // Shader writes copied back only in these memory classes (#3838): copy-back
-    // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.
-    // Not used with hardware ray tracing (DXR lighting swapped every frame).
-    // MIN_BYTES 1024: smaller write-combined results (exposure) still come back.
-    ("VICTORY_UNIFIED_BACK", "wc,coherent,cpu-only,unknown"),
-    ("VICTORY_WC_PIECES", "2"),
-    ("VICTORY_WC_NO_BACK_PC", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
+    // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
+    // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
+    // writes left on the card in write-combined memory pulled faces and hair
+    // to a point on every card, Series S and X, RT on and off (#4028 #4055
+    // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
+    // note in shadow.rs describes. Their gain was 1 fps.
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -180,6 +178,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
+    "VICTORY_KEEP_OLD_SHADERS",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
@@ -336,6 +335,47 @@ pub(crate) fn clear_shaders() -> Result<()> {
         .with_context(|| format!("clearing the shader cache in {} (is the game still running?)", cfg.cache_dir.display()))?;
     println!("Shader cache cleared: {:.0} MB freed. Shaders are made again as you play, or all at once with a preload.", freed as f64 / 1e6);
     Ok(())
+}
+
+/// The file in the cache that names the translator its shaders were made with.
+const TRANSLATOR_MARK: &str = "translator.txt";
+
+/// With `VICTORY_KEEP_OLD_SHADERS=0`: a cache whose shaders were made by another translator (an
+/// update that changed how shaders are translated, or a cache from before
+/// this check) holds nothing this build reads, only disk space; its
+/// `SHADER_FOLDERS` are deleted, and the mark names this build's translator.
+/// A cache from a build with the same translator is kept. Not done for a
+/// cache folder the caller named (`VICTORY_CACHE_DIR`: benches and A/B runs
+/// share one between builds). The default keeps caches for rollback and A/B runs.
+pub(crate) fn clear_stale_shaders(named_cache: bool) {
+    if named_cache || std::env::var_os("VICTORY_KEEP_OLD_SHADERS").is_none_or(|v| v != "0") {
+        return;
+    }
+    let Some(id) = victory_hle::modules::d3d12x::shader_translator_id() else { return };
+    let Ok(cfg) = victory_core::Config::load() else { return };
+    match clear_stale_in(&cfg.cache_dir, &id) {
+        Ok(Some(freed)) => println!(
+            "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
+            freed as f64 / 1e6
+        ),
+        Ok(None) => {}
+        Err(e) => println!("The old shader cache was not deleted: {e}. Starting the game."),
+    }
+}
+
+/// `Some(bytes freed)` when `cache` held shaders of another translator than
+/// `id` (or had no mark) and they were deleted; the mark then names `id`.
+fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+    let mark = cache.join(TRANSLATOR_MARK);
+    let old = std::fs::read_to_string(&mark).ok();
+    if old.as_deref().map(str::trim) == Some(id) {
+        return Ok(None);
+    }
+    let had = SHADER_FOLDERS.iter().any(|f| cache.join(f).is_dir());
+    let freed = if had { Some(clear_shaders_in(cache)?) } else { None };
+    std::fs::create_dir_all(cache)?;
+    std::fs::write(&mark, id)?;
+    Ok(freed)
 }
 
 /// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
@@ -950,7 +990,7 @@ pub(crate) fn load_mfg() {
     load_mfg_dll(&dll);
 }
 
-/// The same for `victory run` (what `scripts\play-foxhound.ps1` and the Steam program that runs
+/// The same for `victory run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `VICTORY_MFG_UNLOCKER=1` into the
 /// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
@@ -1668,6 +1708,35 @@ mod tests {
         assert!(cache.join("images/title.dll").is_file());
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn shaders_of_another_translator_are_deleted_once() {
+        let cache = std::env::temp_dir().join(format!("victory-stale-shaders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [0u8; 4]).unwrap();
+        };
+        // A cache from before the mark: deleted, the translated title kept.
+        put("shaders/00/a.bin");
+        put("images/title.dll");
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(4));
+        assert!(!cache.join("shaders").exists());
+        assert!(cache.join("images/title.dll").is_file());
+        // The same translator: what it made is kept.
+        put("shaders/00/b.bin");
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join("shaders/00/b.bin").is_file());
+        // Another one: deleted again, and the mark names it.
+        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(4));
+        assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
+        // No cache yet: nothing to delete, the mark is written.
+        let _ = std::fs::remove_dir_all(&cache);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join(TRANSLATOR_MARK).is_file());
         let _ = std::fs::remove_dir_all(&cache);
     }
 

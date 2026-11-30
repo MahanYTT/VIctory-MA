@@ -925,6 +925,9 @@ fn sweep() {
         let _ = crate::resource::let_go_idle(true);
         reclaimed_request = true;
     }
+    // Slot eviction chosen off this thread since the last sweep: carried out
+    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -939,6 +942,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // (Every sweep: the send memory in use lately, which its trim keeps.)
+    send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -1013,12 +1018,18 @@ fn memory_now(video: Option<[u64; 4]>) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
+    let breakdown = if std::env::var_os("VICTORY_CARD_BREAKDOWN").is_some() {
+        format!("; {}", crate::resource::breakdown())
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
-        shared >> 20
+        shared >> 20,
+        breakdown
     );
 }
 

@@ -121,11 +121,11 @@ pub(crate) struct Evicted {
 /// Tries the candidates in order until the bytes actually released meet
 /// `need`, or the clock runs out. Give at least one a try. Failed attempts
 /// do not use up the byte allowance.
-pub(crate) fn evict_window(
-    candidates: impl IntoIterator<Item = usize>,
+pub(crate) fn evict_window<T>(
+    candidates: impl IntoIterator<Item = T>,
     need: u64,
     mut out_of_time: impl FnMut() -> bool,
-    mut evict: impl FnMut(usize) -> Option<u64>,
+    mut evict: impl FnMut(T) -> Option<u64>,
 ) -> Evicted {
     let mut result = Evicted::default();
     for (i, at) in candidates.into_iter().enumerate() {
