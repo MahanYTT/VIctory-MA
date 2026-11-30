@@ -757,6 +757,15 @@ fn idle_reclaim() -> bool {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+///
+/// Its parts are timed for the frame-rate report (`crate::sweeping::line`),
+/// and run in turn (`crate::sweeping::spread`, `VICTORY_SWEEP_SPREAD=0`: all
+/// at every sweep): the host copies of textures at every sweep, then the
+/// windows and staging buffers, the dead render targets and the slot
+/// eviction one after the other while `VICTORY_SWEEP_BUDGET_MS` lasts,
+/// counted from the sweep's start, at least one a sweep. So each runs at
+/// every sweep while they are cheap and at least every third when each is
+/// costly.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -774,6 +783,7 @@ fn sweep() {
     {
         return;
     }
+    let began = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -790,10 +800,50 @@ fn sweep() {
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
+    use crate::sweeping::{Part, took};
+    took(Part::Light, began);
+    let at = std::time::Instant::now();
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    took(Part::Pipeline, at);
+    let windows_and_staging = || {
+        let at = std::time::Instant::now();
+        crate::shadow::let_go_idle();
+        took(Part::Shadow, at);
+        let at = std::time::Instant::now();
+        crate::texture::let_go_idle();
+        took(Part::Staging, at);
+    };
+    if !crate::sweeping::spread() {
+        // All at every sweep, as before (`VICTORY_SWEEP_SPREAD=0`).
+        windows_and_staging();
+        let _ = crate::resource::let_go_idle(true);
+    } else {
+        // The host copies of textures first, at every sweep (bounded on its
+        // own, `crate::sweeping::bounded`), then the other parts in turn
+        // while the budget lasts, at least one: no sweep pays for the
+        // texture sweep, the slot eviction, the dead render targets and the
+        // windows and staging buffers together when each is costly (the
+        // frame with a sweep in it: 165 ms median while streaming, against
+        // 36 ms for the others). A flush (F7/F8) runs its parts at once.
+        let rest = crate::resource::let_go_idle(false);
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let budget = crate::sweeping::budget();
+        let next = crate::sweeping::in_turn(
+            NEXT.load(Ordering::Relaxed),
+            3,
+            || began.elapsed() < budget,
+            |part| match part {
+                0 => {
+                    windows_and_staging();
+                    true
+                }
+                1 => rest.is_some() && crate::resource::let_go_dead_targets_part(),
+                _ => rest.as_ref().is_some_and(crate::resource::slot_evict_part),
+            },
+        );
+        NEXT.store(next, Ordering::Relaxed);
+    }
+    crate::sweeping::swept(began);
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -9051,7 +9101,12 @@ impl Host {
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
+            // (Timed for the sweep's line, `crate::sweeping::line`. The rule
+            // stays: the parts were not shown to hold with flights in the
+            // air in this fork, `sweep_ahead`.)
+            let drain = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            crate::sweeping::took(crate::sweeping::Part::Drain, drain);
             settled_for_sweep = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
@@ -14235,6 +14290,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
+        crate::sweeping::line();
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
