@@ -631,10 +631,10 @@ pub(crate) fn framegen_available() -> bool {
     FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
 }
 
-/// Whether DLSS Frame Generation has presented: its resources are made, and
-/// kept while it is off (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`).
+/// Whether DLSS Frame Generation has buffers in the card's memory.
+/// A normal off transition keeps them; a VRAM pause or resize releases them.
 pub(crate) fn framegen_made() -> bool {
-    FG_ON_ALL.load(Relaxed) > 0
+    FG_RESOURCES_MADE.load(Relaxed)
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
@@ -2630,7 +2630,7 @@ const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && !FG_VRAM_PAUSED.load(Relaxed)
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -2851,8 +2851,80 @@ pub(crate) struct Planes<'a> {
 pub(crate) fn wants_combined_interface() -> bool {
     FG_READY.load(Acquire)
         && SWAP_CHAIN_PROXIED.load(Acquire)
+        && !FG_VRAM_PAUSED.load(Relaxed)
         && framegen_wanted() > 0
         && lock(&SUBMITTED).as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed))
+}
+
+static FG_RESOURCES_MADE: AtomicBool = AtomicBool::new(false);
+static FG_VRAM_PAUSED: AtomicBool = AtomicBool::new(false);
+const FG_VRAM_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
+const FG_VRAM_RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// DLSS-G kept generating at 3x after repeated Streamline warnings in ma.1:
+/// 16,565 MiB in use against 14,397 MiB, followed by its fence wait timing
+/// out and DXGI_ERROR_DEVICE_HUNG. A small budget overage can still render
+/// normally, so suspend at a larger measured overage and require steady
+/// headroom for the buffers to be made again.
+#[derive(Default)]
+struct FgVram {
+    last_sample: Option<std::time::Instant>,
+    headroom_since: Option<std::time::Instant>,
+    paused: bool,
+}
+
+impl FgVram {
+    fn update(&mut self, now: std::time::Instant, memory: Option<[u64; 4]>) {
+        if self.last_sample.replace(now).is_some_and(|last| now.duration_since(last) > 4 * FG_VRAM_SAMPLE) {
+            self.headroom_since = None;
+        }
+        let Some([budget, used, ..]) = memory.filter(|m| m[0] != 0) else {
+            self.headroom_since = None;
+            return;
+        };
+        if self.paused {
+            if budget.saturating_sub(used) >= (768 << 20).max(budget / 20) {
+                let since = *self.headroom_since.get_or_insert(now);
+                if now.duration_since(since) >= FG_VRAM_RECOVERY {
+                    self.paused = false;
+                }
+            } else {
+                self.headroom_since = None;
+            }
+        } else if used.saturating_sub(budget) >= 512 << 20 {
+            self.paused = true;
+            self.headroom_since = None;
+        }
+    }
+}
+
+/// Sample before composing the interface, so a pause uses the ordinary
+/// composition path on the very frame that switches DLSS-G off.
+pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
+    if !FG_READY.load(Acquire)
+        || !SWAP_CHAIN_PROXIED.load(Acquire)
+        || (framegen_wanted() == 0 && !framegen_made())
+    {
+        return;
+    }
+    static VRAM: OnceLock<Mutex<FgVram>> = OnceLock::new();
+    let mut vram = lock(VRAM.get_or_init(Mutex::default));
+    let now = std::time::Instant::now();
+    if vram.last_sample.is_some_and(|last| now.duration_since(last) < FG_VRAM_SAMPLE) {
+        return;
+    }
+    let memory = host.video_memory_groups().map(|[local, _]| local);
+    vram.update(now, memory);
+    if FG_VRAM_PAUSED.swap(vram.paused, Relaxed) != vram.paused
+        && let Some([budget, used, ..]) = memory
+    {
+        tracing::info!(
+            paused = vram.paused,
+            used_mib = used >> 20,
+            budget_mib = budget >> 20,
+            "DLSS Frame Generation: VRAM pressure guard changed state"
+        );
+    }
 }
 
 /// Toggle Streamline's recomposition without changing the tagged inputs.
@@ -2925,12 +2997,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
+    let vram_paused = FG_VRAM_PAUSED.load(Relaxed);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            .and_then(|n| {
+                PRESENTED_ID.store(n.id, Relaxed);
+                (!vram_paused).then(|| (n.depth.clone(), n.motion.clone(), n.camera))
+            })
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let overlay = planes.overlay.filter(|(texture, _)| {
@@ -2940,8 +3016,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     });
     let recompose_ui = planes.recompose_ui && overlay.is_some() && ui_recomposition_enabled();
     let mut snapshot = None;
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+    let on = if let Some((depth, motion, camera)) = fresh {
         if let Source::Snapshot(copy, _) = &depth {
             snapshot = Some(copy.clone());
         }
@@ -3022,8 +3097,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         evaluated(constants_code).is_some() && evaluated(code).is_some()
     } else {
         if calls.framegen_on {
-            // No upscaling this frame (a menu, a load): what was tagged may
-            // no longer hold what it did. (The extent of a null tag is not used, but Streamline
+            // No fresh inputs this frame (a menu, a load, a VRAM pause).
+            // (The extent of a null tag is not used, but Streamline
             // warns of a zero one and resets it: the back buffer's size says the same quietly.)
             let tags = FG_INPUTS
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(planes.size)));
@@ -3054,7 +3129,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     let on = on && wanted != 0 && !rearm_off;
     let recompose_ui = on && recompose_ui;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) {
+    let release_buffers = vram_paused && framegen_made();
+    if on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) || release_buffers {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -3062,7 +3138,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         // picture's size, which the driver takes into what it says it generates.
         options.num_back_buffers = crate::host::BUFFERS;
         options.num_frames_to_generate = wanted.max(2) - 1;
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        if !vram_paused {
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        }
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
@@ -3078,10 +3156,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         }
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = crate::host::BUFFERS;
-        options.color_width = planes.size[0];
-        options.color_height = planes.size[1];
         options.enable_user_interface_recomposition = abi::boolean(recompose_ui);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
@@ -3102,6 +3176,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
         if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            if vram_paused {
+                FG_RESOURCES_MADE.store(false, Relaxed);
+            }
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
@@ -3110,6 +3187,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         }
     }
     if calls.framegen_on {
+        FG_RESOURCES_MADE.store(true, Relaxed);
         FG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
@@ -3467,7 +3545,7 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return Ok(()) };
     let mut calls = calls();
-    if calls.framegen_on {
+    if calls.framegen_on || framegen_made() {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let timeouts = FG_PACER_TIMEOUTS.load(Relaxed);
@@ -3484,6 +3562,7 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
         calls.framegen_times = 0;
         calls.recompose_ui = false;
         calls.last_present = None;
+        FG_RESOURCES_MADE.store(false, Relaxed);
         FG_PER.store(FG_DISABLED, Relaxed);
     }
     Ok(())
@@ -4246,6 +4325,29 @@ mod failing_tests {
         assert_eq!(most_generated(OUT_OF_VRAM, 5), 5);
         assert_eq!(most_generated(15, 5), 1);
         assert_eq!(most_generated(0, 0), 1);
+    }
+
+    #[test]
+    fn frame_generation_vram_pause_requires_stable_headroom_to_resume() {
+        use super::{FG_VRAM_SAMPLE, FgVram};
+        let start = std::time::Instant::now();
+        let memory = |used_mib: u64| Some([14_397 << 20, used_mib << 20, 0, 0]);
+        let mut vram = FgVram::default();
+        vram.update(start, memory(14_600));
+        assert!(!vram.paused);
+        vram.update(start + FG_VRAM_SAMPLE, memory(16_565));
+        assert!(vram.paused);
+        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(14_200));
+        assert!(vram.paused);
+
+        vram.update(start + 3 * FG_VRAM_SAMPLE, memory(13_500));
+        vram.update(start + 4 * FG_VRAM_SAMPLE, None);
+        for sample in 5..13 {
+            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_500));
+            assert!(vram.paused);
+        }
+        vram.update(start + 13 * FG_VRAM_SAMPLE, memory(13_500));
+        assert!(!vram.paused);
     }
 
     #[test]

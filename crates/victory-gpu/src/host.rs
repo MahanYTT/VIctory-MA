@@ -17428,6 +17428,7 @@ impl Host {
             copy.keep(texture);
             let list = &copy.list;
             let compose_slot = slot.map_or(0, |i| i + 1);
+            crate::streamline::sample_framegen_vram(self);
             let ui = if crate::streamline::wants_combined_interface()
                 && placement == [crate::compose::Placement::WHOLE; 2]
             {
