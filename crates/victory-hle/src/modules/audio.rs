@@ -945,33 +945,83 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// How the XMA decoder's thread is scheduled (`VICTORY_XMA_PRIORITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoderPriority {
+    /// Windows' "Pro Audio" class (MMCSS) and the highest thread priority: `audio`, and
+    /// what it is when nothing is set.
+    Audio,
+    /// That thread priority, -2 to 2, without the class (0: the thread as Windows made it).
+    Level(i32),
+}
+
+/// `VICTORY_XMA_PRIORITY`, and the first switch this had, `VICTORY_AUDIO_PRIORITY=0` (the
+/// thread left alone), which still counts.
+fn decoder_priority(xma: Option<&str>, audio_off: bool) -> DecoderPriority {
+    if audio_off {
+        return DecoderPriority::Level(0);
+    }
+    match xma.map(str::trim) {
+        Some(v) if !v.eq_ignore_ascii_case("audio") => {
+            v.parse::<i32>().map_or(DecoderPriority::Audio, |p| DecoderPriority::Level(p.clamp(-2, 2)))
+        }
+        _ => DecoderPriority::Audio,
+    }
+}
+
+/// Puts the decoder's thread (the calling one) ahead of the layer's helper threads. Those
+/// run above normal priority, and on a processor of 8 cores without second threads they
+/// starved the decoder: a voice's output ring ran dry under a submission's load and the sound
+/// glitched, with frame generation and without (an i7-9700K with an RTX 2070 Super; gone with
+/// this, by ear, on that PC).
+///
+/// From mlodyadrian's pull request 37 (KyleS98/VIctory-Neo), after the audio thread of
+/// Wallsy19/scorpion-emu (GPL-3.0), combined with upstream `VICTORY_XMA_PRIORITY=<-2..2>`.
+fn audio_thread_priority() {
+    let priority = decoder_priority(
+        std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref(),
+        std::env::var_os("VICTORY_AUDIO_PRIORITY").is_some_and(|v| v == "0"),
+    );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let (class, level) = match priority {
+            DecoderPriority::Level(0) => {
+                tracing::info!("XMA decoder: thread left as it is (VICTORY_XMA_PRIORITY)");
+                return;
+            }
+            DecoderPriority::Audio => (true, THREAD_PRIORITY_HIGHEST),
+            DecoderPriority::Level(p) => (false, p),
+        };
+        let mmcss = class && {
+            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut index = 0u32;
+            // SAFETY: a NUL-terminated name and an index to write. The handle is never
+            // given back: the thread lives as long as the process does.
+            !unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) }.is_null()
+        };
+        // SAFETY: this thread's own priority.
+        let raised = unsafe { SetThreadPriority(GetCurrentThread(), level) } != 0;
+        tracing::info!(mmcss, level, raised, "XMA decoder: thread priority (VICTORY_XMA_PRIORITY=audio|<-2..2>)");
+    }
+    #[cfg(not(windows))]
+    let _ = priority;
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`VICTORY_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0.
+/// rings now: a voice just enabled or read from. The thread runs in
+/// `VICTORY_XMA_PRIORITY=audio|<-2..2>` (default `audio`: Windows MMCSS "Pro Audio" +
+/// highest priority; `VICTORY_AUDIO_PRIORITY=0` leaves it at default).
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
-            let priority = std::env::var("VICTORY_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
+                .spawn(|| {
+                    audio_thread_priority();
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
@@ -1853,6 +1903,19 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn the_decoders_priority_is_audio_unless_a_level_is_named() {
+        use super::{DecoderPriority, decoder_priority};
+        assert_eq!(decoder_priority(None, false), DecoderPriority::Audio);
+        assert_eq!(decoder_priority(Some("audio"), false), DecoderPriority::Audio);
+        assert_eq!(decoder_priority(Some(" 1 "), false), DecoderPriority::Level(1));
+        assert_eq!(decoder_priority(Some("9"), false), DecoderPriority::Level(2));
+        assert_eq!(decoder_priority(Some("0"), false), DecoderPriority::Level(0));
+        assert_eq!(decoder_priority(Some("loud"), false), DecoderPriority::Audio);
+        // (the pull request's own switch)
+        assert_eq!(decoder_priority(Some("audio"), true), DecoderPriority::Level(0));
     }
 }
 

@@ -50,6 +50,8 @@ mod memprobe;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+pub mod commit;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

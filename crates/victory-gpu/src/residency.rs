@@ -325,8 +325,42 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// When [`refresh`] last looked (`crate::host::coarse_ms`; 0: not yet).
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+
+/// The look at the PC's memory while nothing is submitted. [`refresh`] is made by the
+/// submissions' sweep, and where the world loads the title can go a long while without a
+/// submission, because nothing looked while the process kept committing memory.
+/// A thread of its own makes the hand-back's look ([`trim::look`]) once a second
+/// whenever the sweep has not for two. It only looks: what is handed back, and when, is
+/// decided there as before.
+#[cfg(not(test))]
+fn watch_while_idle() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-memory-watch".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = crate::host::coarse_ms();
+                if now.saturating_sub(LOOKED.load(Ordering::Relaxed)) < 2_000 {
+                    continue;
+                }
+                if let Some(status) = memory_status() {
+                    trim::look(status.ullAvailPhys, status.ullTotalPhys);
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(target: "victory_gpu::memory", %error, "no thread to look at the PC's memory while nothing is submitted");
+        }
+    });
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    LOOKED.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+    #[cfg(not(test))]
+    watch_while_idle();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, commit_for_admission(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -781,6 +815,15 @@ mod cache_files {
         let next = NEXT.load(Ordering::Relaxed);
         if next == 0 {
             NEXT.store(now + times().0, Ordering::Relaxed);
+            // Said once, so that a log without a pass's line can be read: the pass was on and
+            // never got its quiet minute, or it ran and found no file (said below), where
+            // before both were silence (futurepro62, issue 39).
+            tracing::info!(
+                target: "victory_gpu::memory",
+                "the display driver's shader cache files are taken out of the process's memory (VICTORY_CACHE_FILES=1): \
+                 the first pass after {} s, and only once no pipeline has been made or loaded for 60 s",
+                times().0 / 1000
+            );
             return;
         }
         // (Not while the driver is at these files: see `trim`.)
@@ -854,6 +897,17 @@ mod cache_files {
                     before >> 20,
                     after >> 20,
                     super::physical_free() >> 20
+                );
+            }
+        } else {
+            // A pass that found none says so, once: without it a log could not tell this from
+            // a pass that never ran.
+            static NONE: AtomicBool = AtomicBool::new(false);
+            if !NONE.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    target: "victory_gpu::memory",
+                    "the display driver's shader cache files: a pass ran and found none mapped in the process ({} ms; VICTORY_CACHE_FILES=1)",
+                    began.elapsed().as_millis()
                 );
             }
         }

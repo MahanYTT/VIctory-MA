@@ -650,6 +650,11 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // Said before the world's load runs into it: too little commit for the game (Neo issue 38).
+    #[cfg(windows)]
+    if let Some(line) = victory_hle::commit::said() {
+        println!("memory         {line}");
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());

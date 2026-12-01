@@ -1909,9 +1909,12 @@ fn create() -> anyhow::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `VICTORY_HOST_RDNA=1` takes any card for one, to time `VICTORY_RDNA_FLOAT`'s
             // host-neutral bits (2, the legacy products) elsewhere.
-            let amd = crate::indirect::amd(&device);
+            let vendor = crate::indirect::vendor(&device);
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
-            victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            victory_shader::emit::set_host_rdna(
+                forced || (vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64),
+            );
+            victory_shader::emit::set_host_nvidia(!forced && vendor == Some(0x10DE));
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -17325,7 +17328,8 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
+            // Drain queued GPU work before asking DLSS-G to release or recreate resources.
+            settle_now(WHY_SYNC);
             if let Err(error) = crate::streamline::resizing() {
                 tracing::warn!(%error, width, height, "swap chain resize postponed while frame generation is active");
                 return None;
@@ -17666,7 +17670,7 @@ impl Host {
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
-                list,
+                copy,
                 [width, height],
                 format,
                 (texture, state_u32),
@@ -17734,7 +17738,7 @@ impl Host {
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)
-            } else if present_aside::on() {
+            } else if present_aside::on() && !crate::streamline::swap_chain_is_proxied() {
                 present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
                 windows::core::HRESULT(0)
             } else {
@@ -17784,12 +17788,13 @@ impl Host {
     pub(crate) fn drop_presenter(&self) -> Result<(), crate::streamline::FrameGenStopError> {
         crate::queue::before_sync();
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        crate::streamline::resizing()?;
-        crate::streamline::fsr::resizing();
-        settle_now(WHY_SYNC);
         if present_aside::on() {
             present_aside::wait();
         }
+        settle_now(WHY_SYNC);
+        crate::streamline::resizing()?;
+        crate::streamline::fsr::resizing();
+        settle_now(WHY_SYNC);
         *presentation = Presentation::default();
         Ok(())
     }

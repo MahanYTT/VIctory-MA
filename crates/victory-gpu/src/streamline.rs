@@ -39,6 +39,7 @@ pub use probe::fg::{framegen_check, combined_check};
 
 pub use plan::Mode;
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -111,8 +112,14 @@ impl Asked {
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
-            Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
+            // A name this build does not know is said and passed over: the F1 settings are one
+            // file for every build of this family, and a value another build saved should not
+            // prevent startup (Neo issue 40).
+            Some(name) => plan::preset(&name).unwrap_or_else(|| {
+                eprintln!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m; the default model is used");
+                tracing::warn!(name, "VICTORY_DLSS_PRESET: not a model this build knows; the default model is used");
+                0
+            }),
             // `auto` names the model per the mode the upscaling actually takes.
             None => 0,
         };
@@ -1840,10 +1847,12 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
         return;
     };
     let (depth, motion) = if snapshot {
-        let Some(copy) = snapshot_fg_inputs(host, up, [&depth.texture, &motion.texture]) else {
-            return;
-        };
-        (Source::Snapshot(copy.clone(), 0), Source::Snapshot(copy, 1))
+        match snapshot_fg_inputs(host, up, [&depth.texture, &motion.texture]) {
+            Some(copy) => (Source::Snapshot(copy.clone(), 0), Source::Snapshot(copy, 1)),
+            // Fall back to the live host textures rather than dropping frame generation
+            // on a transient snapshot pool miss.
+            None => (Source::Host(depth), Source::Host(motion)),
+        }
     } else {
         (Source::Host(depth), Source::Host(motion))
     };
@@ -1869,9 +1878,13 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
     host.mark_upscale(id);
 }
 
+fn fg_snapshots_enabled_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 fn fg_snapshots_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_SNAPSHOT").is_ok_and(|v| v.trim() == "1"))
+    *ENABLED.get_or_init(|| fg_snapshots_enabled_from(std::env::var("VICTORY_FRAMEGEN_SNAPSHOT").ok().as_deref()))
 }
 
 /// Depth and motion as DLSS saw them, before another title pass can reuse the textures.
@@ -1886,22 +1899,66 @@ unsafe impl Send for FgSnapshot {}
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Sync for FgSnapshot {}
 
+struct KeptResource(ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for KeptResource {}
+
 static FG_SNAPSHOT_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
 static FG_SNAPSHOT_NEXT_PRESENT: AtomicU64 = AtomicU64::new(0);
 static FG_SNAPSHOT_SIGNALLED: AtomicU64 = AtomicU64::new(0);
+static FG_SNAPSHOT_POOL: Mutex<Vec<Arc<FgSnapshot>>> = Mutex::new(Vec::new());
+static FG_TAGGED_IN_FLIGHT: Mutex<VecDeque<(u64, Vec<KeptResource>)>> = Mutex::new(VecDeque::new());
 
-fn snapshot_presented(snapshot: Option<&FgSnapshot>) {
+fn snapshot_fence_completed() -> u64 {
+    FG_SNAPSHOT_FENCE.get().map_or(0, |fence| {
+        // SAFETY: the fence is live.
+        unsafe { fence.GetCompletedValue() }
+    })
+}
+
+fn snapshot_reusable(strong_count: usize, same_desc: bool, retire_after: u64, finished: u64) -> bool {
+    strong_count == 1 && same_desc && retire_after <= finished
+}
+
+fn reap_tagged_in_flight() {
+    let finished = snapshot_fence_completed();
+    let mut in_flight = lock(&FG_TAGGED_IN_FLIGHT);
+    while in_flight.front().is_some_and(|(value, _)| *value <= finished) {
+        in_flight.pop_front();
+    }
+}
+
+fn evict_idle_fg_snapshots() {
+    let finished = snapshot_fence_completed();
+    lock(&FG_SNAPSHOT_POOL).retain(|s| Arc::strong_count(s) > 1 || s.retire_after.load(Acquire) > finished);
+}
+
+fn snapshot_presented(snapshot: Option<&FgSnapshot>, kept: Vec<KeptResource>) {
     // The presenter serializes these calls. One successful signal covers
     // every earlier read on the same queue, including after a failed signal.
-    if let Some(snapshot) = snapshot {
+    let value = if snapshot.is_some() || !kept.is_empty() {
         let value = FG_SNAPSHOT_NEXT_PRESENT.fetch_add(1, Relaxed) + 1;
-        snapshot.retire_after.store(value, Release);
-    }
-    let value = FG_SNAPSHOT_NEXT_PRESENT.load(Relaxed);
+        if let Some(snapshot) = snapshot {
+            snapshot.retire_after.store(value, Release);
+        }
+        value
+    } else {
+        FG_SNAPSHOT_NEXT_PRESENT.load(Relaxed)
+    };
     if value == FG_SNAPSHOT_SIGNALLED.load(Relaxed) {
+        for item in kept {
+            crate::host::retire(item.0);
+        }
+        reap_tagged_in_flight();
         return;
     }
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        for item in kept {
+            crate::host::retire(item.0);
+        }
+        return;
+    };
     let fence = FG_SNAPSHOT_FENCE.get().or_else(|| {
         // SAFETY: the host device is live.
         let fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
@@ -1912,9 +1969,16 @@ fn snapshot_presented(snapshot: Option<&FgSnapshot>) {
     // SAFETY: the queue and fence are live and this is after Present.
     if fence.is_some_and(|fence| unsafe { host.queue().Signal(fence, value) }.is_ok()) {
         FG_SNAPSHOT_SIGNALLED.store(value, Relaxed);
+        if !kept.is_empty() {
+            lock(&FG_TAGGED_IN_FLIGHT).push_back((value, kept));
+        }
     } else {
         once!(warn, "DLSS Frame Generation: could not signal the input snapshot fence");
+        for item in kept {
+            crate::host::retire(item.0);
+        }
     }
+    reap_tagged_in_flight();
 }
 
 fn snapshot_fg_inputs(
@@ -1938,7 +2002,6 @@ fn snapshot_fg_inputs(
 }
 
 fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<Arc<FgSnapshot>> {
-    static POOL: Mutex<Vec<Arc<FgSnapshot>>> = Mutex::new(Vec::new());
     const MAX_SNAPSHOTS: usize = 8;
     // SAFETY: both resources are live.
     let descriptions = sources.map(|source| unsafe { source.GetDesc() });
@@ -1951,16 +2014,16 @@ fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<A
         once!(warn, ?descriptions, "DLSS Frame Generation: cannot snapshot these depth and motion textures");
         return None;
     }
-    let mut pool = lock(&POOL);
-    if let Some(free) = pool.iter().find(|s| Arc::strong_count(s) == 1 && s.descriptions == descriptions) {
+    let finished = snapshot_fence_completed();
+    let mut pool = lock(&FG_SNAPSHOT_POOL);
+    if let Some(free) = pool
+        .iter()
+        .find(|s| snapshot_reusable(Arc::strong_count(s), s.descriptions == descriptions, s.retire_after.load(Acquire), finished))
+    {
         return Some(free.clone());
     }
     // The queue orders writes to reused textures behind frame generation.
     // Releasing a texture when its description changes also needs GPU completion.
-    let finished = FG_SNAPSHOT_FENCE.get().map_or(0, |fence| {
-        // SAFETY: the fence is live.
-        unsafe { fence.GetCompletedValue() }
-    });
     pool.retain(|s| Arc::strong_count(s) > 1 || s.descriptions == descriptions || s.retire_after.load(Acquire) > finished);
     if pool.len() >= MAX_SNAPSHOTS {
         once!(warn, "DLSS Frame Generation: all input snapshots are in flight");
@@ -2016,6 +2079,14 @@ impl Source {
             Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
             Source::Snapshot(s, index) => (s.textures[*index].clone(), COPY_DEST),
             Source::Fixed(t, state) => (t.clone(), *state),
+        }
+    }
+
+    fn kept_resource(&self) -> Option<KeptResource> {
+        match self {
+            Source::Host(t) => Some(KeptResource(t.texture.clone())),
+            Source::Snapshot(_, _) => None,
+            Source::Fixed(t, _) => Some(KeptResource(t.clone())),
         }
     }
 }
@@ -2858,8 +2929,10 @@ pub(crate) fn wants_combined_interface() -> bool {
 
 static FG_RESOURCES_MADE: AtomicBool = AtomicBool::new(false);
 static FG_VRAM_PAUSED: AtomicBool = AtomicBool::new(false);
+static FG_RELEASE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static FG_PACER_FAILED: AtomicBool = AtomicBool::new(false);
 const FG_VRAM_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
-const FG_VRAM_RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const FG_VRAM_RECOVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// DLSS-G kept generating at 3x after repeated Streamline warnings in ma.1:
 /// 16,565 MiB in use against 14,397 MiB, followed by its fence wait timing
@@ -2883,7 +2956,8 @@ impl FgVram {
             return;
         };
         if self.paused {
-            if budget.saturating_sub(used) >= (768 << 20).max(budget / 20) {
+            let recovery_headroom = (budget / 32).clamp(256 << 20, 512 << 20);
+            if budget.saturating_sub(used) >= recovery_headroom {
                 let since = *self.headroom_since.get_or_insert(now);
                 if now.duration_since(since) >= FG_VRAM_RECOVERY {
                     self.paused = false;
@@ -2915,15 +2989,20 @@ pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
     }
     let memory = host.video_memory_groups().map(|[local, _]| local);
     vram.update(now, memory);
-    if FG_VRAM_PAUSED.swap(vram.paused, Relaxed) != vram.paused
-        && let Some([budget, used, ..]) = memory
-    {
-        tracing::info!(
-            paused = vram.paused,
-            used_mib = used >> 20,
-            budget_mib = budget >> 20,
-            "DLSS Frame Generation: VRAM pressure guard changed state"
-        );
+    if FG_VRAM_PAUSED.swap(vram.paused, Relaxed) != vram.paused {
+        if vram.paused {
+            evict_idle_fg_snapshots();
+        } else {
+            FG_RELEASE_ATTEMPTED.store(false, Relaxed);
+        }
+        if let Some([budget, used, ..]) = memory {
+            tracing::info!(
+                paused = vram.paused,
+                used_mib = used >> 20,
+                budget_mib = budget >> 20,
+                "DLSS Frame Generation: VRAM pressure guard changed state"
+            );
+        }
     }
 }
 
@@ -2942,6 +3021,7 @@ pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
     snapshot: Option<Arc<FgSnapshot>>,
+    kept: Vec<KeptResource>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2959,6 +3039,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         HUDLESS_WANTED.store(false, Relaxed);
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
         return None;
+    }
+    // Drain in-flight GPU work before locking `calls()` to release DLSS-G buffers.
+    let vram_paused = FG_VRAM_PAUSED.load(Relaxed);
+    let pacer_failed = FG_PACER_FAILED.load(Relaxed);
+    if vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed) {
+        crate::host::settle_now(crate::host::WHY_SYNC);
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
@@ -2997,7 +3083,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let vram_paused = FG_VRAM_PAUSED.load(Relaxed);
+    let rearm_off = FG_REARM_OFF.swap(false, Relaxed);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -3005,7 +3091,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
             .and_then(|n| {
                 PRESENTED_ID.store(n.id, Relaxed);
-                (!vram_paused).then(|| (n.depth.clone(), n.motion.clone(), n.camera))
+                (!vram_paused && !rearm_off && !pacer_failed).then(|| (n.depth.clone(), n.motion.clone(), n.camera))
             })
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -3016,10 +3102,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     });
     let recompose_ui = planes.recompose_ui && overlay.is_some() && ui_recomposition_enabled();
     let mut snapshot = None;
+    let mut kept = Vec::new();
     let on = if let Some((depth, motion, camera)) = fresh {
         if let Source::Snapshot(copy, _) = &depth {
             snapshot = Some(copy.clone());
         }
+        kept.extend(depth.kept_resource());
+        kept.extend(motion.kept_resource());
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -3038,6 +3127,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
         let (scene, ui) = if planes.overlay.is_some() {
+            kept.push(KeptResource(planes.base.0.clone()));
+            if let Some((over, _)) = overlay {
+                kept.push(KeptResource(over.clone()));
+            }
             let scene = abi::Resource::texture(planes.base.0.as_raw(), planes.base.1);
             let ui = overlay.map(|(over, state)| abi::Resource::texture(over.as_raw(), state));
             (Some(scene), ui)
@@ -3046,6 +3139,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             // front of the interface composite (ours, always a copy's
             // destination; Streamline holds it until the tags of the frame
             // go).
+            kept.push(KeptResource(copy.clone()));
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
             (Some(abi::Resource::texture(copy.as_raw(), COPY_DEST)), None)
         } else {
@@ -3125,12 +3219,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         set_reflex(functions, wanted != 0);
         calls.reflex_on = wanted != 0;
     }
-    let rearm_off = FG_REARM_OFF.swap(false, Relaxed);
-    let on = on && wanted != 0 && !rearm_off;
+    let on = on && wanted != 0 && !rearm_off && !pacer_failed;
     let recompose_ui = on && recompose_ui;
     let times = if on { wanted } else { 0 };
-    let release_buffers = vram_paused && framegen_made();
-    if on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) || release_buffers {
+    let release_buffers = vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.swap(true, Relaxed);
+    if !pacer_failed
+        && (on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) || release_buffers)
+    {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -3158,8 +3253,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.enable_user_interface_recomposition = abi::boolean(recompose_ui);
         options.on_error_callback = Some(present_error);
+        let timeouts_before = FG_PACER_TIMEOUTS.load(Relaxed);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
+        let pacer_timed_out = FG_PACER_TIMEOUTS.load(Relaxed) != timeouts_before;
         tracing::info!(
             frame,
             on,
@@ -3175,7 +3272,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         if on && code == abi::RESULT_WARN_OUT_OF_VRAM {
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+        if pacer_timed_out {
+            tracing::warn!(on, "DLSS Frame Generation: pacer timed out during slDLSSGSetOptions; disabling frame generation for the rest of this run");
+            FG_PACER_FAILED.store(true, Relaxed);
+            FG_RESOURCES_MADE.store(false, Relaxed);
+            calls.framegen_on = false;
+            calls.framegen_times = 0;
+            calls.recompose_ui = false;
+            FG_PER.store(FG_DISABLED, Relaxed);
+        } else if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             if vram_paused {
                 FG_RESOURCES_MADE.store(false, Relaxed);
             }
@@ -3208,7 +3313,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame, snapshot })
+    Some(Presenting { token, frame, snapshot, kept })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -3356,8 +3461,8 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame, snapshot }) = presenting else { return };
-    snapshot_presented(snapshot.as_deref());
+    let Some(Presenting { token, frame, snapshot, kept }) = presenting else { return };
+    snapshot_presented(snapshot.as_deref(), kept);
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -3563,8 +3668,11 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
         calls.recompose_ui = false;
         calls.last_present = None;
         FG_RESOURCES_MADE.store(false, Relaxed);
+        FG_RELEASE_ATTEMPTED.store(false, Relaxed);
         FG_PER.store(FG_DISABLED, Relaxed);
     }
+    reap_tagged_in_flight();
+    evict_idle_fg_snapshots();
     Ok(())
 }
 
@@ -3615,6 +3723,12 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
             crate::host::retire(tex);
         }
     }
+    for (_, kept) in lock(&FG_TAGGED_IN_FLIGHT).drain(..) {
+        for item in kept {
+            crate::host::retire(item.0);
+        }
+    }
+    lock(&FG_SNAPSHOT_POOL).clear();
     let Some(sl) = SL.get() else { return Ok(None) };
     let _calls = calls();
     // SAFETY: initialised; nothing of it is in use or called from here on.
@@ -4337,17 +4451,39 @@ mod failing_tests {
         assert!(!vram.paused);
         vram.update(start + FG_VRAM_SAMPLE, memory(16_565));
         assert!(vram.paused);
-        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(14_200));
+        // Recovery headroom is (budget / 32).clamp(256 MiB, 512 MiB) (~450 MiB here):
+        // 14,100 MiB (297 MiB headroom) stays paused.
+        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(14_100));
         assert!(vram.paused);
 
-        vram.update(start + 3 * FG_VRAM_SAMPLE, memory(13_500));
+        vram.update(start + 3 * FG_VRAM_SAMPLE, memory(13_900));
         vram.update(start + 4 * FG_VRAM_SAMPLE, None);
-        for sample in 5..13 {
-            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_500));
+        for sample in 5..17 {
+            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_900));
             assert!(vram.paused);
         }
-        vram.update(start + 13 * FG_VRAM_SAMPLE, memory(13_500));
+        vram.update(start + 17 * FG_VRAM_SAMPLE, memory(13_900));
         assert!(!vram.paused);
+    }
+
+    #[test]
+    fn fg_snapshot_reuse_waits_for_present_fence() {
+        use super::snapshot_reusable;
+        assert!(!snapshot_reusable(2, true, 1, 5));
+        assert!(!snapshot_reusable(1, false, 1, 5));
+        assert!(!snapshot_reusable(1, true, 5, 4));
+        assert!(snapshot_reusable(1, true, 5, 5));
+        assert!(snapshot_reusable(1, true, 0, 0));
+    }
+
+    #[test]
+    fn fg_snapshots_default_on_unless_disabled() {
+        use super::fg_snapshots_enabled_from;
+        assert!(fg_snapshots_enabled_from(None));
+        assert!(fg_snapshots_enabled_from(Some("")));
+        assert!(fg_snapshots_enabled_from(Some("1")));
+        assert!(!fg_snapshots_enabled_from(Some("0")));
+        assert!(!fg_snapshots_enabled_from(Some(" 0 ")));
     }
 
     #[test]

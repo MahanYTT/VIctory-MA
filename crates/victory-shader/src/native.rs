@@ -1722,7 +1722,8 @@ mod tests {
         assert!(loose_metadata(&v2).is_err());
     }
 
-    /// Synthetic version-`0x403` metadata (compute header + four resource bindings).
+    /// Synthetic version-`0x403` metadata (compute header + four resource bindings
+    /// including an immediate sampler).
     #[test]
     fn loose_metadata_reads_version_0x403() {
         let mut meta = vec![0u8; 0x18];
@@ -1741,6 +1742,12 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 4));
         assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
             [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
+        assert_eq!((m.used[0].root, m.used[0].slot), (RootType::ImmediateSampler, 11));
+        // The immediate sampler is read but takes no root parameter; the three table entries share slot 4.
+        assert_eq!(
+            m.layout.iter().map(|p| (p.root, p.sgprs, p.user_data)).collect::<Vec<_>>(),
+            [(RootType::Table, 1, 4)]
+        );
     }
 
     #[test]

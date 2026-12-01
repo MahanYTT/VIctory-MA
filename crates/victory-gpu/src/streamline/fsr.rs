@@ -790,13 +790,14 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
-    list: &ID3D12GraphicsCommandList,
+    copy: &crate::host::HostList,
     size: [u32; 2],
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
     _video: bool,
 ) {
+    let list = &copy.list;
     // Always generate: no movie retire, no held-off presents.
     let video = false;
     if !SWAP_CHAIN.load(Acquire) {
@@ -920,6 +921,8 @@ pub(crate) fn before_present(
         } else {
             camera::Pose::LEGACY
         };
+        copy.keep(&inputs.depth.0);
+        copy.keep(&inputs.motion.0);
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
         live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
@@ -975,6 +978,9 @@ pub(crate) fn before_present(
             FAILED.fetch_add(1, Relaxed);
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
+    }
+    if prepared && wanted && let Some((ref h, _)) = hudless {
+        copy.keep(h);
     }
     // Defer `ffxConfigure` until `configure_for_present()` is called after `copy.close()`
     // and `ExecuteCommandLists`, right before `Present`.
