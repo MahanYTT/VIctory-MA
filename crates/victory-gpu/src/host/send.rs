@@ -1040,7 +1040,7 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
-        _befores: &[Option<u64>],
+        befores: &[Option<u64>],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
@@ -1050,7 +1050,7 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let mut scratch = RecordScratchGuard::take();
         let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
-        for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
+        for (((shadow, _), copy), before) in dirty.iter().zip(&self.plan.copies).zip(befores) {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
@@ -1063,7 +1063,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
+            let hashed = before.is_some();
             if let Some(was) = state
                 && hashed
                 && (!copy_runs.is_empty() || copy.pairs.1 > 0)

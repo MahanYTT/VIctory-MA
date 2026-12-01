@@ -812,6 +812,10 @@ fn virtual_block(attributes: u64) -> bool {
 /// 64 KiB, or to 2 MiB for more; none above 512 KiB is named) and in
 /// 2 MiB pages if asked.
 // shortcut: the cache attributes of the memory types (write-combined,
+/// Count of active [`virtual_blocks`] entries so ordinary heap frees in
+/// [`XMemFreeDefault`] skip locking `VIRTUAL_BLOCKS` when none exist.
+static VIRTUAL_BLOCK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 // uncached, GPU read-only, non-coherent, executable) are not applied: the
 // block is cacheable read-write host memory, as `XMemVirtualAlloc`'s is.
 fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
@@ -834,8 +838,8 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     }
     let size = size.max(1);
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
-    if !at.is_null() {
-        virtual_blocks().insert(at as usize);
+    if !at.is_null() && virtual_blocks().insert(at as usize) {
+        VIRTUAL_BLOCK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     at
 }
@@ -887,7 +891,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     if address.is_null() {
         return;
     }
-    if virtual_blocks().remove(&(address as usize)) {
+    if VIRTUAL_BLOCK_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
+        && (address as usize & 0xffff) == 0
+        && virtual_blocks().remove(&(address as usize))
+    {
+        VIRTUAL_BLOCK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
         // What the GPU side noted of it goes first, as for the title's own.
         title_virtual_free(address, 0, MEM_RELEASE);
         return;

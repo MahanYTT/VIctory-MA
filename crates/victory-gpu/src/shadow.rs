@@ -2980,6 +2980,9 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
     same
 }
 
+/// Whether `wide_each_scoped` currently holds the single `Workers.queue.scoped` slot.
+static WIDE_SCOPED_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Zero-allocation scoped parallel chunked iteration over `0..len` in steps
 /// of `grain`, running on the persistent `victory-wide` helpers and this thread.
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
@@ -3015,6 +3018,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             });
             q.scoped_waiting = false;
             workers.scoped_rem.store(chunks as isize, Ordering::Release);
+            WIDE_SCOPED_ACTIVE.store(true, Ordering::Release);
             true
         }
     };
@@ -3056,7 +3060,9 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             }
             q.scoped_waiting = false;
         }
-        q.scoped.take().is_some_and(|s| s.panicked)
+        let panicked = q.scoped.take().is_some_and(|s| s.panicked);
+        WIDE_SCOPED_ACTIVE.store(false, Ordering::Release);
+        panicked
     };
     if let Err(panic) = ran {
         std::panic::resume_unwind(panic);
@@ -5344,16 +5350,27 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 }
 
 fn stale_pages_in_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base).map(|a| a.load(Ordering::Acquire)) {
-            None => false,
-            Some(0) => true,
-            Some(at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base].load(Ordering::Acquire);
+        if at == 0 {
+            out.push(page);
+            continue;
+        }
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+            out.push(page);
+        }
+    }
+    out
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -6888,10 +6905,16 @@ impl Shadow {
             };
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
-                crate::land::each_under(stale.len(), &one);
+            const UNDER_CHUNK: usize = 16;
+            let chunks = stale.len().div_ceil(UNDER_CHUNK);
+            if chunks > 1 && under_wide() {
+                crate::land::each_under(chunks, &|c| {
+                    let lo = c * UNDER_CHUNK;
+                    let hi = (lo + UNDER_CHUNK).min(stale.len());
+                    (lo..hi).for_each(&one);
+                });
             } else {
-                (0..stale.len()).for_each(one);
+                (0..stale.len()).for_each(&one);
             }
             *runs_left = left.into_inner().max(0) as usize;
             let done: Vec<PageMerge> = done.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect();
@@ -6951,7 +6974,7 @@ impl Shadow {
                         && ((stale[i] + 1) * PAGE).min(end) <= e
                         && let Some(at) = self.copied.get(stale[i] - base)
                     {
-                        at.store(now, Ordering::Release);
+                        at.fetch_max(now, Ordering::AcqRel);
                     }
                 }
             }
@@ -7505,7 +7528,7 @@ impl Shadow {
             self.take_all(runs)
         };
         for i in stamp {
-            self.copied[i].store(now, Ordering::Release);
+            self.copied[i].fetch_max(now, Ordering::AcqRel);
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -7561,11 +7584,22 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
-            for &(from, to, known) in &parts[lo..hi] {
+        if WIDE_SCOPED_ACTIVE.load(Ordering::Acquire) {
+            if !crate::land::try_each_under(parts.len(), &|i| {
+                let (from, to, known) = parts[i];
                 self.take(from, to, known);
+            }) {
+                for &(from, to, known) in &parts {
+                    self.take(from, to, known);
+                }
             }
-        });
+        } else {
+            wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                for &(from, to, known) in &parts[lo..hi] {
+                    self.take(from, to, known);
+                }
+            });
+        }
         bytes
     }
 
@@ -8886,7 +8920,8 @@ pub(crate) fn for_each_overlapping(address: u64, len: u64, mut f: impl FnMut(&Ar
         for (_, shadow) in map.range((address, 0)..(end, 0)) {
             f(shadow);
         }
-        for (&(start, bytes), shadow) in map.range(..(address, 0)).rev().take(32) {
+        let lowest = address.saturating_sub(LOOSE_MAX_LEN.load(Ordering::Relaxed));
+        for (&(start, bytes), shadow) in map.range((lowest, 0)..(address, 0)).rev() {
             if start.saturating_add(bytes) > address {
                 f(shadow);
             }
@@ -9631,6 +9666,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let shadow = made_window(start, len)?;
     note(&shadow);
+    record_loose_len(len);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
@@ -9790,8 +9826,15 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
         GROWN[0].fetch_add(1, Ordering::Relaxed);
     }
     note(&shadow);
+    record_loose_len(to - from);
     map.insert((from, to - from), shadow.clone());
     Some(shadow)
+}
+
+static LOOSE_MAX_LEN: AtomicU64 = AtomicU64::new(0);
+
+fn record_loose_len(len: u64) {
+    LOOSE_MAX_LEN.fetch_max(len, Ordering::Relaxed);
 }
 
 /// Minimum bucket size for recycled [`exact`] buffers: D3D12 committed

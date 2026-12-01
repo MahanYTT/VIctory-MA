@@ -33,6 +33,8 @@ use super::host::{GraphicsState, HostPipeline};
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+const COMPRESSED_STAGE: u8 = 0x80;
+const MAX_UNPACKED_SHADER: usize = 64 << 20;
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -113,14 +115,20 @@ impl Book {
         for shader in shaders {
             let hash = *blake3::hash(&shader.container).as_bytes();
             let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
-            let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _)| seen == hash);
-            if new {
-                shader_bytes = shader_bytes.saturating_add(37).saturating_add(shader.container.len());
+            let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _, _)| seen == hash);
+            let packed = if new {
+                let p = crate::shader_cache::pack_zlib(&shader.container)
+                    .filter(|p| 4 + p.len() < shader.container.len());
+                let payload_len = p.as_ref().map_or(shader.container.len(), |p| 4 + p.len());
+                shader_bytes = shader_bytes.saturating_add(37).saturating_add(payload_len);
                 if !accepts_more(self, pipeline_bytes.saturating_add(shader_bytes)) {
                     return;
                 }
-            }
-            prepared.push((hash, stage, new));
+                p
+            } else {
+                None
+            };
+            prepared.push((hash, stage, new, packed));
         }
 
         // Budget rejection leaves both deduplication sets untouched so
@@ -133,15 +141,23 @@ impl Book {
         pending.pipeline.extend(((pipeline_bytes - 4) as u32).to_le_bytes());
         pending.pipeline.extend(id);
         pending.pipeline.push(shaders.len() as u8);
-        for (shader, (hash, stage, new)) in shaders.iter().zip(prepared) {
+        for (shader, (hash, stage, new, packed)) in shaders.iter().zip(prepared) {
             pending.pipeline.push(stage);
             pending.pipeline.extend(hash);
             if new {
                 self.shaders.insert(hash);
-                pending.shaders.push(stage);
-                pending.shaders.extend(hash);
-                pending.shaders.extend((shader.container.len() as u32).to_le_bytes());
-                pending.shaders.extend(&shader.container);
+                if let Some(packed) = packed {
+                    pending.shaders.push(stage | COMPRESSED_STAGE);
+                    pending.shaders.extend(hash);
+                    pending.shaders.extend(((4 + packed.len()) as u32).to_le_bytes());
+                    pending.shaders.extend((shader.container.len() as u32).to_le_bytes());
+                    pending.shaders.extend(&packed);
+                } else {
+                    pending.shaders.push(stage);
+                    pending.shaders.extend(hash);
+                    pending.shaders.extend((shader.container.len() as u32).to_le_bytes());
+                    pending.shaders.extend(&shader.container);
+                }
             }
         }
         pending.pipeline.push(u8::from(state.is_some()));
@@ -448,6 +464,44 @@ pub fn translator_warmup_key(card: &str, driver: i64, switches: &[(&str, &str)])
     h.finalize().to_hex()[..16].to_owned()
 }
 
+fn read_at_exact(file: &std::fs::File, at: u64, buf: &mut [u8]) -> Option<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], at + done as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Seek;
+        let mut f = file.try_clone().ok()?;
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(buf).ok()?;
+        Some(())
+    }
+}
+
+fn read_shader_container(file: &std::fs::File, stage: u8, at: u64, len: u32) -> Option<Vec<u8>> {
+    let mut raw = vec![0u8; len as usize];
+    read_at_exact(file, at, &mut raw)?;
+    if stage & COMPRESSED_STAGE == 0 {
+        return Some(raw);
+    }
+    let (head, packed) = raw.split_at_checked(4)?;
+    let unpacked_len = u32::from_le_bytes(head.try_into().ok()?) as usize;
+    if unpacked_len > MAX_UNPACKED_SHADER {
+        return None;
+    }
+    crate::shader_cache::unpack_zlib(packed, unpacked_len)
+}
+
 /// Precompiles all unique shader containers recorded in `dir/known-shaders.bin`
 /// into the active shader cache in parallel across `threads` workers, avoiding
 /// a full 100+ GB `.rpf` directory scan on incremental updates. Returns `None`
@@ -460,15 +514,15 @@ pub fn precompile_known(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut places = Vec::new();
     let mut seen = HashSet::new();
-    walk_shaders(dir, |_, hash, at, len| {
+    walk_shaders(dir, |stage, hash, at, len| {
         if seen.insert(hash) {
-            places.push((at, len));
+            places.push((stage, at, len));
         }
     });
     if places.is_empty() {
         return None;
     }
-    let bytes = std::fs::read(dir.join(SHADERS)).ok()?;
+    let file = std::fs::File::open(dir.join(SHADERS)).ok()?;
     let threads = threads.max(1).min(places.len());
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -476,14 +530,12 @@ pub fn precompile_known(
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                while let Some(&(at, len)) = places.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let start = at as usize;
-                    let end = start.saturating_add(len as usize);
-                    let Some(container) = bytes.get(start..end) else {
+                while let Some(&(stage, at, len)) = places.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(container) = read_shader_container(&file, stage, at, len) else {
                         continue;
                     };
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::shader_cache::precompile(container)
+                        crate::shader_cache::precompile(&container)
                     })) {
                         Ok(Ok(_)) => {
                             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -536,8 +588,8 @@ pub fn made_for() -> String {
 /// lacks). Named on `threads` threads; nothing is compiled.
 pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
     let mut places = HashMap::new();
-    walk_shaders(dir, |_, hash, at, len| {
-        places.insert(hash, (at, len));
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
     });
     let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     let mut entries = vec![Vec::new(); which.len()];
@@ -557,13 +609,10 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
-                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
                     let mut read = |hash: &[u8; 32]| {
-                        let &(at, len) = places.get(hash)?;
-                        let mut bytes = vec![0; len as usize];
-                        file.seek(SeekFrom::Start(at)).ok()?;
-                        file.read_exact(&mut bytes).ok()?;
-                        Some(bytes)
+                        let &(stage, at, len) = places.get(hash)?;
+                        read_shader_container(&file, stage, at, len)
                     };
                     (t..entries.len())
                         .step_by(threads)
@@ -615,7 +664,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     if walk_pipelines(dir, |n, bytes| {
@@ -624,11 +673,8 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         }
     }).is_err() { return }
     let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        let &(stage, at, len) = places.get(hash)?;
+        read_shader_container(&file, stage, at, len)
     };
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
@@ -649,7 +695,7 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
     let mut entries = Vec::new();
     // (A failed read leaves the entries read before it.)
     let _ = walk_pipelines(dir, |_, bytes| {
@@ -659,11 +705,8 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
         }
     });
     let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        let &(stage, at, len) = places.get(hash)?;
+        read_shader_container(&file, stage, at, len)
     };
     entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
 }
@@ -1281,6 +1324,35 @@ mod tests {
         let locked = book.lock().unwrap_or_else(|e| e.into_inner());
         assert!(locked.pending.is_empty());
         assert_eq!(locked.pending_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_compressed_and_uncompressed_known_shaders_round_trip() {
+        let dir = flush_test_dir("mixed-zlib");
+        let small = super::super::shader("pixel", b"tiny");
+        let compressible = super::super::shader("compute", &vec![0x5Au8; 4096]);
+        let mut book = Book::new(dir.clone());
+        book.loaded = true;
+        book.note([1; 16], std::slice::from_ref(&small), None);
+        book.note([2; 16], std::slice::from_ref(&compressible), None);
+        let locked = Arc::new(Mutex::new(book));
+        flush(&locked);
+        let mut seen = Vec::new();
+        walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash, at, len)));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0 & COMPRESSED_STAGE, 0);
+        assert_ne!(seen[1].0 & COMPRESSED_STAGE, 0);
+        assert!(seen[1].3 < compressible.container.len() as u32 / 2);
+        let file = std::fs::File::open(dir.join(SHADERS)).unwrap();
+        assert_eq!(read_shader_container(&file, seen[0].0, seen[0].2, seen[0].3).as_deref(), Some(small.container.as_slice()));
+        assert_eq!(
+            read_shader_container(&file, seen[1].0, seen[1].2, seen[1].3).as_deref(),
+            Some(compressible.container.as_slice())
+        );
+        let (keys, shaders) = read(&dir);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(shaders.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

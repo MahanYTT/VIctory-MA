@@ -121,6 +121,7 @@ pub(crate) struct Evicted {
 /// Tries the candidates in order until the bytes actually released meet
 /// `need`, or the clock runs out. Give at least one a try. Failed attempts
 /// do not use up the byte allowance.
+#[cfg(test)]
 pub(crate) fn evict_window<T>(
     candidates: impl IntoIterator<Item = T>,
     need: u64,
@@ -136,6 +137,33 @@ pub(crate) fn evict_window<T>(
             result.timed_out = true;
             break;
         }
+        if let Some(bytes) = evict(at) {
+            result.copies += 1;
+            result.bytes += bytes;
+        }
+    }
+    result
+}
+
+/// As [`evict_window`], draining from the front of `candidates` so any
+/// unprocessed tail remains queued for the next pass when `out_of_time` hits.
+pub(crate) fn evict_window_drain<T>(
+    candidates: &mut std::collections::VecDeque<T>,
+    need: u64,
+    mut out_of_time: impl FnMut() -> bool,
+    mut evict: impl FnMut(T) -> Option<u64>,
+) -> Evicted {
+    let mut result = Evicted::default();
+    let mut tried = 0usize;
+    while result.bytes < need {
+        if tried > 0 && out_of_time() {
+            result.timed_out = true;
+            break;
+        }
+        let Some(at) = candidates.pop_front() else {
+            break;
+        };
+        tried += 1;
         if let Some(bytes) = evict(at) {
             result.copies += 1;
             result.bytes += bytes;
@@ -453,6 +481,29 @@ mod tests {
         });
         assert_eq!(attempts, [10, 20]);
         assert_eq!(freed, Evicted { copies: 1, bytes: 64, timed_out: false });
+    }
+
+    #[test]
+    fn evict_window_drain_keeps_unprocessed_tail_on_timeout_and_stops_at_need() {
+        let mut queue = std::collections::VecDeque::from([10, 20, 30, 40]);
+        let mut attempts = Vec::new();
+        let cut = evict_window_drain(&mut queue, 64, || true, |at| {
+            attempts.push(at);
+            None
+        });
+        assert_eq!(attempts, [10]);
+        assert_eq!(cut, Evicted { copies: 0, bytes: 0, timed_out: true });
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), [20, 30, 40]);
+
+        let mut queue = std::collections::VecDeque::from([10, 20, 30, 40]);
+        attempts.clear();
+        let freed = evict_window_drain(&mut queue, 64, || false, |at| {
+            attempts.push(at);
+            (at == 20).then_some(64)
+        });
+        assert_eq!(attempts, [10, 20]);
+        assert_eq!(freed, Evicted { copies: 1, bytes: 64, timed_out: false });
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), [30, 40]);
     }
 
     #[test]

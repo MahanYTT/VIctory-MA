@@ -78,6 +78,7 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    canonical_root: PathBuf,
 }
 
 impl Cache {
@@ -87,7 +88,8 @@ impl Cache {
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         let _ = File::create_new(root.join(TOUCHED_SINCE));
-        Ok(Cache { root })
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        Ok(Cache { root, canonical_root })
     }
 
     /// Marks an entry read without [`Cache::get_or_convert`] used, for
@@ -115,9 +117,9 @@ impl Cache {
             return Ok(path);
         }
         // Hash-identical misses in the same cache share one conversion.
-        // Canonicalize the existing root so independent Cache instances and
-        // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
+        // Canonicalized root cached at `open` lets independent Cache instances
+        // and root aliases converge without per-lookup filesystem calls.
+        let gate_path = self.canonical_root
             .join(path.strip_prefix(&self.root).expect("cache key is under root"));
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
@@ -142,7 +144,7 @@ impl Cache {
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output).and_then(|()| file.sync_all());
+        let written = file.write_all(&output);
         drop(file);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);

@@ -339,6 +339,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
         l.DrawInstanced(3, 1, 0, 0);
     }
     list.changed_something();
+    list.changed_bindings();
     let n = LIT.fetch_add(1, Relaxed);
     if n < 3 {
         tracing::info!(

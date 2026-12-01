@@ -21,12 +21,43 @@ pub(crate) struct MappedStorage {
     _file: File,
 }
 
+#[link(name = "kernel32")]
+// SAFETY: standard Win32 kernel32 import with C-ABI pointer and length parameters.
+unsafe extern "system" {
+    fn DeviceIoControl(
+        hDevice: *mut core::ffi::c_void,
+        dwIoControlCode: u32,
+        lpInBuffer: *mut core::ffi::c_void,
+        nInBufferSize: u32,
+        lpOutBuffer: *mut core::ffi::c_void,
+        nOutBufferSize: u32,
+        lpBytesReturned: *mut u32,
+        lpOverlapped: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
 impl MappedStorage {
     pub(crate) fn new(folder: &Path, len: usize) -> io::Result<Self> {
         if len == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty file-backed CPU storage"));
         }
         let file = tempfile::tempfile_in(folder)?;
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let mut returned = 0u32;
+        // SAFETY: valid open file handle; `FSCTL_SET_SPARSE` takes no input/output buffers.
+        // Ignored on filesystems (e.g., exFAT/FAT32) that do not support sparse files.
+        let _ = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle().cast(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
         file.set_len(len as u64)?;
         // SAFETY: our open, writable file has len zero-initialised bytes.
         // The view remains valid until Drop; the file stays open meanwhile.

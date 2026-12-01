@@ -246,6 +246,7 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
         if work(host) {
+            host.changed_bindings();
             state.replay(host);
         }
     });

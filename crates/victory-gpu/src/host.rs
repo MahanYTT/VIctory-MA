@@ -913,21 +913,21 @@ fn idle_reclaim() -> bool {
 /// counted from the sweep's start, at least one a sweep. So each runs at
 /// every sweep while they are cheap and at least every third when each is
 /// costly.
-fn sweep() {
+fn sweep(background: bool) {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // Drain ready slot eviction victims before requesting a new idle scan,
+    // otherwise `slot_look_aside` sees `SLOT_HAS_READY` and skips a whole cycle.
+    crate::resource::slot_evict_ready(background);
     let mut reclaimed_request = false;
-    if crate::draw::take_idle_reclaim_request() {
+    if !crate::resource::slot_evict_has_ready() && crate::draw::take_idle_reclaim_request() {
         let _ = crate::resource::let_go_idle(true);
         reclaimed_request = true;
     }
-    // Slot eviction chosen off this thread since the last sweep: carried out
-    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
-    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -1033,6 +1033,19 @@ fn memory_now(video: Option<[u64; 4]>) {
     );
 }
 
+/// Effective cadence for waking the background `victory-sweep` worker thread:
+/// drain queued eviction victims promptly (250 ms) or recover faster under
+/// VRAM pressure (1,000 ms) without forcing extra synchronous settles.
+fn sweep_ahead_due_ms(base_ms: u64, has_ready: bool, urgent: bool) -> u64 {
+    if has_ready {
+        250
+    } else if urgent {
+        base_ms.min(1_000)
+    } else {
+        base_ms
+    }
+}
+
 /// Runs [`sweep`] asynchronously on a single non-overlapping background worker
 /// thread so idle-object scans never stall the submitting thread.
 fn sweep_background() {
@@ -1043,7 +1056,7 @@ fn sweep_background() {
     let spawned = std::thread::Builder::new()
         .name("victory-sweep".into())
         .spawn(|| {
-            sweep();
+            sweep(true);
             RUNNING.store(false, Ordering::Release);
         });
     if spawned.is_err() {
@@ -2469,6 +2482,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped only when host pipeline / root / heap bindings
+    /// on this list are reset or clobbered ([`HostList::changed_bindings`]).
+    bindings_epoch: std::sync::atomic::AtomicU64,
     /// Whether the underlying D3D12 command list is currently open for recording.
     open: std::sync::atomic::AtomicBool,
     /// The title calls that may record into the list ([`HostList::title_call`]).
@@ -8118,6 +8134,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                bindings_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 open: std::sync::atomic::AtomicBool::new(true),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -9256,11 +9273,9 @@ impl Host {
                 .collect();
         }
         land::spent(land::stat::GATHER, gathering);
-        // Captured pieces go in first, with no fetch; what is fetched below is
-        // what the card holds now, as new as any of them or newer.
-        if !taken.is_empty() {
-            self.land_captured(taken);
-        }
+        // Captured pieces go in before we wait on the GPU fetch, overlapping
+        // the readback DMA when one is submitted below.
+        let mut taken = (!taken.is_empty()).then_some(taken);
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }
@@ -9290,6 +9305,9 @@ impl Host {
             membench::RELAY_FETCH.store(f.buffer.as_ref().map_or(0, |b| b.2), Ordering::Relaxed);
         }
         if pieces.is_empty() {
+            if let Some(t) = taken.take() {
+                self.land_captured(t);
+            }
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
@@ -9300,9 +9318,15 @@ impl Host {
             return;
         }
         let Some(f) = fetch.as_mut() else {
+            if let Some(t) = taken.take() {
+                self.land_captured(t);
+            }
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         let Some((buffer, data, _)) = f.buffer.clone() else {
+            if let Some(t) = taken.take() {
+                self.land_captured(t);
+            }
             if !crate::fetchmem::on() {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
             }
@@ -9353,6 +9377,9 @@ impl Host {
                     before_send(queue);
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
+                    if let Some(t) = taken.take() {
+                        self.land_captured(t);
+                    }
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
@@ -9366,9 +9393,12 @@ impl Host {
                 before_send(&self.queue);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
+                self.queue.Signal(&fence, sent)?;
                 drop(order);
                 self.card_sent();
-                self.queue.Signal(&fence, sent)?;
+                if let Some(t) = taken.take() {
+                    self.land_captured(t);
+                }
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -9377,6 +9407,9 @@ impl Host {
                 Ok(after)
             })()
         };
+        if let Some(t) = taken.take() {
+            self.land_captured(t);
+        }
         let after = match ran {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
@@ -10449,7 +10482,14 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if sweep_ahead() && !upcheck::on() {
             let now = now_ms();
-            if now > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
+            let last = SWEPT.load(Ordering::Relaxed);
+            let has_ready = crate::resource::slot_evict_has_ready();
+            let (base, over_budget) = self.sweep_cadence();
+            let urgent = !has_ready
+                && now > last + 1_000
+                && (crate::streamline::framegen_vram_paused() || over_budget);
+            let due = sweep_ahead_due_ms(base, has_ready, urgent);
+            if now > last + due {
                 SWEPT.store(now, Ordering::Relaxed);
                 sweep_background();
             }
@@ -10457,7 +10497,7 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            sweep(false);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
@@ -10472,7 +10512,7 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            sweep(false);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
@@ -10555,7 +10595,9 @@ impl Host {
         let air = line().written.clone();
         next("submit: refreshes ahead of writes");
         if refresh_front() {
-            batch.refresh_front(runs, &parts);
+            batch.refresh_front(runs, &parts, |list, i| {
+                own.as_ref().is_some_and(|own| own.takes(list, i)) || beside::has(&put_beside, list, i)
+            });
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
@@ -11546,6 +11588,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.changed_bindings();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -11665,6 +11708,16 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Host D3D12 PSO, root signature, or descriptor heap bindings on this list changed.
+    pub(crate) fn changed_bindings(&self) {
+        self.bindings_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// See [`HostList::changed_bindings`].
+    pub(crate) fn bindings_epoch(&self) -> u64 {
+        self.bindings_epoch.load(Ordering::Relaxed)
+    }
+
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -11704,6 +11757,7 @@ impl HostList {
             run.settled = false;
         }
         if crate::mesh_rest::record(&self.list) {
+            self.changed_bindings();
             self.rests.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -11981,6 +12035,9 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        if !written.is_empty() {
+            self.changed_bindings();
+        }
         for (depth, twin, copy) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
@@ -13928,6 +13985,32 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     spans
 }
 
+const WEIGHTED_BIN_BYTES: usize = 128 << 10;
+
+/// Groups `count` spans (already ordered largest-first) into `[lo, hi)` bins of
+/// at most `max_items` items and roughly `target_bytes` bytes each.
+fn pack_weighted_bins(
+    count: usize,
+    max_items: usize,
+    target_bytes: usize,
+    bytes_of: impl Fn(usize) -> usize,
+) -> Vec<(usize, usize)> {
+    let mut bins = Vec::with_capacity(count);
+    let max_items = max_items.max(1);
+    let mut lo = 0;
+    while lo < count {
+        let mut hi = lo + 1;
+        let mut bytes = bytes_of(lo);
+        while hi < count && hi - lo < max_items && bytes < target_bytes {
+            bytes += bytes_of(hi);
+            hi += 1;
+        }
+        bins.push((lo, hi));
+        lo = hi;
+    }
+    bins
+}
+
 fn front_spans_into(
     steps: impl Iterator<Item = Touch>,
     at: &mut ByCopy<usize>,
@@ -14299,8 +14382,9 @@ impl Batch {
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
-    /// submission beginning at each of `parts`.
-    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+    /// submission beginning at each of `parts`. `taken` tells whether a
+    /// copy into title memory is taken on the card instead of writing there.
+    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], taken: impl Fn(&HostList, usize) -> bool) {
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
@@ -14308,19 +14392,33 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
+        let single_part = parts.len() <= 1;
+        let mut saw_title_write = false;
+        'runs: for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 self.touches.push(Touch::Part);
             }
-            for step in &list.deferred().copies {
+            for (i, step) in list.deferred().copies.iter().enumerate() {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
+                    Step::Texture(staging) if !saw_title_write && wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
+                        }
+                    }
+                    Step::Copy(..) if !taken(list, i) => {
+                        saw_title_write = true;
+                        if single_part {
+                            break 'runs;
+                        }
+                    }
+                    Step::Run(_) | Step::Placed(_) => {
+                        saw_title_write = true;
+                        if single_part {
+                            break 'runs;
                         }
                     }
                     _ => {}
@@ -14443,20 +14541,23 @@ impl Batch {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
+        // Textures first (one per claim); dirty buffer spans sorted largest-first
+        // and packed into ~128 KiB weighted bins so huge buffers don't stall on one worker.
         let chunk = crate::shadow::wide_chunk();
+        if self.front_dirty.len() > 1 {
+            self.front_dirty.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+        }
         let dirty = &self.front_dirty;
+        let bins = pack_weighted_bins(dirty.len(), chunk, WEIGHTED_BIN_BYTES, |i| dirty[i].2 - dirty[i].1);
         let spans = &self.spans;
-        let span_chunks = dirty.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+        crate::shadow::wide_each_scoped(due.len() + bins.len(), 1, &|lo, hi| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
-                let Some(ci) = job.checked_sub(due.len()) else {
+                let Some(bi) = job.checked_sub(due.len()) else {
                     refresh_due(&due[job]);
                     continue;
                 };
-                let start = ci * chunk;
-                let end = (start + chunk).min(dirty.len());
+                let (start, end) = bins[bi];
                 for &(idx, from, to) in &dirty[start..end] {
                     Self::update(&spans[idx].0, from, to);
                 }
@@ -14515,9 +14616,15 @@ impl Batch {
             return;
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
-            for (shadow, from, to) in &due[lo..hi] {
-                Self::update(shadow, *from, *to);
+        if due.len() > 1 {
+            due.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+        }
+        let bins = pack_weighted_bins(due.len(), crate::shadow::wide_chunk(), WEIGHTED_BIN_BYTES, |i| due[i].2 - due[i].1);
+        crate::shadow::wide_each_scoped(bins.len(), 1, &|lo, hi| {
+            for &(start, end) in &bins[lo..hi] {
+                for (shadow, from, to) in &due[start..end] {
+                    Self::update(shadow, *from, *to);
+                }
             }
         });
         // The time counted is the time it took, not the threads' sum.
@@ -14716,20 +14823,39 @@ impl Batch {
                     crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
                 }
                 let ahead_snap = &self.ahead_snap;
-                let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
-                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
-                    let mut noops = 0u64;
-                    for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                            noops += 1;
-                            continue;
+                if check_noop {
+                    crate::shadow::wide_each_scoped(self.refreshes.len(), MANY_CHUNK, &|lo, hi| {
+                        let mut noops = 0u64;
+                        for (shadow, from, to) in &self.refreshes[lo..hi] {
+                            if shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                                noops += 1;
+                                continue;
+                            }
+                            Self::update(shadow, *from, *to);
                         }
-                        Self::update(shadow, *from, *to);
+                        if noops > 0 {
+                            FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+                        }
+                    });
+                } else {
+                    if self.refreshes.len() > 1 {
+                        self.refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
                     }
-                    if noops > 0 {
-                        FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
-                    }
-                });
+                    let bins = pack_weighted_bins(
+                        self.refreshes.len(),
+                        crate::shadow::wide_chunk(),
+                        WEIGHTED_BIN_BYTES,
+                        |i| self.refreshes[i].2 - self.refreshes[i].1,
+                    );
+                    let refreshes = &self.refreshes;
+                    crate::shadow::wide_each_scoped(bins.len(), 1, &|lo, hi| {
+                        for &(start, end) in &bins[lo..hi] {
+                            for (shadow, from, to) in &refreshes[start..end] {
+                                Self::update(shadow, *from, *to);
+                            }
+                        }
+                    });
+                }
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -18387,17 +18513,15 @@ impl Host {
     /// then, and the sweep is what lets idle ones go (at 97% of the budget
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
-    fn sweep_every_ms(&self) -> u64 {
+    fn sweep_cadence(&self) -> (u64, bool) {
         const PRESSED_MS: u64 = 5_000;
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
         });
-        if every <= PRESSED_MS {
-            return every;
-        }
         static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        static OVER_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
         if now >= LOOKED.load(Ordering::Relaxed) + 500 {
             LOOKED.store(now, Ordering::Relaxed);
@@ -18414,19 +18538,37 @@ impl Host {
             static BY_ROOM: OnceLock<bool> = OnceLock::new();
             let by_room = *BY_ROOM.get_or_init(|| std::env::var_os("VICTORY_SWEEP_PRESS_BY_ROOM").is_none_or(|v| v != "0"));
             let memory = self.video_memory();
-            let card = if by_room {
-                !crate::resource::room(memory)
-            } else {
-                memory.is_none_or(|[budget, used, ..]| {
-                    used.saturating_sub(crate::pool::texture_room()) >= crate::resource::room_line(budget)
-                })
-            };
-            let pressed = crate::residency::pressured() || card;
-            if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+            let free_blocks = crate::pool::texture_room();
+            let over_budget = memory.is_some_and(|[budget, used, ..]| {
+                crate::resource::texture_pool_over_budget(budget, used, free_blocks)
+            });
+            OVER_BUDGET.store(over_budget, Ordering::Relaxed);
+            if every > PRESSED_MS {
+                let card = if by_room {
+                    !crate::resource::room(memory)
+                } else {
+                    memory.is_none_or(|[budget, used, ..]| {
+                        used.saturating_sub(free_blocks) >= crate::resource::room_line(budget)
+                    })
+                };
+                let pressed = crate::residency::pressured() || card;
+                if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+                    tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+                }
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        let cadence = if every <= PRESSED_MS {
+            every
+        } else if PRESSED.load(Ordering::Relaxed) {
+            PRESSED_MS
+        } else {
+            every
+        };
+        (cadence, OVER_BUDGET.load(Ordering::Relaxed))
+    }
+
+    fn sweep_every_ms(&self) -> u64 {
+        self.sweep_cadence().0
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
@@ -19400,6 +19542,15 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    #[test]
+    fn sweep_ahead_cadence_accelerates_queued_and_urgent_reclaim() {
+        assert_eq!(super::sweep_ahead_due_ms(5_000, true, false), 250);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, true, true), 250);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, false, true), 1_000);
+        assert_eq!(super::sweep_ahead_due_ms(500, false, true), 500);
+        assert_eq!(super::sweep_ahead_due_ms(15_000, false, false), 15_000);
     }
 
     /// A trim frees only what stayed kept through the whole window since the

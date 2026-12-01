@@ -644,6 +644,11 @@ pub(crate) fn framegen_made() -> bool {
     FG_RESOURCES_MADE.load(Relaxed)
 }
 
+/// Whether DLSS Frame Generation is currently paused by the VRAM pressure guard.
+pub(crate) fn framegen_vram_paused() -> bool {
+    FG_VRAM_PAUSED.load(Relaxed)
+}
+
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
@@ -912,6 +917,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     if text.contains("nv.sl.dlss_g.thread.pacer") && text.contains("timed out") {
         FG_PACER_TIMEOUTS.fetch_add(1, Relaxed);
+    }
+    if text.contains("waitCPUFence") && text.contains("timed out") {
+        FG_FENCE_TIMEOUT_MS.store(crate::host::now_ms().max(1), Relaxed);
     }
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
@@ -2931,13 +2939,15 @@ static FG_RESOURCES_MADE: AtomicBool = AtomicBool::new(false);
 static FG_VRAM_PAUSED: AtomicBool = AtomicBool::new(false);
 static FG_RELEASE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static FG_PACER_FAILED: AtomicBool = AtomicBool::new(false);
+static FG_FENCE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 const FG_VRAM_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
 const FG_VRAM_RECOVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// DLSS-G kept generating at 3x after repeated Streamline warnings in ma.1:
 /// 16,565 MiB in use against 14,397 MiB, followed by its fence wait timing
 /// out and DXGI_ERROR_DEVICE_HUNG. A small budget overage can still render
-/// normally, so suspend at a larger measured overage and require steady
+/// normally, so suspend at a larger measured overage (or when Streamline's
+/// `waitCPUFence` times out under tight local headroom) and require steady
 /// headroom for the buffers to be made again.
 #[derive(Default)]
 struct FgVram {
@@ -2947,7 +2957,7 @@ struct FgVram {
 }
 
 impl FgVram {
-    fn update(&mut self, now: std::time::Instant, memory: Option<[u64; 4]>) {
+    fn update(&mut self, now: std::time::Instant, memory: Option<[u64; 4]>, fence_timeout: bool) {
         if self.last_sample.replace(now).is_some_and(|last| now.duration_since(last) > 4 * FG_VRAM_SAMPLE) {
             self.headroom_since = None;
         }
@@ -2957,7 +2967,7 @@ impl FgVram {
         };
         if self.paused {
             let recovery_headroom = (budget / 32).clamp(256 << 20, 512 << 20);
-            if budget.saturating_sub(used) >= recovery_headroom {
+            if !fence_timeout && budget.saturating_sub(used) >= recovery_headroom {
                 let since = *self.headroom_since.get_or_insert(now);
                 if now.duration_since(since) >= FG_VRAM_RECOVERY {
                     self.paused = false;
@@ -2965,7 +2975,9 @@ impl FgVram {
             } else {
                 self.headroom_since = None;
             }
-        } else if used.saturating_sub(budget) >= 512 << 20 {
+        } else if used.saturating_sub(budget) >= 512 << 20
+            || (fence_timeout && budget.saturating_sub(used) < (384 << 20))
+        {
             self.paused = true;
             self.headroom_since = None;
         }
@@ -2984,14 +2996,21 @@ pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
     static VRAM: OnceLock<Mutex<FgVram>> = OnceLock::new();
     let mut vram = lock(VRAM.get_or_init(Mutex::default));
     let now = std::time::Instant::now();
-    if vram.last_sample.is_some_and(|last| now.duration_since(last) < FG_VRAM_SAMPLE) {
+    let fence_timeout = {
+        let at = FG_FENCE_TIMEOUT_MS.load(Relaxed);
+        at != 0 && crate::host::now_ms().saturating_sub(at) <= 5_000
+    };
+    if vram.last_sample.is_some_and(|last| now.duration_since(last) < FG_VRAM_SAMPLE)
+        && !(fence_timeout && !vram.paused)
+    {
         return;
     }
     let memory = host.video_memory_groups().map(|[local, _]| local);
-    vram.update(now, memory);
+    vram.update(now, memory, fence_timeout);
     if FG_VRAM_PAUSED.swap(vram.paused, Relaxed) != vram.paused {
         if vram.paused {
             evict_idle_fg_snapshots();
+            crate::draw::request_idle_reclaim();
         } else {
             FG_RELEASE_ATTEMPTED.store(false, Relaxed);
         }
@@ -3000,6 +3019,7 @@ pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
                 paused = vram.paused,
                 used_mib = used >> 20,
                 budget_mib = budget >> 20,
+                fence_timeout,
                 "DLSS Frame Generation: VRAM pressure guard changed state"
             );
         }
@@ -4447,22 +4467,51 @@ mod failing_tests {
         let start = std::time::Instant::now();
         let memory = |used_mib: u64| Some([14_397 << 20, used_mib << 20, 0, 0]);
         let mut vram = FgVram::default();
-        vram.update(start, memory(14_600));
+        vram.update(start, memory(14_600), false);
         assert!(!vram.paused);
-        vram.update(start + FG_VRAM_SAMPLE, memory(16_565));
+        vram.update(start + FG_VRAM_SAMPLE, memory(16_565), false);
         assert!(vram.paused);
         // Recovery headroom is (budget / 32).clamp(256 MiB, 512 MiB) (~450 MiB here):
         // 14,100 MiB (297 MiB headroom) stays paused.
-        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(14_100));
+        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(14_100), false);
         assert!(vram.paused);
 
-        vram.update(start + 3 * FG_VRAM_SAMPLE, memory(13_900));
-        vram.update(start + 4 * FG_VRAM_SAMPLE, None);
+        vram.update(start + 3 * FG_VRAM_SAMPLE, memory(13_900), false);
+        vram.update(start + 4 * FG_VRAM_SAMPLE, None, false);
         for sample in 5..17 {
-            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_900));
+            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_900), false);
             assert!(vram.paused);
         }
-        vram.update(start + 17 * FG_VRAM_SAMPLE, memory(13_900));
+        vram.update(start + 17 * FG_VRAM_SAMPLE, memory(13_900), false);
+        assert!(!vram.paused);
+    }
+
+    #[test]
+    fn frame_generation_vram_guard_pauses_on_fence_timeout_under_tight_headroom() {
+        use super::{FG_VRAM_SAMPLE, FgVram};
+        let start = std::time::Instant::now();
+        let memory = |used_mib: u64| Some([14_078 << 20, used_mib << 20, 0, 0]);
+        let mut vram = FgVram::default();
+        // Healthy high usage without a fence timeout stays active.
+        vram.update(start, memory(13_913), false);
+        assert!(!vram.paused);
+        // A fence timeout with plenty of local headroom (>= 384 MiB) does not pause.
+        vram.update(start + FG_VRAM_SAMPLE, memory(13_000), true);
+        assert!(!vram.paused);
+        // A fence timeout with tight local headroom (165 MiB < 384 MiB) pauses immediately.
+        vram.update(start + 2 * FG_VRAM_SAMPLE, memory(13_913), true);
+        assert!(vram.paused);
+        // Remains paused while `fence_timeout` persists even if headroom clears.
+        for sample in 3..16 {
+            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_000), true);
+            assert!(vram.paused);
+        }
+        // Once `fence_timeout` clears and steady headroom holds for FG_VRAM_RECOVERY (12 samples), resumes.
+        for sample in 16..28 {
+            vram.update(start + sample * FG_VRAM_SAMPLE, memory(13_000), false);
+            assert!(vram.paused);
+        }
+        vram.update(start + 28 * FG_VRAM_SAMPLE, memory(13_000), false);
         assert!(!vram.paused);
     }
 

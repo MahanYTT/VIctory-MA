@@ -290,7 +290,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{:#x}", view.base()),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            Ok(Region { start: first, end: first + bytes, section, heap, view })
+            Ok(Region { start: first, end: first + bytes, section: stretch.original_section, heap, view })
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }

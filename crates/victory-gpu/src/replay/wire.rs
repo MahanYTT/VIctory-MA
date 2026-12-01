@@ -585,20 +585,95 @@ wire_struct! {
     }
 }
 
+pub const MAGIC_ZLIB: [u8; 8] = *b"VICFRMZ1";
+const MAX_FRAME_UNPACKED: usize = 512 << 20;
+
+fn pack_zlib(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (packed, rc) = zlib_rs::compress_slice(&mut buf, raw, zlib_rs::DeflateConfig::new(1));
+    (rc == zlib_rs::ReturnCode::Ok).then(|| packed.to_vec())
+}
+
+fn unpack_zlib(packed: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    if expected_len == 0 {
+        let mut state = zlib_rs::Inflate::new(true, 15);
+        let mut scratch = [0u8; 1];
+        let Ok(zlib_rs::Status::StreamEnd) = state.decompress(packed, &mut scratch, zlib_rs::InflateFlush::NoFlush) else {
+            return None;
+        };
+        return (state.total_out() == 0 && state.total_in() as usize == packed.len()).then(Vec::new);
+    }
+    let mut out = vec![0u8; expected_len];
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    let status = loop {
+        match state.decompress(&packed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush) {
+            Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+            Ok(zlib_rs::Status::Ok) => {
+                let next_in = state.total_in() as usize;
+                let next_out = state.total_out() as usize;
+                if next_in == in_pos && next_out == out_pos {
+                    break Ok(zlib_rs::Status::BufError);
+                }
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            other => break other,
+        }
+    };
+    match status {
+        Ok(zlib_rs::Status::StreamEnd)
+            if state.total_out() as usize == expected_len && state.total_in() as usize == packed.len() =>
+        {
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 impl Frame {
     pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut out = MAGIC.to_vec();
-        VERSION.put(&mut out);
-        self.put(&mut out);
+        let mut raw = Vec::new();
+        VERSION.put(&mut raw);
+        self.put(&mut raw);
+        if let Some(packed) = pack_zlib(&raw)
+            && 16 + packed.len() < 8 + raw.len()
+        {
+            let mut out = Vec::with_capacity(16 + packed.len());
+            out.extend_from_slice(&MAGIC_ZLIB);
+            out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+            out.extend_from_slice(&packed);
+            return std::fs::write(path, out);
+        }
+        let mut out = Vec::with_capacity(8 + raw.len());
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&raw);
         std::fs::write(path, out)
     }
 
     pub fn read(path: &std::path::Path) -> anyhow::Result<Frame> {
         let bytes = std::fs::read(path)?;
-        let mut from = Dec::new(&bytes);
-        if from.take(8)? != MAGIC {
+        Self::decode_bytes(&bytes)
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> anyhow::Result<Frame> {
+        let magic = bytes.get(..8).ok_or(Bad("it is not a frame"))?;
+        let owned;
+        let payload = if magic == MAGIC {
+            &bytes[8..]
+        } else if magic == MAGIC_ZLIB {
+            let len_bytes: [u8; 8] = bytes.get(8..16).ok_or(Bad("it is not a frame"))?.try_into().unwrap();
+            let raw_len = u64::from_le_bytes(len_bytes) as usize;
+            if raw_len > MAX_FRAME_UNPACKED {
+                return Err(Bad("compressed frame exceeds maximum size").into());
+            }
+            owned = unpack_zlib(&bytes[16..], raw_len)
+                .ok_or(Bad("compressed frame did not decompress"))?;
+            owned.as_slice()
+        } else {
             return Err(Bad("it is not a frame").into());
-        }
+        };
+        let mut from = Dec::new(payload);
         if u32::get(&mut from)? != VERSION {
             return Err(Bad("it was made by another version of the recorder").into());
         }
@@ -995,6 +1070,21 @@ pub(crate) mod tests {
         let path = dir.path().join("frame.bin");
         frame.write(&path).unwrap();
         assert_eq!(Frame::read(&path).unwrap(), frame);
+        let mut raw = MAGIC.to_vec();
+        VERSION.put(&mut raw);
+        frame.put(&mut raw);
+        let raw_path = dir.path().join("frame_raw.bin");
+        std::fs::write(&raw_path, &raw).unwrap();
+        assert_eq!(Frame::read(&raw_path).unwrap(), frame);
+        let mut big = frame.clone();
+        big.contents[0].len = 100;
+        for _ in 0..8 {
+            big.contents.push(big.contents[0].clone());
+        }
+        let packed_path = dir.path().join("frame_packed.bin");
+        big.write(&packed_path).unwrap();
+        assert_eq!(&std::fs::read(&packed_path).unwrap()[..8], &MAGIC_ZLIB);
+        assert_eq!(Frame::read(&packed_path).unwrap(), big);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
     }

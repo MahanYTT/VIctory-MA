@@ -802,9 +802,15 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+const READ_KEEP_MAX: usize = 4 << 20;
+
+/// Calls `f` with `size` bytes of scratch memory, reusing the thread's buffer
+/// up to [`READ_KEEP_MAX`] so rare huge texture reads do not pin tens of MB per thread.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if size > READ_KEEP_MAX {
+        let mut tmp = vec![0u8; size];
+        return f(&mut tmp);
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -2014,12 +2020,14 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
     }
-    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
-    let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, len)) = &zeros.0
-        && *len >= size
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
     {
-        return Some(buffer.clone());
+        let zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, len)) = &*zeros
+            && *len >= size
+        {
+            return Some(buffer.clone());
+        }
     }
     let len = size.next_power_of_two().max(4 << 20);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -2055,10 +2063,23 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
+    let outgrown = {
+        let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((existing, existing_len)) = &*zeros
+            && *existing_len >= size
+        {
+            let existing = existing.clone();
+            drop(zeros);
+            drop(buffer);
+            return Some(existing);
+        }
+        let outgrown = zeros.take().map(|(old, _)| old);
+        *zeros = Some((buffer.clone(), len));
+        outgrown
+    };
+    if let Some(outgrown) = outgrown {
+        crate::host::retire_resource(outgrown);
     }
-    zeros.0 = Some((buffer.clone(), len));
     Some(buffer)
 }
 
@@ -3224,13 +3245,15 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
     {
-        return Some(s.clone());
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        if let Some(s) = map.get(&(resource as usize))
+            && s.first <= first.max(copy.base)
+            && s.serial == copy.serial
+        {
+            return Some(s.clone());
+        }
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -3323,41 +3346,54 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         unsafe { crate::gpudetile::write_tables(&layout, &gpu.raw, data) };
     }
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
-    let s = Arc::new(Staging {
-        buffer,
-        base,
-        _piece: piece,
-        #[cfg(feature = "diagnostics")]
-        size: upload_bytes,
-        data,
-        footprints,
-        rows,
-        layout,
-        mips,
-        first,
-        level0,
-        read,
-        serial: copy.serial,
-        holds: copy.holds.clone(),
-        once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
-        bytes: upload_bytes,
-        memory,
-        last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
-        uploaded: std::sync::atomic::AtomicBool::new(false),
-        used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
-        expected: std::sync::atomic::AtomicU64::new(0),
-        on_demand,
-        detiled: std::sync::atomic::AtomicU32::new(0),
-        judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-        waiting: std::sync::atomic::AtomicU64::new(0),
-        exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
-        gpu,
-    });
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    let (result, drop_after) = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&(resource as usize))
+            && existing.first <= first.max(copy.base)
+            && existing.serial == copy.serial
+        {
+            (existing.clone(), Some((Some((buffer, piece, gpu)), None)))
+        } else {
+            STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+            let s = Arc::new(Staging {
+                buffer,
+                base,
+                _piece: piece,
+                #[cfg(feature = "diagnostics")]
+                size: upload_bytes,
+                data,
+                footprints,
+                rows,
+                layout,
+                mips,
+                first,
+                level0,
+                read,
+                serial: copy.serial,
+                holds: copy.holds.clone(),
+                once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+                bytes: upload_bytes,
+                memory,
+                last: Mutex::default(),
+                dirty: std::sync::atomic::AtomicBool::new(true),
+                uploaded: std::sync::atomic::AtomicBool::new(false),
+                used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+                expected: std::sync::atomic::AtomicU64::new(0),
+                on_demand,
+                detiled: std::sync::atomic::AtomicU32::new(0),
+                judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                waiting: std::sync::atomic::AtomicU64::new(0),
+                exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+                gpu,
+            });
+            let replaced = map.insert(resource as usize, s.clone());
+            (s, replaced.map(|old| (None, Some(old))))
+        }
+    };
+    drop(drop_after);
+    Some(result)
 }
 
 #[cfg(test)]
@@ -4310,5 +4346,37 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+
+    #[test]
+    fn staging_race_does_not_underflow_staged_counters() {
+        use std::sync::{Arc, Barrier};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: test-owned virtual memory for placing the synthetic texture.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let threads = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let texture_addr = texture as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let b = barrier.clone();
+                let copy = &copy;
+                scope.spawn(move || {
+                    b.wait();
+                    let _ = staging(texture_addr as This, copy, 0);
+                });
+            }
+        });
+        let removed = STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(texture as usize)));
+        drop(removed);
+        drop(copy);
+        assert!(live_staging_bytes() < (1u64 << 60), "STAGED[1] underflowed: {}", live_staging_bytes());
+        let count = STAGED[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(count < (1u64 << 60), "STAGED[0] underflowed: {count}");
     }
 }

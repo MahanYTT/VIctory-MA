@@ -4921,25 +4921,7 @@ impl HostHeap {
     /// texture's or an array's; else a null view of its kind): what the pass
     /// shows while a texture's first upload runs, not black. Under its lock.
     fn unmake_neutral(&self, index: u32) {
-        self.quick_is(index, 0);
-        let Some(key) = self.made.get(index) else {
-            return;
-        };
-        self.made.set(index, 0);
-        if key == 0 {
-            return;
-        }
-        let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
-            None => {
-                null_view(self.at(index));
-                None
-            }
-        };
-        self.put(index);
-        self.clear_twin(index);
-        self.write_stride(index, 0);
-        self.keep(index, kept);
+        self.unmake(index);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -7808,16 +7790,19 @@ fn moved_whole(old: &View, new: &View) -> bool {
 /// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
 /// 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable).
 fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
-    const END: u64 = 4096;
+    const END: usize = 4096;
     if a == 0 || b == 0 || bytes == 0 {
         return false;
     }
-    let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
-    let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
-    ends.into_iter().all(|(offset, len)| {
-        let len = len as usize;
+    let (mut x, mut y) = ([0u8; END], [0u8; END]);
+    let mut same = |offset: u64, len: usize| {
         read(a + offset, &mut x[..len]) && read(b + offset, &mut y[..len]) && x[..len] == y[..len]
-    })
+    };
+    if bytes <= END as u64 {
+        same(0, bytes as usize)
+    } else {
+        same(0, END) && same(bytes - END as u64, END)
+    }
 }
 
 /// Slots that showed a texture and were written with a view of another,

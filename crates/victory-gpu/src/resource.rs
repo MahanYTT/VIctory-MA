@@ -2041,36 +2041,65 @@ fn remade_due(r: &Resource) {
 
 
 #[cfg(any(windows, test))]
-fn small_under_ceiling_for(memory: Option<[u64; 4]>, free_blocks: u64) -> bool {
+fn small_under_ceiling_for_fg(memory: Option<[u64; 4]>, free_blocks: u64, fg_active: bool) -> bool {
     match memory {
-        Some([budget, used, ..]) => used.saturating_sub(free_blocks) < budget / 100 * 97,
+        Some([budget, used, ..]) => {
+            let cap = if fg_active { whole_card_budget(budget, true) } else { budget / 100 * 97 };
+            used.saturating_sub(free_blocks) < cap
+        }
         None => true,
     }
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(test), expect(dead_code, reason = "preserving existing test entrypoint"))]
+fn small_under_ceiling_for(memory: Option<[u64; 4]>, free_blocks: u64) -> bool {
+    small_under_ceiling_for_fg(memory, free_blocks, false)
+}
+
+#[cfg(any(windows, test))]
+fn small_room_for_fg(
+    memory: Option<[u64; 4]>,
+    free_blocks: u64,
+    widest_free: u64,
+    small_max: u64,
+    fg_active: bool,
+) -> bool {
+    if memory.is_some_and(|[budget, used, ..]| texture_pool_over_budget(budget, used, free_blocks)) {
+        return false;
+    }
+    small_under_ceiling_for_fg(memory, free_blocks, fg_active) || widest_free >= small_max
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(test), expect(dead_code, reason = "preserving existing test entrypoint"))]
 fn small_room_for(memory: Option<[u64; 4]>, free_blocks: u64, widest_free: u64, small_max: u64) -> bool {
-    small_under_ceiling_for(memory, free_blocks) || widest_free >= small_max
+    small_room_for_fg(memory, free_blocks, widest_free, small_max, false)
 }
 
 #[cfg(windows)]
 pub(crate) fn small_under_ceiling(memory: Option<[u64; 4]>) -> bool {
-    small_under_ceiling_for(memory, crate::pool::texture_room())
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    small_under_ceiling_for_fg(memory, crate::pool::texture_room(), fg_active)
 }
 
 /// Whether the card may still take small copies ([`make_small`]) while it has
 /// no room for whole ones: what is in use, less the free part of the texture
 /// blocks (a small copy is cut from those first: `crate::pool`), under 97
-/// hundredths of its budget (past the budget the system moves the card's
-/// memory into the PC's), or an already-allocated pool block has a contiguous
-/// free range large enough for a small copy (zero new VRAM committed).
+/// hundredths of its budget (or 92 hundredths while DLSS Frame Generation is
+/// active; past the budget the system moves the card's memory into the PC's),
+/// or an already-allocated pool block has a contiguous free range large
+/// enough for a small copy (zero new VRAM committed) while live VRAM remains
+/// under DXGI's budget.
 #[cfg(windows)]
 pub(crate) fn small_room(memory: Option<[u64; 4]>) -> bool {
-    small_room_for(
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    small_room_for_fg(
         memory,
         crate::pool::texture_room(),
         crate::pool::texture_widest_free(),
         small_copy_most(),
+        fg_active,
     )
 }
 
@@ -2279,18 +2308,21 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
+        let Some((&start, &other)) = targets.range(..address).next_back() else {
+            return;
+        };
+        // Keep `TARGETS_AT` locked while reading `o.desc` so a concurrent
+        // free/drop cannot unregister and free `other` before it is read.
+        let o = resource(other as This);
+        footprint(&o.desc)
+            .map(|f| f.size)
+            .filter(|&size| address < start.saturating_add(size))
+            .map(|size| (start, other, size, o.desc.flags, o.desc.width as u32, o.desc.height, o.desc.format, o.desc.mip_levels))
     };
-    let Some((start, other)) = hit else {
+    let Some((start, other, size, target_flags, ow, oh, ofmt, omip)) = hit else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
-        return;
-    };
-    if address >= start.saturating_add(size) {
-        return;
-    }
+    let r = resource(this);
     static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let pair = [
@@ -2298,10 +2330,10 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        ow,
+        oh,
+        ofmt,
+        u32::from(omip),
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
@@ -2310,7 +2342,7 @@ fn placed_inside_target(address: u64, this: This) {
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            target_flags = format_args!("{:#x}", target_flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -3520,12 +3552,13 @@ fn fg_line_for(budget: u64, active: bool) -> u64 {
 /// [`fg_line_for`] when frame generation is live without an explicit reserve,
 /// else [`line_for`] it. An automatic frame-generation setting without an
 /// available backend caps this at 80 % to leave more room for other GPU work.
-/// The launcher's share for frame generation (`VICTORY_FRAMEGEN_ROOM_RESERVE`
-/// with its percent) holds until DLSS Frame Generation has presented: then
-/// the card's use holds its resources and the budget is the one with it on
-/// (RTX 5070 Ti, 1440p: use 10,689 to 11,029 MB, budget 15,227 to 14,033 MB
-/// at the first present), and the share would count it again. The line is
-/// then [`line_for`] the budget, as without frame generation.
+/// With `VICTORY_FRAMEGEN_ROOM_RESERVE`, the pre-present reserve holds
+/// 1792 MiB until DLSS Frame Generation has presented; once it is live and
+/// still wanted (`wanted == true`), active FG headroom stays bounded under 90 %
+/// (reserving 1280 MiB; RTX 5070 Ti live 2026-12-01 run hit 14,808 MiB against
+/// 14,288 MiB budget and paused FG when jumping back to `line_for`'s 94.7 %).
+/// When frame generation is later switched off (`!wanted`), the line relaxes to
+/// [`line_for`] the budget.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3534,22 +3567,34 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    static RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let framegen_reserve = *RESERVE.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some());
     if percent.is_none() && !framegen_reserve && crate::streamline::framegen_live() {
         return fg_line_for(budget, crate::streamline::framegen_wanted() > 0);
     }
-    let framegen = (crate::streamline::framegen_available(), crate::streamline::framegen_made());
+    let framegen = (
+        crate::streamline::framegen_available(),
+        crate::streamline::framegen_made(),
+        crate::streamline::framegen_wanted() > 0,
+    );
     room_line_for(budget, percent, framegen_reserve, framegen)
 }
 
 /// [`room_line`]; `framegen`: whether a frame-generation backend is
-/// available, and whether DLSS Frame Generation has presented.
+/// available, whether DLSS Frame Generation has presented, and whether it is
+/// currently wanted.
 #[cfg(any(windows, test))]
-fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen: (bool, bool)) -> u64 {
-    if framegen_reserve && !framegen.0 {
+fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen: (bool, bool, bool)) -> u64 {
+    let (available, made, wanted) = framegen;
+    if framegen_reserve && !available {
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
-    if framegen_reserve && framegen.1 {
+    if framegen_reserve && made {
+        if wanted {
+            let floor = budget / 100 * percent.unwrap_or(80).clamp(50, 97);
+            let ceiling = line_for(budget).min(budget / 100 * 90).max(floor);
+            return budget.saturating_sub(1280u64 << 20).clamp(floor, ceiling);
+        }
         return line_for(budget);
     }
     if framegen_reserve
@@ -3558,7 +3603,7 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
         // Automatic frame-generation reserve (`VICTORY_FRAMEGEN_ROOM_RESERVE=1`): reserve fixed
         // MiB headroom instead of pinning 12-16 GB+ GPUs to flat 80% while FG's own swap-chain
         // buffers are already counted in `CurrentUsage`, keeping `p` as the small-card floor.
-        let (reserve, cap_pct) = if p <= 80 { (1792u64 << 20, 88) } else { (1280u64 << 20, 90) };
+        let (reserve, cap_pct) = if wanted || p <= 80 { (1792u64 << 20, 88) } else { (1280u64 << 20, 90) };
         let floor = budget / 100 * p.clamp(50, 97);
         let ceiling = line_for(budget).min(budget / 100 * cap_pct).max(floor);
         return budget.saturating_sub(reserve).clamp(floor, ceiling);
@@ -4036,7 +4081,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                 continue;
             }
             let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(mut made) = r.host.made.try_lock() else { continue };
                 let free = made.as_ref().is_some_and(|(host, _)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
@@ -4429,7 +4474,7 @@ fn let_go_dead_targets(all: &std::collections::BTreeSet<usize>, bounded: bool) -
             return;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut made) = r.host.made.try_lock() else { return };
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
                     && std::sync::Arc::strong_count(host) == 1
@@ -4972,14 +5017,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let forced = flush != 0;
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let over_budget = video.is_some_and(|[budget, used, ..]| texture_pool_over_budget(budget, used, crate::pool::texture_room()));
+    let free_blocks = crate::pool::texture_room();
+    let over_budget = video.is_some_and(|[budget, used, ..]| texture_pool_over_budget(budget, used, free_blocks));
+    let fg_active = crate::streamline::framegen_live() && crate::streamline::framegen_wanted() > 0;
+    let cold_pressure = over_budget
+        || (fg_active
+            && video.is_some_and(|[budget, used, ..]| used.saturating_sub(free_blocks) >= whole_card_budget(budget, true)));
     let evict_idle_ms = if over_budget {
         3_000
+    } else if cold_pressure {
+        4_000
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
     let emergency_cold = emergency_cold_enabled(
-        over_budget,
+        cold_pressure,
         crate::sampled::warmed(),
         crate::toggled!("VICTORY_OVERBUDGET_SAMPLED_EVICT"),
     );
@@ -5013,9 +5065,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let counted = if count_kept {
                 queue_use(video, used)
             } else {
-                used.saturating_sub(crate::pool::texture_room())
+                used.saturating_sub(free_blocks)
             };
-            let cap = if over_budget { cap.max(768 << 20) } else { cap };
+            let cap = if cold_pressure { cap.max(768 << 20) } else { cap };
             let align = count_kept
                 && texture_budget_limit().is_none()
                 && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
@@ -5050,7 +5102,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             *rest = None;
         }
     }
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    let protect_ms = if over_budget {
+        10_000
+    } else if cold_pressure {
+        20_000
+    } else {
+        PROTECT_MS
+    };
     let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush };
     if !forced && slot_evict_aside() {
         let worked = slot_look_aside(job);
@@ -5250,10 +5308,16 @@ static SLOT_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// The choice of the last look aside, waiting for the next sweep.
 #[cfg(windows)]
-static SLOT_READY: std::sync::Mutex<Option<(SlotJob, Vec<SlotVictim>)>> = std::sync::Mutex::new(None);
+static SLOT_READY: std::sync::Mutex<Option<(SlotJob, std::collections::VecDeque<SlotVictim>)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(windows)]
 static SLOT_HAS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn slot_evict_has_ready() -> bool {
+    SLOT_HAS_READY.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Up to `most` entries of the table `all` from `from` on, and where the
 /// next part begins (`None`: that was the last).
@@ -5307,7 +5371,8 @@ fn slot_look_aside(job: SlotJob) -> bool {
         SLOT_ASIDE[1].fetch_add(us, Relaxed);
         SLOT_ASIDE[2].fetch_max(us, Relaxed);
         if !victims.is_empty() {
-            *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
+            *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((job, std::collections::VecDeque::from(victims)));
             SLOT_HAS_READY.store(true, Release);
         }
         let n = SLOT_ASIDE[0].load(Relaxed);
@@ -5333,19 +5398,30 @@ fn slot_look_aside(job: SlotJob) -> bool {
 }
 
 /// At every submission's sweep: carries out the choice a look aside made,
-/// if one is waiting ([`slot_evict_aside`]).
+/// if one is waiting ([`slot_evict_aside`]). Any tail left when the time
+/// budget expires stays queued for the next sweep.
 #[cfg(windows)]
-pub(crate) fn slot_evict_ready() {
-    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+pub(crate) fn slot_evict_ready(background: bool) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
     if !SLOT_HAS_READY.load(Acquire) || !SLOT_HAS_READY.swap(false, AcqRel) {
         return;
     }
-    let Some((job, victims)) = SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some((mut job, mut victims)) = SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true, Some(began + crate::sweeping::budget()));
+    let budget = crate::sweeping::budget();
+    let span = if background { budget.saturating_mul(8) } else { budget };
+    let evicted = slot_apply_drain(&mut victims, &job, true, Some(began + span));
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if evicted.timed_out && !victims.is_empty() && evicted.bytes < job.need {
+        job.need = job.need.saturating_sub(evicted.bytes);
+        let mut ready = SLOT_READY.lock().unwrap_or_else(|e| e.into_inner());
+        if ready.is_none() {
+            *ready = Some((job, victims));
+            SLOT_HAS_READY.store(true, Release);
+        }
+    }
 }
 
 /// Whether `victim`, chosen by a look aside a while ago, may still be let
@@ -5386,10 +5462,21 @@ fn slot_apply(
     again: bool,
     deadline: Option<std::time::Instant>,
 ) -> crate::sweeping::Evicted {
+    let mut queue = std::collections::VecDeque::from(victims);
+    slot_apply_drain(&mut queue, job, again, deadline)
+}
+
+#[cfg(windows)]
+fn slot_apply_drain(
+    victims: &mut std::collections::VecDeque<SlotVictim>,
+    job: &SlotJob,
+    again: bool,
+    deadline: Option<std::time::Instant>,
+) -> crate::sweeping::Evicted {
     use std::sync::atomic::Ordering::Relaxed;
     let &SlotJob { evict_idle_ms, frames, .. } = job;
     let expire = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
-    let evicted = crate::sweeping::evict_window(victims, job.need, expire, |victim| {
+    let evicted = crate::sweeping::evict_window_drain(victims, job.need, expire, |victim| {
         if again && !slot_still_victim(&victim, job) {
             SLOT_ASIDE[4].fetch_add(1, Relaxed);
             return None;
@@ -7477,7 +7564,7 @@ mod tests {
         // A 50% texture room setting is supported. The 256 MiB face
         // headroom puts the queue below the minimum percentage for eviction.
         let budget = mb(6910);
-        let line = room_line_for(budget, Some(50), false, (false, false)) - mb(256);
+        let line = room_line_for(budget, Some(50), false, (false, false, false)) - mb(256);
         let settings = (85, 75, mb(256));
         assert_eq!(
             slot_plan_for_queue(false, budget, line, settings, line, false),
@@ -9325,25 +9412,29 @@ float4 lit() : SV_Target { return 1.0; }
     fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
         const MIB: u64 = 1 << 20;
         let budget = 5_221 * MIB;
-        assert_eq!(room_line_for(budget, Some(86), true, (false, false)), budget / 100 * 80);
-        assert_eq!(room_line_for(budget, Some(86), true, (true, false)), budget / 100 * 86);
-        assert_eq!(room_line_for(budget, Some(86), false, (false, false)), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), true, (false, false, false)), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, (true, false, false)), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, (false, false, false)), budget / 100 * 86);
         // 16 GB class budget: fixed 1792 MiB reserve gives ~12.7 GB instead of flat 80% (~11.6 GB),
         // while a manual percent without `VICTORY_FRAMEGEN_ROOM_RESERVE` is obeyed verbatim.
         let budget_16g = 14_500 * MIB;
-        assert_eq!(room_line_for(budget_16g, Some(80), true, (true, false)), budget_16g - 1792 * MIB);
-        assert_eq!(room_line_for(budget_16g, Some(80), false, (true, false)), budget_16g / 100 * 80);
+        assert_eq!(room_line_for(budget_16g, Some(80), true, (true, false, true)), budget_16g - 1792 * MIB);
+        assert_eq!(room_line_for(budget_16g, Some(80), false, (true, false, true)), budget_16g / 100 * 80);
     }
 
     #[test]
     fn the_frame_generation_share_goes_once_dlss_frame_generation_has_presented() {
         const MIB: u64 = 1 << 20;
         let budget = 14_033 * MIB;
-        assert_eq!(room_line_for(budget, Some(80), true, (true, false)), budget - 1792 * MIB);
-        assert_eq!(room_line_for(budget, Some(80), true, (true, true)), line_for(budget));
-        assert_eq!(room_line_for(budget, None, false, (true, true)), line_for(budget));
+        assert_eq!(room_line_for(budget, Some(80), true, (true, false, true)), budget - 1792 * MIB);
+        assert_eq!(
+            room_line_for(budget, Some(80), true, (true, true, true)),
+            (budget - 1280 * MIB).min(budget / 100 * 90)
+        );
+        assert_eq!(room_line_for(budget, Some(80), true, (true, true, false)), line_for(budget));
+        assert_eq!(room_line_for(budget, None, false, (true, true, false)), line_for(budget));
         // A percent the player set (the launcher then sets no share) holds.
-        assert_eq!(room_line_for(budget, Some(80), false, (true, true)), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(80), false, (true, true, true)), budget / 100 * 80);
     }
 
     /// The room kept for render targets goes once the world's targets are
@@ -9757,6 +9848,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!super::emergency_cold_enabled(false, true, true));
         assert!(super::emergency_cold_enabled(true, true, true));
         assert!(!super::emergency_cold_enabled(true, true, false));
+    }
+
+    #[test]
+    fn small_room_blocks_allocations_over_budget_and_clamps_active_fg() {
+        const MIB: u64 = 1 << 20;
+        // Live 2026-12-01 failure replay: 17,525 MiB in use of 14,264 MiB budget with 270 MiB free.
+        let over_budget = Some([14_264 * MIB, 17_525 * MIB, 0, 0]);
+        assert!(!super::small_room_for(over_budget, 270 * MIB, 64 * MIB, 256 << 10));
+        assert!(!super::small_room_for_fg(over_budget, 270 * MIB, 64 * MIB, 256 << 10, true));
+
+        // Active FG enforces 92% ceiling for new 64 MiB blocks, while allowing free-range reuse below 100%.
+        let fg_tight = Some([14_300 * MIB, 13_400 * MIB, 0, 0]);
+        assert!(!super::small_under_ceiling_for_fg(fg_tight, 100 * MIB, true));
+        assert!(super::small_under_ceiling_for_fg(fg_tight, 100 * MIB, false));
+        assert!(super::small_room_for_fg(fg_tight, 100 * MIB, 16 * MIB, 256 << 10, true));
+        assert!(!super::small_room_for_fg(fg_tight, 100 * MIB, 128 << 10, 256 << 10, true));
     }
 
     /// A face over the card's line may pass the small host's cap by the allowance

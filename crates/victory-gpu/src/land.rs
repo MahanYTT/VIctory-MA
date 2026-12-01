@@ -269,21 +269,21 @@ impl Pool {
             }
             state.running += 1;
             drop(state);
-            let mut panicked = false;
-            loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
+            // Hoist timeline span and catch_unwind outside the item loop so tiny
+            // per-item dispatches don't pay span and unwind setup per index.
+            let working = crate::timeline::span("a landing's job");
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    let i = self.next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    // SAFETY: counted in `running`, so `each` has not returned.
+                    unsafe { (*work.0)(i) };
                 }
-                let working = crate::timeline::span("a landing's job");
-                // SAFETY: counted in `running`, so `each` has not returned.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-                working.end();
-                if ran.is_err() {
-                    panicked = true;
-                    break;
-                }
-            }
+            }));
+            working.end();
+            let panicked = ran.is_err();
             priority.keep();
             state = self.state();
             state.running -= 1;
@@ -301,8 +301,28 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
+        let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.each_with_turn(count, f, turn);
+    }
+
+    /// Tries to claim `self.turn` without blocking and run across the pool;
+    /// returns `false` if another caller already holds the pool.
+    fn try_each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
+        if count < 2 || self.threads < 2 {
+            (0..count).for_each(f);
+            return true;
+        }
+        let turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.each_with_turn(count, f, turn);
+        true
+    }
+
+    fn each_with_turn(&self, count: usize, f: &(dyn Fn(usize) + Sync), _turn: std::sync::MutexGuard<'_, ()>) {
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -355,15 +375,24 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
-/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
-pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+fn under_pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
         Pool::new("victory-under", threads.clamp(1, 16))
     })
-    .each(count, f);
+}
+
+/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
+/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    under_pool().each(count, f);
+}
+
+/// Non-blocking [`each_under`]: returns `false` immediately if `victory-under`
+/// is already busy so nested callers can fall back to local execution.
+pub(crate) fn try_each_under(count: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
+    under_pool().try_each(count, f)
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads

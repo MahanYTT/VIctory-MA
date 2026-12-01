@@ -277,7 +277,20 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
-type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+struct EpochLeaf {
+    epochs: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN],
+    present: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN / 64],
+}
+
+impl EpochLeaf {
+    fn boxed() -> Box<Self> {
+        Box::new(Self {
+            epochs: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN],
+            present: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN / 64],
+        })
+    }
+}
+
 type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
 
 impl PageEpochs {
@@ -316,7 +329,7 @@ impl PageEpochs {
         let slot1 = &mid[l1];
         let mut leaf_ptr = slot1.load(Acquire);
         if leaf_ptr.is_null() {
-            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            let fresh = Box::into_raw(EpochLeaf::boxed());
             match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => leaf_ptr = fresh,
                 Err(existing) => {
@@ -327,9 +340,13 @@ impl PageEpochs {
             }
         }
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
-        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
+        // Store epoch before marking `present` so Acquire-reading `present` sees `now`.
         let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        let slot = page & (Self::L2_LEN - 1);
+        leaf.epochs[slot].store(now, Release);
+        if now != 0 {
+            leaf.present[slot / 64].fetch_or(1u64 << (slot % 64), Release);
+        }
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -356,7 +373,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
             return w <= t;
         }
         if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
@@ -384,14 +401,20 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w != 0 {
-                        let t = taken[page - first].load(Acquire).max(ranged);
-                        if w > t {
-                            return false;
+                    let word_base = (page / 64) * 64;
+                    let w_idx = (page & (Self::L2_LEN - 1)) / 64;
+                    let bits = leaf.present[w_idx].load(Acquire) & in_word(word_base, page, l1_end);
+                    for bit in BitsOf(bits) {
+                        let p = word_base + bit;
+                        let w = leaf.epochs[p & (Self::L2_LEN - 1)].load(Acquire);
+                        if w != 0 {
+                            let t = taken[p - first].load(Acquire).max(ranged);
+                            if w > t {
+                                return false;
+                            }
                         }
                     }
-                    page += 1;
+                    page = (word_base + 64).min(l1_end);
                 }
             }
         }
@@ -417,7 +440,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
             return if w != 0 { vec![(first, w)] } else { Vec::new() };
         }
         let mut out = Vec::new();
@@ -443,11 +466,17 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w != 0 {
-                        out.push((page, w));
+                    let word_base = (page / 64) * 64;
+                    let w_idx = (page & (Self::L2_LEN - 1)) / 64;
+                    let bits = leaf.present[w_idx].load(Acquire) & in_word(word_base, page, l1_end);
+                    for bit in BitsOf(bits) {
+                        let p = word_base + bit;
+                        let w = leaf.epochs[p & (Self::L2_LEN - 1)].load(Acquire);
+                        if w != 0 {
+                            out.push((p, w));
+                        }
                     }
-                    page += 1;
+                    page = (word_base + 64).min(l1_end);
                 }
             }
         }
@@ -473,7 +502,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            return leaf[first & (Self::L2_LEN - 1)].load(Acquire) > since;
+            return leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire) > since;
         }
         let mut page = first;
         while page < last {
@@ -497,10 +526,16 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
-                        return true;
+                    let word_base = (page / 64) * 64;
+                    let w_idx = (page & (Self::L2_LEN - 1)) / 64;
+                    let bits = leaf.present[w_idx].load(Acquire) & in_word(word_base, page, l1_end);
+                    for bit in BitsOf(bits) {
+                        let p = word_base + bit;
+                        if leaf.epochs[p & (Self::L2_LEN - 1)].load(Acquire) > since {
+                            return true;
+                        }
                     }
-                    page += 1;
+                    page = (word_base + 64).min(l1_end);
                 }
             }
         }
@@ -1663,6 +1698,9 @@ fn writes_with<T>(
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
+        if j.kept {
+            j.ahead_asked = j.ahead_asked.max(now);
+        }
         (now, of(&j))
     };
     // Noted: what the guards made clean (or know to be placeholder holes) of
@@ -1875,6 +1913,43 @@ impl Bits {
         self.piece(word).is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
     }
 
+    fn piece_or_alloc(&self, word: usize) -> Option<&BitsPiece> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let place = self.0.get(word / Bits::WORDS)?;
+        let ptr = place.load(Acquire);
+        if !ptr.is_null() {
+            // SAFETY: non-null and permanently allocated.
+            return Some(unsafe { &*ptr });
+        }
+        let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+        let raw = Box::into_raw(piece);
+        let chosen = match place.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+            Ok(_) => raw,
+            Err(existing) => {
+                // SAFETY: newly allocated above, never shared after CAS failure.
+                drop(unsafe { Box::from_raw(raw) });
+                existing
+            }
+        };
+        // SAFETY: non-null and permanently allocated.
+        Some(unsafe { &*chosen })
+    }
+
+    /// Sets those of `[first, last)`.
+    fn set_all(&self, first: usize, last: usize) {
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            if let Some(piece) = self.piece_or_alloc(word) {
+                piece[word % Bits::WORDS].fetch_or(mask, std::sync::atomic::Ordering::SeqCst);
+            }
+            block = until;
+        }
+    }
+
     /// Sixty-four of them.
     fn word(&self, word: usize) -> u64 {
         self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst))
@@ -1920,6 +1995,7 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1941,6 +2017,9 @@ impl Bits {
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        if last > Bits::PIECES * Bits::WORDS * 64 {
+            return false;
+        }
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1984,6 +2063,15 @@ static PUBLISHED: Bits = Bits::new();
 /// lock ([`writing`]): some 700 pieces a frame are landed in memory that is
 /// no view.
 static PROTECTED: Bits = Bits::new();
+
+/// Lock-free mirror of [`Guards::absent`] so [`kernel_writing`] can skip
+/// [`GUARDS`] when nothing in its range is known absent.
+static ABSENT: Bits = Bits::new();
+
+/// Active threads in [`guard`] deciding protection or calling `VirtualProtect`;
+/// paired with `KERNEL_ACTIVE` via `SeqCst` to keep [`kernel_writing`] lock-free
+/// when unguarded without risking a race on blocks being guarded.
+static PROTECTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
@@ -2475,10 +2563,9 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
-/// Whether `block` lies in a placeholder: a reservation in which pages come
-/// to be only by mapping a view (or an allocation) in its place, which an
-/// ordinary commit cannot do.
-fn placeholder(block: usize) -> bool {
+/// Whether `block` lies in a placeholder and the exclusive end block of its
+/// containing reservation region (when known).
+fn placeholder_end(block: usize) -> (bool, usize) {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2513,11 +2600,11 @@ fn placeholder(block: usize) -> bool {
     // waiting for it).
     const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
     static UNKNOWN_CLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if reserved_placeholder(block) {
-        return true;
+    if let Some(end) = reserved_placeholder_end(block) {
+        return (true, end);
     }
     if UNKNOWN_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+        return (false, next_reserved_placeholder(block));
     }
     let mut region = Region::default();
     // SAFETY: the answer's room and its size.
@@ -2537,9 +2624,25 @@ fn placeholder(block: usize) -> bool {
                 "the host does not tell placeholders (MemoryRegionInformationEx): the runtime's own reservations are taken instead"
             );
         }
-        return reserved_placeholder(block);
+        return match reserved_placeholder_end(block) {
+            Some(end) => (true, end),
+            None => (false, next_reserved_placeholder(block)),
+        };
     }
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    if status >= 0 && region.region_size != 0 {
+        let end = region.allocation_base.saturating_add(region.region_size) / BLOCK;
+        (region.region_type & PLACEHOLDER_RESERVATION != 0, end.max(block + 1))
+    } else {
+        (false, block + 1)
+    }
+}
+
+/// Whether `block` lies in a placeholder: a reservation in which pages come
+/// to be only by mapping a view (or an allocation) in its place, which an
+/// ordinary commit cannot do.
+#[cfg_attr(not(test), allow(dead_code))]
+fn placeholder(block: usize) -> bool {
+    placeholder_end(block).0
 }
 
 /// The title's placeholder reservations as the runtime made them: start to
@@ -2557,11 +2660,24 @@ pub fn title_placeholder_reserved(at: usize, len: usize) {
     PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
 }
 
-/// Whether `block` lies in a placeholder the runtime reserved.
-fn reserved_placeholder(block: usize) -> bool {
+/// Exclusive end block of the runtime-reserved placeholder holding `block`, if any.
+fn reserved_placeholder_end(block: usize) -> Option<usize> {
     let at = block * BLOCK;
     let held = PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner());
-    held.range(..=at).next_back().is_some_and(|(_, &end)| at + BLOCK <= end)
+    held.range(..=at)
+        .next_back()
+        .filter(|&(_, &end)| at + BLOCK <= end)
+        .map(|(_, &end)| (end / BLOCK).max(block + 1))
+}
+
+/// First block strictly after `block` where a runtime-reserved placeholder begins,
+/// or `usize::MAX` if none follows.
+fn next_reserved_placeholder(block: usize) -> usize {
+    let at = block.saturating_mul(BLOCK);
+    let held = PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    held.range(at.saturating_add(1)..)
+        .next()
+        .map_or(usize::MAX, |(&start, _)| (start / BLOCK).max(block + 1))
 }
 
 /// Whether `[first, last)` overlaps any placeholder the runtime reserved.
@@ -2720,8 +2836,14 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
-/// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+/// block there is. Uses a flat L0 table over the 128 TiB user address space
+/// (`Bits::PIECES`), keeping a sparse `BTreeMap` fallback only for synthetic
+/// block numbers beyond it, and maintains an exact `count` for O(1) `len()`.
+struct Blocks {
+    flat: Vec<Option<Box<[u64; Blocks::WORDS]>>>,
+    high: BTreeMap<usize, Box<[u64; Blocks::WORDS]>>,
+    count: usize,
+}
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -2729,11 +2851,38 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks { flat: Vec::new(), high: BTreeMap::new(), count: 0 }
+    }
+
+    fn piece(&self, piece: usize) -> Option<&[u64; Blocks::WORDS]> {
+        if piece < Bits::PIECES {
+            self.flat.get(piece).and_then(|p| p.as_deref())
+        } else {
+            self.high.get(&piece).map(|p| &**p)
+        }
+    }
+
+    fn piece_mut(&mut self, piece: usize) -> Option<&mut [u64; Blocks::WORDS]> {
+        if piece < Bits::PIECES {
+            self.flat.get_mut(piece).and_then(|p| p.as_deref_mut())
+        } else {
+            self.high.get_mut(&piece).map(|p| &mut **p)
+        }
+    }
+
+    fn piece_or_insert(&mut self, piece: usize) -> &mut [u64; Blocks::WORDS] {
+        if piece < Bits::PIECES {
+            if self.flat.len() <= piece {
+                self.flat.resize_with(piece + 1, || None);
+            }
+            self.flat[piece].get_or_insert_with(|| Box::new([0; Blocks::WORDS]))
+        } else {
+            self.high.entry(piece).or_insert_with(|| Box::new([0; Blocks::WORDS]))
+        }
     }
 
     fn word(&self, word: usize) -> u64 {
-        self.0.get(&(word / Blocks::WORDS)).map_or(0, |piece| piece[word % Blocks::WORDS])
+        self.piece(word / Blocks::WORDS).map_or(0, |piece| piece[word % Blocks::WORDS])
     }
 
     fn contains(&self, block: usize) -> bool {
@@ -2742,27 +2891,79 @@ impl Blocks {
 
     /// Whether it was not there.
     fn insert(&mut self, block: usize) -> bool {
-        let piece = self.0.entry(block / Blocks::IN_PIECE).or_insert_with(|| Box::new([0; Blocks::WORDS]));
-        let word = &mut piece[block % Blocks::IN_PIECE / 64];
-        let was = *word;
-        *word |= 1 << (block % 64);
-        was != *word
+        let idx = block % Blocks::IN_PIECE / 64;
+        let bit = 1u64 << (block % 64);
+        let piece = self.piece_or_insert(block / Blocks::IN_PIECE);
+        let word = &mut piece[idx];
+        let added = *word & bit == 0;
+        *word |= bit;
+        if added {
+            self.count += 1;
+        }
+        added
     }
 
     /// Whether it was there.
     fn remove(&mut self, block: usize) -> bool {
-        let Some(piece) = self.0.get_mut(&(block / Blocks::IN_PIECE)) else {
+        let Some(piece) = self.piece_mut(block / Blocks::IN_PIECE) else {
             return false;
         };
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
-        let was = *word;
-        *word &= !(1 << (block % 64));
-        was != *word
+        let bit = 1u64 << (block % 64);
+        let removed = *word & bit != 0;
+        *word &= !bit;
+        if removed {
+            self.count -= 1;
+        }
+        removed
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        let mut block = blocks.start;
+        let last = blocks.end;
+        while block < last {
+            let piece_idx = block / Blocks::IN_PIECE;
+            let base = piece_idx * Blocks::IN_PIECE;
+            let piece_end = base.saturating_add(Blocks::IN_PIECE).min(last);
+            let piece = self.piece_or_insert(piece_idx);
+            let mut added = 0usize;
+            while block < piece_end {
+                let word_start = block / 64 * 64;
+                let mask = in_word(word_start, block, piece_end);
+                let w = &mut piece[(word_start - base) / 64];
+                let old = *w;
+                let new = old | mask;
+                *w = new;
+                added += (new.count_ones() - old.count_ones()) as usize;
+                block = word_start.saturating_add(64).min(piece_end);
+            }
+            self.count += added;
+        }
+    }
+
+    fn remove_all(&mut self, blocks: std::ops::Range<usize>) {
+        let mut block = blocks.start;
+        let last = blocks.end;
+        while block < last {
+            let piece_idx = block / Blocks::IN_PIECE;
+            let base = piece_idx * Blocks::IN_PIECE;
+            let piece_end = base.saturating_add(Blocks::IN_PIECE).min(last);
+            let Some(piece) = self.piece_mut(piece_idx) else {
+                block = piece_end;
+                continue;
+            };
+            let mut removed = 0usize;
+            while block < piece_end {
+                let word_start = block / 64 * 64;
+                let mask = in_word(word_start, block, piece_end);
+                let w = &mut piece[(word_start - base) / 64];
+                let old = *w;
+                let new = old & !mask;
+                *w = new;
+                removed += (old.count_ones() - new.count_ones()) as usize;
+                block = word_start.saturating_add(64).min(piece_end);
+            }
+            self.count -= removed;
         }
     }
 
@@ -2780,7 +2981,18 @@ impl Blocks {
             Bound::Unbounded => usize::MAX,
         }
         .max(first);
-        self.0.range(first / Blocks::IN_PIECE..=last / Blocks::IN_PIECE).flat_map(move |(&piece, words)| {
+        let first_piece = first / Blocks::IN_PIECE;
+        let last_piece = last / Blocks::IN_PIECE;
+        let flat_end = last_piece.min(self.flat.len().saturating_sub(1));
+        let flat_end_excl = if self.flat.is_empty() { first_piece } else { flat_end + 1 };
+        let flat_iter = (first_piece..flat_end_excl)
+            .filter_map(move |piece| self.flat[piece].as_deref().map(move |words| (piece, words)));
+        let high_iter = if last_piece >= Bits::PIECES && !self.high.is_empty() {
+            Some(self.high.range(first_piece.max(Bits::PIECES)..=last_piece).map(|(&piece, words)| (piece, &**words)))
+        } else {
+            None
+        };
+        flat_iter.chain(high_iter.into_iter().flatten()).flat_map(move |(piece, words)| {
             let base = piece * Blocks::IN_PIECE;
             let from = first.max(base) - base;
             let to = last.min(base + Blocks::IN_PIECE).saturating_sub(base);
@@ -2793,7 +3005,7 @@ impl Blocks {
     }
 
     fn len(&self) -> usize {
-        self.0.values().flat_map(|piece| piece.iter()).map(|word| word.count_ones() as usize).sum()
+        self.count
     }
 
     /// Whether every block of `[first, last)` is there (`range(first..last).count() == last - first`,
@@ -2803,11 +3015,11 @@ impl Blocks {
     fn all(&self, first: usize, last: usize) -> bool {
         let mut block = first;
         while block < last {
-            let Some(piece) = self.0.get(&(block / Blocks::IN_PIECE)) else {
+            let Some(piece) = self.piece(block / Blocks::IN_PIECE) else {
                 return false;
             };
             let base = block / Blocks::IN_PIECE * Blocks::IN_PIECE;
-            let piece_end = (base + Blocks::IN_PIECE).min(last);
+            let piece_end = base.saturating_add(Blocks::IN_PIECE).min(last);
             while block < piece_end {
                 let at = block / 64 * 64;
                 let mask = in_word(at, block, piece_end);
@@ -2928,6 +3140,27 @@ fn hot() -> Option<std::time::Duration> {
     }
 }
 
+/// Active kernel-write block ranges `(first, last)` held outside `GUARDS` so
+/// ordinary [`kernel_writing`] calls on unguarded memory skip `GUARDS`.
+static KERNEL_WRITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static KERNEL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Scopes `PROTECTING > 0` across `guard()`'s decision/protection window.
+struct Protecting;
+
+impl Protecting {
+    fn new() -> Self {
+        PROTECTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Protecting {
+    fn drop(&mut self) {
+        PROTECTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: Blocks,
@@ -2944,11 +3177,8 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
+    /// Blocks the runtime has unmapped in a change not yet done
+    /// ([`title_memory_unmapping`]). Left as they are by [`guard`].
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
@@ -2962,7 +3192,15 @@ struct Guards {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        if self.changing.iter().any(|&(first, last)| (first..last).contains(&block)) {
+            return true;
+        }
+        KERNEL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && KERNEL_WRITES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -3017,7 +3255,6 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -3218,6 +3455,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
                 j.note(other / PAGE, WHOLE, now);
             }
         }
+        if j.kept {
+            j.ahead_asked = j.ahead_asked.max(now);
+        }
     }
     // A placed texture there changes with no descriptor written.
     let aliases = elsewhere.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK));
@@ -3300,6 +3540,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             let dirty = g.clean.word(word) & BESIDE.word(word) & in_word(word * 64, first, last);
             for bit in BitsOf(dirty) {
                 let block = word * 64 + bit;
+                // Clear `PUBLISHED` before taking `BESIDE` so no reader sees
+                // `PUBLISHED == 1 && BESIDE == 0` ahead of the journal note.
+                PUBLISHED.clear(block);
                 if BESIDE.take(block) {
                     put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -3344,8 +3587,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
+        if g.absent.remove(block) {
+            ABSENT.clear(block);
+            if !view {
+                g.foreign.insert(block);
+            }
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -3357,6 +3603,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    let mut protecting = Protecting::new();
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
@@ -3366,8 +3613,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
+            drop(protecting);
             drop(g);
             g = guards_timed();
+            protecting = Protecting::new();
+            soft_cache = None;
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
@@ -3379,7 +3629,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             continue;
         }
-        // Told as written by this, and read by the caller after.
+        // Clear `PUBLISHED` before taking `BESIDE`; caller updates journal and republishes.
+        PUBLISHED.clear(block);
         if BESIDE.take(block) {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3408,6 +3659,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let soft = get_soft(&mut soft_cache, first, last);
         protect(&mut g, from, to, soft);
     }
+    drop(protecting);
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
@@ -3614,7 +3866,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         g.clean.insert_all(from..to);
     };
     // Ahead of the protection (`PROTECTED`).
-    (from..to).for_each(|block| PROTECTED.set(block));
+    PROTECTED.set_all(from, to);
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
     // and the block would count as not there. Nothing writes through one
@@ -3627,29 +3879,51 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         return;
     }
     let mut uncommitted_until = from;
-    for block in from..to {
+    let mut block = from;
+    while block < to {
         if in_books(block) {
             note(g, block, block + 1);
             g.soft.insert(block);
             SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            block += 1;
             continue;
         }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
             note(g, block, block + 1);
+            block += 1;
             continue;
         }
-        PROTECTED.clear(block);
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
         if block < uncommitted_until {
-            g.absent.insert(block);
-            if known_holes() && placeholder(block) {
-                g.held.insert(block);
+            let run_end = uncommitted_until.min(to);
+            let next_soft = soft
+                .iter()
+                .filter(|&&(at, n)| at + n > block * BLOCK)
+                .map(|&(at, _)| at / BLOCK)
+                .filter(|&s| s > block && s < run_end)
+                .min()
+                .unwrap_or(run_end);
+            let (is_ph, ph_end) = if known_holes() {
+                placeholder_end(block)
+            } else {
+                (false, next_soft)
+            };
+            let chunk_end = next_soft.min(ph_end.max(block + 1));
+            PROTECTED.clear_all(block, chunk_end);
+            g.absent.insert_all(block..chunk_end);
+            ABSENT.set_all(block, chunk_end);
+            if is_ph {
+                g.held.insert_all(block..chunk_end);
             }
+            block = chunk_end;
+        } else {
+            PROTECTED.clear(block);
+            block += 1;
         }
     }
 }
@@ -3711,7 +3985,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -3729,7 +4005,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             need_vp.push(block);
         }
     }
-    for block in need_vp {
+    need_vp.sort_unstable();
+    let restore_single = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -3741,7 +4018,47 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
-        PROTECTED.clear(block);
+    };
+    let mut i = 0;
+    while i < need_vp.len() {
+        let run_start = need_vp[i];
+        let mut run_end = run_start + 1;
+        i += 1;
+        while i < need_vp.len() && need_vp[i] == run_end {
+            run_end += 1;
+            i += 1;
+        }
+        if run_end - run_start == 1 {
+            restore_single(run_start);
+            PROTECTED.clear(run_start);
+            continue;
+        }
+        // Only coalesce across pages whose uniform VM protection is verified by `VirtualQuery`
+        // so an adjacent block reassigned with another protection (e.g. executable) is never altered.
+        let mut cur = run_start;
+        while cur < run_end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery((cur * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+            if n != 0 && info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE) {
+                let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK;
+                let chunk_end = run_end.min(region_end.max(cur + 1));
+                if chunk_end - cur > 1 {
+                    let mut old = 0;
+                    let len = (chunk_end - cur) * BLOCK;
+                    // SAFETY: contiguous committed range with verified uniform `PAGE_READONLY | PAGE_READWRITE` protection.
+                    if unsafe { VirtualProtect((cur * BLOCK) as *const _, len, PAGE_READWRITE, &mut old) } != 0 {
+                        PROTECTED.clear_all(cur, chunk_end);
+                        cur = chunk_end;
+                        continue;
+                    }
+                }
+            }
+            restore_single(cur);
+            PROTECTED.clear(cur);
+            cur += 1;
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -3802,6 +4119,21 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     crate::descriptor::host::remapped(at, len);
 }
 
+fn clear_absent_range(g: &mut Guards, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    g.absent.remove_all(first..last);
+    ABSENT.clear_all(first, last);
+    for word in first / 64..last.div_ceil(64) {
+        let mask = g.held.word(word) & in_word(word * 64, first, last);
+        for bit in BitsOf(mask) {
+            PUBLISHED.clear(word * 64 + bit);
+        }
+    }
+    g.held.remove_all(first..last);
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
@@ -3816,23 +4148,26 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&mut g, at, at.saturating_add(len));
-        if len != 0 {
-            // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
-            g.kernel.push((first, last));
+    let last = if len == 0 { first } else { last };
+    if first < last {
+        {
+            KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner()).push((first, last));
+            KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // Pairs with `Protecting::new()` inside `guard()`.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if !light()
+            || PROTECTED.any(first, last)
+            || ABSENT.any(first, last)
+            || PROTECTING.load(std::sync::atomic::Ordering::SeqCst) > 0
+        {
+            let mut g = guards_timed();
+            open(&mut g, at, at.saturating_add(len));
+            clear_absent_range(&mut g, first, last);
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, last)
 }
 
 impl Drop for KernelWrite {
@@ -3840,9 +4175,10 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        let mut active = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = active.iter().position(|&r| r == (self.0, self.1)) {
+            active.swap_remove(i);
+            KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -4367,13 +4703,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
-    let absent: Vec<usize> = g.absent.range(first..end).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
-        }
-    }
+    clear_absent_range(&mut g, first, end);
     let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
     for block in foreign {
         g.foreign.remove(&block);
@@ -4419,13 +4749,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
     BESIDE.clear_all(range.start, range.end);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
-        }
-    }
+    clear_absent_range(&mut g, range.start, range.end);
     let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
     for block in foreign {
         g.foreign.remove(&block);
@@ -7503,5 +7827,121 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+
+    #[test]
+    fn blocks_insert_and_remove_all_track_len() {
+        let mut set = Blocks::new();
+        let high_base = super::Bits::PIECES * Blocks::IN_PIECE + 10;
+        let ranges = [
+            10..20,
+            60..140,
+            Blocks::IN_PIECE - 5..Blocks::IN_PIECE + 70,
+            high_base..high_base + 70,
+        ];
+        let mut expected = std::collections::BTreeSet::new();
+        for r in ranges {
+            set.insert_all(r.clone());
+            expected.extend(r);
+            assert_eq!(set.len(), expected.len());
+        }
+        assert!(set.range(..).eq(expected.iter().copied()));
+        let cuts = [15..65, Blocks::IN_PIECE - 2..Blocks::IN_PIECE + 5, high_base + 5..high_base + 66];
+        for r in cuts {
+            set.remove_all(r.clone());
+            for b in r {
+                expected.remove(&b);
+            }
+            assert_eq!(set.len(), expected.len());
+        }
+        assert!(set.range(..).eq(expected.iter().copied()));
+    }
+
+    #[test]
+    fn bits_set_all_and_clamped_any() {
+        let bits = super::Bits::new();
+        let max_bits = super::Bits::PIECES * super::Bits::WORDS * 64;
+        bits.set_all(120, 260);
+        assert!(bits.all(120, 260));
+        assert!(bits.any(259, max_bits + 100));
+        assert!(!bits.any(260, max_bits + 100));
+        assert!(!bits.all(120, max_bits + 100));
+        bits.clear_all(125, 250);
+        assert!(!bits.all(120, 260));
+        assert!(bits.any(124, 126));
+        assert!(bits.any(250, 251));
+    }
+
+    #[test]
+    fn page_epochs_presence_bitmap_scans() {
+        let epochs = super::PageEpochs::new();
+        let base = 4096;
+        epochs.set(base + 3, 10);
+        epochs.set(base + 70, 25);
+        epochs.set(base + 1100, 12);
+        assert_eq!(epochs.collect_range(base, base + 1200), vec![(base + 3, 10), (base + 70, 25), (base + 1100, 12)]);
+        assert!(epochs.any_after(base, base + 1200, 24));
+        assert!(!epochs.any_after(base, base + 1200, 25));
+        let taken: Vec<_> = (0..1200).map(|_| std::sync::atomic::AtomicU64::new(25)).collect();
+        assert!(epochs.all_within(base, base + 1200, &taken, 0));
+        taken[70].store(24, std::sync::atomic::Ordering::Relaxed);
+        assert!(!epochs.all_within(base, base + 1200, &taken, 0));
+    }
+
+    #[test]
+    fn unguard_preserves_adjacent_non_rw_block_protection() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const BLOCK: usize = super::BLOCK;
+        // SAFETY: test-owned 2-block virtual memory reservation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let b0 = base / BLOCK;
+        let b1 = b0 + 1;
+        let protect_of = |block: usize| -> u32 {
+            // SAFETY: plain zeroed query struct.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: valid test allocation address and output buffer.
+            assert_ne!(unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) }, 0);
+            info.Protect
+        };
+
+        // Case 1: first block is PAGE_READONLY, adjacent block is PAGE_EXECUTE_READ.
+        let mut old = 0;
+        // SAFETY: valid committed pages in test allocation.
+        unsafe {
+            assert_ne!(VirtualProtect((b0 * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old), 0);
+            assert_ne!(VirtualProtect((b1 * BLOCK) as *const _, BLOCK, PAGE_EXECUTE_READ, &mut old), 0);
+        }
+        {
+            let mut g = super::guards();
+            g.protected.insert_all(b0..b1 + 1);
+            super::PROTECTED.set_all(b0, b1 + 1);
+            super::unguard(&mut g, &[b0, b1]);
+        }
+        assert_eq!(protect_of(b0), PAGE_READWRITE);
+        assert_eq!(protect_of(b1), PAGE_EXECUTE_READ);
+        assert!(!super::PROTECTED.any(b0, b1 + 1));
+
+        // Case 2: first block is PAGE_EXECUTE_READ, adjacent block is PAGE_READONLY.
+        // SAFETY: valid committed pages in test allocation.
+        unsafe {
+            assert_ne!(VirtualProtect((b0 * BLOCK) as *const _, BLOCK, PAGE_EXECUTE_READ, &mut old), 0);
+            assert_ne!(VirtualProtect((b1 * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old), 0);
+        }
+        {
+            let mut g = super::guards();
+            g.protected.insert_all(b0..b1 + 1);
+            super::PROTECTED.set_all(b0, b1 + 1);
+            super::unguard(&mut g, &[b0, b1]);
+        }
+        assert_eq!(protect_of(b0), PAGE_EXECUTE_READ);
+        assert_eq!(protect_of(b1), PAGE_READWRITE);
+        assert!(!super::PROTECTED.any(b0, b1 + 1));
+
+        // SAFETY: frees our entire test reservation.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
     }
 }

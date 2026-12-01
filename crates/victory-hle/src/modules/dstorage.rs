@@ -2447,7 +2447,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
+        let mut packed = Scratch::reused(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
@@ -2565,7 +2565,7 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    let mut bytes = Scratch::reused(size);
     read_into_owned(request, &mut bytes.bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2677,7 +2677,20 @@ fn buffers_on() -> bool {
 
 impl Scratch {
     /// `len` zero bytes.
+    #[cfg(test)]
     fn zeroed(len: usize) -> Scratch {
+        let mut s = Self::take(len);
+        s.bytes.fill(0);
+        s
+    }
+
+    /// `len` bytes from a pooled buffer when possible, zeroing only any newly
+    /// grown tail beyond its previous length (for callers that overwrite every byte).
+    fn reused(len: usize) -> Scratch {
+        Self::take(len)
+    }
+
+    fn take(len: usize) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
             return Scratch { bytes: vec![0; len], keep: false };
         }
@@ -2689,8 +2702,7 @@ impl Scratch {
         if let Some(bytes) = &spare {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
-        let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
+        let mut bytes = if let Some(bytes) = spare {
             bytes
         } else {
             // Room for the next larger request too.
@@ -2899,7 +2911,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = Scratch::zeroed(len);
+    let mut data = Scratch::reused(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -4647,6 +4659,27 @@ mod tests {
             let held: Vec<Scratch> = (0..SPARE_COUNT + 2).map(|_| Scratch::zeroed(70_000)).collect();
             drop(held);
             assert_eq!(SPARE.with_borrow(|s| s.0.len()), SPARE_COUNT);
+        })
+        .join()
+        .expect("the worker");
+    }
+
+    #[test]
+    fn a_reused_spare_skips_zero_fill_and_zeros_grown_tail() {
+        std::thread::spawn(|| {
+            let mut first = Scratch::reused(80_000);
+            first.fill(0xCD);
+            let at = first.as_ptr();
+            drop(first);
+            let second = Scratch::reused(70_000);
+            assert_eq!(second.as_ptr(), at);
+            assert_eq!(second.len(), 70_000);
+            assert!(second[..70_000].iter().all(|&b| b == 0xCD));
+            drop(second);
+            let grown = Scratch::reused(80_000);
+            assert_eq!(grown.as_ptr(), at);
+            assert!(grown[..70_000].iter().all(|&b| b == 0xCD));
+            assert!(grown[70_000..80_000].iter().all(|&b| b == 0));
         })
         .join()
         .expect("the worker");

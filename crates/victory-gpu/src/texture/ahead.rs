@@ -18,7 +18,7 @@
 //! the first-upload path but limiting its backlog and spacing COPY submissions.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -34,6 +34,9 @@ pub(crate) const NONE: u8 = 0;
 const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
+/// Transitional state while `claim` stages a texture before publishing it into
+/// `ON_THEIR_WAY` and flipping `ahead` to `PENDING`.
+const CLAIMING: u8 = 4;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
@@ -233,9 +236,18 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+    loop {
+        match copy.ahead.load(Acquire) {
+            CLAIMING => std::thread::yield_now(),
+            PENDING => {
+                let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(found) = way.iter().find(|(serial, _)| *serial == copy.serial) {
+                    return Some(Taken::Known(found.1.clone()));
+                }
+                break;
+            }
+            _ => break,
+        }
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
@@ -251,16 +263,26 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if copy.ahead.compare_exchange(NONE, CLAIMING, AcqRel, Acquire).is_err() {
         return turned_down();
     }
+    struct ClaimGuard(Arc<crate::resource::HostTexture>, bool);
+    impl Drop for ClaimGuard {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = self.0.ahead.compare_exchange(CLAIMING, LISTED, AcqRel, Relaxed);
+            }
+        }
+    }
+    let mut claiming = ClaimGuard(copy.clone(), true);
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        claiming.1 = false;
+        copy.ahead.store(LISTED, Release);
         return turned_down();
     };
     let bytes = staging.read as u64;
@@ -269,7 +291,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let limit = most.min(admit_bytes());
         if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
             DEFERRED_BYTES.fetch_add(bytes, Relaxed);
-            copy.ahead.store(LISTED, Relaxed);
+            claiming.1 = false;
+            copy.ahead.store(LISTED, Release);
             return turned_down();
         }
     }
@@ -283,7 +306,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        IN_FLIGHT.store(way.len(), Release);
+        // Publish `PENDING` while `way` holds the job so `listed()` never sees
+        // `PENDING` without finding the job in `ON_THEIR_WAY`.
+        claiming.1 = false;
+        job.copy.ahead.store(PENDING, Release);
     }
     Some(Taken::New(job))
 }
@@ -316,8 +343,12 @@ pub(crate) fn drain() -> usize {
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
-        return;
+    loop {
+        match copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) {
+            Err(CLAIMING) => std::thread::yield_now(),
+            Err(PENDING) => break,
+            _ => return,
+        }
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,10 +435,13 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    fail_jobs(jobs);
+                }
             }
-            finish(jobs);
         }
     }
 
@@ -517,10 +551,23 @@ fn finish(jobs: Vec<Arc<Job>>) {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        IN_FLIGHT.store(way.len(), Release);
         LANDED.notify_all();
     }
     crate::descriptor::host::flip_now();
+}
+
+/// Releases failed batch jobs without marking them uploaded or running flips.
+fn fail_jobs(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        let _ = job.copy.ahead.compare_exchange(PENDING, NONE, AcqRel, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    IN_FLIGHT.store(way.len(), Release);
+    LANDED.notify_all();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -537,7 +584,7 @@ pub(crate) fn is_pending(copy: &HostTexture) -> bool {
 }
 
 fn is_pending_state(state: u8) -> bool {
-    state == PENDING
+    state == PENDING || state == CLAIMING
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -708,6 +755,33 @@ mod tests {
         send(&job);
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
+        assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn fail_jobs_resets_pending_state_and_wakes_waiters() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: test-owned virtual memory for placing the synthetic texture.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        assert_eq!(copy.ahead.load(Acquire), PENDING);
+        fail_jobs(vec![job.clone()]);
+        assert_eq!(copy.ahead.load(Acquire), NONE);
+        assert!(!job.staging.uploaded.load(Relaxed));
+        assert!(!ran.load(Acquire));
         assert_eq!(drain(), 0);
     }
 }

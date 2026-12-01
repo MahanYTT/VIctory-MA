@@ -334,6 +334,8 @@ struct Region {
     /// The title addresses the run is shown at, 64 KiB aligned.
     start: u64,
     end: u64,
+    /// Original section key passed to [`title_memory_section`].
+    section: usize,
     heap: ID3D12Heap,
     view: std::sync::Arc<SectionView>,
 }
@@ -363,13 +365,13 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
     };
     let (first, run_bytes, run_offset) = (stretch.first, stretch.bytes, stretch.offset);
     let run_section = stretch.section as usize;
+    let original_section = stretch.original_section;
     let (area_start, area_bytes, section_offset) = if run_bytes as u64 <= REGION_MOST {
         (first as u64, run_bytes as u64, run_offset)
     } else {
-        let Cover::Run(section, offset) = cover(at as usize, (end - at) as usize) else {
-            return Err((NoDirect::NotOpenable, "not one run of one section".to_owned()));
+        let Some(offset) = at.checked_sub(first as u64).and_then(|delta| run_offset.checked_add(delta)) else {
+            return Err((NoDirect::NotOpenable, "offset outside run".to_owned()));
         };
-        debug_assert_eq!(section, run_section);
         (at, end - at, offset)
     };
     let area_bytes = area_bytes as usize;
@@ -383,7 +385,7 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
         Ok(heap) => heap,
         Err(e) => return Err((NoDirect::HostRefused, format!("refused by the host: {e}"))),
     };
-    regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: view.clone() });
+    regions.push(Region { start: area_start, end: area_start + area_bytes as u64, section: original_section, heap: heap.clone(), view: view.clone() });
     Ok((heap, view, area_start))
 }
 
@@ -656,22 +658,34 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// In particular, disk-backed mappings under Wine are never eligible even
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: keep old views tied to their old
-    // generation so they cannot inherit this section's eligibility.
-    v.whole.retain(|w| w.0 != section);
-    v.next_generation = v.next_generation.wrapping_add(1).max(1);
-    let generation = v.next_generation;
-    v.sections.push((section, bytes, native_importable, generation));
+    let evicted = {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        // A handle's number given out again: keep old views tied to their old
+        // generation so they cannot inherit this section's eligibility, and unmap
+        // any retained whole-section mapping instead of leaking it.
+        let evicted = v.whole.iter().position(|w| w.0 == section).map(|i| v.whole.swap_remove(i).1);
+        v.next_generation = v.next_generation.wrapping_add(1).max(1);
+        let generation = v.next_generation;
+        v.sections.push((section, bytes, native_importable, generation));
+        evicted
+    };
+    if let Some(base) = evicted.filter(|&base| base != 0) {
+        // SAFETY: whole-section mapping created by `beside` for the old handle instance.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
-    // Nothing of ours may outlive the section: the port's regions over it are forgotten here
-    // (their views stay mapped only while placed buffers hold them).
+    // Nothing of ours may outlive the section: both inplace and port regions
+    // over it are forgotten here (views stay mapped while placed buffers hold them).
+    {
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        regions.retain(|r| r.section != section);
+    }
     crate::port::section_gone(section);
     let whole = {
         let mut v = views_mut();
@@ -1028,6 +1042,7 @@ pub(crate) struct NativeStretch {
     pub(crate) first: usize,
     pub(crate) bytes: usize,
     pub(crate) section: windows_sys::Win32::Foundation::HANDLE,
+    pub(crate) original_section: usize,
     pub(crate) offset: u64,
 }
 
@@ -1089,6 +1104,7 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
         first,
         bytes,
         section: duplicate,
+        original_section: section,
         offset,
     })
 }

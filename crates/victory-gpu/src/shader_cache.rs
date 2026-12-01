@@ -482,6 +482,53 @@ fn entry_name(path: &std::path::Path) -> String {
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC_V2: &[u8; 4] = b"VSH2";
+const MAX_V2_UNPACKED: usize = 64 << 20;
+
+/// Fast zlib level-1 compression used for shader cache, known-shader store, and replay frames.
+pub(crate) fn pack_zlib(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (packed, rc) = zlib_rs::compress_slice(&mut buf, raw, zlib_rs::DeflateConfig::new(1));
+    (rc == zlib_rs::ReturnCode::Ok).then(|| packed.to_vec())
+}
+
+/// Exact-length zlib inflation for compressed GPU caches and replay frames.
+pub(crate) fn unpack_zlib(packed: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    if expected_len == 0 {
+        let mut state = zlib_rs::Inflate::new(true, 15);
+        let mut scratch = [0u8; 1];
+        let Ok(zlib_rs::Status::StreamEnd) = state.decompress(packed, &mut scratch, zlib_rs::InflateFlush::NoFlush) else {
+            return None;
+        };
+        return (state.total_out() == 0 && state.total_in() as usize == packed.len()).then(Vec::new);
+    }
+    let mut out = vec![0u8; expected_len];
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    let status = loop {
+        match state.decompress(&packed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush) {
+            Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+            Ok(zlib_rs::Status::Ok) => {
+                let next_in = state.total_in() as usize;
+                let next_out = state.total_out() as usize;
+                if next_in == in_pos && next_out == out_pos {
+                    break Ok(zlib_rs::Status::BufError);
+                }
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            other => break other,
+        }
+    };
+    match status {
+        Ok(zlib_rs::Status::StreamEnd)
+            if state.total_out() as usize == expected_len && state.total_in() as usize == packed.len() =>
+        {
+            Some(out)
+        }
+        _ => None,
+    }
+}
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -539,8 +586,23 @@ fn ray_queries_len(q: &victory_shader::emit::RayQueries) -> usize {
     16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
 }
 
-/// Little-endian words and length-prefixed lists.
+/// Uncompressed `VSH1` encoding followed by `VSH2` compression when smaller.
 fn encode(s: &HostShader) -> Vec<u8> {
+    let raw = encode_raw(s);
+    if let Some(packed) = pack_zlib(&raw)
+        && 8 + packed.len() < raw.len()
+    {
+        let mut out = Vec::with_capacity(8 + packed.len());
+        out.extend_from_slice(MAGIC_V2);
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+        return out;
+    }
+    raw
+}
+
+/// Little-endian words and length-prefixed lists (`VSH1`).
+fn encode_raw(s: &HostShader) -> Vec<u8> {
     // Allocate once; avoid growing and copying a potentially large DXIL
     // payload when its metadata is appended.
     let mut out = Vec::with_capacity(encoded_len(s));
@@ -615,6 +677,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
 }
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
+    let owned;
+    let payload = if bytes.get(..4) == Some(MAGIC_V2.as_slice()) {
+        let len_bytes: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+        let raw_len = u32::from_le_bytes(len_bytes) as usize;
+        if raw_len > MAX_V2_UNPACKED {
+            return None;
+        }
+        owned = unpack_zlib(bytes.get(8..)?, raw_len)?;
+        owned.as_slice()
+    } else {
+        bytes
+    };
+    decode_raw(payload)
+}
+
+fn decode_raw(bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -755,7 +833,7 @@ mod tests {
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
         let plain = shader();
-        assert_eq!(encode(&plain).len(), encoded_len(&plain));
+        assert_eq!(encode_raw(&plain).len(), encoded_len(&plain));
         let mut lifted = shader();
         lifted.ray_queries = victory_shader::emit::RayQueries {
             tlas_srvs: vec![(victory_shader::emit::SLOT_TLAS_BASE, 1, 16)],
@@ -763,12 +841,30 @@ mod tests {
             lifted: [2, 0],
             why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
         };
-        let bytes = encode(&lifted);
+        let bytes = encode_raw(&lifted);
         assert_eq!(bytes.len(), encoded_len(&lifted));
         let back = decode(&bytes).expect("decoded");
         assert_eq!(back.ray_queries, lifted.ray_queries);
-        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
+        assert_eq!(decode(&encode_raw(&plain)).expect("decoded").ray_queries, Default::default());
         assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+    }
+
+    #[test]
+    fn vsh2_compresses_compressible_dxil_and_decodes_both_formats() {
+        let mut s = shader();
+        s.dxil = vec![0x41u8; 4096];
+        let v1 = encode_raw(&s);
+        let v2 = encode(&s);
+        assert_eq!(&v1[..4], b"VSH1");
+        assert_eq!(&v2[..4], b"VSH2");
+        assert!(v2.len() < v1.len() / 2);
+        assert_eq!(decode(&v1), Some(s.clone()));
+        assert_eq!(decode(&v2), Some(s));
+        // Truncated or oversized VSH2 headers degrade cleanly to None.
+        assert!(decode(&v2[..v2.len() - 1]).is_none());
+        let mut bad_len = v2.clone();
+        bad_len[4..8].copy_from_slice(&((MAX_V2_UNPACKED as u32) + 1).to_le_bytes());
+        assert!(decode(&bad_len).is_none());
     }
 
     #[test]
@@ -941,8 +1037,11 @@ mod tests {
         large.user_data = (0..513).map(|_| shader().user_data.remove(0)).collect();
         large.samplers = vec![[1, 2, 3, 4]; 257];
         large.root_indexed_views = (0..513).map(|_| shader().root_indexed_views.remove(0)).collect();
+        let raw = encode_raw(&large);
+        assert_eq!(raw.len(), encoded_len(&large));
+        assert_eq!(decode(&raw), Some(large.clone()));
         let encoded = encode(&large);
-        assert_eq!(encoded.len(), encoded_len(&large));
+        assert!(encoded.len() < raw.len());
         assert_eq!(decode(&encoded), Some(large));
 
         let mut empty = shader();
@@ -961,7 +1060,7 @@ mod tests {
     #[test]
     fn impossible_record_counts_and_all_truncated_prefixes_are_rejected() {
         let s = shader();
-        let bytes = encode(&s);
+        let bytes = encode_raw(&s);
         let user = 12 + s.dxil.len();
         let samplers = user + 4 + 16 * s.user_data.len();
         let static_samplers = samplers + 4 + 16 * s.samplers.len();

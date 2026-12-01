@@ -2860,9 +2860,9 @@ impl State {
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
-        // Reset cached per-recording host bindings when switching lists or epochs,
-        // including compute dispatches that call `bind` without `prepare_for`.
-        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        // Reset cached per-recording host bindings when switching lists or
+        // binding epochs (reset, mirror/ambient, depth-twin, mesh-rest).
+        let list_now = (std::ptr::from_ref(list) as usize, list.bindings_epoch());
         if self.host_list != list_now {
             self.host_list = list_now;
             self.host_pipeline = 0;
@@ -5244,6 +5244,7 @@ impl State {
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
         {
+            list.changed_bindings();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -5300,7 +5301,8 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too = *ALPHA_TOO.get_or_init(|| !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0"));
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -7380,6 +7382,7 @@ impl State {
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
+                list.changed_bindings();
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

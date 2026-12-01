@@ -51,7 +51,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let texture_limit = texture_spares_for(
+        memory,
+        limit,
+        spare_scale().then(ahead),
+        crate::streamline::framegen_vram_paused(),
+    );
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -85,6 +90,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn spare_scale() -> bool {
     static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+}
+
+fn texture_spares_for(
+    memory: Option<[u64; 4]>,
+    limit: usize,
+    ripe_ahead: Option<usize>,
+    fg_vram_paused: bool,
+) -> usize {
+    if fg_vram_paused || memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget) {
+        0
+    } else {
+        texture_spares(memory, limit, ripe_ahead)
+    }
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -239,12 +257,15 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// Finds the lowest `(start, size, aligned_at)` for `len` bytes at a multiple of `align`.
+    fn find(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    fn take_found(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -252,7 +273,13 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.find(len, align)?;
+        Some(self.take_found(start, size, at, len))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -388,33 +415,37 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+        let fullest = fullest_first();
+        let mut best_ripe: Option<(usize, u64, (u64, u64, u64))> = None;
+        let mut best_unripe: Option<(usize, u64, (u64, u64, u64))> = None;
+        for (i, slot) in self.blocks.iter().enumerate() {
+            let Some(block) = slot.as_ref() else { continue };
+            if ripe.is(block) {
+                if best_ripe.is_none_or(|(_, best_held, _)| fullest && block.held > best_held)
+                    && let Some(place) = block.free.find(len, align)
+                {
+                    best_ripe = Some((i, block.held, place));
+                    if !fullest {
+                        break;
+                    }
+                }
+            } else if ripe.ahead > 0
+                && best_ripe.is_none()
+                && best_unripe.is_none_or(|(_, best_made, _)| block.made < best_made)
+                && let Some(place) = block.free.find(len, align)
             {
-                found = Some((i, start));
-                break;
+                best_unripe = Some((i, block.made, place));
             }
         }
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
-        }
-        if found.is_some() {
+        let chosen = best_ripe.or(best_unripe).map(|(i, _, (start, size, at))| {
+            let block = self.blocks[i].as_mut().expect("block present");
+            let offset = block.free.take_found(start, size, at, len);
+            (i, offset)
+        });
+        if chosen.is_some() {
             self.free_bytes -= len;
         }
-        Some(found)
+        Some(chosen)
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -1850,6 +1881,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_texture_blocks_drop_to_zero_over_budget_or_fg_vram_pause() {
+        let gib = 1u64 << 30;
+        let under = Some([14 * gib, 10 * gib, 0, 0]);
+        let over = Some([14 * gib, 14 * gib, 0, 0]);
+        assert!(texture_spares_for(under, SPARE_KEPT, Some(DEFAULT_RIPE_BLOCKS), false) > 0);
+        assert_eq!(texture_spares_for(under, SPARE_KEPT, Some(DEFAULT_RIPE_BLOCKS), true), 0);
+        assert_eq!(texture_spares_for(over, SPARE, Some(DEFAULT_RIPE_BLOCKS), false), 0);
+    }
+
+    #[test]
     fn texture_scaling_does_not_trim_more_staging_or_buffer_blocks() {
         let memory = Some([8 << 30, 1 << 30, 0, 0]);
         let limit = spares(memory, true);
@@ -2375,5 +2416,38 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn cut_picks_fullest_ripe_or_oldest_unripe_with_lowest_index_tiebreak() {
+        let mut pool = Pool::<()>::new(8);
+        let mk = |held: u64, made: u64| {
+            let mut free = Ranges::new(BLOCK);
+            if held > 0 {
+                free.take(held, 1);
+            }
+            Some(Block {
+                memory: (),
+                free,
+                size: BLOCK,
+                used_to: held,
+                made,
+                since: 0,
+                held,
+            })
+        };
+        pool.blocks = vec![mk(1024, 5), mk(4096, 5), mk(4096, 5)];
+        pool.free_bytes = 3 * BLOCK - 1024 - 8192;
+        let ripe = Ripe { started: 10, finished: 10, ahead: 1 };
+        let (idx, _) = pool.cut(512, 1, 0, ripe).unwrap().unwrap();
+        assert_eq!(idx, if fullest_first() { 1 } else { 0 });
+
+        // With all blocks unripe and ahead > 0, pick the lowest `made` (tie -> lowest index).
+        let mut unripe_pool = Pool::<()>::new(8);
+        unripe_pool.blocks = vec![mk(0, 20), mk(0, 12), mk(0, 12)];
+        unripe_pool.free_bytes = 3 * BLOCK;
+        let unripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        let (u_idx, _) = unripe_pool.cut(512, 1, 0, unripe).unwrap().unwrap();
+        assert_eq!(u_idx, 1);
     }
 }
