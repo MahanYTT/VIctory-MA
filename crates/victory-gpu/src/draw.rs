@@ -4622,7 +4622,7 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            let mut small_made_here = false;
+            let mut small_reuse_only = false;
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = None;
@@ -4719,46 +4719,44 @@ impl State {
                             }
                         }
                     }
-                    // Not admitted whole: the texture is made from its small
-                    // levels instead of waiting (`resource::make_small`), so
-                    // its slot shows it, blurred, not the neutral texture or
-                    // the texture it showed before; it grows when there is
-                    // room (`resource::grow_small`).
-                    let small = first_upload.is_none()
-                        && if small_made >= SMALL_PER_PASS {
-                            crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
-                            false
-                        } else if !crate::resource::small_room(memory) {
-                            crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
-                            false
-                        } else {
-                            match held.as_deref() {
-                                Some(View::Shader(object, _)) => rest(1, || crate::resource::make_small(*object as This)),
-                                // A texture placed in the title's heap (what
-                                // the title streams in, a face's skin among
-                                // them): its resource, as `placed_texture`
-                                // finds it.
-                                Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
-                                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                                    crate::resource::texture_at(address, resource).is_some_and(crate::resource::make_small)
-                                }),
-                                other => {
-                                    crate::resource::SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
-                                    let kind = match other {
-                                        None => 0,
-                                        Some(View::Placed(false, ..)) => 1,
-                                        Some(View::Unordered(..) | View::Placed(true, ..)) => 2,
-                                        Some(_) => 3,
-                                    };
-                                    crate::resource::SMALL_NO_VIEW[kind].fetch_add(1, Ordering::Relaxed);
-                                    false
-                                }
+                    // A rewritten view can still use the same host copy
+                    // even when a new small copy would exceed the budget.
+                    let small_room = first_upload.is_none()
+                        && small_made < SMALL_PER_PASS
+                        && crate::resource::small_room(memory);
+                    let small = if first_upload.is_none() {
+                        match held.as_deref() {
+                            Some(View::Shader(object, _)) => rest(1, || crate::resource::make_small(*object as This, small_room)),
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at_with(address, resource, small_room)
+                                    .and_then(|object| crate::resource::make_small(object, small_room))
+                            }),
+                            other => {
+                                crate::resource::SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+                                let kind = match other {
+                                    None => 0,
+                                    Some(View::Placed(false, ..)) => 1,
+                                    Some(View::Unordered(..) | View::Placed(true, ..)) => 2,
+                                    Some(_) => 3,
+                                };
+                                crate::resource::SMALL_NO_VIEW[kind].fetch_add(1, Ordering::Relaxed);
+                                None
                             }
-                        };
-                    if small {
-                        small_made += 1;
-                        small_made_here = true;
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(copy) = small {
+                        small_made += u32::from(copy == crate::resource::SmallCopy::New);
+                        // If the copy is retired before mirroring, the slot
+                        // must still stay within the admission budget.
+                        small_reuse_only = !small_room || !crate::resource::small_under_ceiling(memory);
                     } else if first_upload.is_none() {
+                        if !small_room {
+                            let reason = if small_made >= SMALL_PER_PASS { 7 } else { 8 };
+                            crate::resource::SMALL_WHY[reason].fetch_add(1, Ordering::Relaxed);
+                        }
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4806,7 +4804,7 @@ impl State {
                 && ((first_upload.is_some()
                     && (crate::resource::first_upload_reuse_only(memory)
                         || !crate::resource::dynamic_texture_cap_fits(memory, placed_len)))
-                    || (small_made_here && !crate::resource::small_under_ceiling(memory)));
+                    || small_reuse_only);
             let _texture_budget = crate::pool::restrict_texture_growth(reuse_only);
             let upload_budget = first_upload
                 .filter(|_| frame_pass && crate::toggled!("VICTORY_FIRST_UPLOAD_VRAM_GUARD"))

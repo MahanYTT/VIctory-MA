@@ -1854,9 +1854,10 @@ pub(crate) static SMALL_COUNTS_WHOLE: std::sync::atomic::AtomicU64 = std::sync::
 /// host copy; refused; no smaller level the host can begin at; then, counted
 /// by the pass (`draw.rs`): the pass's count reached, the card past 97 % with
 /// the blocks' free part, the slot's view neither a shader view of a texture
-/// nor a view of a texture placed in the title's heap.
+/// nor a view of a texture placed in the title's heap; an existing host
+/// copy was reused while new small copies were blocked.
 #[cfg(windows)]
-pub(crate) static SMALL_WHY: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) static SMALL_WHY: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// Of the slots counted as with no texture view in [`SMALL_WHY`]: no view
 /// read; a view of a buffer; an unordered access view; another view.
@@ -1869,18 +1870,22 @@ pub(crate) fn small_waiting() -> usize {
     SMALL.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// The card has no room for new textures (`room`): title texture `this`,
-/// which has no host copy yet, gets one of its small levels only
-/// ([`small_base`]), and is grown when there is room ([`grow_small`]).
-/// False if it cannot be (not a placed 2D texture the title fills with
-/// several levels, it has a host copy, the switch is off): it waits for room
-/// as before.
 #[cfg(windows)]
-pub(crate) fn make_small(this: This) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SmallCopy {
+    Existing,
+    New,
+}
+
+/// When the card is full, reuse an existing copy or, if `can_allocate`,
+/// admit a new copy with only its small levels ([`small_base`]).
+/// Copies made small grow when there is room ([`grow_small`]).
+#[cfg(windows)]
+pub(crate) fn make_small(this: This, can_allocate: bool) -> Option<SmallCopy> {
     use std::sync::atomic::Ordering::Relaxed;
     let why = |reason: usize| {
         SMALL_WHY[reason].fetch_add(1, Relaxed);
-        false
+        None
     };
     if this.is_null() || !small_when_full() {
         return why(0);
@@ -1904,19 +1909,25 @@ pub(crate) fn make_small(this: This) -> bool {
     // views do not replace it (`want_level`) before there is room.
     if let Some((host, _)) = made.as_ref() {
         SMALL_WHY[4].fetch_add(1, Relaxed);
+        if !can_allocate {
+            SMALL_WHY[10].fetch_add(1, Relaxed);
+        }
         if host.base > 0 && r.host.small.load(Relaxed) == 0 {
             r.host.small.store(host.base, Relaxed);
             drop(made);
             SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
             SMALL_COUNTS[0].fetch_add(1, Relaxed);
         }
-        return true;
+        return Some(SmallCopy::Existing);
+    }
+    if !can_allocate {
+        return None;
     }
     if r.host.creation.load(Relaxed) == CREATION_REFUSED {
         return why(5);
     }
     if r.host.small.load(Relaxed) != 0 || r.host.grown.load(Relaxed) {
-        return true;
+        return Some(SmallCopy::New);
     }
     let base = small_base(&r.desc, small_copy_most());
     if base == 0 {
@@ -1925,7 +1936,7 @@ pub(crate) fn make_small(this: This) -> bool {
         // 267,009 such refusals, each slot neutral while the card was full).
         if footprint(&r.desc).is_some_and(|f| f.size <= small_copy_most()) {
             SMALL_COUNTS_WHOLE.fetch_add(1, Relaxed);
-            return true;
+            return Some(SmallCopy::New);
         }
         return why(6);
     }
@@ -1933,7 +1944,7 @@ pub(crate) fn make_small(this: This) -> bool {
     drop(made);
     SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
     SMALL_COUNTS[0].fetch_add(1, Relaxed);
-    true
+    Some(SmallCopy::New)
 }
 
 /// With room again: textures made small ([`make_small`]) get the levels
@@ -6843,6 +6854,13 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    texture_at_with(address, desc, true)
+}
+
+/// Resolve the same resource as `texture_at`, optionally without making a
+/// new title resource. A descriptor can probe for reuse at the VRAM limit.
+#[cfg(windows)]
+pub(crate) fn texture_at_with(address: u64, desc: &[u32; 14], create: bool) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -6881,7 +6899,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // so far at this address) scan on every new raw description -- does
     // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
+    if create && raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -6897,6 +6915,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
+    }
+    if !create {
+        return None;
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -7700,9 +7721,27 @@ mod tests {
         let r = resource(tex);
         r.host.small.store(0, Relaxed);
         r.host.grown.store(true, Relaxed);
-        assert!(make_small(tex));
+        assert_eq!(make_small(tex, true), Some(SmallCopy::New));
         assert_eq!(r.host.small.load(Relaxed), 0, "grown texture must stay at full levels");
         r.host.grown.store(false, Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_texture_can_reuse_its_host_copy_when_small_allocations_are_blocked() {
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x7_0001, 28, 1, 0, 0x105, 0, 0];
+        let address = 0x77_0001_0000;
+        assert!(texture_at_with(address, &desc, false).is_none());
+        let tex = texture_at(address, &desc).unwrap();
+        assert_eq!(texture_at_with(address, &desc, false), Some(tex));
+        if !small_when_full() || !lazy() || crate::host::host().is_none() {
+            return;
+        }
+        assert_eq!(make_small(tex, false), None);
+        assert!(made_copy(tex).is_none());
+        let copy = host_copy(tex).expect("a 64x64 host copy");
+        assert_eq!(make_small(tex, false), Some(SmallCopy::Existing));
+        assert!(std::sync::Arc::ptr_eq(&copy, &made_copy(tex).unwrap()));
     }
 
     /// The largest levels left out so that no side passes the cap; the last level stays.

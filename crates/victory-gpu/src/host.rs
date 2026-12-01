@@ -16859,7 +16859,8 @@ impl Meter {
                                  start: {}, grown to their levels since {}, gone before they grew {}; waiting to grow now {}; \
                                  not made small: switch off {}, not filled by the title {}, not placed {}, an alias {}, refused \
                                  {}, no smaller level {}, the pass's count reached {}, the card past 97 % {}, no texture view {} \
-                                 (none {}, of a buffer {}, unordered {}, other {}); shown from the host copy they had {}; made \
+                                 (none {}, of a buffer {}, unordered {}, other {}); shown from the host copy they had {} \
+                                 ({} while new small copies blocked); made \
                                  whole, small whole {}",
                                 s[0],
                                 s[1],
@@ -16879,6 +16880,7 @@ impl Meter {
                                 v[2],
                                 v[3],
                                 w[4],
+                                w[10],
                                 crate::resource::SMALL_COUNTS_WHOLE.load(Ordering::Relaxed)
                             );
                         }
