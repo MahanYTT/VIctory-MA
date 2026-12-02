@@ -447,6 +447,38 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The keys (as the early list writes them) of the pipelines known in `dir`
+/// that a run waits for when one is first asked for: compute pipelines, and
+/// passes over the screen without a mesh stage (`victory warm --waited`).
+pub fn waited(dir: &Path) -> HashSet<String> {
+    let mut all = HashSet::new();
+    let _ = walk_pipelines(dir, |_, e| {
+        if waited_entry(e) == Some(true)
+            && let Some(id) = e.get(..16)
+        {
+            all.insert(id.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    });
+    all
+}
+
+fn waited_entry(entry: &[u8]) -> Option<bool> {
+    let mut rest = entry.get(16..)?;
+    let (&count, after) = rest.split_first()?;
+    rest = after;
+    let mut stages = Vec::new();
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        stages.push(*STAGES.get(usize::from(head[0] & !MASKED_STAGE))?);
+        rest = after;
+    }
+    let (&graphics, rest) = rest.split_first()?;
+    Some(match graphics {
+        0 => !stages.is_empty() && stages.iter().all(|&s| s == "compute"),
+        _ => !stages.contains(&"mesh") && GraphicsState::get(rest)?.screen_pass(),
+    })
+}
+
 /// Fast pre-D3D12 translator key for `victory play`'s warmup mark: depends on
 /// the shader translator fingerprint (`VICTORY_TRANSLATOR`), the GPU adapter
 /// name, driver version, and shader-translation switches, never on `victory.exe`'s

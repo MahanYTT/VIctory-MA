@@ -26,6 +26,8 @@ pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
 #[cfg(windows)]
+pub mod cbv_align;
+#[cfg(windows)]
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

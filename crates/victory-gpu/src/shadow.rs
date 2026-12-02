@@ -164,6 +164,11 @@ enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
     File { _storage: crate::fileback::MappedStorage, size: u64 },
+    /// `VICTORY_PAGE_BUFFERS=3`: the mirror of a window written straight into its tiles
+    /// (`crate::pagebuf::Paged::write_direct`), which needs none while no shader writes it: an
+    /// address range reserved, its pages committed only when the window leaves the direct way
+    /// ([`Shadow::end_direct`], [`CardCpu::commit`]). Until then nothing reads or writes it.
+    Lazy { address: usize, size: u64, committed: std::sync::atomic::AtomicBool },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -210,11 +215,64 @@ impl CardCpu {
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TitleCopy);
         Some((Self::Shared(buffer), data))
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } | Self::Lazy { .. } => None }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: the mirror of a window written straight into its tiles: a file's
+    /// view with the mirror files (pages never written cost nothing, and a stray read finds
+    /// zeros), else [`CardCpu::Lazy`].
+    fn lazy(size: u64) -> Option<(Self, *mut u8)> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if Self::private_enabled()
+            && let Some(folder) = CPU_MIRROR_FILES.get()
+            && let Ok(mut storage) = crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?)
+        {
+            let data = storage.as_mut_ptr();
+            FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+            return Some((Self::File { _storage: storage, size }, data));
+        }
+        // SAFETY: a fresh reservation of ours, released when this mirror drops.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE, PAGE_READWRITE) };
+        if data.is_null() {
+            return None;
+        }
+        Some((Self::Lazy { address: data as usize, size, committed: std::sync::atomic::AtomicBool::new(false) }, data.cast()))
+    }
+
+    /// The pages of a [`CardCpu::Lazy`] mirror are committed (zeros); `false` if they could not
+    /// be. Other mirrors have theirs.
+    fn commit(&self) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let Self::Lazy { address, size, committed } = self else {
+            return true;
+        };
+        if committed.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(bytes) = usize::try_from(*size) else {
+            return false;
+        };
+        // SAFETY: the whole of this mirror's own reservation.
+        if unsafe { VirtualAlloc(*address as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return false;
+        }
+        committed.store(true, Ordering::Release);
+        PRIVATE_CPU_BYTES.fetch_add(*size, Ordering::Relaxed);
+        true
+    }
+
+    /// Bytes of process-owned CPU mirrors (for [`sparse_mirror`] in mode 2).
+    fn droppable(&self) -> Option<u64> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Private { size, .. } | Self::File { size, .. } => Some(*size),
+            Self::Lazy { .. } => Some(0),
+        }
     }
 }
 
@@ -227,33 +285,71 @@ impl Drop for CardCpu {
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         } else if let Self::File { size, .. } = self {
             FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+        } else if let Self::Lazy { address, size, committed } = self {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the base of this mirror's reservation, released once.
+            unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
+            if *committed.get_mut() {
+                PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            }
         }
     }
 }
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<(ID3D12Resource, bool)>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, bool)>
-{
+/// `direct` (windows, `VICTORY_PAGE_BUFFERS=3`): where `make_card` gives no side, the window gets
+/// a side for shaders written straight into its tiles (`crate::pagebuf::make_direct`) and a mirror
+/// that is only reserved ([`CardCpu::lazy`]).
+/// Returns `(buffer, data, cpu_mirror, on_card, was_counted)`.
+fn buffer_sides(
+    size: u64,
+    make_card: fn(u64) -> Option<(ID3D12Resource, bool, bool)>,
+    counted: &AtomicU64,
+    direct: bool,
+) -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>, bool, bool)> {
     let host = host()?;
-    if CardCpu::private_enabled() {
-        if let Some((gpu, was_counted)) = make_card(size) {
+    if direct && crate::pagebuf::three() {
+        if let Some((gpu, on_card, was_counted)) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu), was_counted));
+                return Some((gpu, data, Some(cpu), on_card, was_counted));
             }
             if was_counted {
                 counted.fetch_sub(size, Ordering::Relaxed);
             }
+            crate::pagebuf::unmade(&gpu);
+            return None;
+        }
+        if let Some(gpu) = crate::pagebuf::make_direct(size) {
+            if let Some((cpu, data)) = CardCpu::lazy(size) {
+                return Some((gpu, data, Some(cpu), false, false));
+            }
+            crate::pagebuf::unmade(&gpu);
+        }
+        let (buffer, data) = host.shared_buffer(size)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
+        return Some((buffer, data, None, false, false));
+    }
+    if CardCpu::private_enabled() {
+        if let Some((gpu, on_card, was_counted)) = make_card(size) {
+            if let Some((cpu, data)) = CardCpu::allocate(size) {
+                return Some((gpu, data, Some(cpu), on_card, was_counted));
+            }
+            if was_counted {
+                counted.fetch_sub(size, Ordering::Relaxed);
+            }
+            crate::pagebuf::unmade(&gpu);
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
-        return Some((buffer, data, None, false));
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
+        return Some((buffer, data, None, false, false));
     }
     let (buffer, data) = host.shared_buffer(size)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
     Some(match make_card(size) {
-        Some((gpu, was_counted)) => (gpu, data, Some(CardCpu::Shared(buffer)), was_counted),
-        None => (buffer, data, None, false),
+        Some((gpu, on_card, was_counted)) => (gpu, data, Some(CardCpu::Shared(buffer)), on_card, was_counted),
+        None => (buffer, data, None, false, false),
     })
 }
 
@@ -291,6 +387,12 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// Which counter tracks `size` on drop so fallback buffers never underflow an unrelated counter.
     account: CardAccount,
+    /// `VICTORY_PAGE_BUFFERS`: the side shaders see is a reserved buffer that takes memory page by
+    /// page (`crate::pagebuf`), made where the card had no room for it whole.
+    paged: Option<Arc<crate::pagebuf::Paged>>,
+    /// Measurement (`crate::pagebuf::measured`): the tiles that ever went up holding something,
+    /// and those the card was declared to write.
+    seen: Option<crate::pagebuf::Seen>,
 }
 
 /// Which global byte counter tracks a [`Card`]'s card-side resource.
@@ -510,7 +612,173 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let paged = if crate::pagebuf::two() { crate::pagebuf::card_heaps() } else { 0 };
+    card_limits().1.min(SEEN).saturating_sub((CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed)).saturating_add(paged))
+}
+
+/// [`copy_line`] up to which copies of title buffers and pagebuf card heaps are made.
+pub(crate) fn copy_line(budget: u64) -> u64 {
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    budget / 100 * hundredths
+}
+
+/// `VICTORY_PAGE_BUFFERS=2`'s default for the most bytes of the pool's heaps on the card
+/// (`crate::pagebuf`): what the copies ([`card_limits`]) and the windows ([`window_card_most`])
+/// could have held on the card whole.
+pub(crate) fn paged_card_most() -> u64 {
+    card_limits().1.saturating_add(window_card_most())
+}
+
+/// `VICTORY_PAGE_BUFFERS=2`: the copies held page by page, by their title range, for
+/// [`paged_freed`] and [`paged_sweep`].
+static PAGED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// `shadow`, held page by page, is noted in [`PAGED`]; the copies let go are dropped from it
+/// once it has doubled since that was last done.
+fn paged_noted(shadow: &Arc<Shadow>) {
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    let mut paged = PAGED.lock().unwrap_or_else(|e| e.into_inner());
+    paged.push((shadow.start, shadow.start + shadow.len, Arc::downgrade(shadow)));
+    if paged.len() >= 2 * KEPT.load(Ordering::Relaxed).max(256) {
+        paged.retain(|(_, _, weak)| weak.strong_count() > 0);
+        KEPT.store(paged.len(), Ordering::Relaxed);
+    }
+}
+
+/// `VICTORY_PAGE_BUFFERS=2`: the title frees or decommits title memory `[at, at + len)`, or the
+/// runtime maps other pages there (`crate::inplace::title_memory_freeing`). The tiles of copies
+/// held page by page that lie wholly inside and that the card never wrote give their memory back
+/// at the next send ([`Shadow::pages_freed`]).
+pub(crate) fn paged_freed(at: u64, len: u64) {
+    // `VICTORY_PAGE_BUFFERS=3`: nothing is unmapped; the bytes under tiles that keep their memory
+    // are counted for the report.
+    if len != 0 && crate::pagebuf::three() {
+        let end = at.saturating_add(len);
+        let hit: Vec<Arc<Shadow>> = PAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(start, stop, _)| *start < end && at < *stop)
+            .filter_map(|(_, _, weak)| weak.upgrade())
+            .collect();
+        for shadow in hit {
+            if let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) {
+                let from = at.max(shadow.start) - shadow.start;
+                let to = end.min(shadow.start + shadow.len) - shadow.start;
+                let kept = paged.freed_kept(from as usize, to as usize);
+                crate::pagebuf::STATS[24].fetch_add(kept, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    if len == 0 || !crate::pagebuf::two() {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let hit: Vec<Arc<Shadow>> = PAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(start, stop, _)| *start < end && at < *stop)
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect();
+    for shadow in hit {
+        let from = at.max(shadow.start) - shadow.start;
+        let to = end.min(shadow.start + shadow.len) - shadow.start;
+        shadow.pages_freed(from as usize, to as usize);
+    }
+}
+
+/// `VICTORY_PAGE_BUFFERS=2`: once in [`paged_move_frames`] frames, while the card has room for
+/// tiles again (`crate::pagebuf::card_tiles_free`), the tiles in the PC's memory of copies held
+/// page by page that were asked for in the last two frames, and that the card never wrote, are
+/// asked to move to the card: at most [`paged_move_tiles`] a time. They move at their copy's
+/// next send (`crate::pagebuf::Paged::admit`, `Paged::map`).
+pub(crate) fn paged_sweep(frame: u64) {
+    let every = paged_move_frames();
+    if frame == 0 || every == 0 || !crate::pagebuf::two() || !frame.is_multiple_of(every) {
+        return;
+    }
+    let mut left = crate::pagebuf::card_tiles_free().min(paged_move_tiles());
+    if left == 0 {
+        return;
+    }
+    let now = crate::host::moment() >> 32;
+    let copies: Vec<Arc<Shadow>> =
+        PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    for shadow in copies {
+        if left == 0 {
+            break;
+        }
+        if now.saturating_sub(shadow.used.load(Ordering::Relaxed) >> 32) > 2 {
+            continue;
+        }
+        let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) else {
+            continue;
+        };
+        let (ranges, asked) = paged.want_card(left);
+        left -= asked.min(left);
+        shadow.card_changed_runs(ranges.into_iter());
+    }
+}
+
+/// [`paged_sweep`]'s frames between looks (`VICTORY_PAGE_BUFFERS_MOVE_FRAMES`; 60; 0: never).
+fn paged_move_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_PAGE_BUFFERS_MOVE_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60))
+}
+
+/// [`paged_sweep`]'s most tiles asked to move a time (`VICTORY_PAGE_BUFFERS_MOVE_TILES`; 512,
+/// 32 MiB).
+fn paged_move_tiles() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_PAGE_BUFFERS_MOVE_TILES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(512))
+}
+
+/// `VICTORY_PAGE_BUFFERS=2`'s sparse mirror: title bytes `[src, src + n)` go into the CPU's side
+/// at `dst` 4 KiB page by page (of the mirror), through a buffer of this thread's, and a page
+/// whose title bytes are zeros and whose mirror bytes are zeros already is not written.
+fn sparse_copy(dst: *mut u8, src: *const u8, n: usize) -> u64 {
+    const SMALL: usize = 4096;
+    const PIECE: usize = 64 << 10;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        if scratch.len() < PIECE {
+            scratch.resize(PIECE, 0);
+        }
+        let mut spared = 0u64;
+        let mut done = 0;
+        while done < n {
+            let m = (n - done).min(PIECE);
+            // (Every byte is written: what cannot be read comes as zeros.)
+            crate::host::copy_mapped(scratch.as_mut_ptr(), src.wrapping_add(done), m, false);
+            let mut k = 0;
+            while k < m {
+                let at = dst as usize + done + k;
+                let step = (SMALL - at % SMALL).min(m - k);
+                let title = &scratch[k..k + step];
+                // SAFETY: inside the CPU's side, which the caller holds for these bytes.
+                let held = unsafe { std::slice::from_raw_parts_mut(dst.add(done + k), step) };
+                if crate::pagebuf::zeros(title) && crate::pagebuf::zeros(held) {
+                    spared += step as u64;
+                } else {
+                    held.copy_from_slice(title);
+                }
+                k += step;
+            }
+            done += m;
+        }
+        spared
+    })
+}
+
+/// Whether `VICTORY_PAGE_BUFFERS=2`'s sparse mirror is used (`VICTORY_PAGE_BUFFERS_SPARSE=0`: not).
+fn sparse_mirrors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::pagebuf::two() && crate::toggled!("VICTORY_PAGE_BUFFERS_SPARSE"))
 }
 
 /// The copies in the card's memory: `(start, end, weak)`.
@@ -531,6 +799,9 @@ fn carded(shadow: &Arc<Shadow>) {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
+    if card.paged.is_some() && (crate::pagebuf::two() || crate::pagebuf::three()) {
+        paged_noted(shadow);
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push((shadow.start as usize, (shadow.start + shadow.len) as usize, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
@@ -578,9 +849,20 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
+/// Returns `(buffer, on_card, was_counted)`.
+fn card_for_counted(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
+    if size < 1 << 30
+        && crate::pagebuf::two()
+        && cards()
+        && host().is_some_and(|h| h.card_ready())
+    {
+        let class = if card_admission(size).is_ok() { crate::pagebuf::Class::OnCard } else { crate::pagebuf::Class::Refused };
+        if let Some(buffer) = crate::pagebuf::make(size, class) {
+            return Some((buffer, false, false));
+        }
+    }
     if let Some(there) = card_room_for(size) {
-        return Some((there, true));
+        return Some((there, true, true));
     }
     if !card_all() || size >= 1 << 30 {
         return None;
@@ -590,9 +872,13 @@ fn card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() || !host.card_ready() {
         return None;
     }
+    if let Some(buffer) = crate::pagebuf::make(size, crate::pagebuf::Class::Refused) {
+        return Some((buffer, false, false));
+    }
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some((buffer, true))
+    Some((buffer, false, true))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -879,11 +1165,15 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]), together with whether `WINDOW_CARD_BYTES`
-/// was incremented.
-fn window_card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
+/// be there ([`window_card_most`]), together with `(on_card, was_counted)`.
+fn window_card_for_counted(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
+    if crate::pagebuf::two() && cards() && host().is_some_and(|h| h.card_ready())
+        && let Some(buffer) = crate::pagebuf::make(size, crate::pagebuf::Class::Windows)
+    {
+        return Some((buffer, false, false));
+    }
     if let Some(there) = window_room_for(size) {
-        return Some((there, true));
+        return Some((there, true, true));
     }
     if !windows_own() || !cards() {
         return None;
@@ -896,7 +1186,8 @@ fn window_card_for_counted(size: u64) -> Option<(ID3D12Resource, bool)> {
     // The second side is system memory: it is counted in the placement ledger, not against
     // the windows' device-local budget or `CARD_BYTES[0]`.
     let (buffer, _) = host.shared_buffer(size)?;
-    Some((buffer, false))
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::SecondSide);
+    Some((buffer, false, false))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -1139,6 +1430,8 @@ fn card_late_windows() {
             me: std::sync::OnceLock::new(),
             size: len,
             account: CardAccount::Window,
+            paged: None,
+            seen: None,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -1258,8 +1551,9 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<(Arc<Shadow>, crate::pagebuf::Plan)>) {
     let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
+    let mut pages: Vec<(Arc<Shadow>, crate::pagebuf::Plan)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -1268,13 +1562,38 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
+        let mut planned = false;
         let ranges = shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                let mut ranges = joined(std::mem::take(&mut *dirty));
+                if let Some(seen) = &c.seen
+                    && !ranges.is_empty()
+                {
+                    // SAFETY: the CPU's side, mapped for the card side's size.
+                    unsafe { seen.sent(&ranges, shadow.data) };
+                }
+                if let Some(paged) = &c.paged {
+                    let (kept, mut plan) = if ranges.is_empty() {
+                        (ranges, crate::pagebuf::Plan::default())
+                    } else {
+                        // SAFETY: the CPU's side is mapped for the copy's size; under `dirty`'s lock.
+                        unsafe { paged.admit(&ranges, shadow.data) }
+                    };
+                    ranges = kept;
+                    paged.sent(&ranges);
+                    // `VICTORY_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
+                    // this send's list (with no bytes of theirs in it).
+                    plan.direct = paged.take_pending();
+                    if !plan.is_empty() {
+                        planned = true;
+                        pages.push((shadow.clone(), plan));
+                    }
+                }
+                let ranges = Arc::new(ranges);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1283,12 +1602,126 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
                 ranges
             });
         if let Some(ranges) = ranges
-            && !ranges.is_empty()
+            && (!ranges.is_empty() || planned)
         {
             out.push((shadow, ranges));
         }
     }
-    out
+    (out, pages)
+}
+
+/// Measurement for `VICTORY_PAGE_BUFFERS` (`crate::pagebuf::measured`), once a frame: every 600
+/// frames, of the copies of title buffers, the bytes they take whole and the bytes in 64 KiB tiles
+/// (`crate::pagebuf::Seen`). Logging only.
+pub(crate) fn page_report(frame: u64) {
+    if !crate::pagebuf::measured() || frame == 0 || !frame.is_multiple_of(600) {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    #[derive(Default, Clone, Copy)]
+    struct Sum {
+        copies: u64,
+        whole: u64,
+        held: u64,
+        declared: u64,
+        either: u64,
+        written: [u64; 2],
+        all: u64,
+        given: u64,
+    }
+    const NAMES: [&str; 6] = [
+        "card-refused (second side in the PC's memory)",
+        "held page by page",
+        "on the card",
+        "with one side (the PC's memory)",
+        "windows outside buffers, held page by page",
+        "windows outside buffers with two sides, held whole",
+    ];
+    let mut sums = [Sum::default(); 6];
+    let mut unmeasured = [0u64; 2];
+    let all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
+    let windows: Vec<Arc<Shadow>> = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        loose.values().filter(|s| s.card.is_some() && seen.insert(Arc::as_ptr(s) as usize)).cloned().collect()
+    };
+    for shadow in all.iter().chain(&windows) {
+        if shadow.place.is_some() {
+            continue;
+        }
+        let Some(card) = &shadow.card else {
+            sums[3].copies += 1;
+            sums[3].whole += shadow.len;
+            continue;
+        };
+        if matches!(card.account, CardAccount::ArenaOnCard | CardAccount::ArenaSpilled) {
+            continue;
+        }
+        let system = matches!(card.account, CardAccount::None) && card.paged.is_none();
+        let sum = &mut sums[match (shadow.window, card.paged.is_some()) {
+            (true, true) => 4,
+            (true, false) => 5,
+            (false, true) => 1,
+            (false, false) if system => 0,
+            (false, false) => 2,
+        }];
+        sum.copies += 1;
+        sum.whole += card.size;
+        let written = shadow.written.load(Ordering::Relaxed);
+        if written {
+            sum.written[0] += 1;
+            sum.written[1] += card.size;
+        }
+        match &card.seen {
+            Some(seen) => {
+                let [held, declared, either] = seen.bytes();
+                sum.held += held;
+                sum.declared += declared;
+                sum.either += either;
+                sum.all += if written { card.size } else { held };
+            }
+            None => {
+                unmeasured[0] += 1;
+                unmeasured[1] += card.size;
+            }
+        }
+        if let Some(paged) = &card.paged {
+            sum.given += paged.bytes().0;
+        }
+    }
+    let mb = |bytes: u64| (bytes + (1 << 19)) >> 20;
+    for (name, sum) in NAMES.iter().zip(&sums) {
+        if sum.copies == 0 {
+            continue;
+        }
+        let given = if sum.given != 0 { format!("; tiles with memory now {} MB", mb(sum.given)) } else { String::new() };
+        tracing::info!(
+            "page buffers measure, frame {frame}: copies of title buffers {name}: {} copies, whole {} MB; in 64 KiB tiles that ever held \
+             something as sent {} MB, in tiles the card was declared to write {} MB, in either {} MB (rule range); {} copies with a declared \
+             card write are {} MB whole, with the others' held tiles {} MB (rule all){given}",
+            sum.copies,
+            mb(sum.whole),
+            mb(sum.held),
+            mb(sum.declared),
+            mb(sum.either),
+            sum.written[0],
+            mb(sum.written[1]),
+            mb(sum.all),
+        );
+    }
+    if unmeasured[0] != 0 {
+        tracing::info!("page buffers measure: {} copies ({} MB) are not measured (made before the measure was on)", unmeasured[0], mb(unmeasured[1]));
+    }
+    if crate::pagebuf::on() {
+        tracing::info!("{}", crate::pagebuf::line());
+        tracing::info!("{}", crate::pagebuf::frame_line(frame));
+    }
+    if crate::pagebuf::two() || crate::pagebuf::three() {
+        tracing::info!("{}", crate::pagebuf::class_line());
+    }
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -1301,7 +1734,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1 && s.direct_paged().is_none());
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -4493,7 +4926,12 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::hwrt::requested() && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
+        // Under hardware ray tracing it stands down unless `VICTORY_WC_NO_BACK_RT=1` is asked
+        // (fixing stretched/exploding skinned clothes & skin under DXR; Darner `529b49b8`).
+        asked && (!crate::hwrt::requested() || std::env::var_os("VICTORY_WC_NO_BACK_RT").is_some_and(|v| v == "1"))
+    })
 }
 
 /// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
@@ -5956,6 +6394,11 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
+        // to date before each submission, whole.
+        if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
@@ -6109,6 +6552,7 @@ impl Shadow {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
+        self.pages_declared(address, len);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
@@ -6179,6 +6623,7 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        self.pages_declared(address, len);
         if self.place.is_some() {
             list.note_batch_write(address, len);
             self.written.store(true, Ordering::Relaxed);
@@ -7707,6 +8152,9 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if self.direct_paged().is_some() {
+            return self.copy(from, to);
+        }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7786,6 +8234,14 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // `VICTORY_PAGE_BUFFERS=3`: straight into the tiles, nothing to send.
+        if from < to
+            && let Some(paged) = self.direct_paged()
+            && self.write_direct(paged, from - start, to - start)
+        {
+            self.changed(from - start, to - start);
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -7795,6 +8251,8 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if from < to && self.sparse_mirror() {
+            crate::pagebuf::mirror_spared(sparse_copy(at, from as *const u8, to - from));
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -7802,6 +8260,148 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// `VICTORY_PAGE_BUFFERS`: maps tiles of a copy held page by page before a send's list fills
+    /// them (`Host::card_record`).
+    pub(crate) fn pages_map(
+        &self,
+        queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        plan: &crate::pagebuf::Plan,
+    ) {
+        if let Some(paged) = self.card.as_ref().and_then(|c| c.paged.as_ref()) {
+            paged.map(queue, device, &self.buffer, plan);
+        }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: the window's tiles, while the CPU writes them straight in.
+    fn direct_paged(&self) -> Option<&Arc<crate::pagebuf::Paged>> {
+        self.card.as_ref().and_then(|c| c.paged.as_ref()).filter(|p| p.is_direct())
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: offsets `[from, to)` of the window go from title memory straight
+    /// into its tiles (`crate::pagebuf::Paged::write_direct`).
+    fn write_direct(&self, paged: &crate::pagebuf::Paged, from: usize, to: usize) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        match paged.write_direct(&host.device, from, to, self.start as usize) {
+            None => false,
+            Some(0) => true,
+            Some(_) => {
+                // On the list of copies the next send looks at, with nothing to send.
+                if let Some(card) = &self.card
+                    && !card.touched.swap(true, Ordering::AcqRel)
+                    && let Some(me) = card.me.get()
+                {
+                    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                }
+                true
+            }
+        }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: a shader write is declared for a window written straight into its
+    /// tiles: it leaves that way for good.
+    pub(crate) fn end_direct(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let Some(paged) = card.paged.as_ref().filter(|p| p.is_direct()) else {
+            return;
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !paged.is_direct() {
+            return;
+        }
+        if !card.staging.commit() {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::error!(len = self.len, "page buffers: no memory for the mirror of a window a shader writes; it stays written straight in");
+            }
+            return;
+        }
+        if !paged.end_direct() {
+            return;
+        }
+        let len = self.len as usize;
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(self.data, self.start as *const u8, len, false);
+        for stamp in self.copied.iter() {
+            stamp.store(0, Ordering::Release);
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.changed(0, len);
+        self.card_changed(0, len);
+    }
+
+    /// Whether a refresh fills this copy's CPU side with [`sparse_copy`].
+    fn sparse_mirror(&self) -> bool {
+        sparse_mirrors()
+            && self.card.as_ref().is_some_and(|c| c.paged.is_some() && c.staging.droppable().is_some())
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=2`: the title freed offsets `[from, to)` of this copy ([`paged_freed`]).
+    fn pages_freed(&self, from: usize, to: usize) {
+        let Some(paged) = self.card.as_ref().and_then(|c| c.paged.as_ref()) else {
+            return;
+        };
+        if paged.is_direct() {
+            return;
+        }
+        let ranges = paged.freed(from, to);
+        if ranges.is_empty() {
+            return;
+        }
+        let (lo, hi) = (ranges[0].0, ranges[ranges.len() - 1].1);
+        {
+            let _merging = self.merge_write_pages((self.start as usize + lo) / PAGE, (self.start as usize + hi).div_ceil(PAGE));
+            for &(a, b) in &ranges {
+                let mut at = a;
+                while at < b {
+                    let step = (4096 - (self.data as usize + at) % 4096).min(b - at);
+                    // SAFETY: inside the CPU's side (`b` is at most the copy's size); the landing
+                    // is kept out by the stripes held.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), step) };
+                    if !crate::pagebuf::zeros(held) {
+                        held.fill(0);
+                    }
+                    at += step;
+                }
+            }
+        }
+        self.card_changed_runs(ranges.into_iter());
+    }
+
+    /// The card is declared to write title memory `[address, address + len)` of this copy.
+    fn pages_declared(&self, address: u64, len: u64) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        // `VICTORY_PAGE_BUFFERS=3`: a window written straight in gets its mirror and two sides
+        // before the list that writes it runs ([`Shadow::end_direct`]).
+        self.end_direct();
+        if card.paged.is_none() && card.seen.is_none() {
+            return;
+        }
+        let Some(from) = address.checked_sub(self.start) else {
+            return;
+        };
+        let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
+        let (from, to) = (from as usize, (from + len) as usize);
+        if let Some(seen) = &card.seen {
+            seen.declared(from, to);
+        }
+        if let Some(paged) = &card.paged {
+            let fresh = paged.declare(from, to);
+            if !fresh.is_empty() {
+                self.card_changed_runs(fresh.into_iter());
+            }
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -8192,6 +8792,8 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 account: CardAccount::None,
+                paged: None,
+                seen: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -8416,6 +9018,8 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             account: super::CardAccount::None,
+            paged: None,
+            seen: None,
         });
         Some(shadow)
     }
@@ -9109,6 +9713,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::BufferCopyMapped);
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
             });
@@ -9137,10 +9742,11 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu, was_counted)) = buffer_sides(size, card_for_counted, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu, on_card, was_counted)) = buffer_sides(size, card_for_counted, &CARD_BYTES[0], false) else {
             return BufferHit::Found(None);
         };
         let card = cpu.map(|staging| {
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::BufferCopy);
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -9155,6 +9761,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                     "a buffer's host copy is in the card's memory"
                 );
             }
+            let paged = if on_card { None } else { crate::pagebuf::claim(&buffer) };
             Card {
                 staging,
                 before: std::sync::OnceLock::new(),
@@ -9164,10 +9771,15 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size,
-                account: if was_counted { CardAccount::Card } else { CardAccount::None },
+                account: if was_counted && paged.is_none() { CardAccount::Card } else { CardAccount::None },
+                paged,
+                seen: crate::pagebuf::Seen::new(size),
             }
         });
-        if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
+        if card.is_none() {
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CopyOf);
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if len >= 16 << 20 {
@@ -9466,11 +10078,83 @@ fn let_go_taken_over() {
     }
 }
 
-/// For the memory line: windows taken over and still held, and their bytes.
-#[cfg(feature = "diagnostics")]
+/// For the memory lines (and the card ledger, in every build): windows taken
+/// over and still held, and their bytes.
 pub(crate) fn taken_over_held() -> (u64, u64) {
     let map = TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner());
     (map.len() as u64, map.values().map(|s| s.len).sum())
+}
+
+/// For the card ledger (`crate::cardledger`), in every build: the windows
+/// alive, each once (a window may stand under several keys), by what was
+/// asked of them ([`asked_span`]).
+pub(crate) fn window_reach() -> WindowSpan {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    asked_span(
+        loose
+            .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .map(|s| {
+                let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
+                (s.start, s.len, asked, s.unsized_asks.load(Ordering::Relaxed) > 0)
+            }),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowSpan {
+    pub(crate) sized: [u64; 3],
+    pub(crate) unsized_asked: [u64; 4],
+    pub(crate) never: [u64; 2],
+}
+
+fn asked_span(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> WindowSpan {
+    let mut out = WindowSpan::default();
+    for (start, bytes, [low, high], unsized_ask) in windows {
+        if low >= high {
+            out.never[0] += 1;
+            out.never[1] += bytes;
+            continue;
+        }
+        let end = start + bytes;
+        let between = high.min(end).saturating_sub(low.max(start)).min(bytes);
+        if unsized_ask {
+            out.unsized_asked[0] += 1;
+            out.unsized_asked[1] += bytes;
+            out.unsized_asked[2] += end.saturating_sub(low.max(start)).min(bytes);
+            out.unsized_asked[3] += between;
+        } else {
+            out.sized[0] += 1;
+            out.sized[1] += bytes;
+            out.sized[2] += between;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod asked_span_tests {
+    use super::{WindowSpan, asked_span};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_span_of_each_window_is_what_was_asked_for() {
+        let windows = [
+            (4 * MIB, 4 * MIB, [5 * MIB, 5 * MIB + 64 * 1024], false),
+            (8 * MIB, 6 * MIB, [9 * MIB, 9 * MIB + 4096], true),
+            (16 * MIB, 4 * MIB, [u64::MAX, 0], false),
+        ];
+        assert_eq!(
+            asked_span(windows.into_iter()),
+            WindowSpan {
+                sized: [1, 4 * MIB, 64 * 1024],
+                unsized_asked: [1, 6 * MIB, 5 * MIB, 4096],
+                never: [1, 4 * MIB],
+            }
+        );
+    }
 }
 
 /// For the memory line: the bytes of title memory the windows alive lie
@@ -9555,9 +10239,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         None
     };
     let (buffer, account) = match on_card {
-        Some(buffer) => (buffer, CardAccount::ArenaOnCard),
+        Some(buffer) => {
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtArena);
+            (buffer, CardAccount::ArenaOnCard)
+        }
         None => {
             let buffer = host.shared_buffer(len)?.0;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::RtSpill);
             ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
             (buffer, CardAccount::ArenaSpilled)
         }
@@ -9580,6 +10268,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         account,
+        paged: None,
+        seen: None,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9692,6 +10382,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::WindowMapped);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9713,14 +10404,16 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<(ID3D12Resource, bool)> =
-        |len| if card_late() > 0 && !windows_own() { None } else { window_card_for_counted(len) };
-    let (buffer, data, cpu, was_counted) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let card_side: fn(u64) -> Option<(ID3D12Resource, bool, bool)> =
+        |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for_counted(len) };
+    let (buffer, data, cpu, on_card, was_counted) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, true)?;
     let card = cpu.map(|staging| {
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::Window);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
         }
+        let paged = if on_card { None } else { crate::pagebuf::claim(&buffer) };
         Card {
             staging,
             before: std::sync::OnceLock::new(),
@@ -9730,7 +10423,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
-            account: if was_counted { CardAccount::Window } else { CardAccount::None },
+            account: if was_counted && paged.is_none() { CardAccount::Window } else { CardAccount::None },
+            paged,
+            seen: crate::pagebuf::Seen::new(len),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -10206,6 +10901,7 @@ impl ExactStore {
             // Allocate completely outside all locks so list threads never
             // serialize on D3D12 resource creation.
             let (buffer, data) = host()?.shared_buffer(alloc_size)?;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TitleView);
             crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -11633,6 +12329,8 @@ mod buffer_lookup_tests {
     }
 }
 
+#[cfg(test)]
+mod page_buffer_tests;
 #[cfg(test)]
 mod file_backing_tests;
 

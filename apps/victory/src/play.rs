@@ -128,11 +128,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),
-    // Submitting thread: a submission prepared while the one before is sent, big card copies
-    // compared only where written lately, table entries a list brought up to date left as they
-    // are. Together on an RTX 5080, native 1440p: +4-5 fps (30.9/30.1 to 36.4/34.2), frames over
-    // 50 ms 29-44 to 2-25 per 1,000.
-    ("VICTORY_SUBMIT_SPLIT", "1"),
+    // Submitting thread: big card copies compared only where written lately, table entries a list
+    // brought up to date left as they are. Split sending (`VICTORY_SUBMIT_SPLIT=1`) is left off by
+    // default: Darner `ebfbb7dc` measured intermittent distant-tree flicker with it enabled.
     ("VICTORY_LAZY_COMPARE_MB", "64"),
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
@@ -143,23 +141,46 @@ const SETTINGS: &[(&str, &str)] = &[
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
-    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+    // are taken anew, small buffers share card memory. SAMPLED_MARKS=0 removes atomic writes
+    // from 839/1,231 shaders (~10.7 ms/frame GPU savings) since SAMPLED_EVICT is already 0;
+    // KEEP_SHOWN=2 eliminates neutral-gray stand-in flashes (77,554/min -> 0).
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SAMPLED_MARKS", "1"),
-    // Off (2026-11-28): textures it let go flickered on foliage in play.
+    ("VICTORY_SAMPLED_MARKS", "0"),
     ("VICTORY_SAMPLED_EVICT", "0"),
+    ("VICTORY_KEEP_SHOWN", "2"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     // (`VICTORY_COMPILE_MEMORY` is kept off/default 1 GB+4 GB guard in `memguard` so 32 GB/system-managed pagefiles do not crash.)
+    // (`VICTORY_UAV_FOLD=1` is left off by default: caused host command-list close failures 0x80070057, issue #4081.)
     ("VICTORY_CARD_ALL", "1"),
-    ("VICTORY_UAV_FOLD", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_CARD_CPU_FILE", "1"),
+    // Phase 2 CPU/GPU ports (Darner 58a9c07a/ee4bfd2b/ea36ba94/48dab5c9/5f72767b/79548f7e):
+    // cost-fitted write-watch joining gap, free thread affinity (scheduler), noncoherent
+    // graphics memory without copy-back, castable HDR alias sharing, graphics heap twin,
+    // 256-byte constant buffers at level 1 (level 2 stays off: exhausts material heap),
+    // and auto write-site pre-check.
+    ("VICTORY_ASK_JOIN_COST", "1"),
+    ("VICTORY_TITLE_AFFINITY", "free"),
+    ("VICTORY_NONCOHERENT_NO_BACK", "1"),
+    ("VICTORY_ALIAS_SHARE", "1"),
+    ("VICTORY_HEAP_TWIN", "1"),
+    ("VICTORY_CBV_ALIGN", "1"),
+    ("VICTORY_WRITE_SITES", "auto"),
+    // Page buffers mode 3 (Darner 60574ec9): windows' CPU side only reserved and their shader side
+    // held page by page, cutting 2.7-2.9 GB commit and 1.9-2.3 GB shared GPU memory.
+    ("VICTORY_PAGE_BUFFERS", "3"),
+    // Capped texture park (`Darner 3390c88d`/`0537154e`/`463abe47`): cuts commit ~3.5 GB while
+    // respecting DXGI shared GPU reserve, 1 GiB RAM floor, and 2 GiB instant commit floor.
+    ("VICTORY_TEX_PARK", "1"),
+    // Fold wave-wide skip-list programs (temporal resolves & SSR pre-pass) exactly with an
+    // LDS barrier instead of dropping them (`Darner 79548f7e`). Keyed in shader_cache.
+    ("VICTORY_EXACT64", "1"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
@@ -201,6 +222,7 @@ const KEPT: &[&str] = &[
     "VICTORY_MENU_MOUSE",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
+    "VICTORY_SHOW_CONSOLE",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -226,6 +248,60 @@ fn default_bindings(file: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Linux (Proton/Wine): the CPU mirrors (`VICTORY_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`,
+/// when the PC has more than `LOW_RAM_GB` (20 GB) of RAM and tmpfs has [`TMPFS_ROOM_GB`]
+/// free. On btrfs with zstd, a few thousand mapped mirror files put 28-31% of CPU time in
+/// kernel locks; on `/dev/shm` their pages never hit disk. `VICTORY_MIRRORS_TMPFS=0` keeps
+/// the cache folder.
+#[cfg(windows)]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<PathBuf> {
+    const LOW_RAM_GB: u64 = 20;
+    if std::env::var("VICTORY_MIRRORS_TMPFS").as_deref() == Ok("0") || !crate::on_wine() {
+        return None;
+    }
+    // Wine maps the Linux root to Z:.
+    let shm = Path::new(r"Z:\dev\shm");
+    let room_gb = free_gb(shm)?;
+    let ram_gb = victory_hle::streamline::ram_and_page_files().map(|(ram, _)| ram >> 30)?;
+    if ram_gb <= LOW_RAM_GB || room_gb < TMPFS_ROOM_GB {
+        return None;
+    }
+    let folder = shm.join("victory-cpu-mirrors");
+    std::fs::create_dir_all(&folder).ok()?;
+    // Files of a run that crashed stay in RAM until removed; the previous process is gone
+    // (`lifecycle::wait_for_previous` ran before this).
+    for entry in std::fs::read_dir(&folder).ok()?.flatten() {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    println!(
+        "cpu mirrors    on tmpfs (/dev/shm, {room_gb} GB free): no disk file system locks (VICTORY_MIRRORS_TMPFS=0 for the cache folder)"
+    );
+    Some(folder)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<PathBuf> {
+    None
+}
+
+/// Free space tmpfs needs for the mirrors: Series S flights used ~3.3 GB of them.
+#[cfg(windows)]
+const TMPFS_ROOM_GB: u64 = 8;
+
+#[cfg(windows)]
+fn free_gb(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    if !path.is_dir() {
+        return None;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and one out value of ours; the others may be null.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0)
+        .then_some(free >> 30)
 }
 
 const RESOLUTIONS: [&str; 4] = ["1440", "3440", "1080to1440", "4k"];
@@ -484,14 +560,22 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
-    let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
-    });
+    // In a window of its own (`preload_ui`): how far it is, and a button to play now.
+    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
+        Ok(crate::preload_ui::Outcome::Finished(done)) => done,
+        Ok(crate::preload_ui::Outcome::PlayNow) => {
+            println!(
+                "The preload was stopped to play after {:.1} min; what it made is kept, and the next preload goes on from there. Starting the game.",
+                began.elapsed().as_secs_f64() / 60.0
+            );
+            return;
+        }
+        Ok(crate::preload_ui::Outcome::Quit) => {
+            println!("The preload was stopped; what it made is kept. Not starting the game.");
+            std::process::exit(0);
+        }
+        Err(e) => Err(e),
+    };
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
 }
 
@@ -766,6 +850,9 @@ fn settings_for_gpu(
                 // budget; ready but off, a little less is held back.
                 set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
                 set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
+                if framegen {
+                    set("VICTORY_TEX_PARK_LESS_MB", "2300");
+                }
             }
         }
     }
@@ -781,6 +868,9 @@ fn settings_for_gpu(
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
             s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
+            if framegen {
+                s.insert("VICTORY_TEX_PARK_LESS_MB".to_owned(), "2300".to_owned());
+            }
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1693,6 +1783,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
+    // Keep an explicit FidelityFX SDK directory in the environment (resolved from any relative
+    // path here) even when FSR is off, so F1 restarts from another working directory keep it.
+    if let Some(dir) = s.get("VICTORY_FIDELITYFX_DIR").cloned().or_else(|| {
+        (!menu.iter().rev().any(|(k, v)| k == "VICTORY_FIDELITYFX_DIR" && v.is_empty()))
+            .then(|| std::env::var("VICTORY_FIDELITYFX_DIR").ok())
+            .flatten()
+            .filter(|v| !v.is_empty())
+    }) {
+        let path = Path::new(&dir);
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        };
+        s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), abs.to_string_lossy().into_owned());
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     let uses_pc_fsr = s.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1929,6 +2035,57 @@ fn restart_args(o: &Play) -> String {
 /// lookups.
 fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
     names.filter(|k| stale_switch(k)).collect()
+}
+
+/// Whether the console window is this start's own: no other process is in it (a double
+/// click made it), or the F1 menu's restart made it (`VICTORY_MENU_PLAY` is set there, with
+/// its PowerShell in the console too). Started from a console someone is typing in, it is
+/// theirs. Asked before the settings clear the `VICTORY_...` variables.
+pub(crate) fn console_is_ours() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut ids = [0u32; 4];
+    // SAFETY: the list has the room it says.
+    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    count == 1 || std::env::var_os("VICTORY_MENU_PLAY").is_some()
+}
+
+/// The window the console is shown in: Windows Terminal's (the console's own window is
+/// hidden and owned by it), or the old console's own.
+fn console_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    // SAFETY: plain queries of windows.
+    unsafe {
+        let console = GetConsoleWindow();
+        if console.is_null() {
+            return None;
+        }
+        let top = GetAncestor(console, GA_ROOTOWNER);
+        Some(if top.is_null() { console } else { top })
+    }
+}
+
+/// The console window goes to the taskbar once the game is about to start: its lines are
+/// for reports, not for watching (they are all in the log file too). Only a console that is
+/// this start's own (`ours`, [`console_is_ours`]); `VICTORY_SHOW_CONSOLE=1` leaves it open.
+pub(crate) fn minimise_console(ours: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    if !ours || std::env::var_os("VICTORY_SHOW_CONSOLE").is_some_and(|v| v == "1") {
+        return;
+    }
+    if let Some(window) = console_window() {
+        // SAFETY: a window handle just asked for.
+        unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+    }
+}
+
+/// The console window back on the screen, for an error to be read.
+pub(crate) fn restore_console() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
+    if let Some(window) = console_window() {
+        // SAFETY: a window handle just asked for.
+        unsafe { ShowWindow(window, SW_RESTORE) };
+    }
 }
 
 /// After a start that went wrong in a window of its own (a double click):

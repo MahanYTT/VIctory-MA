@@ -286,7 +286,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// ([`crate::indirect::merge`]), and for calls that only change the binding
 /// ([`with_binding`]).
 #[cfg(windows)]
-fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
+pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -2263,8 +2263,11 @@ fn record_resource_copy(
     let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
     let (src_fmt, dst_fmt) = (from_desc.Format.0 as u32, to_desc.Format.0 as u32);
     if crate::resource::copy_compatible(src_fmt, dst_fmt) {
-        // SAFETY: an open list and live textures with copy-compatible formats.
-        unsafe { list.list.CopyResource(to, from) };
+        {
+            let _m = crate::marks::copy(&*list.list, "title: copy resource");
+            // SAFETY: an open list and live textures with copy-compatible formats.
+            unsafe { list.list.CopyResource(to, from) };
+        }
         return;
     }
 

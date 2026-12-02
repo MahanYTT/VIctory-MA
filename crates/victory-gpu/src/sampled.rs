@@ -233,7 +233,10 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     // (implicitly promotes to COPY_SOURCE on CopyResource) and returns to
     // COMMON so the next frame's shaders promote it to UNORDERED_ACCESS.
     unsafe {
-        list.CopyResource(&m.readback, &m.buffer);
+        {
+            let _m = crate::marks::copy(list, "ours: sampled marks");
+            list.CopyResource(&m.readback, &m.buffer);
+        }
         let to_dest = barrier(&m.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list.ResourceBarrier(&[to_dest]);
         list.CopyResource(&m.buffer, &m.zero);

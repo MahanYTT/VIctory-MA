@@ -1338,6 +1338,21 @@ mod idle_reclaim_tests {
 /// (`crate::resource::make_small`; 256 KiB each at most by default).
 const SMALL_PER_PASS: u32 = 512;
 
+/// With `VICTORY_TEX_PARK=1`: bytes of whole copies a pass lets be made for
+/// want of room at most (in a card hole, else parked in the PC's memory);
+/// past it the slot waits for the next pass, as a slot past
+/// [`SMALL_PER_PASS`] did.
+const PARK_PER_PASS: u64 = 512 << 20;
+
+/// Since the start: slots that waited a pass for [`PARK_PER_PASS`].
+pub(crate) static PARK_PASS_FULL: AtomicU64 = AtomicU64::new(0);
+/// Since the start: slots held back for want of card room (or left due for
+/// the next pass). With `VICTORY_TEX_PARK=1`: none.
+pub(crate) static SLOTS_HELD: AtomicU64 = AtomicU64::new(0);
+/// Since the start, with `VICTORY_TEX_PARK=1`: slots made with no card room
+/// whose texture could not be parked or was not found as one the park weighs.
+pub(crate) static PARK_THROUGH: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
 const GROW_PER_PASS: u64 = 64 << 20;
@@ -4501,6 +4516,14 @@ impl State {
         if !room {
             request_idle_reclaim();
         }
+        // `VICTORY_TEX_PARK=1`: card blocks are made only with room
+        // (`crate::pool::park_card_room`); the bytes of whole copies let be
+        // made this pass with no room (`PARK_PER_PASS`).
+        let mut park_bytes = 0u64;
+        if crate::pool::park_on() {
+            crate::pool::park_card_room(room, memory);
+            crate::pool::park_report(frame, memory);
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -4921,8 +4944,10 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
+                    let park_room = !crate::pool::park_on() || rest(6, || crate::pool::park_has_room(reserve));
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
                     let room_first = visible
+                        && park_room
                         && rest(6, || crate::resource::room_for_first_upload(memory, reserve, &mut widest_free));
                     if room_first {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
@@ -4936,12 +4961,44 @@ impl State {
                             }
                         }
                     }
+                    // `VICTORY_TEX_PARK=1`: never made small. Its whole copy is made now, in a card
+                    // hole or else in the PC's memory (`crate::pool::park_on`), within `PARK_PER_PASS`.
+                    let admitted = if first_upload.is_some() || !crate::pool::park_on() || !park_room {
+                        None
+                    } else if park_bytes >= PARK_PER_PASS {
+                        PARK_PASS_FULL.fetch_add(1, Ordering::Relaxed);
+                        None
+                    } else {
+                        match held.as_deref() {
+                            Some(View::Shader(object, _)) => {
+                                let object = *object as This;
+                                rest(1, || crate::resource::park_admit(object).then_some(object))
+                            }
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource).filter(|&t| crate::resource::park_admit(t))
+                            }),
+                            _ => None,
+                        }
+                    };
+                    let pass_full = first_upload.is_none() && crate::pool::park_on() && park_room && park_bytes >= PARK_PER_PASS;
+                    let through = first_upload.is_none() && crate::pool::park_on() && park_room && !pass_full && admitted.is_none();
+                    if through {
+                        PARK_THROUGH.fetch_add(1, Ordering::Relaxed);
+                        park_bytes += placed_len;
+                    }
+                    let parked = admitted.is_some() || through;
+                    if admitted.is_some() {
+                        park_bytes += placed_len;
+                    }
                     // A rewritten view can still use the same host copy
                     // even when a new small copy would exceed the budget.
                     let small_room = first_upload.is_none()
+                        && !parked
+                        && !crate::pool::park_on()
                         && small_made < SMALL_PER_PASS
                         && crate::resource::small_room(memory);
-                    let small = if first_upload.is_none() {
+                    let small = if first_upload.is_none() && !parked && !crate::pool::park_on() {
                         match held.as_deref() {
                             Some(View::Shader(object, _)) => rest(1, || crate::resource::make_small(*object as This, small_room)),
                             Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
@@ -4969,12 +5026,17 @@ impl State {
                         // If the copy is retired before mirroring, the slot
                         // must still stay within the admission budget.
                         small_reuse_only = !small_room || !crate::resource::small_under_ceiling(memory);
-                    } else if first_upload.is_none() {
-                        if !small_room {
+                    } else if first_upload.is_none() && !parked {
+                        if crate::pool::park_on() {
+                            if !pass_full {
+                                crate::pool::PARK[crate::pool::PARK_SHARED_REFUSED].fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if !small_room {
                             let reason = if small_made >= SMALL_PER_PASS { 7 } else { 8 };
                             crate::resource::SMALL_WHY[reason].fetch_add(1, Ordering::Relaxed);
                         }
                         refused += 1;
+                        SLOTS_HELD.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Off-screen slots wait until room returns or a
@@ -5306,6 +5368,9 @@ impl State {
                     let current = crate::host::host().and_then(|h| h.video_memory());
                     (current, crate::resource::room(current))
                 });
+                if crate::pool::park_on() {
+                    crate::pool::park_card_room(room, memory);
+                }
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -6373,7 +6438,12 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            // (A table whose constant buffers all read in the graphics heap's
+            // twin, `VICTORY_CBV_ALIGN`, is mirrored at its place like others.)
+            let cbvs_fresh = group.has_cbv
+                && !(crate::heap_twin::cbv_direct()
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
+            let needs_snapshot = cbvs_fresh
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -8194,7 +8264,30 @@ impl RecordHash {
     }
 }
 
+/// A constant buffer view read where the title wrote it, in the graphics
+/// heap's twin (`crate::heap_twin`, `VICTORY_CBV_ALIGN`): nothing to bring up
+/// to date, and no copy at 256 bytes to make.
+fn constant_direct(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` reads in
+/// the twin ([`constant_direct`]).
+fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constant_direct(&view))
+    })
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;

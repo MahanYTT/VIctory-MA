@@ -392,6 +392,7 @@ impl Composer {
                     NodeMask: 0,
                 })?
             };
+            crate::cardledger::descriptors(&heap);
             self.views.push(heap);
         }
         Ok(())

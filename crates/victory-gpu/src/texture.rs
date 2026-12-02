@@ -152,7 +152,10 @@ pub(crate) fn trim_spare_linear() {
 fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
     let size = total.max(64 << 10).next_power_of_two();
     if size > LINEAR_ITEM_MOST {
-        return host.uav_buffer(total).map(|b| (b, 0));
+        return host.uav_buffer(total).map(|b| {
+            crate::cardledger::retag(&b, crate::cardledger::Kind::Scratch);
+            (b, 0)
+        });
     }
     let spare = {
         let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,7 +167,10 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
     };
     match spare {
         Some(SpareLinear(buffer)) => Some((buffer, size)),
-        None => host.uav_buffer(size).map(|b| (b, size)),
+        None => host.uav_buffer(size).map(|b| {
+            crate::cardledger::retag(&b, crate::cardledger::Kind::Scratch);
+            (b, size)
+        }),
     }
 }
 
@@ -495,6 +501,32 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // One host copy for both (`VICTORY_ALIAS_SHARE=1`,
+    // `crate::resource::alias_share`): nothing to copy, and the list's
+    // barriers for either texture move that one copy.
+    if crate::resource::alias_share()
+        && let (Some(a), Some(b)) = (crate::resource::host_copy(placed), crate::resource::host_copy(source))
+    {
+        if Arc::ptr_eq(&a, &b) {
+            return true;
+        }
+        // Host copies that differ (the source was not made castable, or the
+        // view had its own copy before): copied as before.
+        static APART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = APART.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(
+                times = n,
+                view = ?placed,
+                texture = ?source,
+                view_desc = %crate::resource::desc_text(placed),
+                texture_desc = %crate::resource::desc_text(source),
+                view_castable = crate::resource::is_castable(&a.texture),
+                texture_castable = crate::resource::is_castable(&b.texture),
+                "an alias copy where the view does not share the texture's host copy (VICTORY_ALIAS_SHARE)"
+            );
+        }
+    }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (
@@ -581,6 +613,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     let Some(buffer) = host.uav_buffer(bytes[0]) else {
                         return false;
                     };
+                    crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
                     crate::host::name(&buffer, || {
                         format!(
                             "alias copy {}x{} f{} to f{}",
@@ -863,7 +896,8 @@ impl Drop for Staging {
             let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
             if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
                 all.1 += gpu.pooled;
-                all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
+                crate::cardledger::retag(&gpu.linear, crate::cardledger::Kind::UavPool);
+            all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
             }
         }
     }
@@ -1117,6 +1151,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         }
     }
     let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);
@@ -1132,14 +1167,14 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for &(sf, _, a, _) in &parts {
             let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
             let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            { let _m = crate::marks::copy(&*list.list, "ours: texture seed, out"); list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list.list.ResourceBarrier(&[barrier]);
         for &(_, st, _, b) in &parts {
             let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
             let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            { let _m = crate::marks::copy(&*list.list, "ours: texture seed, out"); list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
     }
     true
@@ -1669,7 +1704,7 @@ impl PreludeUpload {
                 },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            { let _m = crate::marks::copy(list, "ours: texture staging upload"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
         }
     }
 }
@@ -1752,7 +1787,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        { let _m = crate::marks::copy(&*list.list, "ours: texture upload"); unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
@@ -2004,7 +2039,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        { let _m = crate::marks::copy(&*list.list, "ours: texture upload"); unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
 }
 
@@ -3328,6 +3363,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 return None;
             }
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexStaging);
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -4358,6 +4394,7 @@ mod spare_linear_tests {
         {
             let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
             all.1 += pooled;
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::UavPool);
             all.0.entry(pooled).or_default().push(SpareLinear(buffer));
         }
         trim_spare_linear();

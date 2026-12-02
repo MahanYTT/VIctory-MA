@@ -67,6 +67,13 @@ pub use victory_gpu::start_notice;
 pub use victory_gpu::set_before_restart;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
+/// The build's graphics heap for `VICTORY_HEAP_TWIN` (experimental; `xmem`
+/// and `victory-gpu`'s `heap_twin`).
+#[cfg(windows)]
+pub use victory_gpu::heap_twin_layout;
+/// `VICTORY_CBV_ALIGN`'s level (0 without `VICTORY_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub use victory_gpu::cbv_align_level;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

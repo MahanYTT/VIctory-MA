@@ -510,8 +510,11 @@ impl Job {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
                 },
             };
-            // SAFETY: the caller's.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            {
+                let _m = crate::marks::copy(list, "ours: texture ahead upload");
+                // SAFETY: the caller's.
+                unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            }
         }
     }
 }

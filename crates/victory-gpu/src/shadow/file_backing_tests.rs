@@ -78,11 +78,11 @@ fn alias_roundtrips(two_sided: bool) {
     let memory = FileViews::new();
     let [base, alias] = memory.views;
     assert!(crate::inplace::native_stretch(base, BYTES).is_none(), "file import is excluded");
-    let (buffer, data, cpu, was_counted) = if two_sided {
-        super::buffer_sides(BYTES as u64, super::card_for_counted, &super::CARD_BYTES[0]).expect("two-sided buffer")
+    let (buffer, data, cpu, _on_card, was_counted) = if two_sided {
+        super::buffer_sides(BYTES as u64, super::card_for_counted, &super::CARD_BYTES[0], false).expect("two-sided buffer")
     } else {
         let (buffer, data) = host.shared_buffer(BYTES as u64).expect("copy-only host buffer");
-        (buffer, data, None, false)
+        (buffer, data, None, false, false)
     };
     // SAFETY: a live owned resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -97,6 +97,8 @@ fn alias_roundtrips(two_sided: bool) {
             dirty: Default::default(), sent: Default::default(), touched: Default::default(),
             me: Default::default(), size: BYTES as u64,
             account: if was_counted { super::CardAccount::Card } else { super::CardAccount::None },
+            paged: None,
+            seen: None,
         });
     }
     let shadow = Arc::new(shadow);

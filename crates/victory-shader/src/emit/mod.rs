@@ -1043,15 +1043,32 @@ fn emit_strict(
         // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
         // `VICTORY_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
         // foliage flickered in the combined build only, 2026-11-28).
+        let skipped = lower::wide_fallback_skipped();
         let safe_single_wave = wide_option.is_none()
             && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
-            && !lower::wide_fallback_skipped()
+            && !skipped
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped && lower::exact64() {
+                // `VICTORY_EXACT64`: folded with its LDS in order, or left out as before.
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                    }
+                }
+                if let Ok(shader) = r {
+                    return Ok(shader);
+                }
+            }
+            if !exact && skipped {
+                break;
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
@@ -1147,7 +1164,7 @@ fn emit_strict(
                 }
             }
         }
-        if local_on && !exact_only {
+        if local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {

@@ -553,7 +553,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+            { let _m = crate::marks::copy(&*list, "ours: neutral texture"); list.CopyTextureRegion(&to, 0, 0, 0, &source, None); }
         }
         list.Close().ok()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
@@ -989,26 +989,34 @@ impl Spans {
             .collect()
     }
 
-    /// The slots of the textures that hold bytes of `[start, end)`, for a
-    /// write there: as [`Spans::slots_in`], but when a texture starts at
-    /// `start` itself the one before it is left out (it ends where that
-    /// one starts, and a request that fills a texture begins at its first
-    /// byte: `slots_in` would name its neighbour with every such write).
-    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
-        if end <= start {
-            return Vec::new();
+    /// Finds slots holding bytes of any written range. The callers sort
+    /// and deduplicate the result before queuing uploads.
+    fn slots_holding_ranges(&self, ranges: &[(u64, u64)]) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            // One seek to the end, then walk the spans that start inside
+            // the range and at most one predecessor. An exact start also
+            // stops the walk, so its older neighbour is left alone.
+            for (&at, (span_end, views)) in self.by_start.range(..end).rev() {
+                if at >= start || *span_end > start {
+                    slots.extend(views.iter().copied().filter(|&slot| self.reaches(slot, start)));
+                }
+                if at <= start {
+                    break;
+                }
+            }
         }
-        let before = if self.by_start.contains_key(&start) {
-            None
-        } else {
-            self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
-        };
-        before
-            .into_iter()
-            .chain(self.by_start.range(start..end).map(|(_, span)| span))
-            .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+        slots
+    }
+
+    #[cfg(test)]
+    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
+        let mut slots = self.slots_holding_ranges(&[(start, end)]);
+        slots.sort_unstable();
+        slots
     }
 }
 
@@ -1335,12 +1343,26 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
+#[cfg(test)]
 fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
     join(ranges);
-    while ranges.len() > most / 2 && ranges.len() > 1 {
-        let wide: Vec<(u64, u64)> = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
-        *ranges = wide;
+    compact_joined(ranges, most);
+}
+
+/// Every round of pairwise widening doubles the number of original ranges
+/// per group. Find the final group size first and write that round in place.
+fn compact_joined(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    let len = ranges.len();
+    let limit = (most / 2).max(1);
+    if len <= limit {
+        return;
     }
+    let group = len.div_ceil(limit).next_power_of_two();
+    for (write, start) in (0..len).step_by(group).enumerate() {
+        let end = (start + group).min(len);
+        ranges[write] = (ranges[start].0, ranges[end - 1].1);
+    }
+    ranges.truncate(len.div_ceil(group));
 }
 
 /// Ranges kept for the next one-shot bake (`HostHeap::bake_page_written`).
@@ -1355,7 +1377,7 @@ fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
     if kept.len() > 256 {
         join(kept);
         if kept.len() > BAKE_MOST {
-            compact(kept, 2 * BAKE_MOST);
+            compact_joined(kept, 2 * BAKE_MOST);
         }
     }
 }
@@ -3426,15 +3448,16 @@ impl HostHeap {
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // SAFETY: plain heap creation.
-            unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            }
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?
+            };
+            crate::cardledger::descriptors(&heap);
+            Ok(heap)
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
@@ -4199,7 +4222,7 @@ impl HostHeap {
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            placed.slots_holding_ranges(&ranges)
         };
         if slots.is_empty() {
             return 0;
@@ -4225,7 +4248,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            placed.slots_holding_ranges(ranges)
         };
         slots.sort_unstable();
         slots.dedup();
@@ -4735,6 +4758,9 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                if let Some(View::Shader(resource, _)) = placed_texture(&view).or_else(|| Some((*view).clone())) {
+                    crate::resource::park_moved_shown(resource as crate::object::This);
+                }
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -7199,6 +7225,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless;
     }
+    // A host texture made castable to the view's format: the view keeps the
+    // format the title gave it (`VICTORY_ALIAS_SHARE=1`,
+    // `crate::resource::alias_share`; never true with it off).
+    if view != own && crate::resource::castable_to(own, view, unordered) && crate::resource::is_castable(texture) {
+        return true;
+    }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
@@ -7385,6 +7417,26 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // `VICTORY_CBV_ALIGN`: read in the graphics heap's twin, where the
+            // title wrote it (`crate::heap_twin`), at 256 bytes.
+            if crate::heap_twin::cbv_direct()
+                && address.is_multiple_of(256)
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+                && gpu.is_multiple_of(256)
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the twin.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
@@ -7454,6 +7506,12 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // The title's view without a description, of a texture whose
+                // host copy is another's castable one (`VICTORY_ALIAS_SHARE`):
+                // the whole texture in this texture's format, not the copy's.
+                if desc.is_none() {
+                    desc = crate::resource::shared_whole_view(resource, texture);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -8237,6 +8295,89 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference lookup from before the batched walk.
+    fn original_slots_holding(spans: &Spans, start: u64, end: u64) -> Vec<u32> {
+        if end <= start {
+            return Vec::new();
+        }
+        let before = if spans.by_start.contains_key(&start) {
+            None
+        } else {
+            spans
+                .by_start
+                .range(..start)
+                .next_back()
+                .filter(|(_, span)| span.0 > start)
+                .map(|(_, span)| span)
+        };
+        before
+            .into_iter()
+            .chain(spans.by_start.range(start..end).map(|(_, span)| span))
+            .flat_map(|span| span.1.iter().copied())
+            .filter(|&slot| spans.reaches(slot, start))
+            .collect()
+    }
+
+    fn original_compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+        join(ranges);
+        while ranges.len() > most / 2 && ranges.len() > 1 {
+            *ranges = ranges
+                .chunks(2)
+                .map(|pair| (pair[0].0, pair[pair.len() - 1].1))
+                .collect();
+        }
+    }
+
+    fn sorted_slots(mut slots: Vec<u32>) -> Vec<u32> {
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    #[test]
+    fn batched_writes_find_the_same_texture_slots() {
+        let mut spans = Spans::default();
+        // Include overlapping views and different ends for two slots at the same start.
+        spans.by_start.insert(5, (30, [7].into()));
+        spans.by_start.insert(20, (36, [1, 4].into()));
+        spans.by_start.insert(41, (80, [8].into()));
+        spans.by_start.insert(82, (120, [6].into()));
+        spans.by_start.insert(u64::MAX - 3, (u64::MAX, [13].into()));
+        spans.shows(1, 2, 27);
+        for start in 0..122 {
+            for end in 0..124 {
+                let ranges = [(start, end), (start, end), (u64::MAX - 2, u64::MAX)];
+                let old = sorted_slots(
+                    ranges
+                        .iter()
+                        .flat_map(|&(a, b)| original_slots_holding(&spans, a, b))
+                        .collect(),
+                );
+                assert_eq!(
+                    sorted_slots(spans.slots_holding_ranges(&ranges)),
+                    old,
+                    "{start}..{end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_reuses_the_range_buffer_and_matches_pairwise_widening() {
+        for len in 0..129u64 {
+            for most in [0, 1, 2, 3, 5, 8, 9, 16, 33, 62, 128] {
+                let mut spans = Vec::with_capacity(160);
+                spans.extend((0..len).rev().map(|n| (n * 4, n * 4 + 1 + n % 8)));
+                let mut old = spans.clone();
+                original_compact(&mut old, most);
+                let capacity = spans.capacity();
+                compact(&mut spans, most);
+                assert_eq!(spans, old, "len={len} most={most}");
+                assert_eq!(spans.capacity(), capacity, "len={len} most={most}");
+            }
+        }
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

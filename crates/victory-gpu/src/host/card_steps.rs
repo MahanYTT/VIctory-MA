@@ -1082,11 +1082,17 @@ fn record(
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+            {
+                let _m = crate::marks::copy(list, "ours: card steps, reads");
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
         }
         crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
-            list.CopyBufferRegion(buffer, offset, between, at, len);
+            {
+                let _m = crate::marks::copy(list, "ours: card steps, writes");
+                list.CopyBufferRegion(buffer, offset, between, at, len);
+            }
         }
         if !done.is_empty() {
             crate::barstat::rb(list, &done);
@@ -1900,8 +1906,11 @@ impl Host {
         if let Some(back) = own.back.as_ref().filter(|_| late::on() && end > 0) {
             // (The buffer between is readable as constants and as a copy
             // source after the last level.)
-            // SAFETY: an open list; both buffers live and `BETWEEN` long.
-            unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+            {
+                let _m = crate::marks::copy(&*own.list.list, "ours: card steps, back");
+                // SAFETY: an open list; both buffers live and `BETWEEN` long.
+                unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+            }
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
             for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
                 if seen.insert((op.from.1, op.len), ()).is_none() {
@@ -2008,6 +2017,7 @@ impl Host {
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
+        crate::cardledger::retag(&between, crate::cardledger::Kind::Scratch);
         let list = self.new_list().ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
         Some(Own { list, between, back })

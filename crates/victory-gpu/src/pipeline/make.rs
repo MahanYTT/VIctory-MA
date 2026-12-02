@@ -96,6 +96,89 @@ pub(crate) struct Pending {
     /// Foreground draws or dispatches are waiting for this pipeline now
     /// (counted in [`DEMANDED_WAITING`]).
     demanded: AtomicBool,
+    /// Its build went past the library to the driver's compiler, or
+    /// translates a shader afresh ([`compile_begins`]).
+    compiling: AtomicBool,
+    /// When the last of those began (`host::now_ms`), for [`compile_grace`].
+    compile_at: AtomicU64,
+    /// A wait for it ended at [`compile_grace`] (said once).
+    cut_short: AtomicBool,
+}
+
+/// Opt-in (`VICTORY_PIPELINE_SKIP_COMPILES=1`, off by default): ends draw waits
+/// once driver compile begins and caps screen/dispatch compile waits to
+/// [`compile_grace`]. `VICTORY_PIPELINE_WAIT_COMPILES=1` forces full waits.
+fn skip_compiles() -> bool {
+    crate::asked_for!("VICTORY_PIPELINE_SKIP_COMPILES") && !crate::asked_for!("VICTORY_PIPELINE_WAIT_COMPILES")
+}
+
+/// `VICTORY_PIPELINE_COMPILE_GRACE_MS` (default 50): how long a pass over the
+/// screen or a dispatch still waits once the build goes to driver compile.
+fn compile_grace() -> Duration {
+    static GRACE: OnceLock<Duration> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPILE_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+        tracing::info!(ms, "host pipeline waits end this long into a driver compile (VICTORY_PIPELINE_SKIP_COMPILES=1)");
+        Duration::from_millis(ms)
+    })
+}
+
+fn grace_of(p: &Pending) -> Option<Duration> {
+    if !skip_compiles() || p.scene_input {
+        None
+    } else if p.screen || p.character || p.graphics.is_none() {
+        Some(compile_grace())
+    } else {
+        Some(Duration::ZERO)
+    }
+}
+
+fn grace_left(p: &Pending, grace: Duration) -> Option<Duration> {
+    p.compiling.load(Ordering::SeqCst).then(|| {
+        let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
+        grace.saturating_sub(Duration::from_millis(since))
+    })
+}
+
+fn compile_over(p: &Pending, grace: Duration) -> bool {
+    grace_left(p, grace).is_some_and(|left| left.is_zero())
+}
+
+thread_local! {
+    /// The pending pipeline this thread is building ([`Pending::make`]).
+    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clears [`BUILDING`] when a build ends, including on unwind.
+struct Building;
+
+impl Building {
+    fn begin(p: &Pending) -> Building {
+        BUILDING.with(|b| b.set(p));
+        Building
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.with(|b| b.set(std::ptr::null()));
+    }
+}
+
+/// Marks the currently building [`Pending`] as compiling/translating and wakes
+/// waiters on its per-PSO completion condvar.
+pub(crate) fn compile_begins() {
+    let p = BUILDING.with(|b| b.get());
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `Building::begin` on this thread for the duration of
+    // `Pending::make`, which keeps this `Pending` borrowed and alive.
+    let p = unsafe { &*p };
+    p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
+    if !p.compiling.swap(true, Ordering::SeqCst) {
+        p.completion.notify();
+    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -412,6 +495,9 @@ impl Pending {
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
             driver_oom: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
+            cut_short: AtomicBool::new(false),
         }
     }
 
@@ -450,6 +536,7 @@ impl Pending {
     fn make(&self) {
         self.make_with(|driver_oom| {
             let began = Instant::now();
+            let _building = Building::begin(self);
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
@@ -653,11 +740,25 @@ impl Completion {
     }
 
     /// Waits until `ready()` returns `true` or `budget` elapses from `started`.
-    /// Returns `true` if the budget ran out before `ready()` became true.
-    fn wait(&self, started: Instant, budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    #[cfg(test)]
+    fn wait(&self, started: Instant, budget: Duration, ready: impl FnMut() -> bool) -> bool {
+        self.wait_capped(started, budget, ready, || None)
+    }
+
+    /// Waits on this PSO's condvar until `ready()` is true or either `budget` or `cap()` runs out.
+    fn wait_capped(
+        &self,
+        started: Instant,
+        budget: Duration,
+        mut ready: impl FnMut() -> bool,
+        mut cap: impl FnMut() -> Option<Duration>,
+    ) -> bool {
         let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         while !ready() {
-            let rest = budget.saturating_sub(started.elapsed());
+            let mut rest = budget.saturating_sub(started.elapsed());
+            if let Some(cap) = cap() {
+                rest = rest.min(cap);
+            }
             if rest.is_zero() {
                 return true;
             }
@@ -1248,15 +1349,30 @@ fn wait_once_left(cap: Option<Duration>, waited_ms: u64) -> Option<Duration> {
 static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
+#[cfg(test)]
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+    wait_for_pipeline_with_grace(p, started, budget, None)
+}
+
+fn wait_for_pipeline_with_grace(
+    p: &Pending,
+    started: Instant,
+    budget: Duration,
+    grace: Option<Duration>,
+) -> bool {
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
-    p.completion.wait(started, budget, || {
-        p.made.get().is_some()
-            || p.retry_waits()
-            || (p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
-    })
+    p.completion.wait_capped(
+        started,
+        budget,
+        || {
+            p.made.get().is_some()
+                || p.retry_waits()
+                || (p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+        },
+        || grace.and_then(|g| grace_left(p, g)),
+    )
 }
 
 /// The time a draw may wait, reserving it while the draw waits when the
@@ -1271,6 +1387,10 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 }
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    let grace = grace_of(p);
+    if grace.is_some_and(|g| compile_over(p, g)) {
+        return;
+    }
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
@@ -1319,11 +1439,24 @@ fn wait(p: &Pending, frame: u64) {
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    let timed_out = wait_for_pipeline(p, started, left);
+    let timed_out = wait_for_pipeline_with_grace(p, started, left, grace);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    if let Some(g) = grace
+        && !g.is_zero()
+        && p.made.get().is_none()
+        && compile_over(p, g)
+        && !p.cut_short.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            screen = p.screen,
+            shaders = ?p.shaders,
+            "a pipeline's wait ended into its driver compile (VICTORY_PIPELINE_COMPILE_GRACE_MS; dropped until made)"
+        );
+    }
     let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     if let Some(cap) = once
         && Duration::from_millis(before) < cap
@@ -3149,5 +3282,88 @@ mod tests {
             None
         });
         assert_eq!(demanded_waiting(), before, "deferred pipeline clears demand while paused");
+    }
+
+    #[test]
+    fn a_draw_stops_waiting_when_the_compile_begins() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let at = Instant::now();
+                let mut entered = Some(entered);
+                p.completion.wait_capped(
+                    at,
+                    Duration::from_secs(5),
+                    || p.made.get().is_some(),
+                    || {
+                        if let Some(entered) = entered.take() {
+                            entered.send(()).unwrap();
+                        }
+                        grace_left(&p, Duration::ZERO)
+                    },
+                );
+                at.elapsed()
+            })
+        };
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        compile_begins();
+        assert!(!p.compiling.load(Ordering::SeqCst), "outside a build: nothing");
+        {
+            let _building = Building::begin(&p);
+            compile_begins();
+            compile_begins();
+        }
+        assert!(BUILDING.with(|b| b.get()).is_null(), "the build's thread forgot it");
+        let waited = waiter.join().unwrap();
+        assert!(waited < Duration::from_secs(2), "woken by the compile ({waited:?})");
+        assert!(p.made.get().is_none(), "the compile is still running");
+        p.make();
+        assert!(matches!(p.made.get(), Some(None)), "made all the same");
+    }
+
+    #[test]
+    fn a_wait_ends_its_grace_into_the_compile() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(grace_of(&p), None, "compile skipping is opt-in (off by default)");
+        let (begun, began) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let builder = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                {
+                    let _building = Building::begin(&p);
+                    compile_begins();
+                    begun.send(()).unwrap();
+                    finished.recv().unwrap();
+                }
+                p.make();
+            })
+        };
+        began.recv().unwrap();
+        let grace = Duration::from_millis(50);
+        let at = Instant::now();
+        p.completion.wait_capped(
+            at,
+            Duration::from_secs(5),
+            || p.made.get().is_some(),
+            || grace_left(&p, grace),
+        );
+        let waited = at.elapsed();
+        assert!(waited < Duration::from_secs(1), "the grace, not the compile ({waited:?})");
+        assert!(p.made.get().is_none(), "the compile is still running");
+        assert!(compile_over(&p, grace));
+        let at = Instant::now();
+        p.completion.wait_capped(
+            at,
+            Duration::from_secs(5),
+            || p.made.get().is_some(),
+            || grace_left(&p, grace),
+        );
+        assert!(at.elapsed() < Duration::from_millis(200), "a later wait has no grace of its own");
+        finish.send(()).unwrap();
+        builder.join().unwrap();
+        assert!(matches!(p.made.get(), Some(None)), "made all the same");
     }
 }

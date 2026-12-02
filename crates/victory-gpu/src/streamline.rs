@@ -1600,12 +1600,24 @@ fn verify_signature_checked(path: &Path, expected_cn: Option<&str>) -> Result<()
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
     if code != 0 {
-        return Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32));
+        return Err(format!("{} is not validly signed ({:#x}: {})", path.display(), code as u32, signature_trouble(code as u32)));
     }
     if let Some(expected_cn) = expected_cn {
         verify_signer(&file, path, expected_cn)?;
     }
     Ok(())
+}
+
+/// What a `WinVerifyTrust` failure means for the player: #134 read
+/// "not validly signed" for 0x80092003, a file Windows could not read.
+fn signature_trouble(code: u32) -> &'static str {
+    match code {
+        0x8009_2003 => "Windows could not read the file: it is missing, cut short or blocked; copy it again from its download",
+        0x800B_0100 => "the file has no signature: it is not the vendor's DLL",
+        0x8009_6010 => "the file was changed after it was signed: copy it again from its download",
+        0x800B_0109 | 0x800B_010A => "the signature's certificate is not trusted on this PC",
+        _ => "replace the file with the vendor's own copy",
+    }
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -2826,6 +2838,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    // VICTORY_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
+    // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
+    if let Some((output, state)) = textures[OUTPUT].as_ref() {
+        crate::sharpen::after_dlss(host, output, *state, camera.output);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -4556,7 +4573,9 @@ pub(crate) fn texture(
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
     };
-    made.ok_or_else(windows::core::Error::empty)
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::cardledger::made(device, &made, crate::cardledger::Kind::Streamline);
+    Ok(made)
 }
 
 /// The end of the DLSS line for the upscalings recorded with the card's
@@ -4645,6 +4664,13 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_dll_is_not_called_badly_signed() {
+        assert!(signature_trouble(0x8009_2003).starts_with("Windows could not read the file"));
+        assert!(signature_trouble(0x800B_0100).contains("no signature"));
+        assert!(signature_trouble(0x1234).contains("vendor's own copy"));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

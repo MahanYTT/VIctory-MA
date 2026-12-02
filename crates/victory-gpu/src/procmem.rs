@@ -198,9 +198,14 @@ fn heaps() -> (u64, u64, usize) {
 /// `VICTORY_PROCESS_MEMORY=1`.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_PROCESS_MEMORY") {
-        Some(v) => v != "0",
-        None => cfg!(feature = "diagnostics"),
+    // (`VICTORY_TITLE_MEMORY=own` reads the title's own memory from this walk: without it the
+    // title was told 0 MB were available and stopped after 77 minutes.)
+    *ON.get_or_init(|| {
+        let env_on = match std::env::var_os("VICTORY_PROCESS_MEMORY") {
+            Some(v) => v != "0",
+            None => cfg!(feature = "diagnostics"),
+        };
+        env_on || std::env::var("VICTORY_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own"))
     })
 }
 

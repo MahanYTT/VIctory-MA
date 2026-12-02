@@ -4,7 +4,9 @@
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark).
+//! dark). Either way only until the world is first shown: movies in play
+//! (missions' cutscenes) always play, as skipping one crashed the title's
+//! script at +0x3de5030 (Darner `4ce65d8a`).
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -226,8 +228,12 @@ fn skipped(movie: *mut Movie) -> bool {
                 );
                 return false;
             }
-            let skip = mode != Mode::Off as u8 && (!looping || mode == Mode::All as u8);
-            tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, skip, "Bink movie");
+            // Only before the world is first shown (logos, intros, menus): a mission's movie
+            // in play is waited for by its script, which read a null object at +0x3de5030
+            // when the movie ended at once (Darner `4ce65d8a`).
+            let in_world = victory_gpu::world_since().is_some();
+            let skip = mode != Mode::Off as u8 && (!looping || mode == Mode::All as u8) && !in_world;
+            tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, in_world, skip, "Bink movie");
             first = skip;
             skip
         })

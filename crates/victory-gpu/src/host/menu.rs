@@ -82,6 +82,8 @@ const DLSS: &str = "VICTORY_MENU_DLSS";
 const FSR: &str = "VICTORY_MENU_FSR";
 const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
+/// NIS sharpening after DLSS (`crate::sharpen`), live.
+const SHARPEN: &str = crate::sharpen::SWITCH;
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
@@ -96,6 +98,8 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
+/// Which top corner the frame-rate line and the stats panel are in ([`hud_right`]).
+const HUD_SIDE: &str = "VICTORY_HUD_SIDE";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
@@ -191,6 +195,7 @@ const ITEMS: &[Item] = &[
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    Item { var: HUD_SIDE, label: "FPS AND STATS POSITION", values: &[("left", "TOP LEFT"), ("right", "TOP RIGHT")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
@@ -198,12 +203,15 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_KEY_STICK_MENU", label: "MAP KEY SPEED", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "0.5 (DEFAULT)"), ("0.75", "0.75"), ("1", "1 (FULL)")], live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("3440", "3440X1440 (ULTRAWIDE)"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // NIS sharpening of the DLSS output (crate::sharpen); nothing without DLSS.
+    Item { var: SHARPEN, label: "SHARPEN (NIS)", values: &[("0", "OFF"), ("0.2", "0.2"), ("0.35", "0.35"), ("0.5", "0.5"), ("0.7", "0.7"), ("1", "1.0 (MAX)")], live: true },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -304,10 +312,20 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
         ],
+        HUD_SIDE => [
+            "WHERE THE FRAME-RATE LINE AND THE STATS PANEL SIT: THE",
+            "TOP LEFT CORNER, OR THE TOP RIGHT IF THE GAME SHOWS",
+            "SOMETHING OF ITS OWN ON THE LEFT.",
+        ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
             "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
             "",
+        ],
+        "VICTORY_KEY_STICK_MENU" => [
+            "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO",
+            "WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED, AS THE",
+            "GAME HAS IT. DEFAULT 0.5. ON FOOT KEYS ARE NOT CHANGED.",
         ],
         "VICTORY_IME_ENGLISH" => [
             "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME",
@@ -453,6 +471,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        SHARPEN => [
+            "SHARPENS THE PICTURE DLSS MAKES (NVIDIA IMAGE SCALING),",
+            "BEFORE THE INTERFACE IS DRAWN. HIGHER IS SHARPER. ONLY",
+            "WITH DLSS ON. APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+        ],
         _ => [""; 3],
     }
 }
@@ -747,6 +770,21 @@ fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
+/// `VICTORY_HUD_SIDE=right` (F1, FPS AND STATS POSITION): the frame-rate line and the stats
+/// panel in the top right corner. They sat top left only, over what the title shows there.
+pub(super) fn hud_right() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(std::env::var_os(HUD_SIDE).is_some_and(|v| v == "right")))
+}
+
+/// The left edge of a box `w` wide in a picture `width` wide, `margin` from the side the
+/// frame-rate line and the panel are on ([`hud_right`]); at the picture's edge where it
+/// does not fit.
+pub(super) fn hud_x(right: bool, w: u32, width: u32, margin: u32) -> u32 {
+    let room = width.saturating_sub(w);
+    if right { room.saturating_sub(margin) } else { margin.min(room) }
+}
+
 fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
@@ -770,7 +808,7 @@ fn fps_line() -> Option<String> {
 }
 
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+    if matches!(item.var, "VICTORY_SHADOW_LIFT" | SHARPEN) && value.is_empty() {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
@@ -1474,8 +1512,11 @@ impl Menu {
         match var {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
+            HUD_SIDE => hud_right().store(value == "right", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
+            SHARPEN => crate::sharpen::set(value),
             _ => {}
         }
     }
@@ -1901,7 +1942,7 @@ impl Menu {
         let (w, h) = (w.min(width), h.min(height));
         let margin = s(10, pct);
         let (x, y) = if line.is_some() {
-            (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
+            (hud_x(hud_right().load(Ordering::Relaxed), w, width, margin), margin.min(height.saturating_sub(h)))
         } else {
             ((width - w) / 2, (height - h) / 2)
         };

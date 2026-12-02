@@ -1068,6 +1068,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        let watch_started = crate::askcost::on().then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
@@ -1081,6 +1082,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        if !failed && let Some(watch_started) = watch_started {
+            crate::askcost::sample((last - first) as u64, count as u64, watch_started.elapsed().as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -1144,6 +1148,22 @@ fn ahead_gap() -> usize {
 /// A gap of `kb` KiB in pages.
 fn gap_pages(kb: usize) -> usize {
     kb.saturating_mul(1 << 10) / PAGE
+}
+
+/// A kept asking visits the ranges of the entire submission. On a frame
+/// with many sparse reads, joining gaps of up to 8 MiB can make Windows
+/// walk several times more pages than the submission actually reads.
+/// `VICTORY_ASK_ONCE_GAP_KB=8192` restores the previous limit.
+fn once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let asked = std::env::var("VICTORY_ASK_ONCE_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let gap = asked.map_or(gap_pages(512), gap_pages);
+        if asked.is_some() {
+            tracing::info!(kb = gap * (PAGE >> 10), "gaps joined by a kept write-watch asking (VICTORY_ASK_ONCE_GAP_KB)");
+        }
+        gap
+    })
 }
 
 /// The runs [`ask_ahead`] asks about: of sorted `pieces` (first page, last), those no further than
@@ -1404,6 +1424,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
+    let gap = crate::askcost::gap(once_gap());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -1411,7 +1432,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1796,6 +1817,26 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
             j.notes.any_after(first, last, since)
         }
     })
+}
+
+/// [`writes`], only the pages written after asking `after` (the graphics
+/// heap's twin, `crate::heap_twin`).
+pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, |j, first, last| {
+        let mut pages = if j.sync_epochs {
+            WRITTEN_EPOCHS.collect_range(first, last)
+        } else {
+            j.notes.range(first, last)
+        };
+        pages.retain(|&(_, w)| w > after);
+        pages
+    })
+}
+
+/// Whether the kernel watches the writes of `[start, end)` (or, `guarded`,
+/// they can be tracked by guards).
+pub(crate) fn can_track(start: usize, end: usize, guarded: bool) -> bool {
+    writes_with(start, end, guarded, |_, _, _| ()).is_some()
 }
 
 fn writes_with<T>(

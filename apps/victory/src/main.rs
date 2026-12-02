@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -438,6 +440,11 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Only the pipelines a run would wait for (compute pipelines and
+        /// passes over the screen) that no earlier run drew with: the driver
+        /// has them when a run first asks for one.
+        #[arg(long, conflicts_with = "used")]
+        waited: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -622,6 +629,7 @@ fn main() -> Result<()> {
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
+        let own_console = play::console_is_ours();
         let done = play::prepare(options).and_then(|ready| {
             // Explicit opt-in can remove shader caches made by an earlier translator.
             play::clear_stale_shaders(named_cache);
@@ -641,12 +649,15 @@ fn main() -> Result<()> {
             // Other mods, each in its own place: after MFG's slot, before the title runs.
             play::load_mods();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+            // Every question is asked and answered: the console goes out of the way.
+            play::minimise_console(own_console);
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
             && bare
         {
             eprintln!("Error: {e:#}");
+            play::restore_console();
             play::hold_window();
         }
         return done;
@@ -706,7 +717,7 @@ fn main() -> Result<()> {
             translate::precompile(paths, jobs.map(NonZeroUsize::get))
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, waited, these } => warm::run(jobs, limit, again, used, waited, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -732,7 +743,7 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None)?;
+            warm::run(jobs, None, false, used, false, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]

@@ -622,12 +622,17 @@ impl Panel {
         {
             buffers.upload(pic);
         }
-        let margin = s(10, pct);
-        let x = margin.min(width.saturating_sub(buffers.width));
-        let y = margin.min(height.saturating_sub(buffers.height));
-        buffers.copy(&list.list, back, (x, y), (width, height));
+        let at = corner(pct, (buffers.width, buffers.height), (width, height), super::menu::hud_right().load(Ordering::Relaxed));
+        buffers.copy(&list.list, back, at, (width, height));
         self.cost += began.elapsed();
     }
+}
+
+/// Where a box in a top corner lies (the left one, or the right with `right`): its margin
+/// from the picture's edges, as far as it fits.
+fn corner(pct: u32, (w, h): (u32, u32), (width, height): (u32, u32), right: bool) -> (u32, u32) {
+    let margin = s(10, pct);
+    (super::menu::hud_x(right, w, width, margin), margin.min(height.saturating_sub(h)))
 }
 
 const NOTICE_FOR: Duration = Duration::from_secs(30);
@@ -780,7 +785,20 @@ struct Sample {
     dlss: Option<&'static str>,
     upscaler: &'static str,
     framegen: u32,
+    /// What Windows can still promise (RAM plus page file), in GB; `None`: not known.
+    commit_left: Option<f64>,
+    /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
+    shared: f64,
+    shared_budget: f64,
 }
+
+/// At this share of its budget the memory shared with the card is called nearly full:
+/// on a 16 GB PC Windows gives it about 8 GB, and buffers failed with 0x8007000E from
+/// 7.4 GB on (#70) while commit was far from its limit.
+const SHARED_FULL: f64 = 0.9;
+
+/// Under this much RAM + page file left (GB), the advisor warns first.
+const COMMIT_LEFT_LOW_GB: f64 = 2.0;
 
 impl Default for Sample {
     fn default() -> Self {
@@ -800,6 +818,9 @@ impl Default for Sample {
             dlss: None,
             upscaler: "DLSS",
             framegen: 0,
+            commit_left: None,
+            shared: 0.0,
+            shared_budget: 0.0,
         }
     }
 }
@@ -819,6 +840,19 @@ fn advice(s: &Sample) -> Vec<String> {
             out.push(format!("  TRY: {help}"));
         }
     };
+    if let Some(left) = s.commit_left.filter(|&left| left < COMMIT_LEFT_LOW_GB) {
+        add(
+            format!("WARNING: WINDOWS IS OUT OF MEMORY TO GIVE ({left:.1} GB RAM + PAGE FILE)"),
+            // A full drive stops the page file growing; freeing ~30 GB ended crashes (#70).
+            "FREE ~30 GB OF DISK FOR THE PAGE FILE, OR CLOSE OTHER APPS".to_owned(),
+        );
+    }
+    if s.shared_budget > 0.0 && s.shared >= s.shared_budget * SHARED_FULL {
+        add(
+            format!("WARNING: GPU SHARED MEMORY NEARLY FULL ({:.1} OF {:.1} GB)", s.shared, s.shared_budget),
+            "LOWER TEXTURE QUALITY OR TURN OFF FRAME GENERATION IN F1".to_owned(),
+        );
+    }
     let up = if s.upscaler.is_empty() { "DLSS" } else { s.upscaler };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
@@ -979,7 +1013,7 @@ impl Advisor {
         let fps = 1e3 / ms.max(0.001);
         self.last_fps = fps;
         self.last_ms = ms;
-        let [budget, used, _, _] = host.video_memory().unwrap_or_default();
+        let [budget, used, shared_budget, shared] = host.video_memory().unwrap_or_default();
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
         let dlss = dlss.and_then(|m| {
@@ -1011,6 +1045,9 @@ impl Advisor {
             dlss,
             upscaler,
             framegen: crate::streamline::shown_per_frame(),
+            commit_left: Some(gb(pc_memory().2)),
+            shared: gb(shared),
+            shared_budget: gb(shared_budget),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1107,5 +1144,31 @@ mod tests {
         assert!(auto_compile_active(4, 4, COMPILE_AUTO_DELAY, 60.0));
         assert!(auto_compile_active(4, 4, Duration::ZERO, 0.0));
         assert!(auto_compile_active(0, 32, Duration::ZERO, 0.0));
+    }
+
+    #[test]
+    fn advisor_warns_on_low_commit_and_high_shared_memory() {
+        let base = Sample { fps: 60.0, ms: 16.7, gpu_ms: 14.5, vram: 5.0, budget: 10.0, dlss: Some("quality"), ..Sample::default() };
+        let commit = advice(&Sample { commit_left: Some(0.3), ..base });
+        assert!(
+            commit[1].starts_with("WARNING: WINDOWS IS OUT OF MEMORY") && commit[2].contains("PAGE FILE") && commit[2].contains("30 GB"),
+            "{commit:?}"
+        );
+        assert!(!advice(&Sample { commit_left: Some(12.0), ..base }).iter().any(|l| l.contains("PAGE FILE")));
+
+        let shared = advice(&Sample { shared: 7.4, shared_budget: 7.9, ..base });
+        assert!(shared[1].starts_with("WARNING: GPU SHARED MEMORY NEARLY FULL (7.4 OF 7.9 GB)"), "{shared:?}");
+        assert!(!advice(&Sample { shared: 4.0, shared_budget: 7.9, ..base }).iter().any(|l| l.contains("SHARED MEMORY")));
+    }
+
+    #[test]
+    fn a_corner_box_stays_in_the_picture() {
+        assert_eq!(corner(100, (264, 400), (1920, 1080), false), (10, 10));
+        assert_eq!(corner(275, (726, 1100), (3840, 2160), false), (28, 28));
+        assert_eq!(corner(100, (264, 400), (268, 300), false), (4, 0));
+        assert_eq!(corner(100, (264, 400), (1920, 1080), true), (1920 - 264 - 10, 10));
+        assert_eq!(corner(275, (726, 1100), (3840, 2160), true), (3840 - 726 - 28, 28));
+        assert_eq!(corner(100, (264, 400), (268, 300), true), (0, 0));
+        assert_eq!(corner(100, (264, 400), (200, 300), true), (0, 0));
     }
 }

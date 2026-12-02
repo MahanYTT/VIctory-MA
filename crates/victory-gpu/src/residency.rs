@@ -379,6 +379,10 @@ pub(crate) fn refresh() {
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     trim::look(physical, status.ullTotalPhys);
     cache_files::look();
+    // Opt-in census of PC memory shared with the card every five seconds (`VICTORY_SHARED_CENSUS=1`).
+    if let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) {
+        crate::census::say(used, budget);
+    }
     let was = pressured();
     // `commit_for_admission` keeps upload staging conservative on `<= 32 GiB` hosts
     // (`ullAvailPageFile` alone), whereas host memory pressure must count expandable
@@ -388,6 +392,7 @@ pub(crate) fn refresh() {
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
+            let (private, shared) = where_memory_is();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
@@ -397,6 +402,8 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                process_private_mib = private >> 20,
+                card_shared_in_use_mib = shared >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
@@ -417,6 +424,79 @@ pub(crate) fn physical_free() -> u64 {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+/// The process's private bytes and the PC memory the card has in use for it (DXGI's
+/// non-local group), for the memory lines.
+pub(crate) fn where_memory_is() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let shared = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[_, _, _, used]| used);
+    (c.PagefileUsage as u64, shared)
+}
+
+/// Hard minimum working set granted via `VICTORY_MIN_WORKING_SET_MB` (bytes, 0 when unset).
+static WORKING_SET_MIN: AtomicU64 = AtomicU64::new(0);
+
+/// Opt-in (`VICTORY_MIN_WORKING_SET_MB`, unset or 0: none): asks Windows once when the
+/// host device is created for a hard minimum working set (clamped to half physical RAM).
+pub(crate) fn keep_working_set_minimum() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Ok(text) = std::env::var("VICTORY_MIN_WORKING_SET_MB") else {
+        return;
+    };
+    let Ok(asked) = text.trim().parse::<u64>() else {
+        tracing::warn!(value = %text, "VICTORY_MIN_WORKING_SET_MB is not a number of MB: no minimum working set");
+        return;
+    };
+    if asked == 0 {
+        return;
+    }
+    let Some(total) = memory_status().map(|s| s.ullTotalPhys) else {
+        return;
+    };
+    let Some((bytes, cut)) = working_set_minimum(asked, total) else {
+        return;
+    };
+    // A hard minimum; the maximum stays soft (`total.max(bytes)` >= `bytes`).
+    // SAFETY: our own process; sizes in bytes.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            bytes as usize,
+            total.max(bytes) as usize,
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        WORKING_SET_MIN.store(bytes, Ordering::Relaxed);
+        tracing::info!(
+            mb = bytes >> 20,
+            cut_to_half_the_memory = cut,
+            "at least this much of the game is kept in the PC's memory (VICTORY_MIN_WORKING_SET_MB)"
+        );
+    } else {
+        tracing::warn!(
+            mb = bytes >> 20,
+            error = %std::io::Error::last_os_error(),
+            "Windows refused the minimum working set (VICTORY_MIN_WORKING_SET_MB): left as before"
+        );
+    }
+}
+
+/// The minimum working set to ask for, in bytes, for `asked_mb` MiB on a PC of `total`
+/// bytes of physical memory, and whether it was clamped to half of physical memory.
+fn working_set_minimum(asked_mb: u64, total: u64) -> Option<(u64, bool)> {
+    let asked = asked_mb.saturating_mul(MIB);
+    let most = total / 2;
+    let bytes = asked.min(most);
+    (bytes > 0).then_some((bytes, asked > most))
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -640,11 +720,19 @@ mod trim {
 
     /// Asked once a second with the PC's free and whole memory.
     pub(super) fn look(physical: u64, total: u64) {
+        let min_ws = super::WORKING_SET_MIN.load(Ordering::Relaxed);
+        if min_ws > 0 && working_set() <= min_ws {
+            return;
+        }
         let (line, set) = asked(total);
         let quiet = super::quiet();
         let short = line.filter(|line| physical < *line && (quiet >= 10_000 || physical < *line / 3));
         // (The process's size is asked for only where the PC is not short already.)
-        let large = if short.is_none() && quiet >= 60_000 { set.filter(|set| working_set() >= *set) } else { None };
+        let large = if short.is_none() && quiet >= 60_000 {
+            set.map(|s| s.max(min_ws)).filter(|line| working_set() >= *line)
+        } else {
+            None
+        };
         if short.is_none() && large.is_none() {
             return;
         }
@@ -666,6 +754,7 @@ mod trim {
             let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
             let took = began.elapsed().as_millis();
             let free = super::physical_free();
+            let (private, shared) = super::where_memory_is();
             let gave = free.saturating_sub(physical);
             let why = match (short, large) {
                 (Some(line), _) => {
@@ -679,11 +768,13 @@ mod trim {
             tracing::warn!(
                 target: "victory_gpu::memory",
                 "{why}: the process's memory it does not touch was handed back in {took} ms (VICTORY_TRIM=0: not done): \
-                 {} -> {} MB in the working set, {} MB free now{}",
+                 {} -> {} MB in the working set, {} MB free now{}; {} MB private, {} MB of the PC's memory shared with the card in use",
                 set / MIB,
                 working_set() / MIB,
                 free / MIB,
-                if ok { "" } else { "; Windows refused" }
+                if ok { "" } else { "; Windows refused" },
+                private / MIB,
+                shared / MIB
             );
             LAST[1].store(gave, Ordering::Relaxed);
             LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
@@ -1445,5 +1536,16 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn a_working_set_minimum_is_what_is_asked_and_at_most_half_the_memory() {
+        assert_eq!(working_set_minimum(0, 16 * GIB), None, "nothing asked");
+        assert_eq!(working_set_minimum(6144, 16 * GIB), Some((6 * GIB, false)));
+        assert_eq!(working_set_minimum(8192, 16 * GIB), Some((8 * GIB, false)), "exactly half is not cut");
+        assert_eq!(working_set_minimum(12288, 16 * GIB), Some((8 * GIB, true)), "cut to half");
+        assert_eq!(working_set_minimum(u64::MAX, 16 * GIB), Some((8 * GIB, true)), "a huge value does not wrap");
+        assert_eq!(working_set_minimum(1 << 44, 16 * GIB), Some((8 * GIB, true)), "2^64 bytes do not wrap to 0");
+        assert_eq!(working_set_minimum(6144, 1), None, "half of the memory is nothing");
     }
 }

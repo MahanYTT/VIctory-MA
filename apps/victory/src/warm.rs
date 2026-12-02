@@ -156,7 +156,7 @@ fn warm_batch_size(used: bool) -> usize {
     if used { AT_ONCE_USED } else { AT_ONCE }
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, waited: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -202,14 +202,26 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early: HashSet<&str> = early.lines().collect();
     let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    // `--waited` (Neo #52): compute pipelines and passes over the screen, which
+    // a run waits for, and no earlier run drew with (those are `--used`'s).
+    let waiting = if waited { known::waited(&dir) } else { HashSet::new() };
     // Those earlier runs drew with first, the others in no order (by key).
     let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (!used || early.contains(key) || slow.contains(key))
+            !bad.contains(key)
+                && (!used || early.contains(key) || slow.contains(key))
+                && (!waited || (waiting.contains(key) && !early.contains(key)))
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if waited {
+        println!(
+            "--waited: {} compute pipelines and passes over the screen known, {} candidates left after --used/bad filtering",
+            waiting.len(),
+            candidates.len()
+        );
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
@@ -261,7 +273,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                if count == 100 || count.is_multiple_of(500) {
+                                // (Every 200: the preload's window shows them as a bar.)
+                                if count == 100 || count.is_multiple_of(200) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
                                     set_console_title(&format!(
                                         "VIctory-MA: Preloading shaders {count}/{total} ({:.0}s)...",

@@ -1001,6 +1001,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
+        super::make::compile_begins();
         return build();
     };
     let began = std::time::Instant::now();
@@ -1062,6 +1063,7 @@ pub(crate) fn pipeline(
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
+        super::make::compile_begins();
         let _call = call("make", name);
         build()?
     };

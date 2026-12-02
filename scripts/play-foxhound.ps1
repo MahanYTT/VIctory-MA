@@ -59,6 +59,7 @@ param(
     # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
     # ran fast. -FixedStep: our clock alone (VICTORY_FRAME_INTERVAL_US), as before.
     [switch]$FixedStep,
+    [string]$FidelityFxDir = '',
     [switch]$ForceMfg,
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
@@ -171,6 +172,7 @@ $settings = @{
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    VICTORY_EXACT64 = '1'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start; helper priority
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -190,9 +192,9 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
     # Shader-keyed stability switches (must match apps/victory/src/play.rs for full shader cache hits)
     VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
-    # Submitting thread: a submission prepared while the one before is sent, big card copies compared
-    # only where written lately, table entries a list brought up to date left as they are.
-    VICTORY_SUBMIT_SPLIT = '1'; VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
+    # Big card copies compared only where written lately, table entries a list brought up to date left as they are.
+    # (VICTORY_SUBMIT_SPLIT left off by default: distant tree flicker in Darner ebfbb7dc.)
+    VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out by default: face-relocation compute and heat-haze pass (PLAY_FACES_FIX enables face relocation)
@@ -204,12 +206,17 @@ $settings = @{
     # a face needs is dropped.
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '1'; VICTORY_SAMPLED_EVICT = '0'
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '0'; VICTORY_SAMPLED_EVICT = '0'; VICTORY_KEEP_SHOWN = '2'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
-    # Native 1440p route performance stack (aligned with apps/victory/src/play.rs)
-    VICTORY_CARD_ALL = '1'; VICTORY_UAV_FOLD = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
+    # Native 1440p route performance stack (aligned with apps/victory/src/play.rs; VICTORY_UAV_FOLD left off: #4081)
+    VICTORY_CARD_ALL = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
     VICTORY_TEXTURE_SOFT_MB = '3000'; VICTORY_CARD_CPU_FILE = '1'
+    # Phase 2 CPU/GPU ports (cost-fitted watch gap, free affinity, noncoherent no-back, alias share, heap twin + CBV align L1 + write sites)
+    VICTORY_ASK_JOIN_COST = '1'; VICTORY_TITLE_AFFINITY = 'free'; VICTORY_NONCOHERENT_NO_BACK = '1'
+    VICTORY_ALIAS_SHARE = '1'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1'; VICTORY_WRITE_SITES = 'auto'
+    # Phase 3.1/3.2 page buffers mode 3 + capped texture park
+    VICTORY_PAGE_BUFFERS = '3'; VICTORY_TEX_PARK = '1'
 }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
@@ -248,6 +255,7 @@ if ($gpuHasDlss -and $Dlss -ne 'off' -and $FgType -ne 'fsr4') {
             if ($settings.VICTORY_FRAMEGEN -eq '1') {
                 $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
                 $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+                if ($FrameGen) { $settings.VICTORY_TEX_PARK_LESS_MB = '2300' }
             }
         }
     } else {
@@ -255,14 +263,29 @@ if ($gpuHasDlss -and $Dlss -ne 'off' -and $FgType -ne 'fsr4') {
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
-# AMD's FidelityFX DLLs: where VICTORY_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else victory.exe's.
-$fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
+# AMD's FidelityFX DLLs: where -FidelityFxDir or VICTORY_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else victory.exe's.
+# Keep an explicit SDK directory in the environment even when FSR is off, resolved to an absolute path so F1 restarts still find it.
+$explicitFx = if ($menu.Contains('VICTORY_FIDELITYFX_DIR')) {
+    $menu['VICTORY_FIDELITYFX_DIR']
+} elseif ($FidelityFxDir) {
+    $FidelityFxDir
+} elseif ($env:VICTORY_FIDELITYFX_DIR) {
+    $env:VICTORY_FIDELITYFX_DIR
+} else {
+    ''
+}
+if ($explicitFx) {
+    try { $explicitFx = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($explicitFx) }
+    catch { Write-Verbose "Could not resolve the FidelityFX directory. $($_.Exception.Message)" }
+    $settings.VICTORY_FIDELITYFX_DIR = $explicitFx
+}
+$fx = if ($explicitFx) { $explicitFx } else {
     @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
-        Where-Object { (Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll')) -and
-            ($FgType -ne 'fsr4' -or (Test-Path (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll'))) } | Select-Object -First 1
+        Where-Object { (Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') -PathType Leaf) -and
+            ($FgType -ne 'fsr4' -or (Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll') -PathType Leaf)) } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
-if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
+if (Test-Path -LiteralPath $fx -PathType Container) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
 # -FgType fsr4: AMD's PC upscaler takes the title's upscalings, as `victory play --fg-type fsr4` sets it up
 # (play.rs). Its scene at -Dlss's size, quality where that is off: with frame generation and no mode named the
 # layer keeps the scene at the output's size, which on an RX 9070 XT (2026-11-29) rendered 2560x1440 with
@@ -271,7 +294,7 @@ if ($FgType -eq 'fsr4' -or ($gpuHasFsrUpscale -and $Fsr -notin 'off', 'auto')) {
     $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
     $fsrMode = if ($Fsr -notin 'off', 'auto') { if ($Fsr -eq 'native') { if ($SeriesS) { 'quality' } else { 'dlaa' } } else { $Fsr } } elseif ($Dlss -eq 'off') { 'quality' } else { $Dlss }
     $settings.VICTORY_DLSS_MODE = $fsrMode
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll') -PathType Leaf)) {
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '30 MB, once). Without them the title upscales on its own.'
     }
@@ -284,7 +307,7 @@ if ($maxFg -gt 0 -and $FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -an
     # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
     # console: it needs DLSS for the upscaling.
     $settings.VICTORY_FSR_FRAMEGEN = if ($FgType -eq 'fsr4') { '4' } else { '1' }; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll') -PathType Leaf)) {
         Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '85 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
     }
@@ -293,6 +316,7 @@ if ($maxFg -gt 0 -and $FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -an
     if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
         $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
         $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+        if ($FrameGen) { $settings.VICTORY_TEX_PARK_LESS_MB = '2300' }
     }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
@@ -329,7 +353,10 @@ foreach ($item in $More) {
 }
 foreach ($k in $moreSettings.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
+    if ($k -eq 'VICTORY_FIDELITYFX_DIR' -and $moreSettings[$k]) {
+        try { $settings[$k] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($moreSettings[$k]) }
+        catch { $settings[$k] = $moreSettings[$k] }
+    } elseif ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
 }
 # A held mouse that is not put back in the middle stops at the window's edge, and with it the turning.
 if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('VICTORY_MOUSE_WARP')) { $settings.VICTORY_MOUSE_WARP = '1' }
@@ -437,7 +464,7 @@ $paths = @(
     'VICTORY_LOG', 'VICTORY_ALLOW_MODDED', 'VICTORY_MENU_PAD', 'VICTORY_NATIVE_MOUSE',
     'VICTORY_MOUSE_SENS', 'VICTORY_MOUSE_INVERT_Y', 'VICTORY_WHEEL_SENS', 'VICTORY_WHEEL_SCROLL_INVERT',
     'VICTORY_MAP_DRAG_SENS', 'VICTORY_MAP_DRAG_INVERT', 'VICTORY_MENU_MOUSE',
-    'VICTORY_VEHICLE_AUTO_CENTER', 'VICTORY_PROMPTS'
+    'VICTORY_VEHICLE_AUTO_CENTER', 'VICTORY_PROMPTS', 'VICTORY_SHOW_CONSOLE'
 )
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

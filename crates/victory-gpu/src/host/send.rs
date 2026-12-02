@@ -1131,8 +1131,11 @@ impl Own {
         for (((shadow, _), copy), before) in dirty.iter().zip(&self.plan.copies).zip(befores) {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                {
+                    let _m = crate::marks::copy(list, "ours: send, buffer refresh");
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                }
             }
             let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {

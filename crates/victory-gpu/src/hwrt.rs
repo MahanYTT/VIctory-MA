@@ -746,7 +746,10 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint at = src_bias + v * limit;
-    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
+    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), 0u);
+    if (mode >= 3) {
+        p.z = g_src.Load(at + 8);
+    }
     uint3 m = p & 0x7FFFFFFFu;
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
@@ -819,6 +822,7 @@ unsafe impl Send for Lease {}
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtLeaseSpare);
         let over = match manager() {
             Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
             None => Some(buffer),
@@ -2017,7 +2021,10 @@ fn create_default_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let res = res.ok_or_else(windows::core::Error::empty)?;
+    // (Its caller says what it is for: [`crate::cardledger::retag`].)
+    crate::cardledger::made(device, &res, crate::cardledger::Kind::OtherLocal);
+    Ok(res)
 }
 
 impl HwRtManager {
@@ -2202,12 +2209,14 @@ impl HwRtManager {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
         let scratch = create_default_buffer(
             device,
             info.ScratchDataSizeInBytes.max(256),
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
+        crate::cardledger::retag(&scratch, crate::cardledger::Kind::RtScratch);
         // SAFETY: one-shot build of empty TLAS on a temporary direct queue.
         let gpu_va = unsafe {
             let gpu_va = buffer.GetGPUVirtualAddress();
@@ -2653,6 +2662,7 @@ impl HwRtManager {
                 )
                 .ok()?;
             let buffer = res?;
+            crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::Shared);
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).ok()?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
@@ -4654,6 +4664,9 @@ mod tests {
         assert!(SANITIZE_HLSL.contains("0x501502F9u"), "copy_vb compares FAR_BITS");
         assert!(SANITIZE_HLSL.contains("0x7FC00000u"), "copy_vb writes NAN_BITS");
         assert!(SANITIZE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
+        // A root view has no bounds: the third component of a two-component
+        // vertex is never read (a `?:` reads both sides).
+        assert!(!SANITIZE_HLSL.contains("? g_src.Load"), "no load on both sides of a ?:");
         for entry in [windows::core::s!("clamp_ib"), windows::core::s!("copy_vb")] {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
