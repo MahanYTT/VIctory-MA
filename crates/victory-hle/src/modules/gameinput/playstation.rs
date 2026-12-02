@@ -538,6 +538,59 @@ mod host {
         false
     }
 
+    fn is_bluetooth_path(lower: &str) -> bool {
+        lower.contains("{00001124-") || lower.contains("bthenum")
+    }
+
+    /// Brief overlapped input read used when a Bluetooth pad's calibration
+    /// feature report is rejected by the host stack, confirming the pad is
+    /// actually connected rather than an offline paired entry.
+    fn probe_input(handle: HANDLE, buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        // SAFETY: unnamed manual-reset event; no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return false;
+        }
+        // SAFETY: plain data; only the event is set.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        let mut got = 0u32;
+        // SAFETY: `buf` and `overlapped` outlive the I/O (awaited or cancelled before return).
+        let started = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        let ok = if started != 0 {
+            true
+        // SAFETY: plain Win32 error query.
+        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+            // SAFETY: overlapped read was started above.
+            if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, 150, 0) } != 0 {
+                got > 0
+            } else {
+                // SAFETY: cancel and wait so Windows stops referencing `buf`.
+                unsafe {
+                    CancelIoEx(handle, &overlapped);
+                    GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                }
+                false
+            }
+        } else {
+            false
+        };
+        // SAFETY: event created above.
+        unsafe { CloseHandle(event) };
+        ok
+    }
+
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
         let paths = hid_paths();
@@ -571,24 +624,34 @@ mod host {
             let Some((handle, mut reports, pad, dongle)) = open(&path) else {
                 continue;
             };
-            // The Bluetooth HID service in the path; reports longer than USB's
-            // 64 bytes are Bluetooth's too.
-            let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
-            let link = Link {
-                pad,
-                dongle,
-                bluetooth,
-            };
+            // The Bluetooth HID service UUID or BTHENUM in the path; reports
+            // longer than USB's 64 bytes are Bluetooth's too.
+            let bluetooth = is_bluetooth_path(&lower) || reports.input.len() > 64;
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
-            // not answer.
-            if !full_reports(handle, pad, &mut reports.feature) {
+            // not answer. Some Windows Bluetooth stacks refuse the feature
+            // read while the pad is live and streaming 0x01 simple reports.
+            let has_full = full_reports(handle, pad, &mut reports.feature);
+            if !has_full && !(bluetooth && probe_input(handle, &mut reports.input)) {
                 tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            if !has_full {
+                tracing::info!(
+                    path = %lower,
+                    pad = name,
+                    "PlayStation pad feature read failed; falling back to Bluetooth simple reports"
+                );
+            }
+            let link = Link {
+                pad,
+                dongle,
+                bluetooth,
+                simple_bt: bluetooth && !has_full,
+            };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = {
@@ -639,6 +702,8 @@ mod host {
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         bluetooth: bool,
+        /// Connected over Bluetooth after `full_reports` failed; rely on 0x01 simple reports.
+        simple_bt: bool,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -650,6 +715,7 @@ mod host {
             pad: kind,
             dongle,
             bluetooth,
+            simple_bt,
         } = link;
         // Sets the state, and tells the motor speeds the title wants.
         let set = |state: Option<PadState>| {
@@ -721,7 +787,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 set(None);
-                if !full_reports(handle, kind, &mut reports.feature) {
+                if !simple_bt && !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
                     unsafe {

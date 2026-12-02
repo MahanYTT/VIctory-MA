@@ -490,53 +490,61 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     );
     // As `run` took them: one that ended a process for another translator,
     // driver or card was tried again there.
-    let (_, card) = fingerprint();
-    let shared_fp = mark_fingerprint(&known::fingerprint(), "", &card, true);
-    let bad = bad_keys(&bad, &shared_fp);
+    let (bad_fp, card) = fingerprint();
+    let bad = bad_keys(&bad, &bad_fp);
+    let marks = mark_fingerprint(&known::made_for(), &program(), &card, true);
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
     let library_there = has_library_file(&library_dir);
-    let mut done: HashSet<&str> = HashSet::new();
-    if library_there && shared_on() {
-        for line in listed_done.lines() {
-            if let Some((of, key)) = line.split_once(' ')
-                && of == shared_fp
-            {
-                done.insert(key);
-            }
-        }
-    }
+    let done = if library_there && shared_on() {
+        done_names(&listed_done, &marks)
+    } else {
+        HashSet::new()
+    };
     let early: HashSet<&str> = early.lines().collect();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
-    let mut all: Vec<usize> = (0..keys.len())
+    let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !done.contains(key) && !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || slow.contains(key))
         })
         .collect();
+    candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let naming_threads = library_workers(jobs, candidates.len());
+    let names_vec = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        known::names(&dir, &candidates, naming_threads)
+    };
+    let (all, _, _) = to_make(&candidates, &names_vec, &done, false);
     if all.is_empty() {
         println!("into the pipeline library: 0 pipelines (loading and slow ones)");
         println!("0 of 0 in the pipeline library in 0 s");
         return Ok(());
     }
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let names: std::collections::HashMap<usize, String> =
+        candidates.iter().copied().zip(names_vec).filter_map(|(n, name)| Some((n, name?))).collect();
     let threads = library_workers(jobs, all.len());
     set_console_title(&format!("VIctory-MA: Building pipeline library ({} pipelines)...", all.len()));
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let built = Mutex::new(Vec::<usize>::new());
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, built, total, dir) = (&count, &made, &built, all.len(), &dir);
             s.spawn(move || {
-                known::make(dir, &these, |_, came| {
+                known::make(dir, &these, |n, came| {
                     let Some((_, there)) = came else { return };
-                    made.fetch_add(usize::from(there), Ordering::Relaxed);
-                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                    if there {
+                        made.fetch_add(1, Ordering::Relaxed);
+                        lock(built).push(n);
+                    }
+                    let c = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if c.is_multiple_of(500) {
+                        println!("{c} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                         set_console_title(&format!(
-                            "VIctory-MA: Building pipeline library {n}/{total} ({:.0}s)...",
+                            "VIctory-MA: Building pipeline library {c}/{total} ({:.0}s)...",
                             began.elapsed().as_secs_f64()
                         ));
                     }
@@ -545,6 +553,15 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
     });
     known::keep_library();
+    if shared_on()
+        && let Ok(mut done_out) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-done.txt"))
+    {
+        for n in built.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(name) = names.get(&n) {
+                let _ = writeln!(done_out, "{marks} {name}");
+            }
+        }
+    }
     set_console_title("VIctory-MA");
     println!(
         "{} of {} in the pipeline library in {:.0} s",

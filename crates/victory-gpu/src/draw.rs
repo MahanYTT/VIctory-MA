@@ -672,6 +672,13 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// A mirror's view (`crate::mirror`): the title's frame at the call that
+    /// bound pipeline `.0`, written down with the bind when the calls are
+    /// translated later (`crate::list::thin`).
+    mirror_frame: Option<(usize, u64)>,
+    /// A mirror's view: the colour texture the list's last mask draw named,
+    /// and the title's frame of that draw.
+    mirror_mask: Option<(usize, u64)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -2119,6 +2126,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.mirror_frame = None;
+        self.mirror_mask = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2164,6 +2173,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.mirror_frame = None;
+        self.mirror_mask = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2224,6 +2235,21 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+    }
+
+    /// The title bound `pipeline`, one of a mirror's view's, in its frame
+    /// `frame` (`crate::list::thin`, which translates the bind later).
+    pub(crate) fn set_mirror_frame(&mut self, pipeline: This, frame: u64) {
+        self.mirror_frame = Some((pipeline as usize, frame));
+    }
+
+    /// The title's frame of a draw with the pipeline bound now: the one
+    /// written down at the bind, else the frame now.
+    fn title_frame(&self) -> u64 {
+        match self.mirror_frame {
+            Some((pipeline, frame)) if pipeline == self.pipeline && crate::mirror::by_title_frame() => frame,
+            _ => crate::frame::current(),
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2671,7 +2697,7 @@ impl State {
 
     /// The draw that makes a mirror view's material mask reads the view's
     /// colour: the 2D texture of 8 bits a channel among its tables' views.
-    fn mirror_colour(&self, p: &HostPipeline) {
+    fn mirror_colour(&mut self, p: &HostPipeline) {
         for stage in &p.stages {
             let t = stage.translated();
             for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
@@ -2691,7 +2717,9 @@ impl State {
                 // SAFETY: a live resource.
                 let d = unsafe { texture.GetDesc() };
                 if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
-                    crate::mirror::note_colour(resource);
+                    let frame = self.title_frame();
+                    self.mirror_mask = Some((resource, frame));
+                    crate::mirror::note_colour(resource, frame);
                     return;
                 }
             }
@@ -2703,12 +2731,23 @@ impl State {
     /// scissor. True if the pass was recorded (it leaves its own state on
     /// the host list).
     fn mirror_light(&self, list: &HostList) -> bool {
+        if crate::mirror::level() == 0.0 {
+            return false;
+        }
+        let frame = self.title_frame();
+        let found = crate::mirror::colour(frame, self.mirror_mask);
+        let lit = found.is_some_and(|(colour, _)| self.mirror_light_from(list, colour));
+        crate::mirror::counted(frame, found, lit);
+        lit
+    }
+
+    fn mirror_light_from(&self, list: &HostList, colour: usize) -> bool {
         const RENDER_TARGET: u32 = 0x4;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
+        let Some(&lit) = self.targets.first() else {
             return false;
         };
-        if crate::mirror::level() == 0.0 || colour == lit {
+        if colour == lit {
             return false;
         }
         let rect = match (self.scissors.first(), self.viewports.first()) {
@@ -6697,7 +6736,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        let (output_width, output_height) = Self::output_size();
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, output_width as f32, output_height as f32)
+        {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -6730,6 +6772,25 @@ impl State {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
+    }
+
+    /// The output size the runner asked for (`VICTORY_OUTPUT_SIZE=WxH`, set
+    /// beside the 1440p and ultrawide patches), read once; else 2560x1440.
+    fn output_size() -> (u32, u32) {
+        static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| Self::output_size_of(std::env::var("VICTORY_OUTPUT_SIZE").ok().as_deref()))
+    }
+
+    /// Parses `VICTORY_OUTPUT_SIZE=WxH` (fallback 2560x1440 when unset or malformed).
+    fn output_size_of(value: Option<&str>) -> (u32, u32) {
+        let asked = value.and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match asked {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => (2560, 1440),
+        }
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -9519,6 +9580,38 @@ mod zero_alloc_tests {
         const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
         const { assert!(std::mem::size_of::<FreshTable>() <= 48); }
         const { assert!(std::mem::size_of::<((u64, u32, u64), FreshTable)>() <= 64); }
+    }
+
+    #[test]
+    fn parses_the_output_size_or_falls_back() {
+        assert_eq!(super::State::output_size_of(Some("3440x1440")), (3440, 1440));
+        assert_eq!(super::State::output_size_of(Some("2560x1440")), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some(" 3440X1440 ")), (3440, 1440));
+        assert_eq!(super::State::output_size_of(None), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some("")), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some("garbage")), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some("3440x")), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some("0x1440")), (2560, 1440));
+        assert_eq!(super::State::output_size_of(Some("3440x0")), (2560, 1440));
+    }
+
+    #[test]
+    fn a_mirror_draw_takes_the_frame_of_its_bind() {
+        use crate::object::This;
+        let (mask, other) = (0x2000 as This, 0x3000 as This);
+        let mut state = super::State::default();
+        state.set_pipeline(mask);
+        let now = crate::frame::current();
+        state.set_mirror_frame(mask, now + 1000);
+        assert_eq!(state.title_frame(), now + 1000);
+        state.mirror_mask = Some((0xa000, now + 1000));
+        state.set_pipeline(other);
+        assert!(state.title_frame() < now + 1000);
+        state.set_pipeline(mask);
+        assert_eq!(state.title_frame(), now + 1000);
+        state.reset(mask);
+        assert!(state.title_frame() < now + 1000);
+        assert_eq!(state.mirror_mask, None);
     }
 
     #[test]

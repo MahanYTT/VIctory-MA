@@ -9,15 +9,15 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
   exit /b 2
 )
-set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
 )
-if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1"
 if not defined VICTORY_CACHE_DIR if defined VICTORY_HOME set "VICTORY_CACHE_DIR=%VICTORY_HOME%\cache-pareto"
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache-pareto"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"
@@ -31,10 +31,14 @@ if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=0"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
+if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
+if not defined VICTORY_BVH_MISS set "VICTORY_BVH_MISS=1"
+if not defined VICTORY_NAN_SCRUB set "VICTORY_NAN_SCRUB=1"
+if not defined VICTORY_SAMPLED_MARKS set "VICTORY_SAMPLED_MARKS=1"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
-if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
+if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=0"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute

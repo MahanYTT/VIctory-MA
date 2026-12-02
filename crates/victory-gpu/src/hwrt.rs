@@ -447,6 +447,18 @@ fn read_title(addr: u64, dst: &mut [u8]) -> bool {
     crate::host::read_into(addr as *const u8, dst)
 }
 
+const MAX_HWRT_TITLE_BUF: usize = 64 * 1024 * 1024;
+
+fn alloc_zeroed_bounded(len: usize) -> Option<Vec<u8>> {
+    if len == 0 || len > MAX_HWRT_TITLE_BUF {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
 #[inline]
 fn align_stage(stage: &mut Vec<u8>) -> u64 {
     let rem = stage.len() & 15;
@@ -495,7 +507,10 @@ fn decode_title_meshlet_ib(
     let packed_tris_off = 12u64.checked_add(u64::from(num_meshlets) * 16)?;
     let vertex_indices_off = packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)?;
     let header_bytes = usize::try_from(vertex_indices_off).ok()?;
-    let mut header_buf = vec![0u8; header_bytes];
+    if header_bytes > MAX_HWRT_TITLE_BUF || !title_readable(ib, vertex_indices_off) {
+        return None;
+    }
+    let mut header_buf = alloc_zeroed_bounded(header_bytes)?;
     if !read_title(ib, &mut header_buf) {
         return None;
     }
@@ -507,13 +522,13 @@ fn decode_title_meshlet_ib(
     if max_vi_u16s == 0 {
         return None;
     }
-    let mut vi_buf = vec![0u8; max_vi_bytes as usize];
+    let mut vi_buf = alloc_zeroed_bounded(usize::try_from(max_vi_bytes).ok()?)?;
     if !read_title(vi_addr, &mut vi_buf) {
         return None;
     }
 
     let stage_off = align_stage(stage);
-    stage.reserve((tris as usize) * 6);
+    stage.try_reserve((tris as usize).checked_mul(6)?).ok()?;
     let packed_off = packed_tris_off as usize;
     let mut bad_tris = 0u32;
 
@@ -595,11 +610,14 @@ fn decode_title_quant24_vb(
         .checked_mul(actual_stride)?
         .checked_add(8)?;
     let vbytes_usize = usize::try_from(vbytes).ok()?;
+    if vbytes_usize > MAX_HWRT_TITLE_BUF || !title_readable(vb_va, vbytes) {
+        return None;
+    }
     let mut hdr = [0u8; 0x20];
     if !read_title(vb_va - 0x20, &mut hdr) {
         return None;
     }
-    let mut vb_buf = vec![0u8; vbytes_usize];
+    let mut vb_buf = alloc_zeroed_bounded(vbytes_usize)?;
     if !read_title(vb_va, &mut vb_buf) {
         return None;
     }
@@ -620,7 +638,7 @@ fn decode_title_quant24_vb(
     }
 
     let stage_off = align_stage(stage);
-    stage.reserve((vcount as usize) * 12);
+    stage.try_reserve((vcount as usize).checked_mul(12)?).ok()?;
     let mut first_pos = [0.0f32; 3];
     let stride_usize = actual_stride as usize;
     for i in 0..vcount as usize {

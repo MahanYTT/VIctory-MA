@@ -3310,12 +3310,7 @@ fn first_upload_headroom_with_card_budget(
 #[cfg(windows)]
 pub(crate) fn first_upload_reasons() -> [u64; 6] {
     use std::sync::atomic::Ordering::Relaxed;
-    FIRST_UPLOAD_REASONS
-        .iter()
-        .map(|c| c.swap(0, Relaxed))
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap()
+    std::array::from_fn(|i| FIRST_UPLOAD_REASONS[i].swap(0, Relaxed))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -8952,6 +8947,54 @@ mod tests {
     }
 
     #[cfg(windows)]
+    /// A UAV barrier the title records on a depth-stencil texture waits for
+    /// both of its plane twins (stencil and depth).
+    #[cfg(windows)]
+    #[test]
+    fn a_uav_barrier_on_a_depth_stencil_texture_waits_for_both_plane_twins() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host;
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(4, 4, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0x10,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        let _owner = Held(depth);
+        let Some(stencil) = twin_resource(depth) else {
+            return; // these twins are turned off
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return; // these twins are turned off
+        };
+        let targets = crate::list::uav_barrier_targets(depth);
+        assert_eq!(targets.len(), 2, "not both plane twins waited for: {targets:?}");
+        use windows::core::Interface;
+        assert!(
+            targets.contains(&(stencil.as_raw() as usize)),
+            "the stencil plane's twin is not waited for"
+        );
+        assert!(
+            targets.contains(&(plane.as_raw() as usize)),
+            "the depth plane's twin is not waited for"
+        );
+    }
+
     fn draw_depth_classes(slices: u16) -> Option<()> {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;

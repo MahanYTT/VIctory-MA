@@ -654,8 +654,11 @@ mod tests {
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
+    static AHEAD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
+        let _guard = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
         // 256x256 BC7, nine levels.
@@ -733,6 +736,8 @@ mod tests {
 
     #[test]
     fn drain_waits_until_then_callbacks_have_run() {
+        let _guard = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain();
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(_host) = crate::host::host() else { return };
@@ -760,6 +765,8 @@ mod tests {
 
     #[test]
     fn fail_jobs_resets_pending_state_and_wakes_waiters() {
+        let _guard = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain();
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(_host) = crate::host::host() else { return };

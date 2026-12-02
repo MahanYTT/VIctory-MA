@@ -155,7 +155,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active() || fsr_reset()) {
             return found;
         }
         match (&found, symbol) {
@@ -173,7 +173,7 @@ impl ImportResolver for Interpose<'_> {
 /// `GetProcAddress` (`modules::kernel`), so that a title that looks the
 /// API up rather than importing it is served the same.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active() || fsr_reset()) {
         return address;
     }
     interpose(name, address).unwrap_or(address)
@@ -372,6 +372,24 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
+    // `VICTORY_FSR_RESET=1`: the title's own upscaling runs with its history
+    // reset on every dispatch (no temporal accumulation), so stale history
+    // cannot stay on screen as trails.
+    let own = || {
+        if !fsr_reset() {
+            return own();
+        }
+        // SAFETY: `asked` is a valid `DispatchUpscale` description; restore `reset` after the call.
+        let at = unsafe { &raw mut (*asked.cast::<DispatchUpscale>()).reset };
+        // SAFETY: readable and writable for the duration of the title's synchronous dispatch call.
+        let was = unsafe { at.read() };
+        // SAFETY: see above.
+        unsafe { at.write(1) };
+        let r = own();
+        // SAFETY: restore the title's original reset flag.
+        unsafe { at.write(was) };
+        r
+    };
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
         Taken::Noted => own(),
@@ -395,6 +413,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             own()
         }
     }
+}
+
+/// `VICTORY_FSR_RESET=1` (read once, off by default).
+fn fsr_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_RESET").as_deref() == Ok("1");
+        if on {
+            tracing::info!("FidelityFX: the title's own upscaling runs with its history reset every frame (VICTORY_FSR_RESET=1)");
+        }
+        on
+    })
 }
 
 /// Each reason the title's own upscaling ran instead, once.
@@ -598,5 +628,66 @@ mod tests {
         assert!(interpose("ffxQuery", 0x5678).is_some());
         assert_eq!(original(3), Some(0x5678 as *const ()));
         ORIGINALS[3].store(0, Relaxed);
+    }
+
+    #[test]
+    fn history_reset_without_frame_generation() {
+        const CHILD: &str = "VICTORY_TEST_FSR_RESET_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "modules::fidelityfx::tests::history_reset_without_frame_generation"])
+                    .env(CHILD, mode)
+                    .env("VICTORY_FSR_RESET", mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "reset={mode}: {}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+
+        extern "C" fn observe_reset(_: *mut *mut c_void, desc: *mut Header) -> u32 {
+            // SAFETY: the test passes a DispatchUpscale below.
+            100 + unsafe { (*desc.cast::<DispatchUpscale>()).reset } as u32
+        }
+        struct DispatchResolver;
+        impl ImportResolver for DispatchResolver {
+            fn resolve(&self, _: &str, _: &ImportSymbol) -> Resolution {
+                Resolution::Found { address: observe_reset as *const () as usize, provenance: Provenance::Title }
+            }
+        }
+
+        assert!(!streamline::serving());
+        let resolver = Interpose { inner: &DispatchResolver };
+        let symbol = ImportSymbol::Name { hint: 0, name: "ffxDispatch".into() };
+        let Resolution::Found { address, provenance } = resolver.resolve(LOADER_DLL, &symbol) else {
+            panic!("dispatch import missing");
+        };
+        assert_eq!(provenance, if mode == "1" { Provenance::Hle } else { Provenance::Title });
+        let mut context = 0xabc as *mut c_void;
+        contexts(|c| {
+            c.insert(
+                context as usize,
+                Created {
+                    flags: 0,
+                    max_render: [1280, 720],
+                    max_output: [1920, 1080],
+                    clamped: false,
+                },
+            )
+        });
+        let mut d = dispatch([1920, 1080]);
+        for reset in [0, 1] {
+            d.reset = reset;
+            // SAFETY: either the test's dispatch or our interposed dispatch, both with the Call ABI.
+            let result = unsafe { std::mem::transmute::<usize, Call>(address)(&mut context, &raw mut d.header) };
+            assert_eq!(result, 100 + if mode == "1" { 1 } else { reset as u32 });
+            assert_eq!(d.reset, reset, "the title's original reset flag must be restored");
+        }
     }
 }

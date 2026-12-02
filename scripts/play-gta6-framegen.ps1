@@ -17,14 +17,14 @@ param(
     [string]$GameDir = '',
     [switch]$Check,
     [switch]$NoBackup,
-    # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
+    # Enable face mesh relocation compute (fixes missing face mesh leaving only eyes/teeth).
     [switch]$FaceMeshFix
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
-# 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
+# Title pipeline hashes: face mesh relocation and heat haze / refraction.
+# Both are skipped by default for performance; -FaceMeshFix keeps only heat haze skipped.
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -79,17 +79,19 @@ function Test-DlssFrameGenCard([string]$name) {
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
 # Which frame generation is asked for: GTA6_FG_TYPE, then what was last chosen in the F1 menu, which wins
 # because play-nvidia.ps1 reads that same file over anything passed to it.
+$homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+$menuDir = if ($env:VICTORY_HOME) { $homeDir } else { $repo }
 $fgType = 'auto'
-if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
-$menuFile = Join-Path $repo 'victory-settings.txt'
+if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr', 'fsr4') { $fgType = $env:GTA6_FG_TYPE }
+$menuFile = Join-Path $menuDir 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
+        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr', 'fsr4') { $fgType = $Matches[1] }
     }
 }
-# AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
-$needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
-$hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+# AMD's files are wanted when FSR 3/4 was chosen outright, or when auto has no DLSS frame generation to use.
+$needsFsr = ($fgType -in 'fsr', 'fsr4') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
+$hasFsr = (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')) -and ($fgType -ne 'fsr4' -or (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll')))
 $fsrText = if ($hasFsr) {
     "present ($fx)"
 } elseif ($needsFsr) {
@@ -175,14 +177,14 @@ if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
 # in the F1 menu. They are AMD's own, under AMD's licence, and each is checked against the SHA-256 of the
 # copy this fork was tested with (scripts\get-amd-fsr.ps1).
 if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
-    if ($fgType -eq 'fsr') {
-        Write-Host "FSR 3 frame generation is chosen: getting AMD's files for it (about 30 MB, once) ..."
+    if ($fgType -in 'fsr', 'fsr4') {
+        Write-Host "FSR frame generation is chosen: getting AMD's files for it (about 30 MB, once) ..."
     } else {
         Write-Host "This card has no DLSS frame generation ($gpuName): getting AMD's FSR 3 files for it (about 30 MB, once) ..."
     }
     try {
         & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1')
-        $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+        $hasFsr = (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')) -and ($fgType -ne 'fsr4' -or (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll')))
     } catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without frame generation." }
     if (-not $hasFsr) { Write-Host "AMD's files are still not in ${fx}: frame generation stays off. Get-AMD-FSR.cmd gets them on its own." }
 }

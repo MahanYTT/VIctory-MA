@@ -25,6 +25,7 @@ $settings = @{
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '0'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'; VICTORY_SKIP_PIPELINES = 'none'
     VICTORY_DISPLAY_MODE = '1280x720'
+    VICTORY_EARLY_DEPTH = '1'; VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'; VICTORY_SAMPLED_MARKS = '1'
 }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
@@ -39,7 +40,14 @@ if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are, and which card, stay: the launcher's KEPT,
 # apps\victory\src\play.rs. Without VICTORY_HOME here the files went to %LOCALAPPDATA%, #751.)
-$paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
+$paths = @(
+    'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR',
+    'VICTORY_KEEP_OLD_SHADERS', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR',
+    'VICTORY_LOG', 'VICTORY_ALLOW_MODDED', 'VICTORY_MENU_PAD', 'VICTORY_NATIVE_MOUSE',
+    'VICTORY_MOUSE_SENS', 'VICTORY_MOUSE_INVERT_Y', 'VICTORY_WHEEL_SENS', 'VICTORY_WHEEL_SCROLL_INVERT',
+    'VICTORY_MAP_DRAG_SENS', 'VICTORY_MAP_DRAG_INVERT', 'VICTORY_MENU_MOUSE',
+    'VICTORY_VEHICLE_AUTO_CENTER', 'VICTORY_PROMPTS'
+)
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path

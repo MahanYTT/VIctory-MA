@@ -185,10 +185,9 @@ fn map_dll(
         tracing::warn!(%name, "ignoring non-simple title DLL import outside the title folder");
         return Ok(());
     }
-    let path = dirs.0.join(&name);
-    if !path.is_file() {
+    let Some(path) = file_in(dirs.0, &name) else {
         return Ok(());
-    }
+    };
     if !victory_core::policy::is_within(&path, dirs.0)? {
         tracing::warn!(
             dll = %name,
@@ -207,6 +206,28 @@ fn map_dll(
     }
     loaded.push((name, image));
     Ok(())
+}
+
+/// The file in `dir` named `name` in any case, by the name the folder gives it.
+/// Exact case is preferred; a folder that cannot be listed falls back to
+/// `dir.join(name)` if that is a file. Needed for case-sensitive SMB/NAS shares.
+pub fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let listed = std::fs::read_dir(dir).ok().map(|entries| {
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect::<Vec<_>>()
+    });
+    match listed {
+        Some(found) => found
+            .iter()
+            .find(|p| p.file_name().is_some_and(|n| n == name))
+            .or(found.first())
+            .cloned(),
+        None => Some(dir.join(name)).filter(|p| p.is_file()),
+    }
 }
 
 /// Returns whether a title DLL name is exactly one normal path component,
@@ -603,7 +624,26 @@ impl LoadedImage {
 
 #[cfg(test)]
 mod tests {
-    use super::is_simple_title_dll_name;
+    use super::{file_in, is_simple_title_dll_name};
+
+    #[test]
+    fn a_title_file_is_found_by_the_name_its_folder_gives_it() {
+        let dir = std::env::temp_dir().join(format!("victory-file-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sub.dll")).unwrap();
+        std::fs::write(dir.join("XboxBvhBuilder.dll"), b"MZ").unwrap();
+        std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
+        let named = |name: &str| {
+            file_in(&dir, name).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        };
+        assert_eq!(named("xboxbvhbuilder.dll").as_deref(), Some("XboxBvhBuilder.dll"));
+        assert_eq!(named("XboxBvhBuilder.dll").as_deref(), Some("XboxBvhBuilder.dll"));
+        assert_eq!(named("MicrosoftGame.config").as_deref(), Some("MicrosoftGame.Config"));
+        assert_eq!(named("sub.dll"), None);
+        assert_eq!(named("another.dll"), None);
+        assert_eq!(file_in(&dir.join("absent"), "x.dll"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn accepts_a_normal_title_dll_name() {

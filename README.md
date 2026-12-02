@@ -192,7 +192,7 @@ cargo build --release --locked -p victory
 
 | Option | Effect |
 | --- | --- |
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, uncapped FPS, frame generation ready |
+| *(none)* | Series X profile, 2560x1440, DLSS Quality, uncapped FPS, frame generation off (`-FrameGen` or `-FrameGenReady` enables it) |
 | `-FrameGen`, `-FrameGenX 4` | Enable frame generation at launch (`2` to `6`) |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | Switch DLSS quality mode or fall back to title upscaling |
 | `-Fps 60` | Frame rate cap (`30` matches stock console cadence) |

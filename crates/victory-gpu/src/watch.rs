@@ -2524,16 +2524,25 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// An asking made blocks in `[first, last)` clean (or confirmed known
 /// placeholder holes) and noted any writes in the journal.
 fn publish_range(first: usize, last: usize) {
+    publish_ranges(&[(first, last)]);
+}
+
+fn publish_ranges(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let g = guards();
-    for word in first / 64..last.div_ceil(64) {
-        let mask = in_word(word * 64, first, last);
-        let ok = (g.clean.word(word) | g.held.word(word)) & mask;
-        for bit in BitsOf(ok) {
-            let page = word * 64 + bit;
-            if !unsettled(page, page + 1) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
-                    PUBLISHED.clear(page);
+    for &(first, last) in ranges {
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            let ok = (g.clean.word(word) | g.held.word(word)) & mask;
+            for bit in BitsOf(ok) {
+                let page = word * 64 + bit;
+                if !unsettled(page, page + 1) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
                 }
             }
         }
@@ -3519,17 +3528,30 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    let g = guards_timed();
+    let (g, written) = guard_locked(g, first, last);
+    drop(g);
+    Some(written)
+}
+
+/// [`guard`] of the blocks `[first, last)`, known to be view memory, with the
+/// guards' lock `g` held on entry; the lock (taken anew if released) is handed
+/// back with the written blocks. Callers hold the range ([`Asking`]/[`Askings`]).
+fn guard_locked(
+    mut g: std::sync::MutexGuard<'static, Guards>,
+    first: usize,
+    last: usize,
+) -> (std::sync::MutexGuard<'static, Guards>, Vec<usize>) {
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let mut g = guards_timed();
     if clean_or_held(&g, first, last) && !unsettled(first, last) {
         if !BESIDE.any(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
-            return Some(Vec::new());
+            return (g, Vec::new());
         }
         // Every block in the range is already guarded+clean or a known
         // placeholder hole; only blocks written beside the guards (e.g.
@@ -3549,13 +3571,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 written.push(block);
             }
         }
-        drop(g);
         #[cfg(feature = "diagnostics")]
         {
             tally(3, 1);
             crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
         }
-        return Some(written);
+        return (g, written);
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
@@ -3660,10 +3681,78 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         protect(&mut g, from, to, soft);
     }
     drop(protecting);
-    drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    (g, written)
+}
+
+/// Whether a submission guards the view memory its lists refresh in one go on
+/// its thread after its one asking (`VICTORY_GUARD_BATCH=0`: each refresh
+/// guards its own range).
+fn guard_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Guards all non-published view-memory ranges a submission refreshes in one
+/// pass under a single `Guards` lock round, notes their written pages in the
+/// journal, and publishes clean/known-hole ranges so subsequent refreshes hit
+/// the lock-free [`published`] fast path.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !guard_batch()
+        || !light()
+        || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    {
+        return;
+    }
+    crate::heap_hooks::tell_watch();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        let j = journal();
+        pieces.retain(|&(first, last)| !ahead_contains(&j.ahead, first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    if soft().is_none() {
+        for &(first, last) in &pieces {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+    }
+    install();
+    {
+        let g = guards_timed();
+        pieces.retain(|&(first, _)| PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let blocks = merged(pieces);
+    let _held = Askings::hold_or_all(blocks.clone());
+    let mut written = Vec::new();
+    let mut g = guards_timed();
+    for &(first, last) in &blocks {
+        let (back, w) = guard_locked(g, first, last);
+        g = back;
+        written.extend(w);
+    }
+    drop(g);
+    if !written.is_empty() {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &page in &written {
+            j.note(page, WHOLE, now);
+        }
+        if j.kept {
+            j.ahead_asked = j.ahead_asked.max(now);
+        }
+    }
+    publish_ranges(&blocks);
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -5624,6 +5713,7 @@ mod tests {
     /// piece must not prevent `ask_rest` from caching the watched piece.
     #[test]
     fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
+        let _one = crate::watch::one_view_test();
         // SAFETY: a fresh write-watched allocation and optional touching
         // unwatched allocation, freed at the end.
         let p = unsafe {
@@ -7109,6 +7199,16 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<1>(0, 0);
     }
 
+    /// The same with batched guards ([`super::guard_ahead`]) before half the askings.
+    #[test]
+    fn no_write_to_views_is_lost_with_batched_guards() {
+        let _one = crate::watch::one_view_test();
+        writes_to_views_are_not_lost_with::<1>(0, 0, true);
+        writes_to_views_are_not_lost_with::<3>(0, 0, true);
+        writes_to_views_are_not_lost_with::<1>(50, 0, true);
+        writes_to_views_are_not_lost_with::<3>(0, u32::MAX, true);
+    }
+
     /// The same with blocks that rest after a write ([`super::rest`]).
     #[test]
     fn no_write_to_resting_views_is_lost_between_askers() {
@@ -7146,6 +7246,10 @@ mod many_askers_tests {
     /// `unlocked`: a bit for each writing thread whose faults take no lock;
     /// the one that maps a view and writes it has the top bit.
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
+        writes_to_views_are_not_lost_with::<VIEWS>(rest, unlocked, false);
+    }
+
+    fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, unlocked: u32, batched: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -7273,6 +7377,15 @@ mod many_askers_tests {
                                 *l = now;
                             }
                             continue;
+                        }
+                        if batched && next(2) == 0 {
+                            let other = if VIEWS > 1 {
+                                (all[(asked + 1) % VIEWS] + from * PAGE, all[(asked + 1) % VIEWS] + to * PAGE)
+                            } else {
+                                let o = (page + PAGES / 2) % PAGES;
+                                (at + o * PAGE, at + (o + 1) * PAGE)
+                            };
+                            super::guard_ahead(&[(at + from * PAGE, at + to * PAGE), other]);
                         }
                         let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                         let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);

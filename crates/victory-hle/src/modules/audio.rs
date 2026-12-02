@@ -19,7 +19,9 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+#[cfg(feature = "diagnostics")]
+use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -1015,24 +1017,33 @@ fn audio_thread_priority() {
 /// `VICTORY_XMA_PRIORITY=audio|<-2..2>` (default `audio`: Windows MMCSS "Pro Audio" +
 /// highest priority; `VICTORY_AUDIO_PRIORITY=0` leaves it at default).
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    audio_thread_priority();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+    static DECODER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+    let mut guard = DECODER.lock().unwrap_or_else(|e| e.into_inner());
+    let thread = match guard.as_ref() {
+        Some(t) => t.clone(),
+        None => match std::thread::Builder::new().name("victory XMA decoder".into()).spawn(|| {
+            audio_thread_priority();
+            loop {
+                #[cfg(feature = "diagnostics")]
+                voice_log(&xma());
+                xma().pump();
+                // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                std::thread::park_timeout(std::time::Duration::from_millis(2));
+            }
+        }) {
+            Ok(h) => {
+                let t = h.thread().clone();
+                *guard = Some(t.clone());
+                t
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn victory XMA decoder thread");
+                return;
+            }
+        },
+    };
+    drop(guard);
+    thread.unpark();
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1117,7 +1128,11 @@ impl State {
             usec: self.usec() as u32,
             data: [0; 16],
         };
-        message.data[..data.len()].copy_from_slice(data);
+        let n = data.len().min(message.data.len());
+        if data.len() > n {
+            tracing::warn!(kind, len = data.len(), "coprocessor message payload truncated to 16 bytes");
+        }
+        message.data[..n].copy_from_slice(&data[..n]);
         self.messages.push_back(message);
     }
 }

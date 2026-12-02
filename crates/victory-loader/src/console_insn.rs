@@ -224,14 +224,21 @@ unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> bool {
     if !(5..=8).contains(&len) || (at & 15) + len > 16 {
         return false;
     }
-    let Some(stub) = put_stub(at, |stub| sse4a_stub(at, len, what, stub)) else {
-        return false;
-    };
-    let Some(jump) = jump(at, stub) else { return false };
-    let mut new = [0x90u8; 8];
-    new[..5].copy_from_slice(&jump);
-    // SAFETY: the title's code, where the instruction just faulted; the stub does what it does.
-    unsafe { patch(at, code, &new[..len], stub) }
+    // SAFETY: `at` is mapped title code where the instruction just faulted;
+    // keep `STUBS` locked across `patch` so a racing loser does not leak stub bytes.
+    unsafe {
+        put_stub_and_patch(
+            at,
+            |stub| sse4a_stub(at, len, what, stub),
+            |stub| {
+                let Some(jump) = jump(at, stub) else { return false };
+                let mut new = [0x90u8; 8];
+                new[..5].copy_from_slice(&jump);
+                // SAFETY: the title's code, where the instruction just faulted; the stub does what it does.
+                patch(at, code, &new[..len], stub)
+            },
+        )
+    }
 }
 
 /// Room for [`clzero_stub`]s near the title's code: every region we reserved, with the bytes
@@ -243,9 +250,16 @@ static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec:
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Writes the stub `body` builds for its address into a [`STUBS`] region within reach of a
-/// `jmp rel32` at `at` (a new region when none is): where it is. (Used for [`sse4a_stub`]s;
-/// [`patch_clzero`] does the same with its own loop.)
-fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<usize> {
+/// `jmp rel32` at `at` (a new region when none is), calls `install(stub)`, and only commits
+/// the stub bytes if `install` succeeds.
+///
+/// # Safety
+/// `at` is in mapped code; `install` must only install a jump to `stub` when `stub` is valid.
+unsafe fn put_stub_and_patch(
+    at: usize,
+    body: impl FnOnce(usize) -> Option<Vec<u8>>,
+    install: impl FnOnce(usize) -> bool,
+) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -254,30 +268,37 @@ fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<us
     let room = match stubs.iter().position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN) {
         Some(i) => i,
         None => {
-            stubs.push((near(at, PAGE_EXECUTE_READ)?, 0));
+            let Some(place) = near(at, PAGE_EXECUTE_READ) else { return false };
+            stubs.push((place, 0));
             stubs.len() - 1
         }
     };
     let (place, used) = &mut stubs[room];
     let stub = *place + *used;
-    let body = body(stub)?;
+    let Some(body) = body(stub) else { return false };
     if *used + body.len() > STUBS_LEN {
-        return None;
+        return false;
     }
-    let mut old = 0;
-    // SAFETY: `stub` lies inside our reserved stub region; temporarily allow write to copy machine code,
-    // flush the instruction cache, then restore RX (W^X).
-    unsafe {
-        if VirtualProtect(stub as *const _, body.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return None;
+    {
+        let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old = 0;
+        // SAFETY: `stub` lies inside our reserved stub region; temporarily toggle RX -> RWX
+        // under `PATCHING` to copy machine code, restore RX (W^X), and flush the icache.
+        unsafe {
+            if VirtualProtect(stub as *const _, body.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+            let mut restore = 0;
+            let _ = VirtualProtect(stub as *const _, body.len(), PAGE_EXECUTE_READ, &mut restore);
+            FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
         }
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
-        let mut restore = 0;
-        let _ = VirtualProtect(stub as *const _, body.len(), old, &mut restore);
     }
-    *used += body.len().next_multiple_of(16);
-    Some(stub)
+    let done = install(stub);
+    if done {
+        *used += body.len().next_multiple_of(16);
+    }
+    done
 }
 
 /// Memory for code within reach of a `jmp rel32` at `at`, allocated with `protect`.
@@ -668,11 +689,15 @@ unsafe fn try_clzero_loop2(ctx: &mut CONTEXT, rip: usize) -> Option<Result<usize
         return None;
     }
     let line0 = (ctx.Rax as usize) & !63;
-    if !writable(line0, 64) {
-        return Some(Err(()));
+    if writable(line0, 64) {
+        // SAFETY: the 64-byte line at `line0` is committed and writable.
+        unsafe { std::ptr::write_bytes(line0 as *mut u8, 0, 64) };
+    } else {
+        // SAFETY: `line0` is the faulting `clzero` target; `zero_through_fault` checks commit/reserve first.
+        if !unsafe { zero_through_fault(line0) } {
+            return Some(Err(()));
+        }
     }
-    // SAFETY: the 64-byte line at `line0` is committed and writable.
-    unsafe { std::ptr::write_bytes(line0 as *mut u8, 0, 64) };
     ZEROED.fetch_add(64, Relaxed);
 
     let next = *gpr_mut(ctx, a);

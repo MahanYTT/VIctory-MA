@@ -45,6 +45,7 @@ pub(crate) struct Pending {
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -380,6 +381,7 @@ impl Pending {
             ran_out: AtomicBool::new(false),
             waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             reported_missing: AtomicBool::new(false),
@@ -411,12 +413,14 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
+        let mut notify = false;
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() && self.retry_blocked() {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
                 let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+                notify = true;
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
@@ -439,11 +443,12 @@ impl Pending {
                 if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
+                notify = true;
             }
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        if notify {
+            self.completion.notify();
+        }
     }
 }
 
@@ -560,8 +565,39 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Only wakes waiters for the pipeline that published a result (or deferred).
+/// The result itself (a PSO or a refusal) still lives in `made`.
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+impl Completion {
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        self.done.notify_all();
+    }
+
+    /// Waits until `ready()` returns `true` or `budget` elapses from `started`.
+    /// Returns `true` if the budget ran out before `ready()` became true.
+    fn wait(&self, started: Instant, budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !ready() {
+            let rest = budget.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                return true;
+            }
+            let _span = crate::timeline::span("wait for demanded pipeline");
+            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        false
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1103,23 +1139,14 @@ static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
-    while p.made.get().is_none()
-        && !p.retry_waits()
-        && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
-    {
-        let rest = budget.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            return true;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    false
+    p.completion.wait(started, budget, || {
+        p.made.get().is_some()
+            || p.retry_waits()
+            || (p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+    })
 }
 
 /// The time a draw may wait, reserving it while the draw waits when the
@@ -1929,6 +1956,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completing_another_pipeline_does_not_notify_this_waiter() {
+        let wanted = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let wanted = &wanted;
+            s.spawn(move || {
+                let mut entered = Some(entered);
+                wanted.completion.wait(Instant::now(), Duration::from_secs(5), || {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                    }
+                    wanted.made.get().is_some()
+                });
+                finished.send(wanted.made.get().is_some()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(wanted.completion.lock.lock().unwrap());
+            other.make();
+            other.make();
+            assert_eq!(other.completion.notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 0);
+            wanted.make();
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn pipeline_completion_observes_preexisting_result_and_keeps_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        let began = Instant::now();
+        let budget = Duration::from_millis(10);
+        assert!(p.completion.wait(began, budget, || p.made.get().is_some()));
+        assert!(p.made.get().is_none() && began.elapsed() >= budget);
+        p.make();
+        let mut calls = 0;
+        assert!(!p.completion.wait(Instant::now(), budget, || {
+            calls += 1;
+            p.made.get().is_some()
+        }));
+        assert_eq!(calls, 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
     fn a_late_draw_cannot_reopen_the_next_frames_pipeline_wait_budget() {
         for budget in [Duration::from_millis(500), Duration::from_secs(10)] {
             for shared in [true, false] {
@@ -2096,10 +2170,9 @@ mod tests {
                 result.send(timed_out).unwrap();
             });
             started.recv().unwrap();
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let _held = p.completion.lock.lock().unwrap_or_else(|error| error.into_inner());
             p.retry_at.store(u64::MAX, Ordering::Relaxed);
-            done.notify_all();
+            p.completion.done.notify_all();
             drop(_held);
             assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
             assert!(p.made.get().is_none());

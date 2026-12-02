@@ -374,7 +374,9 @@ pub fn run(
     }
     // A full-size scene fits only where it is no larger than the title's own:
     // Series X with the 1440p output (below), not its 2160p one nor Series S.
-    let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
+    let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P", "VICTORY_NATIVE_ULTRAWIDE"]
+        .iter()
+        .any(|v| std::env::var(v).as_deref() == Ok("1"));
     let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
@@ -390,30 +392,36 @@ pub fn run(
         && !available.dlss
         && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
         && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
-    let pc_fg4 = pc_fsr && asked.fsr_framegen
-        && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
+    victory_hle::streamline::host_upscaler(pc_fsr);
+    let pc_fg = pc_fsr
+        && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_framegen(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison (Series S only: see `upscaler_mode`).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    // Series S keeps its established title dimensions. Series X uses the
-    // existing startup scale patch only when the host upscaler passed preflight.
-    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    // Series X uses the existing startup scale patch only when the host upscaler passed preflight.
+    // Series S keeps its stock dimensions for FSR 4, and uses the title's FidelityFX path at
+    // the mode's scale for FSR 3 / PC FSR upscaling unless `VICTORY_PC_FSR_S=0`.
+    let pc_s = !victory_hle::streamline::fsr4_requested()
+        && std::env::var("VICTORY_PC_FSR_S").as_deref() != Ok("0");
+    let pc_mode = pc_fsr && (matches!(console, Console::SeriesX) || pc_s);
     let (upscaler, changed) = upscaler_mode(
         available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        // The PC upscaler takes the title's upscalings as DLSS does, so the
-        // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
-        // alone, as the combine did, left the title's FidelityFX path out
-        // and no PC upscaler was ever made (VICTORY_PC_FSR=1 run, 2026-11-29:
-        // "upscaler available", then no context created). As AwkGrep256's c2717306 had it.
         available.dlss || pc_mode,
         asked.series_s,
         asked.mode,
     );
     if pc_fsr {
-        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        let fg = match (pc_fg, victory_hle::streamline::fsr4_requested()) {
+            (true, true) => "experimental FSR 4 frame generation requested",
+            (true, false) => "FSR 3 frame generation ready (experimental without DLSS)",
+            (false, _) if asked.fsr_framegen => "frame generation off (AMD's files did not load: see the log)",
+            (false, _) => "frame generation off",
+        };
+        println!("upscaling      PC FidelityFX (AMD's own upscaler, no DLSS); {fg}");
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");
@@ -484,19 +492,22 @@ pub fn run(
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let ultrawide = std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1");
+    let native_1440p =
+        render_1080p || ultrawide || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        if upscaler.is_some() && render_1080p {
+        if upscaler.is_some() && render_1080p && !ultrawide {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
-        // SAFETY: nothing else runs yet; the title reads this later.
+        // SAFETY: nothing else runs yet; the title and frontend projection fix read these later.
         unsafe {
+            std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{}x{}", native_1440p::width(), native_1440p::height()));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
@@ -623,9 +634,11 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota. Open by the folder's
+    // own spelling (`MicrosoftGame.Config` on case-sensitive SMB/NAS shares).
+    let manifest = victory_loader::file_in(title_dir, "MicrosoftGame.config")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -658,7 +671,8 @@ pub fn run(
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
+        victory_hle::runtime::set_image_path(dll.base(), &path);
     }
     let imported: Vec<&str> = image
         .info()
@@ -1274,7 +1288,9 @@ impl LateDlls {
                     return Err(error);
                 }
                 for (name, dll) in &new {
-                    stage_image_path(dll.base(), &self.title_dir.join(name));
+                    let path = victory_loader::file_in(&self.title_dir, name)
+                        .unwrap_or_else(|| self.title_dir.join(name));
+                    stage_image_path(dll.base(), &path);
                 }
                 // Visible to this thread before their `DllMain`s run (which
                 // may load more), and hidden from other threads until every

@@ -481,9 +481,9 @@ enum Command {
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
     GetDlss,
-    /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
-    /// 30 MB) to where `play` looks for them: frame generation on cards
-    /// without DLSS frame generation.
+    /// Fetch AMD's FSR files from AMD's GitHub (about 85 MB) to where `play`
+    /// looks for them: FSR 3 frame generation on cards without DLSS frame
+    /// generation, and AMD's own upscaler for `play --fsr`.
     #[cfg(windows)]
     GetFsr,
     /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about

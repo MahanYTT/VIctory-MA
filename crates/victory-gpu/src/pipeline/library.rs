@@ -883,21 +883,33 @@ fn load_sharded(
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    // The static samplers' places, where the pipeline may be kept with them
-    // (nothing is added for the others: their names are as they were).
     PLACES.with(|p| {
         let p = p.borrow();
-        if !p.is_empty() {
-            h.update(&(p.len() as u64).to_le_bytes());
-            h.update(p.as_bytes());
+        let places: &[u8] = if p.is_empty() { &[] } else { p.as_bytes() };
+        let parts = [kind.as_bytes(), root]
+            .into_iter()
+            .chain(code.iter().copied())
+            .chain([state.as_bytes()])
+            .chain((!places.is_empty()).then_some(places));
+        // One contiguous input lets BLAKE3 hash multiple short shader chunks in
+        // parallel. Keep the streaming path for large pipeline descriptions.
+        let size = parts.clone().try_fold(0usize, |n, part| n.checked_add(8)?.checked_add(part.len()));
+        let mut h = blake3::Hasher::new();
+        if let Some(size) = size.filter(|&n| n <= 8 * blake3::CHUNK_LEN) {
+            let mut frame = Vec::with_capacity(size);
+            for part in parts {
+                frame.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                frame.extend_from_slice(part);
+            }
+            h.update(&frame);
+        } else {
+            for part in parts {
+                h.update(&(part.len() as u64).to_le_bytes());
+                h.update(part);
+            }
         }
-    });
-    h.finalize().to_hex()[..32].to_owned()
+        h.finalize().to_hex()[..32].to_owned()
+    })
 }
 
 /// `VICTORY_LIBRARY_LOADS=never`: nothing is loaded from the library, every
@@ -1434,8 +1446,7 @@ fn rebuild(
     device: &ID3D12Device1,
     live: &[(HSTRING, Later)],
 ) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    let fresh = make(device, &[])?;
     let mut seen = HashSet::new();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
@@ -1863,9 +1874,23 @@ mod tests {
     }
 
     #[test]
+    fn library_names_preserve_the_length_framing_at_the_buffer_limit() {
+        const OVERHEAD: usize = 4 * 8 + 7;
+        for size in [8191, 8192, 8193] {
+            let shader = vec![0x5a; size - OVERHEAD];
+            let mut expected = blake3::Hasher::new();
+            for part in [b"compute".as_slice(), &[], shader.as_slice(), &[]] {
+                expected.update(&(part.len() as u64).to_le_bytes());
+                expected.update(part);
+            }
+            assert_eq!(name("compute", &[], &[&shader], ""), expected.finalize().to_hex()[..32]);
+        }
+    }
+
+    #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
-        assert_eq!(a, name("graphics", b"root", &[b"vs", b"ps"], "state"));
+        assert_eq!(a, "9402d2bc73e94e1548e2a550a55f878f");
         assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps2"], "state"));
         assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps"], "state2"));
         assert_ne!(a, name("graphics", b"root2", &[b"vs", b"ps"], "state"));

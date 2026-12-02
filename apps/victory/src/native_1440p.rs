@@ -56,6 +56,7 @@ pub(super) fn size() -> (u32, u32) {
         });
         match asked {
             Some(size) if usable(size) => size,
+            _ if std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1") => ULTRAWIDE,
             // The monitor's shape only with VICTORY_NATIVE_WIDE=1: a wider
             // output (3440x1440) breaks the picture past 2560 columns (the
             // title's upscaler and window stay 2560 wide: a seam at 74.4%,
@@ -70,6 +71,8 @@ pub(super) fn size() -> (u32, u32) {
 
 /// The output size before this was settable, and still the one for 16:9.
 const DEFAULT: (u32, u32) = (2560, 1440);
+/// Opt-in 21:9 ultrawide output (`VICTORY_NATIVE_ULTRAWIDE=1` / `-Res 3440`).
+const ULTRAWIDE: (u32, u32) = (3440, 1440);
 
 fn usable((w, h): (u32, u32)) -> bool {
     (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0

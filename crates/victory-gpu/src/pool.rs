@@ -257,12 +257,24 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// Finds the lowest `(start, size, aligned_at)` for `len` bytes at a multiple of `align`.
+    /// Finds the tightest `(start, size, aligned_at)` for `len` bytes at a
+    /// multiple of `align` (lowest start on a tie; exact fit returns immediately).
     fn find(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
-        self.0.iter().find_map(|(&start, &size)| {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })
+            if at + len > start + size {
+                continue;
+            }
+            let leftover = start + size - at - len;
+            if leftover == 0 {
+                return Some((start, size, at));
+            }
+            if best.is_none_or(|(left, ..)| leftover < left) {
+                best = Some((leftover, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
     }
 
     fn take_found(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
@@ -1549,6 +1561,24 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        let mut r = Ranges::new(4096);
+        assert_eq!(r.take(2048, 1), Some(0));
+        assert_eq!(r.take(256, 1), Some(2048));
+        assert_eq!(r.take(1536, 1), Some(2304));
+        r.give(0, 2048);
+        assert_eq!(r.take(256, 1), Some(3840));
+        assert_eq!(r.take(2048, 1), Some(0));
+        let mut t = Ranges::new(1024);
+        for _ in 0..3 {
+            t.take(256, 1);
+        }
+        t.give(0, 256);
+        t.give(512, 256);
+        assert_eq!(t.take(128, 1), Some(0));
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F2, VK_F3, VK_F7, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F2, VK_F3, VK_F6, VK_F7};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{Canvas, Rgb, bpp, theme};
@@ -58,7 +58,7 @@ fn flush_pressed() -> Option<u8> {
     static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
     let mut asked = None;
     let keys = [
-        (VK_F8, crate::resource::FLUSH_SOFT),
+        (VK_F6, crate::resource::FLUSH_SOFT),
         (VK_F7, crate::resource::FLUSH_HARD),
     ];
     for (was, (key, kind)) in DOWN.iter().zip(keys) {
@@ -730,9 +730,13 @@ fn first_start_of_build() -> bool {
     if std::env::var_os("VICTORY_ADVISOR_FIRST").is_some_and(|v| v == "0") {
         return false;
     }
-    let Some(home) = std::env::var_os("LOCALAPPDATA") else { return false };
+    let base = std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|h| std::path::Path::new(&h).join("victory")));
+    let Some(base) = base else { return false };
     let build: String = env!("VICTORY_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    let mark = std::path::Path::new(&home).join("victory").join("advisor-shown").join(build);
+    let mark = base.join("advisor-shown").join(build);
     if mark.exists() {
         return false;
     }

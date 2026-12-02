@@ -1053,10 +1053,31 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far).
+/// The host textures a UAV barrier the title records on `resource` is put
+/// on: the twins its shaders write. A one-plane depth texture has one colour
+/// twin; a depth-stencil texture has one for its stencil plane and one for its
+/// depth plane, so the barrier waits for both.
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+pub(crate) fn uav_barrier_twins(
+    resource: This,
+) -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let mut twins = Vec::new();
+    if resource.is_null() {
+        return twins;
+    }
+    if let Some(twin) = crate::resource::twin_resource(resource) {
+        twins.push(twin);
+    }
+    if let Some(plane) = crate::resource::twin_plane_resource(resource) {
+        twins.push(plane);
+    }
+    twins
+}
+
+/// The barriers on host resources `b` makes, pushed to `out`: none if it
+/// names a resource the host GPU does not have (buffers so far).
+#[cfg(windows)]
+fn host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -1064,49 +1085,83 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // A split barrier's first half: its second half transitions.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
-                return None;
+                return;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
-            Some(Barrier {
-                kind: 0,
-                flags: 0,
-                first: texture.as_raw().cast_const().cast(),
-                second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
-            })
+            if let Some((texture, before)) = list.transition(b.first, wanted) {
+                out.push(Barrier {
+                    kind: 0,
+                    flags: 0,
+                    first: texture.as_raw().cast_const().cast(),
+                    second: 0xffff_ffff | (u64::from(before) << 32),
+                    last: u64::from(crate::host::legal_state(texture, wanted)),
+                });
+            }
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+        1 => {
+            let first = if b.first.is_null() {
+                Some(b.first)
             } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
+                host(b.first)
+            };
+            let second = if b.second == 0 {
+                Some(0)
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
+                host(b.second as This).map(|h| h as u64)
+            };
+            if let (Some(first), Some(second)) = (first, second) {
+                out.push(Barrier { first, second, ..*b });
+            }
+        }
+        2 => twin_barriers(Some(list), b, out),
+        _ => {}
     }
+}
+
+/// The barriers a UAV barrier `b` records: on the twins of the resource its
+/// shaders write, or on `b` itself for one that names every resource.
+#[cfg(windows)]
+fn twin_barriers(list: Option<&crate::host::HostList>, b: &Barrier, out: &mut Vec<Barrier>) {
+    use windows::core::Interface;
+    if b.first.is_null() {
+        out.push(*b);
+        return;
+    }
+    let twins = uav_barrier_twins(b.first);
+    if twins.is_empty() {
+        if let Some(first) = crate::resource::host_resource(b.first) {
+            out.push(Barrier {
+                first: first.as_raw().cast_const().cast(),
+                ..*b
+            });
+        }
+        return;
+    }
+    for twin in twins {
+        let raw = twin.as_raw().cast_const().cast();
+        if let Some(list) = list {
+            list.keep(&twin);
+        }
+        out.push(Barrier { first: raw, ..*b });
+    }
+}
+
+/// The host textures a UAV barrier on `resource` is recorded on, as their
+/// addresses: the mapping `barrier` uses, for tests.
+#[cfg(all(test, windows))]
+pub(crate) fn uav_barrier_targets(resource: This) -> Vec<usize> {
+    let b = Barrier {
+        kind: 2,
+        flags: 0,
+        first: resource,
+        second: 0,
+        last: 0,
+    };
+    let mut out = Vec::new();
+    twin_barriers(None, &b, &mut out);
+    out.iter().map(|b| b.first as usize).collect()
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1293,10 +1348,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // transitions and split-barrier begins, and scope write-involving
         // buffer barriers to all overlapping host buffer copies.
         if crate::host::place::narrow_legacy() {
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+            let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+            for b in barriers {
+                host_barriers(list, b, &mut host);
+            }
             use std::sync::atomic::Ordering::Relaxed;
             use windows::Win32::Graphics::Direct3D12::*;
             use windows::core::Interface;
@@ -1393,10 +1448,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
             // vanish. Seen in play, not yet understood.
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+            let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+            for b in barriers {
+                host_barriers(list, b, &mut host);
+            }
             let (kept, all) = uav_waits(this, list, &mut host, on_buffers);
             host.truncate(kept);
             if all {
@@ -3434,6 +3489,11 @@ mod state {
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
     }
+    /// The title's frame at its bind of `pipeline`, one of a mirror's
+    /// view's, written down before the bind (`thin`).
+    pub(super) extern "system" fn mirror_frame(this: This, pipeline: This, frame: u64) {
+        with_binding(this, |s| s.set_mirror_frame(pipeline, frame));
+    }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         with_binding(this, |s| s.set_table(true, slot, handle));
     }
@@ -4453,14 +4513,25 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     }
                     continue;
                 }
-                let target: Option<std::borrow::Cow<'_, windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
-                    crate::resource::twin_resource(b.resource)
-                        .map(std::borrow::Cow::Owned)
-                        .or_else(|| crate::resource::host_resource(b.resource).map(std::borrow::Cow::Borrowed));
-                if let Some(ref tex) = target {
+                let twins = uav_barrier_twins(b.resource);
+                if !twins.is_empty() {
+                    for tex in twins {
+                        let raw = tex.as_raw().cast_const().cast();
+                        if !g.uavs.iter().any(|h| h.first == raw) {
+                            list.keep(&tex);
+                            g.uavs.push(Barrier {
+                                kind: 2,
+                                flags: 0,
+                                first: raw,
+                                second: 0,
+                                last: 0,
+                            });
+                        }
+                    }
+                } else if let Some(tex) = crate::resource::host_resource(b.resource) {
                     let raw = tex.as_raw().cast_const().cast();
                     if !g.uavs.iter().any(|h| h.first == raw) {
-                        list.keep(&**tex);
+                        list.keep(tex);
                         g.uavs.push(Barrier {
                             kind: 2,
                             flags: 0,

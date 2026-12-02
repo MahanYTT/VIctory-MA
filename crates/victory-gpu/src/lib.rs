@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// A `drop` of a reference drops nothing: a lock meant to be let go there stays held.
+#![deny(dropping_references)]
 #![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
 #[cfg(windows)]
 mod ahead;

@@ -152,13 +152,31 @@ static AUTO_CENTER_DISABLED: LazyLock<AtomicBool> =
     LazyLock::new(|| AtomicBool::new(env_auto_center_disabled()));
 
 thread_local! {
-    /// Active `look_pull` calls on this thread: `(real_ret, look_block_ptr)`.
-    static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Active `look_pull` calls on this thread: `(ret_slot_rsp, (real_ret, look_block_ptr))`.
+    static LOOK_CALLS: RefCell<Vec<(u64, (u64, u64))>> = const { RefCell::new(Vec::new()) };
     /// Active `camFollowAutoCenter::Update` calls bypassed on this thread:
-    /// `(real_ret, auto_center_ptr, cur_heading, cur_pitch)`.
-    static AUTO_CENTER_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
-    /// Active `MapInputHandler::Update -> get_map_cam` calls on this thread: `real_ret`.
-    static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// `(ret_slot_rsp, (real_ret, auto_center_ptr, cur_heading, cur_pitch))`.
+    static AUTO_CENTER_CALLS: RefCell<Vec<(u64, (u64, u64, f32, f32))>> = const { RefCell::new(Vec::new()) };
+    /// Active `MapInputHandler::Update -> get_map_cam` calls on this thread: `(ret_slot_rsp, real_ret)`.
+    static MAP_CAM_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn push_call<T>(stack: &mut Vec<(u64, T)>, ret_slot: u64, value: T) {
+    while stack.last().is_some_and(|&(slot, _)| slot <= ret_slot) {
+        stack.pop();
+    }
+    stack.push((ret_slot, value));
+}
+
+fn pop_call<T>(stack: &mut Vec<(u64, T)>, ret_slot: u64) -> Option<T> {
+    while stack.last().is_some_and(|&(slot, _)| slot < ret_slot) {
+        stack.pop();
+    }
+    if stack.last().is_some_and(|&(slot, _)| slot == ret_slot) {
+        stack.pop().map(|(_, v)| v)
+    } else {
+        None
+    }
 }
 
 /// Player's current vehicle seat resolved from RAGE entity/ECS state.
@@ -237,12 +255,13 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     if !ptr_ok(block) {
         return;
     }
-    LOOK_CALLS.with(|c| c.borrow_mut().push((regs.ret, block)));
+    let ret_slot = (&raw const regs.ret) as u64;
+    LOOK_CALLS.with(|c| push_call(&mut c.borrow_mut(), ret_slot, (regs.ret, block)));
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some((ret, block)) = LOOK_CALLS.with(|c| pop_call(&mut c.borrow_mut(), slot as u64)) else {
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
@@ -368,12 +387,13 @@ unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
     if !cur_h.is_finite() || !cur_p.is_finite() {
         return;
     }
-    AUTO_CENTER_CALLS.with(|c| c.borrow_mut().push((regs.ret, ac, cur_h, cur_p)));
+    let ret_slot = (&raw const regs.ret) as u64;
+    AUTO_CENTER_CALLS.with(|c| push_call(&mut c.borrow_mut(), ret_slot, (regs.ret, ac, cur_h, cur_p)));
     regs.ret = after as u64;
 }
 
 unsafe extern "C" fn auto_center_after(_rax: u64, slot: *mut u64) {
-    let Some((ret, ac, cur_h, cur_p)) = AUTO_CENTER_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some((ret, ac, cur_h, cur_p)) = AUTO_CENTER_CALLS.with(|c| pop_call(&mut c.borrow_mut(), slot as u64)) else {
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
@@ -684,12 +704,13 @@ unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     if after == 0 {
         return;
     }
-    MAP_CAM_CALLS.with(|c| c.borrow_mut().push(regs.ret));
+    let ret_slot = (&raw const regs.ret) as u64;
+    MAP_CAM_CALLS.with(|c| push_call(&mut c.borrow_mut(), ret_slot, regs.ret));
     regs.ret = after as u64;
 }
 
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
-    let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some(ret) = MAP_CAM_CALLS.with(|c| pop_call(&mut c.borrow_mut(), slot as u64)) else {
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
@@ -2019,6 +2040,25 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_stack_discards_unwound_inner_frames() {
+        let mut stack = Vec::new();
+        push_call(&mut stack, 0x2000, 0xAAAu64);
+        push_call(&mut stack, 0x1F00, 0xBBBu64);
+        push_call(&mut stack, 0x1E00, 0xCCCu64);
+        assert_eq!(pop_call(&mut stack, 0x2000), Some(0xAAA));
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn call_stack_prunes_stale_entries_on_reentry() {
+        let mut stack = Vec::new();
+        push_call(&mut stack, 0x1F00, 0x111u64);
+        push_call(&mut stack, 0x2000, 0x222u64);
+        assert_eq!(stack, vec![(0x2000, 0x222)]);
+        assert_eq!(pop_call(&mut stack, 0x2000), Some(0x222));
+    }
 
     #[repr(C)]
     struct HudEntry {

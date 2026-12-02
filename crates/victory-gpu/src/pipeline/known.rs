@@ -478,7 +478,13 @@ fn read_at_exact(file: &std::fs::File, at: u64, buf: &mut [u8]) -> Option<()> {
         }
         Some(())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, at).ok()?;
+        Some(())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         use std::io::Seek;
         let mut f = file.try_clone().ok()?;
@@ -554,12 +560,21 @@ pub fn precompile_known(
     Some((done.into_inner(), failed.into_inner()))
 }
 
+/// Every environment switch that alters translated DXIL output (`shader_cache::KEYED`
+/// plus switches hashed separately by `shader_cache::build`).
+pub fn warmup_shader_switches() -> Vec<&'static str> {
+    crate::shader_cache::warmup_switches()
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
+    // Initialize the host device before hashing translation settings so GPU
+    // capability flags (`HOST_MAX_WAVE`, `HOST_RDNA`, `HOST_NVIDIA`) are set.
+    let host = crate::host::host();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
     }
     h.update(&super::samplers::order());

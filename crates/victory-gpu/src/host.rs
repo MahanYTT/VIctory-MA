@@ -1874,16 +1874,16 @@ fn create() -> anyhow::Result<Host> {
         // run drew a white-painted material black with the pipelines `victory
         // warm` had compiled (launcher run rel4, 2026-11-27).
         crate::pipeline::samplers::prime(&device);
-        // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
-        // driver compiling shaders again on the "D3D Background Thread"s,
-        // for minutes after pipelines were made or loaded) is switched off.
-        // An experiment: while those threads ran, the same shot took
-        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        // The runtime's background work (the driver compiling shaders again on
+        // the "D3D Background Thread"s) is switched off on NVIDIA cards by default
+        // ([`background_off`]): its first task opens a second `*.nvph` driver
+        // shader cache file and CRC32-verifies gigabytes under the global driver
+        // lock, stalling world load for 1-38 s (VIctory-Neo 9230ed46).
+        // `VICTORY_D3D12_BACKGROUND=1` restores background work on NVIDIA.
+        if background_off(
+            std::env::var("VICTORY_D3D12_BACKGROUND").ok().as_deref(),
+            crate::indirect::vendor(&device),
+        ) && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
@@ -1891,7 +1891,10 @@ fn create() -> anyhow::Result<Host> {
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+            tracing::info!(
+                ok = set.is_ok(),
+                "the host's background shader work is switched off (on NVIDIA by default; VICTORY_D3D12_BACKGROUND=1: on)"
+            );
         }
         // `VICTORY_DRIVER_CACHE=0`: the driver's own shader cache (and the
         // runtime's, for a driver without one) is not used by this run, so a
@@ -2042,8 +2045,34 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
+/// Whether the runtime's background work is switched off on a card of `vendor`:
+/// `VICTORY_D3D12_BACKGROUND` `0` off, `1` on; else off on NVIDIA's cards and
+/// left on elsewhere.
+fn background_off(spec: Option<&str>, vendor: Option<u32>) -> bool {
+    match spec.map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => vendor == Some(0x10DE),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Off on NVIDIA unless asked for; on elsewhere unless switched off.
+    #[test]
+    fn background_work_is_off_on_nvidia_unless_asked_for() {
+        use super::background_off;
+        let (nvidia, amd, intel) = (Some(0x10DE), Some(0x1002), Some(0x8086));
+        assert!(background_off(None, nvidia));
+        assert!(!background_off(None, amd));
+        assert!(!background_off(None, intel));
+        assert!(!background_off(None, None));
+        assert!(!background_off(Some("1"), nvidia));
+        assert!(background_off(Some("0"), amd));
+        assert!(background_off(Some(" 0 "), None));
+        assert!(background_off(Some("yes"), nvidia));
+        assert!(!background_off(Some(""), amd));
+    }
     #[test]
     fn mapped_barrier_coalesces_concurrent_waiters() {
         use std::sync::{
@@ -3439,6 +3468,21 @@ fn close_lean() -> u8 {
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+}
+
+/// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the queue
+/// as one `ExecuteCommandLists` per `N` of its runs instead of one call for
+/// all, still followed by one signal. Helps 12 GB RDNA2 cards near budget avoid
+/// driver paging across oversized command-list batches.
+fn split_submit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SPLIT_SUBMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(runs_per_call = n, "submissions split into one ExecuteCommandLists per {n} runs (VICTORY_SPLIT_SUBMIT)");
+        }
+        n
+    })
 }
 
 /// Whether every noted command is timed on the card with the submissions
@@ -10085,7 +10129,13 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let mut cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        if let n @ 1.. = split_submit() {
+            cuts.extend(h.firsts.iter().copied().skip(n).step_by(n));
+            cuts.retain(|&c| c > 0 && c < h.lists.len());
+            cuts.sort_unstable();
+            cuts.dedup();
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -10567,6 +10617,9 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
+            // the refreshes then find it published.
+            crate::watch::guard_ahead(&guarded_refreshes(runs));
             split.part(0);
             next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -10782,7 +10835,13 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if let n @ 1.. = split_submit() {
+                cuts.extend(firsts.iter().copied().skip(n).step_by(n));
+                cuts.retain(|&c| c > 0 && c < lists.len());
+                cuts.sort_unstable();
+                cuts.dedup();
+            }
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -10851,13 +10910,26 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        let cuts: Vec<usize> = match split_submit() {
+            0 => Vec::new(),
+            _ if groups.len() != 1 => Vec::new(),
+            n => firsts.iter().copied().skip(n).step_by(n).filter(|&c| c > 0 && c < lists.len()).collect(),
+        };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                if cuts.is_empty() || group.len() != lists.len() {
+                    self.queue.ExecuteCommandLists(group);
+                } else {
+                    let mut from = 0;
+                    for to in cuts.iter().copied().chain([group.len()]) {
+                        self.queue.ExecuteCommandLists(&group[from..to]);
+                        from = to;
+                    }
+                }
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -13489,6 +13561,22 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// made it again after flights were waited for or settled; and those that
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view memory,
+/// which [`crate::watch::guard_ahead`] guards in one go.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
 
 pub(crate) fn submission_timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -16825,6 +16913,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
+        crate::mirror::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);

@@ -122,6 +122,35 @@ const KEYED: [&str; 48] = [
     "VICTORY_VMEM_ALIGN4",
 ];
 
+/// Translation-affecting switches keyed outside [`KEYED`] in [`build`] / `host_settings`.
+const KEYED_ELSEWHERE: [&str; 12] = [
+    "VICTORY_SHADER_LOOP_LIMIT",
+    "VICTORY_GROUP_SYNC",
+    "VICTORY_EARLY_DEPTH",
+    "VICTORY_SHADER_OPT",
+    "VICTORY_BVH_NO_HIT",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_RDNA_FLOAT",
+    "VICTORY_HOST_FLOAT",
+    // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
+    "VICTORY_PORT_CBV",
+    // #2156: keyed only when set, beside the fixed part (`particle_knee`).
+    "VICTORY_PARTICLE_KNEE",
+    // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
+    "VICTORY_HW_RT",
+    // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
+    "VICTORY_HW_RT_LIFT",
+];
+
+/// Every environment switch that alters translated DXIL output, in a stable
+/// order for preload/warm-up fingerprinting (`apps/victory/src/play.rs`).
+pub(crate) fn warmup_switches() -> Vec<&'static str> {
+    let mut switches = Vec::with_capacity(KEYED.len() + KEYED_ELSEWHERE.len());
+    switches.extend_from_slice(&KEYED);
+    switches.extend_from_slice(&KEYED_ELSEWHERE);
+    switches
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -173,18 +202,8 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
-        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
-        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
-            bytes.push(0);
-        }
-        // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
-        // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
-        // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
-        if victory_shader::emit::sampled_marks_on() {
-            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
-            bytes.push(0);
-        }
+        // (`VICTORY_NAN_SCRUB` and `VICTORY_SAMPLED_MARKS` are already hashed
+        // above as part of `KEYED`.)
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
@@ -1143,26 +1162,7 @@ mod tests {
     /// made without it.
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
-        // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
-        const ELSEWHERE: &[&str] = &[
-            "VICTORY_SHADER_LOOP_LIMIT",
-            "VICTORY_GROUP_SYNC",
-            "VICTORY_EARLY_DEPTH",
-            "VICTORY_SHADER_OPT",
-            "VICTORY_BVH_NO_HIT",
-            "VICTORY_BVH_BUILDER",
-            "VICTORY_RDNA_FLOAT",
-            "VICTORY_HOST_FLOAT",
-            // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
-            "VICTORY_PORT_CBV",
-            // #2156: keyed only when set, beside the fixed part (`particle_knee`).
-            "VICTORY_PARTICLE_KNEE",
-            // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
-            "VICTORY_HW_RT",
-            // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
-            "VICTORY_HW_RT_LIFT",
-        ];
+        const ELSEWHERE: &[&str] = &KEYED_ELSEWHERE;
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
         // and its tests'.
@@ -1184,7 +1184,6 @@ mod tests {
             "VICTORY_PROBE",
             "VICTORY_REF_VS",
             "VICTORY_REF_PS",
-            "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
         ];

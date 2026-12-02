@@ -27,9 +27,9 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
-    # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
-    # the title; 4k: the stock Series X output (3840x2160).
-    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
+    # 1440: output and scene 2560x1440 (Series X, the image is patched); 3440: output and scene 3440x1440
+    # ultrawide (Series X, opt-in); 1080to1440: scene 1920x1080 upscaled by the title; 4k: stock 3840x2160.
+    [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -71,8 +71,8 @@ param(
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
     # Switches to add or override: a hashtable (`-More @{VICTORY_X='1'}`), or, where a hashtable
-    # cannot be written — Steam's launch options hand every argument over as it was typed, and
-    # anything else starting this with -File does too, and no parameter can be given twice —
+    # cannot be written -- Steam's launch options hand every argument over as it was typed, and
+    # anything else starting this with -File does too, and no parameter can be given twice --
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
     [object[]]$More = @()
 )
@@ -98,17 +98,17 @@ if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
 }
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
-if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
+if ($menu['VICTORY_MENU_RES'] -in '1440', '3440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 $hasSavedDlss = $menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
 if ($hasSavedDlss) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
-$sSizes = [ordered]@{ '1080' = 'dlaa'; '720' = 'quality'; '626' = 'balanced'; '540' = 'performance' }
+$sSizes = [ordered]@{ '720' = 'quality'; '626' = 'balanced'; '540' = 'performance'; '360' = 'ultraperformance' }
 $sRes = if ($menu.Contains('VICTORY_MENU_S_RES') -and $sSizes.Contains($menu['VICTORY_MENU_S_RES'])) {
     $menu['VICTORY_MENU_S_RES']
 } else {
     $matched = $sSizes.Keys | Where-Object { $sSizes[$_] -eq $Dlss } | Select-Object -First 1
     if ($matched) { $matched } else { '720' }
 }
-if ($SeriesS -and $Dlss -ne 'off' -and $Dlss -ne 'ultraperformance' -and $sSizes.Contains($sRes)) { $Dlss = $sSizes[$sRes] }
+if ($SeriesS -and $Dlss -ne 'off' -and $sSizes.Contains($sRes)) { $Dlss = $sSizes[$sRes] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -128,11 +128,8 @@ $physicalRam = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Sil
 $pipelineWorkers = '8'
 if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else { '12' } }
 $settings = @{
-    # Submission and copy machinery
-    # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
-    # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
-    # fxceless/victory-fork #89 found characters' skin missing with on an RTX 5070 Laptop.
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    # Submission and copy machinery (aligned with apps/victory/src/play.rs)
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
@@ -144,32 +141,24 @@ $settings = @{
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'
-    # VICTORY_POOL_SMALL at its default (textures of 64 KiB and less at 4 KiB multiples in the pool): the 64 KiB
-    # placement was for device losses on an AMD card. On the RTX 5070 Ti the same ~18,000 textures took 1.52 GB
-    # instead of 2.24 and the pool's blocks 2.8 GB instead of 3.9; no device loss in six minutes.
-    # Small textures at 4 KiB. RTX 2060, Series S, one switch: about 10 fps to 13, about 800 MB less on the card (2026-11-28)
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
-    VICTORY_QUEUE_HOST_TEXTURES = '0'
+    # Textures (aligned with apps/victory/src/play.rs to prevent foliage flicker and flashing trees)
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
+    VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'
+    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
+    VICTORY_QUEUE_HOST_TEXTURES = '0'; VICTORY_DUE_INDEX = '1'
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-    # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
-    # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
-    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing (VICTORY_AMBIENT_SPECULAR kept off: F1 REFLECTION ESTIMATE turns it on)
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
+    # Shader-keyed stability switches (must match apps/victory/src/play.rs for full shader cache hits)
+    VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
     # Submitting thread: a submission prepared while the one before is sent, big card copies compared
-    # only where written lately, table entries a list brought up to date left as they are. Measured
-    # together on an RTX 5080, native 1440p: +4-5 fps (30.9/30.1 -> 36.4/34.2), frames over 50 ms
-    # 29-44 -> 2-25 per 1,000. As `victory play`.
+    # only where written lately, table entries a list brought up to date left as they are.
     VICTORY_SUBMIT_SPLIT = '1'; VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
-    # Left out: the face-relocation compute and the heat-haze pass
+    # Left out by default: face-relocation compute and heat-haze pass (PLAY_FACES_FIX enables face relocation)
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
@@ -178,9 +167,12 @@ $settings = @{
     # a face needs is dropped.
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '1'; VICTORY_SAMPLED_EVICT = '0'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
+    # Native 1440p route performance stack (aligned with apps/victory/src/play.rs)
+    VICTORY_CARD_ALL = '1'; VICTORY_UAV_FOLD = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
+    VICTORY_TEXTURE_SOFT_MB = '3000'; VICTORY_CARD_CPU_FILE = '1'
 }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
@@ -194,6 +186,7 @@ if ($ramGb -gt 0 -and $ramGb -le 16.5) {
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+    elseif ($Res -eq '3440') { $settings.VICTORY_NATIVE_ULTRAWIDE = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 # Where victory.exe keeps NVIDIA's and AMD's files (its get-dlss and get-fsr, and its first start): VICTORY_HOME,
@@ -288,7 +281,7 @@ foreach ($item in $More) {
         continue
     }
     # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
-    # comma-separated there. A comma inside a value is left alone — VICTORY_LEAVE_OUT has one —
+    # comma-separated there. A comma inside a value is left alone -- VICTORY_LEAVE_OUT has one --
     # so only a comma in front of another NAME= separates.
     foreach ($pair in ("$item" -split ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)')) {
         if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
@@ -399,10 +392,16 @@ if ($env:GTA6_ADA_MFG -eq '1') {
     }
     $victory = $hostExe
 }
-# Switches left over in this window are cleared; path settings and the card stay, as the launcher's KEPT
-# keeps them (apps\victory\src\play.rs; victory.toml gives the paths otherwise). Cleared, VICTORY_HOME sent
-# the preload's and the game's caches to %LOCALAPPDATA% (#751).
-$paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
+# Switches left over in this window are cleared; path settings and user controls stay, matching KEPT
+# in apps\victory\src\play.rs.
+$paths = @(
+    'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR',
+    'VICTORY_KEEP_OLD_SHADERS', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR',
+    'VICTORY_LOG', 'VICTORY_ALLOW_MODDED', 'VICTORY_MENU_PAD', 'VICTORY_NATIVE_MOUSE',
+    'VICTORY_MOUSE_SENS', 'VICTORY_MOUSE_INVERT_Y', 'VICTORY_WHEEL_SENS', 'VICTORY_WHEEL_SCROLL_INVERT',
+    'VICTORY_MAP_DRAG_SENS', 'VICTORY_MAP_DRAG_INVERT', 'VICTORY_MENU_MOUSE',
+    'VICTORY_VEHICLE_AUTO_CENTER', 'VICTORY_PROMPTS'
+)
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
@@ -431,7 +430,7 @@ try {
         $began = Get-Date
         if (-not $NoPreloadWindow) {
             $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash) -Icon (Get-SplashIcon $Exe) `
-                -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
+                -StateFile (Join-Path $homeDir 'preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
         & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {

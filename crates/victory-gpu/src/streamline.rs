@@ -501,7 +501,9 @@ pub fn init(asked: &Asked) -> Available {
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
     // `Asked::fit_console` keeps Series S at quality.
-    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
+    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss)
+        && !fsr::ml_requested()
+        && !fsr::pc_asked();
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
@@ -707,6 +709,12 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         } else {
             "FRAME GEN: FSR 4 UNAVAILABLE (SEE THE LOG)"
         }.into());
+    } else if fsr_live && HOST_UPSCALER.load(Relaxed) {
+        lines.push("FRAME GEN: AMD FSR 3, 2X AT MOST".into());
+        lines.push("ON AMD FSR UPSCALING, NO DLSS NEEDED (EXPERIMENTAL)".into());
+    } else if f.fsr_asked && fsr::pc_asked() && f.no_dlss.is_some() {
+        lines.push("FRAME GEN OFF: AMD FSR FILES DID NOT LOAD".into());
+        lines.push("(SEE THE LOG, VICTORY GET-FSR FETCHES THEM)".into());
     } else if fsr_live {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
@@ -1403,10 +1411,18 @@ pub fn fsr4_requested() -> bool {
 }
 
 /// Prepares the AMD presentation path after the host FidelityFX upscaler
-/// has been validated on the selected device.
-pub fn enable_host_fsr4(dir: &Path) -> bool {
-    fsr::ml_requested() && fsr::init(dir)
+/// has been validated on the selected device: FSR 4's frame generation when
+/// `VICTORY_FSR_FRAMEGEN=4`, else FSR 3's on any GPU with AMD's PC upscaler.
+pub fn enable_host_framegen(dir: &Path) -> bool {
+    fsr::asked_from_env() && fsr::init(dir)
 }
+
+/// AMD's own upscaler has taken the title's upscaling (`VICTORY_PC_FSR=1`, and it loaded).
+pub fn host_upscaler(on: bool) {
+    HOST_UPSCALER.store(on, Relaxed);
+}
+
+static HOST_UPSCALER: AtomicBool = AtomicBool::new(false);
 
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
@@ -2597,9 +2613,9 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
     let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
-        // Said once, with what would work: the line below repeats every frame and names
-        // neither the cause nor the way out.
+    let by_plugin = plan::pick_mode_by(camera.render, output, &optimal_of_mode);
+    if by_plugin.is_none() {
+        // Warn once if a driver-side DLSS override returned one fixed size for every mode.
         if let Some(fixed) = plan::one_size_for_all(&sizes) {
             let hint = Mode::of_size(fixed, output).map_or_else(String::new, |m| {
                 let series_s = if m == Mode::UltraPerformance && output == [1920, 1080] { ", on Series S the F1 menu's SERIES S PICTURE 640X360" } else { "" };
@@ -2607,12 +2623,20 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
             });
             once!(
                 warn,
-                "DLSS answers {fixed:?} for every mode (optimal, smallest and largest), so the {:?} scene fits none and nothing is upscaled: \
-                 the picture stays black or still. A driver-side DLSS override does this (NVIDIA App, DLSS Override - Super Resolution): \
+                "DLSS answers {fixed:?} for every mode (optimal, smallest and largest), so the {:?} scene fits none; \
+                 falling back to DLSS scale factors. A driver-side DLSS override does this (NVIDIA App, DLSS Override - Super Resolution): \
                  turn it off for this program{hint}",
                 camera.render
             );
+        } else {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let answered: Vec<(&str, Option<[u32; 2]>)> = sizes.iter().map(|&(m, size)| (plan::sl_mode_name(m), size)).collect();
+                tracing::warn!(render = ?camera.render, ?output, ?answered, "DLSS's sizes hold no mode for the render; choosing by DLSS scale factors");
+            }
         }
+    }
+    let Some(mode) = by_plugin.or_else(|| plan::pick_mode(camera.render, output, |_| None)) else {
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
     let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
@@ -2938,8 +2962,10 @@ pub(crate) fn wants_combined_interface() -> bool {
 static FG_RESOURCES_MADE: AtomicBool = AtomicBool::new(false);
 static FG_VRAM_PAUSED: AtomicBool = AtomicBool::new(false);
 static FG_RELEASE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static FG_RELEASE_RETRIES: AtomicU32 = AtomicU32::new(0);
 static FG_PACER_FAILED: AtomicBool = AtomicBool::new(false);
 static FG_FENCE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+const FG_RELEASE_MAX_RETRIES: u32 = 3;
 const FG_VRAM_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
 const FG_VRAM_RECOVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -3013,6 +3039,7 @@ pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
             crate::draw::request_idle_reclaim();
         } else {
             FG_RELEASE_ATTEMPTED.store(false, Relaxed);
+            FG_RELEASE_RETRIES.store(0, Relaxed);
         }
         if let Some([budget, used, ..]) = memory {
             tracing::info!(
@@ -3242,7 +3269,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     let on = on && wanted != 0 && !rearm_off && !pacer_failed;
     let recompose_ui = on && recompose_ui;
     let times = if on { wanted } else { 0 };
-    let release_buffers = vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.swap(true, Relaxed);
+    let release_buffers = vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed);
     if !pacer_failed
         && (on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) || release_buffers)
     {
@@ -3274,9 +3301,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         options.enable_user_interface_recomposition = abi::boolean(recompose_ui);
         options.on_error_callback = Some(present_error);
         let timeouts_before = FG_PACER_TIMEOUTS.load(Relaxed);
+        let set_started = std::time::Instant::now();
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        let pacer_timed_out = FG_PACER_TIMEOUTS.load(Relaxed) != timeouts_before;
+        let set_elapsed = set_started.elapsed();
+        let pacer_logged_timeout = FG_PACER_TIMEOUTS.load(Relaxed) != timeouts_before;
+        let pacer_timed_out = pacer_logged_timeout
+            && (evaluated(code).is_none() || set_elapsed >= std::time::Duration::from_millis(500));
         tracing::info!(
             frame,
             on,
@@ -3286,6 +3317,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             result = abi::result_name(code),
             "DLSS Frame Generation switched"
         );
+        if pacer_logged_timeout && !pacer_timed_out {
+            tracing::warn!(
+                elapsed_ms = set_elapsed.as_millis() as u64,
+                code,
+                "DLSS Frame Generation: background pacer timeout logged while slDLSSGSetOptions returned cleanly; keeping frame generation active"
+            );
+        }
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
@@ -3293,7 +3331,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
         if pacer_timed_out {
-            tracing::warn!(on, "DLSS Frame Generation: pacer timed out during slDLSSGSetOptions; disabling frame generation for the rest of this run");
+            tracing::warn!(on, elapsed_ms = set_elapsed.as_millis() as u64, "DLSS Frame Generation: pacer timed out during slDLSSGSetOptions; disabling frame generation until toggled again");
             FG_PACER_FAILED.store(true, Relaxed);
             FG_RESOURCES_MADE.store(false, Relaxed);
             calls.framegen_on = false;
@@ -3303,12 +3341,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         } else if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             if vram_paused {
                 FG_RESOURCES_MADE.store(false, Relaxed);
+                FG_RELEASE_ATTEMPTED.store(true, Relaxed);
+                FG_RELEASE_RETRIES.store(0, Relaxed);
             }
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
             calls.recompose_ui = recompose_ui;
             FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
+        } else if release_buffers {
+            let tries = FG_RELEASE_RETRIES.fetch_add(1, Relaxed) + 1;
+            if tries >= FG_RELEASE_MAX_RETRIES {
+                FG_RELEASE_ATTEMPTED.store(true, Relaxed);
+                tracing::warn!(tries, code, "DLSS Frame Generation: VRAM release failed repeatedly; pausing retries until VRAM recovers");
+            }
         }
     }
     if calls.framegen_on {
@@ -3447,6 +3493,9 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
 /// FSR 3 frame generation shows 2 for any of them), from the next present on.
 pub(crate) fn set_framegen(times: u32) {
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
+    if times != 0 && FG_PACER_FAILED.swap(false, Relaxed) {
+        tracing::info!(times, "DLSS Frame Generation: cleared pacer failure latch after user toggle");
+    }
     tracing::info!(times, kind = framegen_kind().unwrap_or("none"), "frame generation: asked from the settings menu");
 }
 
@@ -3689,6 +3738,7 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
         calls.last_present = None;
         FG_RESOURCES_MADE.store(false, Relaxed);
         FG_RELEASE_ATTEMPTED.store(false, Relaxed);
+        FG_RELEASE_RETRIES.store(0, Relaxed);
         FG_PER.store(FG_DISABLED, Relaxed);
     }
     reap_tagged_in_flight();
