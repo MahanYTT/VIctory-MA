@@ -608,7 +608,7 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
-    counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
     particle_knee: Option<f32>,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
@@ -1921,7 +1921,7 @@ impl<'a> Lower<'a> {
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
-            counters: HashMap::new(),
+            counters: BTreeMap::new(),
             trips: HashMap::new(),
             #[cfg(test)]
             loop_caps: Vec::new(),
@@ -14727,8 +14727,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
         let reach = |l: &Self, q: usize| l.block[q].is_some();
-        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
-        headers.sort_unstable();
+        let headers: Vec<usize> = self.counters.keys().copied().collect();
         for h in headers {
             let back: Vec<usize> = p.blocks[h]
                 .preds
@@ -14882,8 +14881,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let defs = trips::defs(p);
         let reach = |l: &Self, q: usize| l.block[q].is_some();
-        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
-        headers.sort_unstable();
+        let headers: Vec<usize> = self.counters.keys().copied().collect();
         for h in headers {
             let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
                 .preds

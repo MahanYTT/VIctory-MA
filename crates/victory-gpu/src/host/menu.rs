@@ -79,6 +79,9 @@ const ABOUT_MFG: [&str; 3] = [
     "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
 ];
 const DLSS: &str = "VICTORY_MENU_DLSS";
+const FSR: &str = "VICTORY_MENU_FSR";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
@@ -163,15 +166,8 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
-/// The name a row is shown under: the DLSS row says so when AMD's own upscaler runs in
-/// DLSS's place (`--fg-type fsr4` / `VICTORY_PC_FSR=1`), where it read plain "DLSS < OFF >".
 fn label_of(item: &Item) -> &'static str {
-    static FSR: OnceLock<bool> = OnceLock::new();
-    if item.var == "VICTORY_MENU_DLSS" && *FSR.get_or_init(|| std::env::var_os("VICTORY_PC_FSR").is_some_and(|v| v == "1")) {
-        "DLSS (AMD FSR IS ON)"
-    } else {
-        item.label
-    }
+    item.label
 }
 
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
@@ -187,8 +183,9 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 const ITEMS: &[Item] = &[
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
+    Item { var: "VICTORY_MENU_FSR", label: "FSR", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("native", "NATIVE AA"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3"), ("fsr4", "FSR 4")], live: false },
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
@@ -247,15 +244,20 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
             "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
         ],
+        FSR => [
+            "AMD FIDELITYFX SUPER RESOLUTION: UPSCALES A SMALLER",
+            "SCENE ON CARDS WITHOUT DLSS (AMD, INTEL, NVIDIA GTX).",
+            "QUALITY LOOKS BEST. NATIVE AA KEEPS NATIVE RESOLUTION.",
+        ],
         FRAMEGEN => [
             "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
             "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
-            "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
+            "THE FRAMES. 3X-6X NEED AN RTX 50 CARD (OR A MOD).",
         ],
         "VICTORY_MENU_FG_TYPE" => [
-            "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
-            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
-            "YOUR CARD RUNS.",
+            "WHICH FRAME GENERATION: DLSS ON RTX 40/50, FSR 3 ON OLDER",
+            "CARDS AND RX 5000-7000, FSR 3/4 ON RX 9000.",
+            "AUTO PICKS THE BEST PROVIDER YOUR GPU SUPPORTS.",
         ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
@@ -929,6 +931,7 @@ impl Buffers {
 pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
+    caps: crate::streamline::GpuCaps,
     at: usize,
     note: String,
     changed: bool,
@@ -951,6 +954,10 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
+        Self::from_env_with_caps(crate::streamline::GpuCaps::detect())
+    }
+
+    fn from_env_with_caps(caps: crate::streamline::GpuCaps) -> Menu {
         let values: Vec<String> = ITEMS
             .iter()
             .map(|i| {
@@ -962,9 +969,10 @@ impl Menu {
                 }
             })
             .collect();
-        Menu {
+        let mut menu = Menu {
             started: values.clone(),
             values,
+            caps,
             at: 0,
             note: String::new(),
             changed: true,
@@ -976,7 +984,10 @@ impl Menu {
             picking: false,
             pending_restart: None,
             binds: None,
-        }
+        };
+        menu.clamp_for_caps();
+        menu.started = menu.values.clone();
+        menu
     }
 
     fn open() -> bool {
@@ -985,6 +996,80 @@ impl Menu {
 
     fn value(&self, var: &str) -> &str {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
+    }
+
+    fn item_idx(var: &str) -> Option<usize> {
+        ITEMS.iter().position(|i| i.var == var)
+    }
+
+    fn disabled_reason(&self, row: usize) -> Option<&'static str> {
+        if self.caps.unrestricted {
+            return None;
+        }
+        let item = ITEMS.get(row)?;
+        let mfg_on = self.value(MFG) == "1";
+        match item.var {
+            DLSS | DLSS_PRESET if !self.caps.dlss => Some("UNAVAILABLE: NEEDS AN NVIDIA RTX GPU (USE FSR BELOW)"),
+            FSR if !self.caps.fsr_upscale => Some("UNAVAILABLE ON NVIDIA RTX: USES DLSS ABOVE"),
+            FRAMEGEN if self.caps.max_fg_x == 0 => Some("UNAVAILABLE: THIS GPU DOES NOT SUPPORT FRAME GEN"),
+            FG_TYPE if self.caps.allowed_fg_types(mfg_on).len() <= 1 => Some("UNAVAILABLE: ONLY AUTO IS SUPPORTED ON THIS GPU"),
+            MFG if !self.caps.is_rtx_20_30() => Some("UNAVAILABLE: MFG UNLOCKER IS FOR RTX 20 / 30 ONLY"),
+            FORCE_MFG if !self.caps.is_rtx_40() => Some("UNAVAILABLE: FORCE 3X IS FOR RTX 40 ONLY"),
+            _ => None,
+        }
+    }
+
+    fn value_allowed(&self, var: &str, val: &str) -> bool {
+        let mfg_on = self.value(MFG) == "1";
+        let force_rtx40_3x = self.value(FORCE_MFG) == "1";
+        let fg_type = self.value(FG_TYPE);
+        match var {
+            DLSS => (self.caps.dlss || val == "off") && !(val == "dlaa" && self.value(CONSOLE) == "series-s"),
+            FSR => (self.caps.fsr_upscale || val == "off") && !(val == "native" && self.value(CONSOLE) == "series-s"),
+            FG_TYPE => self.caps.allows_fg_type(val, mfg_on),
+            FRAMEGEN => {
+                if val == "0" {
+                    return true;
+                }
+                let max_x = self.caps.max_framegen_x(fg_type, mfg_on, force_rtx40_3x);
+                val.parse::<u32>().is_ok_and(|x| x <= max_x)
+            }
+            _ => true,
+        }
+    }
+
+    fn clamp_for_caps(&mut self) {
+        if self.caps.unrestricted {
+            return;
+        }
+        if !self.caps.dlss
+            && let Some(idx) = Self::item_idx(DLSS)
+        {
+            "off".clone_into(&mut self.values[idx]);
+        }
+        if !self.caps.fsr_upscale
+            && let Some(idx) = Self::item_idx(FSR)
+        {
+            "off".clone_into(&mut self.values[idx]);
+        }
+        let mfg_on = self.value(MFG) == "1";
+        if let Some(idx) = Self::item_idx(FG_TYPE) {
+            let cur = self.values[idx].as_str();
+            if cur.is_empty() || !self.caps.allows_fg_type(cur, mfg_on) {
+                "auto".clone_into(&mut self.values[idx]);
+            }
+        }
+        if let Some(idx) = Self::item_idx(FRAMEGEN) {
+            let fg_type = self.value(FG_TYPE);
+            let force_rtx40_3x = self.value(FORCE_MFG) == "1";
+            let max_x = self.caps.max_framegen_x(fg_type, mfg_on, force_rtx40_3x);
+            let cur: u32 = self.values[idx].parse().unwrap_or(0);
+            if max_x == 0 {
+                "0".clone_into(&mut self.values[idx]);
+            } else if cur > max_x {
+                self.values[idx] = max_x.to_string();
+            }
+        }
     }
 
     fn hidden(&self, row: usize) -> bool {
@@ -1156,22 +1241,37 @@ impl Menu {
             }
             if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
-                let shown = shown_value(item, value);
-                let is_changed = *value != self.started[row];
-                let is_live = live(item);
-                let lbl_col = if selected { theme::TEXT } else { theme::LABEL };
-                c.text(s(22, pct) as i32, y, label_of(item), "Consolas", f_row, selected, lbl_col, shadow);
+                let disabled = self.disabled_reason(row);
+                let shown = if disabled.is_some() {
+                    if item.var == FG_TYPE { shown_value(item, value) } else { "UNAVAILABLE".to_owned() }
+                } else {
+                    shown_value(item, value)
+                };
+                let is_changed = disabled.is_none() && *value != self.started[row];
+                let is_live = disabled.is_none() && live(item);
+                let lbl_col = if disabled.is_some() {
+                    theme::DISABLED
+                } else if selected {
+                    theme::TEXT
+                } else {
+                    theme::LABEL
+                };
+                c.text(s(22, pct) as i32, y, label_of(item), "Consolas", f_row, selected && disabled.is_none(), lbl_col, shadow);
 
-                let val_col = match shown.as_str() {
-                    "ON" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
-                    "OFF" | "0% (OFF)" | "NOT SET" => theme::MUTED,
-                    "DLSS" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
-                    | "DLAA (NATIVE)" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
-                    | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" => theme::CYAN,
-                    _ => theme::TEXT,
+                let val_col = if disabled.is_some() {
+                    theme::DISABLED
+                } else {
+                    match shown.as_str() {
+                        "ON" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
+                        "OFF" | "0% (OFF)" | "NOT SET" => theme::MUTED,
+                        "DLSS" | "FSR 3" | "FSR 4" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
+                        | "DLAA (NATIVE)" | "NATIVE AA" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
+                        | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" => theme::CYAN,
+                        _ => theme::TEXT,
+                    }
                 };
                 let val_txt = format!("< {shown} >");
-                c.text(val_x, y, &val_txt, "Consolas", f_row, selected, val_col, shadow);
+                c.text(val_x, y, &val_txt, "Consolas", f_row, selected && disabled.is_none(), val_col, shadow);
 
                 let tag = if is_changed {
                     if is_live { "*LIVE" } else { "*" }
@@ -1214,6 +1314,10 @@ impl Menu {
             (ABOUT_EXPORT, theme::CYAN)
         } else if self.at == ITEMS.len() + IMPORT {
             (ABOUT_IMPORT, theme::CYAN)
+        } else if let Some(reason) = self.disabled_reason(self.at) {
+            let mut lines = ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var));
+            lines[2] = reason;
+            (lines, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             (ABOUT_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -1300,15 +1404,27 @@ impl Menu {
         self.changed = true;
     }
 
-    fn change(&mut self, i: usize, step: isize) {
+    fn change(&mut self, i: usize, step: isize) -> bool {
+        if let Some(reason) = self.disabled_reason(i) {
+            self.note = reason.chars().take(COLUMNS as usize).collect();
+            return false;
+        }
         let item = &ITEMS[i];
         let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
+        let dir = if step >= 0 { 1 } else { -1 };
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
-            next = (next + step.signum()).rem_euclid(n);
+        for _ in 0..n {
+            if self.value_allowed(item.var, item.values()[next as usize].0) {
+                break;
+            }
+            next = (next + dir).rem_euclid(n);
+        }
+        if !self.value_allowed(item.var, item.values()[next as usize].0) {
+            return false;
         }
         self.values[i] = item.values()[next as usize].0.to_owned();
+        self.clamp_for_caps();
         if live(item) {
             self.apply_live(i);
         }
@@ -1317,29 +1433,31 @@ impl Menu {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
+        true
     }
 
     fn match_series_s(&mut self, changed: &str) {
-        let (Some(dlss), Some(res)) = (ITEMS.iter().position(|i| i.var == DLSS), ITEMS.iter().position(|i| i.var == S_RES)) else {
+        let upscaler_var = if self.caps.dlss { DLSS } else { FSR };
+        let (Some(up), Some(res)) = (Self::item_idx(upscaler_var), Self::item_idx(S_RES)) else {
             return;
         };
         if self.value(CONSOLE) != "series-s" {
             return;
         }
-        if self.values[dlss] == "dlaa" {
-            "quality".clone_into(&mut self.values[dlss]);
+        if matches!(self.values[up].as_str(), "dlaa" | "native") {
+            "quality".clone_into(&mut self.values[up]);
             "720".clone_into(&mut self.values[res]);
             return;
         }
-        let off = matches!(self.values[dlss].as_str(), "" | "off");
-        if changed == DLSS {
-            let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
+        let off = matches!(self.values[up].as_str(), "" | "off");
+        if changed == upscaler_var {
+            let size = S_MODES.iter().find(|(_, m)| *m == self.values[up]).map_or("720", |(s, _)| *s);
             size.clone_into(&mut self.values[res]);
         } else if changed == S_RES
             && !(off && self.values[res] == "720")
             && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
         {
-            (*mode).clone_into(&mut self.values[dlss]);
+            (*mode).clone_into(&mut self.values[up]);
         }
     }
 
@@ -1532,8 +1650,9 @@ impl Menu {
             return;
         }
         let defaults: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
-        self.values = defaults.clone();
-        self.started = defaults;
+        self.values = defaults;
+        self.clamp_for_caps();
+        self.started = self.values.clone();
         for (i, item) in ITEMS.iter().enumerate() {
             if live(item) {
                 self.apply_live(i);
@@ -1543,7 +1662,9 @@ impl Menu {
     }
 
     fn change_and_save(&mut self, i: usize, step: isize) {
-        self.change(i, step);
+        if !self.change(i, step) {
+            return;
+        }
         if self.save() && live(&ITEMS[i]) {
             self.note = "SAVED. ON NOW".to_owned();
         }
@@ -1967,11 +2088,16 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn settings_test_menu() -> Menu {
+        settings_test_menu_for(crate::streamline::GpuCaps::unrestricted())
+    }
+
+    fn settings_test_menu_for(caps: crate::streamline::GpuCaps) -> Menu {
         let started = vec![String::new(); ITEMS.len()];
         let values = started.clone();
         Menu {
             started,
             values,
+            caps,
             at: 0,
             note: String::new(),
             changed: true,
@@ -2047,6 +2173,7 @@ mod tests {
         let mut menu = Menu {
             started: values.clone(),
             values,
+            caps: crate::streamline::GpuCaps::unrestricted(),
             at: row,
             note: String::new(),
             changed: true,
@@ -2102,6 +2229,7 @@ mod tests {
         let mut menu = Menu {
             values: started.clone(),
             started,
+            caps: crate::streamline::GpuCaps::unrestricted(),
             at: 0,
             note: String::new(),
             changed: false,
@@ -2134,5 +2262,61 @@ mod tests {
                 None => std::env::remove_var("VICTORY_SHADOW_LIFT"),
             }
         }
+    }
+
+    #[test]
+    fn menu_greys_out_and_clamps_options_by_gpu_tier() {
+        use crate::streamline::GpuCaps;
+
+        // AMD RX 9000: DLSS greyed out, FSR enabled with all 5 modes + Off, FG Type allows Auto / FSR 3 / FSR 4, max 2x.
+        let mut rx9000 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT"));
+        rx9000.values[Menu::item_idx(DLSS).unwrap()] = "quality".to_owned();
+        rx9000.values[Menu::item_idx(FSR).unwrap()] = "quality".to_owned();
+        rx9000.values[Menu::item_idx(FRAMEGEN).unwrap()] = "4".to_owned();
+        rx9000.clamp_for_caps();
+        assert_eq!(rx9000.value(DLSS), "off");
+        assert_eq!(rx9000.value(FRAMEGEN), "2");
+        assert!(rx9000.disabled_reason(Menu::item_idx(DLSS).unwrap()).is_some());
+        assert!(rx9000.disabled_reason(Menu::item_idx(DLSS_PRESET).unwrap()).is_some());
+        assert!(rx9000.disabled_reason(Menu::item_idx(FSR).unwrap()).is_none());
+        assert!(!rx9000.change(Menu::item_idx(DLSS).unwrap(), 1));
+        assert!(rx9000.change(Menu::item_idx(FSR).unwrap(), 1));
+        assert_eq!(rx9000.value(FSR), "balanced");
+        let fg_type_idx = Menu::item_idx(FG_TYPE).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            rx9000.change(fg_type_idx, 1);
+            seen.push(rx9000.value(FG_TYPE).to_owned());
+        }
+        assert_eq!(seen, ["fsr", "fsr4", "auto"]);
+
+        // AMD RX 500: DLSS and Frame Gen greyed out, FG Type locked to Auto.
+        let mut rx580 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series"));
+        rx580.values[Menu::item_idx(FRAMEGEN).unwrap()] = "2".to_owned();
+        rx580.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr".to_owned();
+        rx580.clamp_for_caps();
+        assert_eq!(rx580.value(FRAMEGEN), "0");
+        assert_eq!(rx580.value(FG_TYPE), "auto");
+        assert!(rx580.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
+        assert!(rx580.disabled_reason(Menu::item_idx(FG_TYPE).unwrap()).is_some());
+
+        // NVIDIA RTX 50: FSR greyed out, DLSS active, Frame Gen cycles 0..=6 under DLSS and 0..=2 under FSR 3.
+        let mut rtx50 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti"));
+        rtx50.values[Menu::item_idx(FSR).unwrap()] = "quality".to_owned();
+        rtx50.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr4".to_owned();
+        rtx50.clamp_for_caps();
+        assert_eq!(rtx50.value(FSR), "off");
+        assert_eq!(rtx50.value(FG_TYPE), "auto");
+        assert!(rtx50.disabled_reason(Menu::item_idx(FSR).unwrap()).is_some());
+        assert!(rtx50.disabled_reason(Menu::item_idx(DLSS).unwrap()).is_none());
+        let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
+        rtx50.values[fg_idx] = "0".to_owned();
+        assert!(rtx50.change(fg_idx, 1));
+        assert_eq!(rtx50.value(FRAMEGEN), "2");
+        rtx50.values[fg_idx] = "6".to_owned();
+        rtx50.values[fg_type_idx] = "dlss".to_owned();
+        assert!(rtx50.change(fg_type_idx, 1));
+        assert_eq!(rtx50.value(FG_TYPE), "fsr");
+        assert_eq!(rtx50.value(FRAMEGEN), "2");
     }
 }

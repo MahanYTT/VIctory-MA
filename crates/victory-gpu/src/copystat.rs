@@ -2009,6 +2009,24 @@ pub(crate) fn log(frames: f64) {
         c[C::RootSameHit as usize],
         c[C::RootSameMiss as usize]
     );
+    let (state_issued, state_skipped) = crate::rootcache::take();
+    let state_total: u64 = state_issued.iter().chain(&state_skipped).sum();
+    if state_total > 0 {
+        let skipped_total: u64 = state_skipped.iter().sum();
+        let parts: Vec<String> = crate::rootcache::KINDS
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| state_issued[i] + state_skipped[i] > 0)
+            .map(|(i, k)| format!("{k} {:.0}/{:.0}", state_skipped[i] as f64 / frames, (state_issued[i] + state_skipped[i]) as f64 / frames))
+            .collect();
+        tracing::info!(
+            "  state cache per frame (VICTORY_STATE_CACHE={}): {:.0}/{:.0} skipped ({})",
+            if crate::rootcache::on() { 1 } else { 0 },
+            skipped_total as f64 / frames,
+            state_total as f64 / frames,
+            parts.join(", "),
+        );
+    }
     tracing::info!(
         "  root SRV tables, per frame: {:.0} bytes of host copy asked, {:.0} of them left out as an earlier tail covered them (VICTORY_ROOT_TAILS)",
         c[C::RootTailAsked as usize],

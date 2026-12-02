@@ -118,14 +118,15 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 }
 
 /// The system's figures now (`crate::residency`'s own query), counting up to
-/// 512 MiB of growable system-managed pagefile headroom so compiles are not
-/// needlessly blocked right before Windows expands the pagefile.
+/// 1536 MiB of growable system-managed pagefile headroom so compiles are not
+/// needlessly deadlocked below the 1024 MiB hard commit floor right before
+/// Windows expands the pagefile.
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
     Some(Figures {
         physical: m.ullTotalPhys,
         free_physical: m.ullAvailPhys,
-        free_commit: m.ullAvailPageFile.saturating_add(crate::residency::commit_growth_now(&m).min(512 << 20)),
+        free_commit: m.ullAvailPageFile.saturating_add(crate::residency::commit_growth_now(&m).min(1536 << 20)),
     })
 }
 
@@ -210,6 +211,21 @@ pub(crate) fn defer_oom(error: &windows::core::Error) -> bool {
         tracing::warn!(so_far = n, "driver allocation failed: pipeline will be retried after memory cooldown");
     }
     true
+}
+
+/// Like [`defer_oom`], additionally marking `driver_oom` only when the
+/// failure came from D3D12 rather than our pre-compile admission guard.
+pub(crate) fn defer_oom_into(error: &windows::core::Error, driver_oom: Option<&mut bool>) -> bool {
+    if deferred() {
+        return true;
+    }
+    if defer_oom(error) {
+        if let Some(oom) = driver_oom {
+            *oom = true;
+        }
+        return true;
+    }
+    false
 }
 
 /// The error a refused compile gives: what the driver itself gives when it
@@ -301,6 +317,21 @@ mod tests {
         assert!(!super::defer_oom(&invalid));
         assert!(!super::take_deferred());
         assert!(super::defer_oom(&super::refusal()));
+        assert!(super::take_deferred());
+    }
+
+    #[test]
+    fn defer_oom_into_only_flags_driver_oom_when_not_already_guarded() {
+        super::take_deferred();
+        super::refuse_compile("guard-test", Verdict::Commit, figures(2 * GB, 900 * MB));
+        let mut driver_oom = false;
+        assert!(super::defer_oom_into(&super::refusal(), Some(&mut driver_oom)));
+        assert!(!driver_oom, "memguard deferral must not be misattributed as D3D12 E_OUTOFMEMORY");
+        assert!(super::take_deferred());
+
+        let mut driver_oom = false;
+        assert!(super::defer_oom_into(&super::refusal(), Some(&mut driver_oom)));
+        assert!(driver_oom, "un-guarded E_OUTOFMEMORY must mark driver_oom");
         assert!(super::take_deferred());
     }
 }

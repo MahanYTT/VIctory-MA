@@ -589,10 +589,46 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            let pending = make::adopt(make::Pending::new(shaders, graphics));
+            known::note(pending.key(), pending.shaders(), pending.graphics.as_deref());
+            Some(pending)
         })
         .as_ref()?;
     make::made_or_start(masked)
+}
+
+/// Why a draw or dispatch using `this` was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropKind {
+    LeftOut,
+    Pending,
+    Deferred,
+    Unconverted,
+    Other,
+}
+
+#[cfg(windows)]
+pub(crate) fn drop_kind(this: This) -> DropKind {
+    if this.is_null() {
+        return DropKind::Other;
+    }
+    let p = pipeline(this);
+    if (p.builder && !builder_runs()) || p.host.is_left_out() {
+        DropKind::LeftOut
+    } else if p.host.is_built() {
+        DropKind::Other
+    } else if p.host.is_unconverted() {
+        DropKind::Unconverted
+    } else if p.host.is_deferred() {
+        DropKind::Deferred
+    } else {
+        DropKind::Pending
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn drop_kind(_: This) -> DropKind {
+    DropKind::Other
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -613,6 +649,12 @@ pub(crate) fn presented() {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines that foreground draws or dispatches are actively waiting on.
+#[cfg(windows)]
+pub(crate) fn demanded_waiting() -> u64 {
+    make::demanded_waiting()
 }
 
 /// Host pipelines created or loaded from the library since the start: each is the display
@@ -733,11 +775,21 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
+    let (host, early_masked) = make::adopt_with_early_masked(shaders.clone(), graphics);
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
+    #[cfg(windows)]
+    let masked = {
+        let cell = OnceLock::new();
+        if let Some(early_masked) = early_masked {
+            known::note(early_masked.key(), early_masked.shaders(), early_masked.graphics.as_deref());
+            make::early(&early_masked);
+            let _ = cell.set(Some(early_masked));
+        }
+        cell
+    };
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -753,7 +805,7 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masked,
         #[cfg(windows)]
         builder,
         shaders,

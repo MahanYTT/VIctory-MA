@@ -34,6 +34,9 @@ use super::host::{GraphicsState, HostPipeline};
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
 const COMPRESSED_STAGE: u8 = 0x80;
+/// Bit set on a `known-pipelines.bin` shader stage byte when that pixel shader
+/// uses the console sample-mask variant (`Shader::masked`).
+const MASKED_STAGE: u8 = 0x80;
 const MAX_UNPACKED_SHADER: usize = 64 << 20;
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
@@ -142,7 +145,7 @@ impl Book {
         pending.pipeline.extend(id);
         pending.pipeline.push(shaders.len() as u8);
         for (shader, (hash, stage, new, packed)) in shaders.iter().zip(prepared) {
-            pending.pipeline.push(stage);
+            pending.pipeline.push(stage | (MASKED_STAGE * u8::from(shader.masked)));
             pending.pipeline.extend(hash);
             if new {
                 self.shaders.insert(hash);
@@ -740,7 +743,9 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let masked = head[0] & MASKED_STAGE != 0;
+        let shader = super::shader(STAGES.get(usize::from(head[0] & !MASKED_STAGE))?, &read(&hash)?);
+        shaders.push(if masked { shader.masked() } else { shader });
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -1368,6 +1373,29 @@ mod tests {
         let (keys, shaders) = read(&dir);
         assert_eq!(keys.len(), 2);
         assert_eq!(shaders.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn masked_stage_pipelines_round_trip_through_known_book() {
+        let dir = flush_test_dir("masked-roundtrip");
+        let vs = super::super::shader("vertex", b"masked test vs");
+        let ps = super::super::shader("pixel", b"masked test ps").masked();
+        let shaders = [vs, ps];
+        let mut book = Book::new(dir.clone());
+        book.loaded = true;
+        book.note([0xAB; 16], &shaders, None);
+        let locked = Arc::new(Mutex::new(book));
+        flush(&locked);
+        let mut wanted = HashSet::new();
+        wanted.insert("ab".repeat(16));
+        let loaded = recipes(&dir, &wanted);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.len(), 2);
+        assert!(!loaded[0].0[0].masked);
+        assert!(loaded[0].0[1].masked);
+        assert!(loaded[0].0[1].hash.ends_with("-mask"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

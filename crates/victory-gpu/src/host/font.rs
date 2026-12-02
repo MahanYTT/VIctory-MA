@@ -24,6 +24,7 @@ pub(super) mod theme {
     pub const TEXT: Rgb = (232, 226, 244);    // #E8E2F4 crisp off-white
     pub const LABEL: Rgb = (198, 190, 218);   // #C6BEDA secondary label
     pub const MUTED: Rgb = (146, 136, 172);   // #9288AC hints / OFF / footer
+    pub const DISABLED: Rgb = (88, 80, 110);  // #58506E greyed-out unavailable options
     pub const SHADOW: Rgb = (5, 3, 10);       // #05030A 1px drop shadow
 }
 

@@ -326,6 +326,9 @@ struct Calls {
     simulating: Option<u32>,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
+    /// Dynamic Reflex rendered-frame rate cap (`VICTORY_FG_LIMIT_FPS=auto`).
+    follow: Follow,
+    reflex_limit_us: u32,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -337,6 +340,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last_present: None,
     simulating: None,
     reflex_on: false,
+    follow: Follow::new(),
+    reflex_limit_us: 0,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -1069,6 +1074,250 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid))
 }
 
+/// [`game_adapter`]'s PCI vendor ID and display name.
+pub fn adapter_vendor_and_name() -> Option<(u32, String)> {
+    let (adapter, name) = game_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| (d.VendorId, name))
+}
+
+/// Hardware tier used to enforce supported upscalers, frame generation providers,
+/// and multipliers at startup and in the F1 settings menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuTier {
+    NvidiaGtx,
+    NvidiaRtx20_30,
+    NvidiaRtx40,
+    NvidiaRtx50,
+    AmdRx500,
+    AmdRx5000_7000,
+    AmdRx9000,
+    Other,
+}
+
+/// Capabilities of the active graphics card for upscaling and frame generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuCaps {
+    pub tier: GpuTier,
+    pub unrestricted: bool,
+    pub dlss: bool,
+    pub fsr_upscale: bool,
+    pub can_dlss_fg: bool,
+    pub can_fsr3_fg: bool,
+    pub can_fsr4_fg: bool,
+    pub max_fg_x: u32,
+}
+
+impl GpuCaps {
+    /// Permissive capability set used when no hardware adapter exists or in legacy tests.
+    pub const fn unrestricted() -> Self {
+        Self {
+            tier: GpuTier::Other,
+            unrestricted: true,
+            dlss: true,
+            fsr_upscale: true,
+            can_dlss_fg: true,
+            can_fsr3_fg: true,
+            can_fsr4_fg: true,
+            max_fg_x: 6,
+        }
+    }
+
+    /// Detects capabilities from the currently selected hardware adapter.
+    pub fn detect() -> Self {
+        match adapter_vendor_and_name() {
+            Some((vendor, name)) => Self::from_adapter(Some(vendor), &name),
+            None => Self::unrestricted(),
+        }
+    }
+
+    /// Classifies capabilities from a DXGI adapter vendor ID and display name.
+    pub fn from_adapter(vendor_id: Option<u32>, name: &str) -> Self {
+        let upper = letters_and_digits(name);
+        let words: Vec<&str> = upper.split_whitespace().collect();
+        let is_nvidia = vendor_id == Some(0x10DE)
+            || words.iter().any(|&w| matches!(w, "NVIDIA" | "GEFORCE" | "QUADRO" | "TITAN" | "RTX" | "GTX"))
+            || upper.contains("RTX");
+        let is_amd = vendor_id == Some(0x1002)
+            || words.iter().any(|&w| matches!(w, "AMD" | "RADEON" | "ATI"));
+
+        if is_nvidia {
+            return match rtx_generation(name) {
+                Some((series, _)) if series >= 50 => Self {
+                    tier: GpuTier::NvidiaRtx50,
+                    unrestricted: false,
+                    dlss: true,
+                    fsr_upscale: false,
+                    can_dlss_fg: true,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: false,
+                    max_fg_x: 6,
+                },
+                Some((40, _)) => Self {
+                    tier: GpuTier::NvidiaRtx40,
+                    unrestricted: false,
+                    dlss: true,
+                    fsr_upscale: false,
+                    can_dlss_fg: true,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: false,
+                    max_fg_x: 2,
+                },
+                Some((20 | 30, _)) => Self {
+                    tier: GpuTier::NvidiaRtx20_30,
+                    unrestricted: false,
+                    dlss: true,
+                    fsr_upscale: false,
+                    can_dlss_fg: false,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: false,
+                    max_fg_x: 2,
+                },
+                _ => Self {
+                    tier: GpuTier::NvidiaGtx,
+                    unrestricted: false,
+                    dlss: false,
+                    fsr_upscale: true,
+                    can_dlss_fg: false,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: false,
+                    max_fg_x: 2,
+                },
+            };
+        }
+
+        if is_amd {
+            let tier = amd_tier(&words);
+            return match tier {
+                GpuTier::AmdRx9000 => Self {
+                    tier,
+                    unrestricted: false,
+                    dlss: false,
+                    fsr_upscale: true,
+                    can_dlss_fg: false,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: true,
+                    max_fg_x: 2,
+                },
+                GpuTier::AmdRx5000_7000 => Self {
+                    tier,
+                    unrestricted: false,
+                    dlss: false,
+                    fsr_upscale: true,
+                    can_dlss_fg: false,
+                    can_fsr3_fg: true,
+                    can_fsr4_fg: false,
+                    max_fg_x: 2,
+                },
+                _ => Self {
+                    tier: GpuTier::AmdRx500,
+                    unrestricted: false,
+                    dlss: false,
+                    fsr_upscale: true,
+                    can_dlss_fg: false,
+                    can_fsr3_fg: false,
+                    can_fsr4_fg: false,
+                    max_fg_x: 0,
+                },
+            };
+        }
+
+        if name.trim().is_empty() && vendor_id.is_none() {
+            return Self::unrestricted();
+        }
+
+        Self {
+            tier: GpuTier::Other,
+            unrestricted: false,
+            dlss: false,
+            fsr_upscale: true,
+            can_dlss_fg: false,
+            can_fsr3_fg: true,
+            can_fsr4_fg: false,
+            max_fg_x: 2,
+        }
+    }
+
+    pub fn is_rtx_20_30(self) -> bool {
+        self.unrestricted || self.tier == GpuTier::NvidiaRtx20_30
+    }
+
+    pub fn is_rtx_40(self) -> bool {
+        self.unrestricted || self.tier == GpuTier::NvidiaRtx40
+    }
+
+    pub fn allowed_fg_types(self, mfg_unlocker: bool) -> &'static [&'static str] {
+        if self.unrestricted {
+            return &["auto", "dlss", "fsr", "fsr4"];
+        }
+        match self.tier {
+            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["auto", "dlss", "fsr"],
+            GpuTier::NvidiaRtx20_30 if mfg_unlocker => &["auto", "dlss", "fsr"],
+            GpuTier::AmdRx9000 => &["auto", "fsr", "fsr4"],
+            GpuTier::AmdRx500 => &["auto"],
+            GpuTier::NvidiaGtx | GpuTier::NvidiaRtx20_30 | GpuTier::AmdRx5000_7000 | GpuTier::Other => &["auto", "fsr"],
+        }
+    }
+
+    pub fn allows_fg_type(self, fg_type: &str, mfg_unlocker: bool) -> bool {
+        self.allowed_fg_types(mfg_unlocker).contains(&fg_type)
+    }
+
+    pub fn max_framegen_x(self, fg_type: &str, mfg_unlocker: bool, force_rtx40_3x: bool) -> u32 {
+        if self.unrestricted {
+            return 6;
+        }
+        if self.max_fg_x == 0 {
+            return 0;
+        }
+        if matches!(fg_type, "fsr" | "fsr4") {
+            return 2;
+        }
+        match self.tier {
+            GpuTier::NvidiaRtx50 => 6,
+            GpuTier::NvidiaRtx40 => if force_rtx40_3x { 3 } else { 2 },
+            GpuTier::NvidiaRtx20_30 if mfg_unlocker && fg_type == "dlss" => 3,
+            _ => self.max_fg_x.min(2),
+        }
+    }
+}
+
+fn amd_tier(words: &[&str]) -> GpuTier {
+    if words.iter().any(|&w| matches!(w, "VEGA" | "R9" | "R7" | "HD")) {
+        return GpuTier::AmdRx500;
+    }
+    for (i, &w) in words.iter().enumerate() {
+        let model = w
+            .strip_prefix("RX")
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| (w == "RX").then(|| words.get(i + 1).copied()).flatten())
+            .or_else(|| w.strip_prefix('R').filter(|rest| rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit())));
+        if let Some(code) = model {
+            let digits: String = code.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(num) = digits.parse::<u32>() {
+                return match num {
+                    9000..=9999 => GpuTier::AmdRx9000,
+                    5000..=8999 => GpuTier::AmdRx5000_7000,
+                    _ => GpuTier::AmdRx500,
+                };
+            }
+        }
+        if let Some(stem) = w.strip_suffix('M').filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+            && let Ok(num) = stem.parse::<u32>()
+            && num >= 600
+        {
+            return GpuTier::AmdRx5000_7000;
+        }
+    }
+    if words.iter().any(|&w| matches!(w, "8050S" | "8060S")) {
+        return GpuTier::AmdRx5000_7000;
+    }
+    if words.contains(&"RX") {
+        return GpuTier::AmdRx500;
+    }
+    GpuTier::AmdRx5000_7000
+}
+
 /// The translated shaders' shader model (6.6, `ResourceDescriptorHeap[]`).
 pub const SHADER_MODEL_NEEDED: (u32, u32) = (6, 6);
 
@@ -1510,8 +1759,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             // pacing put our submitting thread to sleep in the present
             // (about a sixth of its time), with the card idle behind it.
             if framegen_times() != 0 {
-                set_reflex(&functions, true);
-                calls().reflex_on = true;
+                let initial = if limit_follows() { 0 } else { limit_us() };
+                set_reflex(&functions, true, initial);
+                let mut c = calls();
+                c.reflex_on = true;
+                c.reflex_limit_us = initial;
             }
             queue = proxied_queue(sl, device);
         }
@@ -1524,20 +1776,165 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     queue
 }
 
+fn limit_us_for(fps: f64) -> u32 {
+    if !fps.is_finite() || fps <= 0.0 {
+        return 0;
+    }
+    (1_000_000.0 / fps).round().clamp(1.0, u32::MAX as f64) as u32
+}
+
+fn limit_us() -> u32 {
+    let value = std::env::var("VICTORY_FG_LIMIT_FPS").ok();
+    let fps = value.as_deref().and_then(|v| v.trim().parse::<f64>().ok());
+    if let Some(v) = value.as_deref()
+        && fps.is_none()
+        && !v.trim().is_empty()
+        && !v.trim().eq_ignore_ascii_case("auto")
+    {
+        tracing::warn!(value = v, "frame generation: VICTORY_FG_LIMIT_FPS is neither a number nor auto; no frame limit");
+    }
+    limit_us_for(fps.unwrap_or(0.0))
+}
+
+fn limit_follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_FG_LIMIT_FPS") {
+        Ok(v) => v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"),
+        Err(_) => true,
+    })
+}
+
+mod follow_rules {
+    pub(super) const HEADROOM: f64 = 1.06;
+    pub(super) const AT_LIMIT: f64 = 1.03;
+    pub(super) const PROBE_STEP: f64 = 0.05;
+    pub(super) const PROBE_MOST: f64 = 0.4;
+    pub(super) const FAR_FROM_BEST: f64 = 1.15;
+    pub(super) const BEST_FLOOR: f64 = 1.2;
+    pub(super) const BEST_RISE: f64 = 0.125;
+    pub(super) const PROBE_AFTER: u32 = 3;
+    pub(super) const BACKOFF: u32 = 10;
+    pub(super) const KEEP: f64 = 0.03;
+    pub(super) const FASTEST_US: u32 = 16_667;
+    pub(super) const SLOWEST_US: u32 = 100_000;
+    pub(super) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    pub(super) const WINDOW_FRAMES: usize = 20;
+}
+
+/// Dynamic Reflex cap (`VICTORY_FG_LIMIT_FPS=auto`) following median rendered cadence.
+/// Ported from ProjectLeonida/mandy#3062 (GPL-3.0-or-later).
+#[derive(Default)]
+struct Follow {
+    limit: u32,
+    at_limit: u32,
+    hold: u32,
+    probed: bool,
+    climb: u32,
+    best: u32,
+    sent_shown: u32,
+    last: Option<std::time::Instant>,
+    from: Option<std::time::Instant>,
+    gaps: Vec<u32>,
+}
+
+impl Follow {
+    const fn new() -> Self {
+        Self {
+            limit: 0,
+            at_limit: 0,
+            hold: 0,
+            probed: false,
+            climb: 0,
+            best: 0,
+            sent_shown: 0,
+            last: None,
+            from: None,
+            gaps: Vec::new(),
+        }
+    }
+
+    fn limit_for(&self, shown: u32) -> u32 {
+        self.limit / shown.max(1)
+    }
+
+    fn present(&mut self, now: std::time::Instant) -> Option<u32> {
+        use follow_rules::*;
+        if let Some(last) = self.last.replace(now) {
+            self.gaps.push(now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        let from = *self.from.get_or_insert(now);
+        if now.duration_since(from) < WINDOW || self.gaps.len() < WINDOW_FRAMES {
+            return None;
+        }
+        self.from = Some(now);
+        let mut gaps = std::mem::take(&mut self.gaps);
+        gaps.sort_unstable();
+        let median = gaps[gaps.len() / 2];
+        let before = self.limit;
+        self.next(median);
+        (self.limit != before).then_some(self.limit)
+    }
+
+    fn next(&mut self, median: u32) {
+        use follow_rules::*;
+        let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
+        let settle = clamp(f64::from(median) * HEADROOM);
+        let far = self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        let mut new = self.limit;
+        if self.limit == 0 {
+            new = settle;
+            (self.at_limit, self.probed) = (0, false);
+        } else if f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
+            let held = self.probed;
+            if held && far {
+                self.climb += 1;
+            } else if !far {
+                self.climb = 0;
+            }
+            self.probed = false;
+            self.at_limit += 1;
+            self.hold = self.hold.saturating_sub(1);
+            let after = if held && far { 1 } else { PROBE_AFTER };
+            if self.at_limit >= after && self.hold == 0 {
+                let step = (PROBE_STEP * f64::from(1u32 << self.climb.min(8))).min(PROBE_MOST);
+                new = clamp(f64::from(self.limit) * (1.0 - step));
+                (self.at_limit, self.probed) = (0, true);
+            }
+        } else {
+            if self.probed {
+                self.hold = BACKOFF;
+            }
+            new = settle;
+            (self.at_limit, self.probed, self.climb) = (0, false, 0);
+        }
+        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR {
+            if self.best == 0 || settle < self.best {
+                self.best = settle;
+            } else {
+                self.best += ((f64::from(settle - self.best)) * BEST_RISE).round() as u32;
+            }
+        }
+        let moved = (f64::from(new) - f64::from(self.limit)).abs();
+        if self.limit == 0 || moved > f64::from(self.limit) * KEEP {
+            self.limit = new;
+        }
+    }
+}
+
 /// Reflex low latency on (frame generation needs it) or off.
-fn set_reflex(functions: &Functions, on: bool) {
+fn set_reflex(functions: &Functions, on: bool, frame_limit_us: u32) {
     let Some(reflex) = functions.reflex_set_options else { return };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
-        frame_limit_us: 0,
+        frame_limit_us: if on { frame_limit_us } else { 0 },
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
-    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
+    tracing::info!(on, frame_limit_us, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -3263,7 +3660,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     }
     let wanted = framegen_wanted();
     if (wanted != 0) != calls.reflex_on {
-        set_reflex(functions, wanted != 0);
+        if wanted == 0 {
+            calls.follow = Follow::new();
+            calls.reflex_limit_us = 0;
+            set_reflex(functions, false, 0);
+        } else {
+            let initial = if limit_follows() { calls.follow.limit_for(wanted.max(2)) } else { limit_us() };
+            calls.reflex_limit_us = initial;
+            set_reflex(functions, true, initial);
+        }
         calls.reflex_on = wanted != 0;
     }
     let on = on && wanted != 0 && !rearm_off && !pacer_failed;
@@ -3572,6 +3977,16 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            if limit_follows() && calls.reflex_on {
+                let shown = state.num_frames_actually_presented.max(1);
+                let updated = calls.follow.present(std::time::Instant::now());
+                let target = calls.follow.limit_for(shown);
+                if (updated.is_some() || (target != 0 && shown != calls.follow.sent_shown)) && target != calls.reflex_limit_us {
+                    set_reflex(functions, true, target);
+                    calls.reflex_limit_us = target;
+                    calls.follow.sent_shown = shown;
+                }
+            }
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -3736,6 +4151,8 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
         calls.framegen_times = 0;
         calls.recompose_ui = false;
         calls.last_present = None;
+        calls.follow = Follow::new();
+        calls.reflex_limit_us = 0;
         FG_RESOURCES_MADE.store(false, Relaxed);
         FG_RELEASE_ATTEMPTED.store(false, Relaxed);
         FG_RELEASE_RETRIES.store(0, Relaxed);
@@ -4467,6 +4884,73 @@ mod card_tests {
         assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
         assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
         assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+
+    #[test]
+    fn gpu_caps_matrix_matches_supported_tiers() {
+        use super::{GpuCaps, GpuTier};
+
+        let gtx = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce GTX 1660 SUPER");
+        assert_eq!(gtx.tier, GpuTier::NvidiaGtx);
+        assert!(!gtx.dlss && gtx.fsr_upscale && gtx.can_fsr3_fg && !gtx.can_dlss_fg);
+        assert_eq!(gtx.allowed_fg_types(false), &["auto", "fsr"]);
+        assert_eq!(gtx.max_framegen_x("auto", false, false), 2);
+
+        let rtx30 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080");
+        assert_eq!(rtx30.tier, GpuTier::NvidiaRtx20_30);
+        assert!(rtx30.dlss && !rtx30.fsr_upscale && !rtx30.can_dlss_fg && rtx30.can_fsr3_fg);
+        assert_eq!(rtx30.allowed_fg_types(false), &["auto", "fsr"]);
+        assert_eq!(rtx30.allowed_fg_types(true), &["auto", "dlss", "fsr"]);
+
+        let rtx40 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080");
+        assert_eq!(rtx40.tier, GpuTier::NvidiaRtx40);
+        assert!(rtx40.dlss && !rtx40.fsr_upscale && rtx40.can_dlss_fg);
+        assert_eq!(rtx40.allowed_fg_types(false), &["auto", "dlss", "fsr"]);
+        assert_eq!(rtx40.max_framegen_x("dlss", false, false), 2);
+        assert_eq!(rtx40.max_framegen_x("dlss", false, true), 3);
+
+        let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(rtx50.tier, GpuTier::NvidiaRtx50);
+        assert!(rtx50.dlss && !rtx50.fsr_upscale && rtx50.can_dlss_fg);
+        assert_eq!(rtx50.allowed_fg_types(false), &["auto", "dlss", "fsr"]);
+        assert_eq!(rtx50.max_framegen_x("dlss", false, false), 6);
+        assert_eq!(rtx50.max_framegen_x("fsr", false, false), 2);
+
+        let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
+        assert_eq!(rx580.tier, GpuTier::AmdRx500);
+        assert!(!rx580.dlss && rx580.fsr_upscale && !rx580.can_fsr3_fg && !rx580.can_fsr4_fg);
+        assert_eq!(rx580.allowed_fg_types(false), &["auto"]);
+        assert_eq!(rx580.max_framegen_x("auto", false, false), 0);
+
+        for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 6800", "AMD Radeon RX 7900 XTX"] {
+            let rdna = GpuCaps::from_adapter(Some(0x1002), name);
+            assert_eq!(rdna.tier, GpuTier::AmdRx5000_7000, "{name}");
+            assert!(!rdna.dlss && rdna.fsr_upscale && rdna.can_fsr3_fg && !rdna.can_fsr4_fg);
+            assert_eq!(rdna.allowed_fg_types(false), &["auto", "fsr"]);
+            assert_eq!(rdna.max_framegen_x("fsr", false, false), 2);
+        }
+
+        let rx9070 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT");
+        assert_eq!(rx9070.tier, GpuTier::AmdRx9000);
+        assert!(!rx9070.dlss && rx9070.fsr_upscale && rx9070.can_fsr3_fg && rx9070.can_fsr4_fg);
+        assert_eq!(rx9070.allowed_fg_types(false), &["auto", "fsr", "fsr4"]);
+        assert_eq!(rx9070.max_framegen_x("fsr4", false, false), 2);
+    }
+
+    #[test]
+    fn fg_follow_tracks_rendered_cadence_and_divides_by_shown_frames() {
+        use super::{Follow, follow_rules::*};
+        let mut f = Follow::new();
+        f.next(40_000);
+        assert_eq!(f.limit, 42_400);
+        assert_eq!(f.limit_for(2), 21_200);
+        for _ in 0..PROBE_AFTER {
+            f.next(42_400);
+        }
+        assert_eq!(f.limit, 40_280);
+        f.next(42_000);
+        assert_eq!(f.limit, 44_520);
+        assert_eq!(f.hold, BACKOFF);
     }
 }
 

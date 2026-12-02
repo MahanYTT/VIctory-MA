@@ -380,7 +380,11 @@ pub(crate) fn refresh() {
     trim::look(physical, status.ullTotalPhys);
     cache_files::look();
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    // `commit_for_admission` keeps upload staging conservative on `<= 32 GiB` hosts
+    // (`ullAvailPageFile` alone), whereas host memory pressure must count expandable
+    // system-managed pagefiles so temporary commit-limit dips do not stall texture
+    // catchup and pipeline waits while gigabytes of RAM and pagefile growth remain.
+    let pressure = next_pressure(was, physical, available_commit(&status));
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {

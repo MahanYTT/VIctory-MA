@@ -93,6 +93,9 @@ pub(crate) struct Pending {
     /// taking what was left): the cap bounds the blast radius, not the
     /// accounting.
     waited_ms: AtomicU64,
+    /// Foreground draws or dispatches are waiting for this pipeline now
+    /// (counted in [`DEMANDED_WAITING`]).
+    demanded: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -334,6 +337,19 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+fn key_hash_for(shaders: &[Arc<Shader>], desc: &str, mask_pixel: bool) -> blake3::Hash {
+    let mut key = blake3::Hasher::new();
+    for s in shaders {
+        key.update(s.stage.as_bytes());
+        key.update(s.hash.as_bytes());
+        if mask_pixel && s.stage == "pixel" && !s.masked {
+            key.update(b"-mask");
+        }
+    }
+    key.update(desc.as_bytes());
+    key.finalize()
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         Self::new_with(shaders, graphics, DeadRtPolicy::current())
@@ -344,12 +360,17 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         dead_rt: DeadRtPolicy,
     ) -> Pending {
-        let mut key = blake3::Hasher::new();
-        for s in &shaders {
-            key.update(s.stage.as_bytes());
-            key.update(s.hash.as_bytes());
-        }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let desc = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        Self::new_with_desc(shaders, graphics, &desc, dead_rt)
+    }
+
+    fn new_with_desc(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        desc: &str,
+        dead_rt: DeadRtPolicy,
+    ) -> Pending {
+        let key = key_hash_for(&shaders, desc, false).to_hex()[..32].to_owned();
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -380,9 +401,10 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             waited_ms: AtomicU64::new(0),
+            demanded: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: Completion::default(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
             reported_missing: AtomicBool::new(false),
             maker: AtomicU64::new(0),
@@ -395,6 +417,28 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(super) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
+    fn mark_demanded(&self) {
+        if self.made.get().is_some() || self.retry_waits() {
+            return;
+        }
+        if !self.demanded.swap(true, Ordering::SeqCst) {
+            DEMANDED_WAITING.fetch_add(1, Ordering::Relaxed);
+            if self.made.get().is_some() || self.retry_waits() {
+                self.clear_demanded();
+            }
+        }
+    }
+
+    fn clear_demanded(&self) {
+        if self.demanded.swap(false, Ordering::SeqCst) {
+            DEMANDED_WAITING.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether it goes to the screen list and waits up to the screen's
@@ -420,6 +464,7 @@ impl Pending {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
                 let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+                self.clear_demanded();
                 notify = true;
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
@@ -443,12 +488,19 @@ impl Pending {
                 if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
+                self.clear_demanded();
                 notify = true;
             }
         }
         if notify {
             self.completion.notify();
         }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.clear_demanded();
     }
 }
 
@@ -482,7 +534,7 @@ impl Pending {
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
-        let at = self.retry_at.load(Ordering::Relaxed);
+        let at = self.retry_at.load(Ordering::Acquire);
         if at == 0 {
             return false;
         }
@@ -490,10 +542,27 @@ impl Pending {
         now < at || (self.driver_oom.load(Ordering::Relaxed) && now < NEXT_DRIVER_RETRY.load(Ordering::Relaxed))
     }
 
+    /// Whether a build was deferred for memory and is currently cooling down.
+    pub(super) fn is_deferred(&self) -> bool {
+        self.retry_at.load(Ordering::Acquire) != 0
+    }
+
+    pub(super) fn is_left_out(&self) -> bool {
+        self.left_out.is_some()
+    }
+
+    pub(super) fn is_unconverted(&self) -> bool {
+        matches!(self.made.get(), Some(None))
+    }
+
+    pub(super) fn is_built(&self) -> bool {
+        matches!(self.made.get(), Some(Some(_)))
+    }
+
     /// Called under this pipeline's build lock, so duplicate worker/draw asks
     /// cannot bypass its pause or spend a second global retry token.
     fn retry_blocked(&self) -> bool {
-        let at = self.retry_at.load(Ordering::Relaxed);
+        let at = self.retry_at.load(Ordering::Acquire);
         if at == 0 {
             return false;
         }
@@ -519,7 +588,7 @@ impl Pending {
                 "host pipeline not made: {reason}; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Release);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
@@ -667,6 +736,8 @@ fn screen_early() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Pipelines that foreground draws or dispatches are actively waiting on (`ready`).
+static DEMANDED_WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
@@ -680,6 +751,11 @@ pub(crate) fn take_left_out() -> u64 {
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Pipelines that foreground draws or dispatches are actively waiting on now.
+pub(crate) fn demanded_waiting() -> u64 {
+    DEMANDED_WAITING.load(Ordering::Relaxed)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -697,6 +773,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
+        p.mark_demanded();
         start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
@@ -905,6 +982,39 @@ pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
     map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// Adopts `shaders`/`graphics` and, when a sample-masked pixel variant of that
+/// pipeline already appears on the early list (`early-pipelines.txt`), also
+/// builds and adopts that masked [`Pending`] without extra `describe()` work.
+pub(super) fn adopt_with_early_masked(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+) -> (Arc<Pending>, Option<Arc<Pending>>) {
+    let desc = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+    let host = adopt(Pending::new_with_desc(shaders.clone(), graphics, &desc, DeadRtPolicy::current()));
+    let Some(g) = host.graphics.as_deref() else {
+        return (host, None);
+    };
+    if !prefetch_on() {
+        return (host, None);
+    }
+    let Some(ps) = shaders.iter().position(|s| s.stage == "pixel" && !s.masked) else {
+        return (host, None);
+    };
+    let masked_hex = key_hash_for(&shaders, &desc, true).to_hex();
+    if !super::library::wanted_early(&masked_hex[..32]) {
+        return (host, None);
+    }
+    let mut masked_shaders = shaders;
+    masked_shaders[ps] = masked_shaders[ps].masked();
+    let masked = adopt(Pending::new_with_desc(
+        masked_shaders,
+        Some(Box::new(g.clone())),
+        &desc,
+        DeadRtPolicy::current(),
+    ));
+    (host, Some(masked))
 }
 
 /// At the title's first pipeline: the early list's pipelines are described
@@ -3007,5 +3117,37 @@ mod tests {
         assert_eq!(left(), Some(Duration::from_millis(60)));
         p.waited_ms.fetch_add(60, Ordering::Relaxed);
         assert_eq!(left(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn masked_key_hash_matches_masked_pending_key() {
+        let vs = super::super::shader("vertex", b"vs mask check");
+        let ps = super::super::shader("pixel", b"ps mask check");
+        let g = GraphicsState::default();
+        let desc = g.describe();
+        let hex = key_hash_for(&[vs.clone(), ps.clone()], &desc, true).to_hex();
+        let masked_pending = Pending::new(vec![vs, ps.masked()], Some(Box::new(g)));
+        assert_eq!(&hex[..32], masked_pending.key());
+    }
+
+    #[test]
+    fn demanded_waiting_clears_on_completion_and_deferral() {
+        let p = Pending::new(Vec::new(), None);
+        let before = demanded_waiting();
+        p.mark_demanded();
+        assert_eq!(demanded_waiting(), before + 1);
+        p.mark_demanded();
+        assert_eq!(demanded_waiting(), before + 1, "marking twice counts once");
+        p.make_with(|_| None);
+        assert_eq!(demanded_waiting(), before, "settled pipeline clears demand");
+
+        let deferred = Pending::new(Vec::new(), None);
+        deferred.mark_demanded();
+        assert_eq!(demanded_waiting(), before + 1);
+        deferred.make_with(|_| {
+            crate::memguard::refuse_compile("demand-defer", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        assert_eq!(demanded_waiting(), before, "deferred pipeline clears demand while paused");
     }
 }

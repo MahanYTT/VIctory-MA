@@ -112,7 +112,7 @@ enum StatRow {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 13;
 
 impl Counters {
     fn now() -> Counters {
@@ -131,9 +131,11 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            crate::draw::dropped_all(),
             recording,
             crate::draw::drawn(),
+            crate::draw::dropped_unconverted(),
+            crate::draw::dropped_deferred(),
         ])
     }
 
@@ -238,12 +240,13 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
     let drop_col = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
     let free_col = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
 
+    let dlss_lbl = if crate::streamline::fsr::pc_asked() { "FSR" } else { "DLSS" };
     vec![
         StatRow::Metric { label: "FPS", value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
         StatRow::Metric { label: "FRAME", value: format!("{ms:.1} ms"), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "LONGEST", value: format!("{worst:.0} ms"), color: theme::MUTED, bold: false, small: false },
         StatRow::Metric { label: fg_lbl, value: fg_val, color: fg_col, bold: true, small: false },
-        StatRow::Metric { label: "DLSS", value: dlss_val, color: theme::CYAN, bold: false, small: false },
+        StatRow::Metric { label: dlss_lbl, value: dlss_val, color: theme::CYAN, bold: false, small: false },
         StatRow::Metric { label: "RT", value: rt_val, color: rt_col, bold: rt_bold, small: false },
         StatRow::Divider,
         StatRow::Metric { label: "DRAWS", value: format!("{:.0}", c[10]), color: theme::TEXT, bold: false, small: false },
@@ -748,8 +751,19 @@ fn first_start_of_build() -> bool {
 /// Pipelines compiling at once that auto-show the explainer banner even when
 /// `VICTORY_ADVISOR=1` is not set, so a long startup/load stall is visibly explained.
 const COMPILE_AUTO_THRESHOLD: u64 = 4;
+/// How long foreground/large compile batches must stay busy while frames are
+/// still rendering smoothly before popping up the auto-compile banner.
+const COMPILE_AUTO_DELAY: Duration = Duration::from_millis(450);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+fn auto_compile_active(demanded: u64, making: u64, sustained: Duration, last_fps: f64) -> bool {
+    if demanded >= COMPILE_AUTO_THRESHOLD {
+        last_fps <= 5.0 || sustained >= COMPILE_AUTO_DELAY
+    } else {
+        making >= 32 && (last_fps <= 5.0 || sustained >= COMPILE_AUTO_DELAY)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Sample {
     fps: f64,
     ms: f64,
@@ -757,13 +771,37 @@ struct Sample {
     wait_ms: f64,
     making: u64,
     ready: u64,
-    dropped: f64,
+    unconverted: f64,
+    deferred: f64,
     vram: f64,
     budget: f64,
     cap: f64,
     rays: bool,
     dlss: Option<&'static str>,
+    upscaler: &'static str,
     framegen: u32,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            fps: 0.0,
+            ms: 0.0,
+            gpu_ms: 0.0,
+            wait_ms: 0.0,
+            making: 0,
+            ready: 0,
+            unconverted: 0.0,
+            deferred: 0.0,
+            vram: 0.0,
+            budget: 0.0,
+            cap: 0.0,
+            rays: false,
+            dlss: None,
+            upscaler: "DLSS",
+            framegen: 0,
+        }
+    }
 }
 
 fn advice(s: &Sample) -> Vec<String> {
@@ -775,34 +813,35 @@ fn advice(s: &Sample) -> Vec<String> {
         format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)
     };
     let mut out = vec![headline];
-    let mut add = |what: String, help: &str| {
+    let mut add = |what: String, help: String| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
             out.push(format!("  TRY: {help}"));
         }
     };
+    let up = if s.upscaler.is_empty() { "DLSS" } else { s.upscaler };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
     let gpu_help = if s.rays {
-        "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+        format!("TURN OFF RAY TRACING IN F1, OR PICK A LOWER {up} MODE")
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        format!("SET {up} TO BALANCED OR PERFORMANCE IN F1")
     } else if s.framegen < 2 {
-        "TURN ON FRAME GENERATION IN F1"
+        "TURN ON FRAME GENERATION IN F1".to_owned()
     } else {
-        "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+        format!("PICK A LOWER {up} MODE OR A SMALLER RESOLUTION")
     };
     let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
     if s.making > 0 {
         add(
             format!("LIMIT: {} SHADERS STILL COMPILING ({} READY)", s.making, s.ready),
-            "WAIT - IT CLEARS BY ITSELF. DO NOT CLOSE THE GAME",
+            "WAIT - IT CLEARS BY ITSELF. DO NOT CLOSE THE GAME".to_owned(),
         );
         if gpu && s.fps > 0.0 {
             add(gpu_line("ALSO"), gpu_help);
         }
     } else if capped {
-        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1".to_owned());
     } else if gpu {
         add(gpu_line("LIMIT"), gpu_help);
     } else {
@@ -812,27 +851,37 @@ fn advice(s: &Sample) -> Vec<String> {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
         };
         let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help.to_owned());
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
             format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
-            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+            format!("A LOWER {up} MODE, OR CLOSE APPS THAT USE THE GPU"),
         );
     }
-    if s.making == 0 && s.dropped >= 1.0 {
+    if s.making == 0 && s.unconverted >= 1.0 {
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
-            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.unconverted),
+            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE".to_owned(),
+        );
+    } else if s.making == 0 && s.deferred >= 1.0 {
+        add(
+            format!("NOTE: {:.0} DRAWS SKIPPED, SHADERS WAITING ON MEMORY", s.deferred),
+            "CLOSE MEMORY-HEAVY APPS OR WAIT A MOMENT".to_owned(),
         );
     }
     out
 }
 
-/// Banner lines shown immediately on frame 1 when a compile batch starts
+/// Banner lines shown immediately when an active compile burst opens
 /// before the 500 ms sampling interval has elapsed.
+#[cfg(test)]
 fn compile_banner_lines(making: u64, ready: u64) -> Vec<String> {
-    advice(&Sample { making, ready, ..Sample::default() })
+    compile_banner_lines_at(making, ready, 0.0, 0.0)
+}
+
+fn compile_banner_lines_at(making: u64, ready: u64, fps: f64, ms: f64) -> Vec<String> {
+    advice(&Sample { making, ready, fps, ms, ..Sample::default() })
 }
 
 pub(super) struct Advisor {
@@ -846,11 +895,26 @@ pub(super) struct Advisor {
     first: bool,
     first_since: Option<Instant>,
     compiling: bool,
+    compile_since: Option<Instant>,
+    last_fps: f64,
+    last_ms: f64,
 }
 
 impl Advisor {
     fn on(&self) -> bool {
         advisor_shown().load(Ordering::Relaxed) || self.first || self.compiling
+    }
+
+    fn update_compile_state(&mut self, making: u64, demanded: u64) -> bool {
+        let was = self.compiling;
+        if demanded >= COMPILE_AUTO_THRESHOLD || making >= 32 {
+            let since = *self.compile_since.get_or_insert_with(Instant::now);
+            self.compiling = auto_compile_active(demanded, making, since.elapsed(), self.last_fps);
+        } else {
+            self.compile_since = None;
+            self.compiling = false;
+        }
+        was
     }
 
     pub(super) fn new() -> Advisor {
@@ -865,6 +929,9 @@ impl Advisor {
             first: first_start_of_build(),
             first_since: None,
             compiling: false,
+            compile_since: None,
+            last_fps: 0.0,
+            last_ms: 0.0,
         }
     }
 
@@ -880,8 +947,8 @@ impl Advisor {
             self.changed = true;
         }
         let making = crate::pipeline::making();
-        let was_compiling = self.compiling;
-        self.compiling = making >= COMPILE_AUTO_THRESHOLD;
+        let demanded = crate::pipeline::demanded_waiting();
+        let was_compiling = self.update_compile_state(making, demanded);
         if !self.on() {
             self.frames = 0;
             if was_compiling {
@@ -898,7 +965,7 @@ impl Advisor {
         let elapsed = now - self.since;
         if elapsed < EVERY || self.frames < 2 {
             if self.compiling && (!was_compiling || self.lines.is_empty()) {
-                self.lines = compile_banner_lines(making, crate::pipeline::made_so_far());
+                self.lines = compile_banner_lines_at(making, crate::pipeline::made_so_far(), self.last_fps, self.last_ms);
                 self.changed = true;
             }
             return;
@@ -909,21 +976,32 @@ impl Advisor {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let fps = 1e3 / ms.max(0.001);
+        self.last_fps = fps;
+        self.last_ms = ms;
         let [budget, used, _, _] = host.video_memory().unwrap_or_default();
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
         let dlss = dlss.and_then(|m| {
             ["quality", "balanced", "performance", "ultraperformance", "dlaa"].into_iter().find(|k| m.eq_ignore_ascii_case(k))
         });
+        static HAS_DLSS: OnceLock<bool> = OnceLock::new();
+        let has_dlss = *HAS_DLSS.get_or_init(|| crate::streamline::GpuCaps::detect().dlss);
+        let upscaler = if crate::streamline::fsr::pc_asked() || !has_dlss {
+            "FSR"
+        } else {
+            "DLSS"
+        };
         let cap = std::env::var("VICTORY_MENU_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&c| c < 1000.0);
         let sample = Sample {
-            fps: 1e3 / ms.max(0.001),
+            fps,
             ms,
             gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
             making,
             ready: crate::pipeline::made_so_far(),
-            dropped: c[8],
+            unconverted: c[11],
+            deferred: c[12],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
@@ -931,6 +1009,7 @@ impl Advisor {
                 || (!crate::hwrt::requested()
                     && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")),
             dlss,
+            upscaler,
             framegen: crate::streamline::shown_per_frame(),
         };
         self.lines = advice(&sample);
@@ -948,14 +1027,20 @@ impl Advisor {
         notice_bottom: u32,
     ) {
         let making = crate::pipeline::making();
-        if making >= COMPILE_AUTO_THRESHOLD {
-            self.compiling = true;
-            if self.lines.is_empty() {
-                self.lines = compile_banner_lines(making, crate::pipeline::made_so_far());
+        let demanded = crate::pipeline::demanded_waiting();
+        let was_compiling = self.update_compile_state(making, demanded);
+        if self.compiling && (!was_compiling || self.lines.is_empty()) {
+            self.lines = compile_banner_lines_at(making, crate::pipeline::made_so_far(), self.last_fps, self.last_ms);
+            self.changed = true;
+        }
+        if !self.on() {
+            if was_compiling {
+                self.lines.clear();
                 self.changed = true;
             }
+            return;
         }
-        if (!self.compiling && notice_bottom > 0) || !self.on() || self.lines.is_empty() || self.failed {
+        if (!self.compiling && notice_bottom > 0) || self.lines.is_empty() || self.failed {
             return;
         }
         if self.first && self.first_since.is_none() {
@@ -1000,5 +1085,27 @@ mod tests {
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && compiling[1].contains("1234 READY") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let initial = compile_banner_lines(900, 42);
         assert!(initial[0].contains("COMPILING SHADERS") && initial[1].starts_with("LIMIT: 900 SHADERS"), "{initial:?}");
+    }
+
+    #[test]
+    fn advisor_separates_unconverted_deferred_fsr_and_debounces_gameplay_compiles() {
+        let base = Sample { fps: 60.0, ms: 16.7, gpu_ms: 15.0, vram: 5.0, budget: 10.0, dlss: Some("quality"), upscaler: "FSR", ..Sample::default() };
+        let fsr = advice(&base);
+        assert!(fsr.iter().any(|l| l.contains("FSR") && !l.contains("DLSS")), "{fsr:?}");
+        assert!(!fsr.iter().any(|l| l.contains("CANNOT BE CONVERTED") || l.contains("WAITING ON MEMORY")), "{fsr:?}");
+
+        let deferred = advice(&Sample { deferred: 5.0, ..base });
+        assert!(deferred.iter().any(|l| l.contains("WAITING ON MEMORY") && !l.contains("CANNOT BE CONVERTED")), "{deferred:?}");
+
+        let unconverted = advice(&Sample { unconverted: 3.0, deferred: 5.0, ..base });
+        assert!(unconverted.iter().any(|l| l.contains("CANNOT BE CONVERTED YET")), "{unconverted:?}");
+
+        // Smooth 60 FPS gameplay: background early/mask bursts under delay stay quiet.
+        assert!(!auto_compile_active(0, 12, Duration::from_millis(50), 60.0));
+        assert!(!auto_compile_active(6, 6, Duration::from_millis(200), 60.0));
+        // Sustained foreground stall or initial load/freeze shows the banner cleanly.
+        assert!(auto_compile_active(4, 4, COMPILE_AUTO_DELAY, 60.0));
+        assert!(auto_compile_active(4, 4, Duration::ZERO, 0.0));
+        assert!(auto_compile_active(0, 32, Duration::ZERO, 0.0));
     }
 }

@@ -32,6 +32,8 @@ param(
     [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
+    # AMD FidelityFX Super Resolution (for GPUs without DLSS: AMD, Intel, NVIDIA GTX).
+    [ValidateSet('auto', 'off', 'native', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Fsr = 'auto',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
@@ -101,14 +103,40 @@ if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CON
 if ($menu['VICTORY_MENU_RES'] -in '1440', '3440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 $hasSavedDlss = $menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
 if ($hasSavedDlss) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+$hasSavedFsr = $menu['VICTORY_MENU_FSR'] -in 'off', 'native', 'quality', 'balanced', 'performance', 'ultraperformance'
+if ($hasSavedFsr) { $Fsr = $menu['VICTORY_MENU_FSR'] }
+$gpuList = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -and $_.Name -notmatch 'Microsoft Basic|Render' })
+$namedGpu = if ($env:VICTORY_ADAPTER) { $env:VICTORY_ADAPTER } elseif ($menu['VICTORY_ADAPTER']) { $menu['VICTORY_ADAPTER'] } else { '' }
+$gpuPicked = if ($namedGpu) { $gpuList | Where-Object { $_.Name -like "*$namedGpu*" } | Select-Object -First 1 } else { $null }
+if (-not $gpuPicked) { $gpuPicked = $gpuList | Sort-Object AdapterRAM -Descending | Select-Object -First 1 }
+$gpuName = if ($gpuPicked) { [string]$gpuPicked.Name } else { '' }
+$gpuIsNvidia = $gpuName -match '(?i)NVIDIA|GeForce|RTX|GTX|Quadro|TITAN'
+$gpuIsAmd = $gpuName -match '(?i)AMD|Radeon'
+$gpuHasDlss = if ($gpuName) { $gpuIsNvidia -and ($gpuName -match '(?i)\bRTX\b|RTX\s*\d|Quadro\s+RTX') } else { $true }
+$gpuHasFsrUpscale = if ($gpuName) { -not $gpuHasDlss } else { $false }
+$gpuIsRx9000 = $gpuIsAmd -and ($gpuName -match '(?i)RX\s*9\d{3}|R9\d{3}')
+$gpuIsRx500 = $gpuIsAmd -and (-not $gpuIsRx9000) -and ($gpuName -match '(?i)RX\s*[45]\d{2}(?!\d)|Vega|\bR[79]\b')
+$gpuIsRtx50 = $gpuIsNvidia -and ($gpuName -match '(?i)RTX\s*5\d{3}|Blackwell')
+$gpuIsRtx40 = $gpuIsNvidia -and ($gpuName -match '(?i)RTX\s*4\d{3}|\bAda\b')
+$gpuCanDlssFg = if ($gpuName) { $gpuIsRtx50 -or $gpuIsRtx40 } else { $true }
+if (-not $gpuHasDlss) {
+    $Dlss = 'off'; $hasSavedDlss = $false
+    if ($Fsr -eq 'auto') { $Fsr = 'quality' }
+} else {
+    $Fsr = 'off'
+}
 $sSizes = [ordered]@{ '720' = 'quality'; '626' = 'balanced'; '540' = 'performance'; '360' = 'ultraperformance' }
+$activeUpscaler = if ($gpuHasDlss) { $Dlss } else { $Fsr }
 $sRes = if ($menu.Contains('VICTORY_MENU_S_RES') -and $sSizes.Contains($menu['VICTORY_MENU_S_RES'])) {
     $menu['VICTORY_MENU_S_RES']
 } else {
-    $matched = $sSizes.Keys | Where-Object { $sSizes[$_] -eq $Dlss } | Select-Object -First 1
+    $matched = $sSizes.Keys | Where-Object { $sSizes[$_] -eq $activeUpscaler } | Select-Object -First 1
     if ($matched) { $matched } else { '720' }
 }
-if ($SeriesS -and $Dlss -ne 'off' -and $sSizes.Contains($sRes)) { $Dlss = $sSizes[$sRes] }
+if ($SeriesS -and $sSizes.Contains($sRes)) {
+    if ($gpuHasDlss -and $Dlss -ne 'off') { $Dlss = $sSizes[$sRes] }
+    elseif (-not $gpuHasDlss -and $Fsr -notin 'off', 'auto') { $Fsr = $sSizes[$sRes] }
+}
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -116,11 +144,19 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'fsr4') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+$mfgOn = ($menu['VICTORY_MFG_UNLOCKER'] -eq '1')
+if ($gpuIsRx500) { $FgType = 'auto'; $FrameGen = $false; $FrameGenReady = $false; $timesWanted = 0 }
+elseif ($gpuHasDlss -and $FgType -eq 'fsr4') { $FgType = 'auto' }
+elseif (-not $gpuHasDlss -and $FgType -eq 'dlss') { $FgType = 'auto' }
+elseif (-not $gpuIsRx9000 -and $FgType -eq 'fsr4') { $FgType = 'auto' }
+elseif ($gpuIsNvidia -and -not $gpuCanDlssFg -and -not $mfgOn -and $FgType -eq 'dlss') { $FgType = 'auto' }
 # F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
 # checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
 # layer keeps 2x if the card still reports one generated frame at most.
 if ($menu.Contains('VICTORY_FORCE_MFG_RTX40')) { $ForceMfg = $menu['VICTORY_FORCE_MFG_RTX40'] -eq '1' }
-if ($ForceMfg -and $timesWanted -eq 2) { $timesWanted = 3 }
+if ($ForceMfg -and $gpuIsRtx40 -and $timesWanted -eq 2) { $timesWanted = 3 }
+$maxFg = if ($gpuIsRx500) { 0 } elseif ($FgType -in 'fsr', 'fsr4' -or -not $gpuCanDlssFg) { 2 } elseif ($gpuIsRtx50) { 6 } elseif ($gpuIsRtx40 -and $ForceMfg) { 3 } else { 2 }
+if ($FrameGen -and $maxFg -gt 0) { $timesWanted = [math]::Min($timesWanted, $maxFg) }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 # Pipeline workers raise shader-build throughput but also increase the startup memory peak.
 # Use fewer on 16 GiB hosts; `-More` can still override this for a specific run.
@@ -148,7 +184,8 @@ $settings = @{
     VICTORY_QUEUE_HOST_TEXTURES = '0'; VICTORY_DUE_INDEX = '1'
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
-    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_PORT_JOURNAL = '1'; VICTORY_INDEX_HEAP_SPANS = '1'
+    VICTORY_STATE_CACHE = '1'; VICTORY_PRESENT_SMOOTH = '0.9'; VICTORY_FG_LIMIT_FPS = 'auto'
     # Light without the title's ray tracing (VICTORY_AMBIENT_SPECULAR kept off: F1 REFLECTION ESTIMATE turns it on)
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
     # Shader-keyed stability switches (must match apps/victory/src/play.rs for full shader cache hits)
@@ -194,7 +231,7 @@ if (-not $SeriesS) {
 # its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
 # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
 $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
+if ($gpuHasDlss -and $Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
@@ -205,15 +242,13 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
-        if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
-        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
-            # (held back only when a frame-generation backend was made available on this adapter)
-            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+        if (($gpuCanDlssFg -or ($gpuHasDlss -and $mfgOn)) -and $FgType -ne 'fsr') {
+            if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+            elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+            if ($settings.VICTORY_FRAMEGEN -eq '1') {
+                $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
+                $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+            }
         }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
@@ -232,9 +267,10 @@ if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).Provider
 # (play.rs). Its scene at -Dlss's size, quality where that is off: with frame generation and no mode named the
 # layer keeps the scene at the output's size, which on an RX 9070 XT (2026-11-29) rendered 2560x1440 with
 # nothing upscaled and fell from about 22 to 3 fps once a save was loaded.
-if ($FgType -eq 'fsr4') {
+if ($FgType -eq 'fsr4' -or ($gpuHasFsrUpscale -and $Fsr -notin 'off', 'auto')) {
     $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+    $fsrMode = if ($Fsr -notin 'off', 'auto') { if ($Fsr -eq 'native') { if ($SeriesS) { 'quality' } else { 'dlaa' } } else { $Fsr } } elseif ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+    $settings.VICTORY_DLSS_MODE = $fsrMode
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '30 MB, once). Without them the title upscales on its own.'
@@ -243,7 +279,7 @@ if ($FgType -eq 'fsr4') {
 # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
 # auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked;
 # fsr4: FSR 4 frame generation on AMD's PC upscaler, without DLSS.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+if ($maxFg -gt 0 -and $FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
     # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
     # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
     # console: it needs DLSS for the upscaling.
@@ -321,8 +357,9 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (-More is not carried over a restart from the menu).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
-$settings.VICTORY_MENU_S_RES = if ($settings.VICTORY_DLSS -eq '1') { $sRes } else { '720' }
-$settings.VICTORY_MENU_DLSS = if ($hasSavedDlss -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_S_RES = if ($settings.VICTORY_DLSS -eq '1' -or ($settings.VICTORY_PC_FSR -eq '1' -and $FgType -ne 'fsr4')) { $sRes } else { '720' }
+$settings.VICTORY_MENU_DLSS = if (-not $gpuHasDlss) { 'off' } elseif ($hasSavedDlss -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_FSR = if (-not $gpuHasFsrUpscale -or $Fsr -in 'off', 'auto') { 'off' } else { $Fsr }
 if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
     $mfgDir = Join-Path $homeDir 'mfg-unlocker'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1') -To $mfgDir

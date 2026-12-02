@@ -17949,6 +17949,7 @@ impl Host {
                 },
                 video,
             );
+            let _smooth = crate::smooth::hold();
             let called = crate::streamline::present_called(&presenting);
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
@@ -17959,6 +17960,7 @@ impl Host {
             } else {
                 p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
             };
+            crate::smooth::presented();
             let mut retry = None;
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear

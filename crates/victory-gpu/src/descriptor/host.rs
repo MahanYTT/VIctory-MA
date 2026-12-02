@@ -1335,6 +1335,31 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
+fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    join(ranges);
+    while ranges.len() > most / 2 && ranges.len() > 1 {
+        let wide: Vec<(u64, u64)> = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
+        *ranges = wide;
+    }
+}
+
+/// Ranges kept for the next one-shot bake (`HostHeap::bake_page_written`).
+const BAKE_MOST: usize = 1 << 14;
+
+/// Keeps `ranges` for the next one-shot bake, at most [`BAKE_MOST`] of them.
+/// DirectStorage can finish many batches between two bakes: past the limit
+/// the ranges are compacted instead of dropped so changed textures are never lost.
+/// Ported from ProjectLeonida/mandy#3048 (after TaynanGT/Vice-Tay af7a9ed).
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
+    kept.extend(ranges);
+    if kept.len() > 256 {
+        join(kept);
+        if kept.len() > BAKE_MOST {
+            compact(kept, 2 * BAKE_MOST);
+        }
+    }
+}
+
 /// Frames for which a slot a draw read through a table counts as a table's
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
@@ -4158,16 +4183,7 @@ impl HostHeap {
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            retain_bake_writes(&mut BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), ranges);
         }
         made_due
     }
@@ -12453,6 +12469,28 @@ mod view_limit_tests {
                 q.ClearStoredMessages();
             }
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn bake_writes_keep_every_change_across_batches() {
+        let mut kept = Vec::new();
+        let mut changes = Vec::new();
+        for batch in 0..3u64 {
+            let ranges: Vec<(u64, u64)> = (0..BAKE_MOST as u64 * 2)
+                .map(|i| {
+                    let start = (3 * i + batch) * 8;
+                    (start, start + 2)
+                })
+                .collect();
+            changes.extend_from_slice(&ranges);
+            retain_bake_writes(&mut kept, ranges);
+            assert!(kept.len() <= BAKE_MOST, "batch {batch}: {} kept", kept.len());
+            let lost = changes
+                .iter()
+                .filter(|&&(s, e)| !kept.iter().any(|&(ks, ke)| ks <= s && e <= ke))
+                .count();
+            assert_eq!(lost, 0, "batch {batch}: changed ranges no kept range covers");
         }
     }
 }

@@ -194,6 +194,8 @@ pub mod resource;
 pub mod save_share;
 pub mod root;
 #[cfg(windows)]
+mod rootcache;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
@@ -210,6 +212,8 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+#[cfg(windows)]
+mod smooth;
 #[cfg(windows)]
 pub mod start_notice;
 #[cfg(windows)]

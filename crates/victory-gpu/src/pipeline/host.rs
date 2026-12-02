@@ -692,10 +692,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                if crate::memguard::defer_oom(&e) {
-                    if let Some(oom) = driver_oom.as_deref_mut() {
-                        *oom = true;
-                    }
+                if crate::memguard::defer_oom_into(&e, driver_oom.as_deref_mut()) {
                     return None;
                 }
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -741,10 +738,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
-                    if crate::memguard::defer_oom(&e) {
-                        if let Some(oom) = driver_oom.as_deref_mut() {
-                            *oom = true;
-                        }
+                    if crate::memguard::defer_oom_into(&e, driver_oom.as_deref_mut()) {
                         return None;
                     }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -835,10 +829,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
-                    if crate::memguard::defer_oom(&e) {
-                        if let Some(oom) = driver_oom.as_deref_mut() {
-                            *oom = true;
-                        }
+                    if crate::memguard::defer_oom_into(&e, driver_oom.as_deref_mut()) {
                         return None;
                     }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -939,10 +930,9 @@ impl HostPipeline {
         if made.is_err() && super::library::naming_only() {
             return None;
         }
-        if made.as_ref().is_err_and(crate::memguard::defer_oom) {
-            if let Some(oom) = driver_oom.as_deref_mut() {
-                *oom = true;
-            }
+        if let Err(e) = &made
+            && crate::memguard::defer_oom_into(e, driver_oom.as_deref_mut())
+        {
             return None;
         }
         if made.as_ref().is_err_and(|e| driver_oom.is_none() || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
@@ -959,10 +949,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                if crate::memguard::defer_oom(&e) {
-                    if let Some(oom) = driver_oom.as_deref_mut() {
-                        *oom = true;
-                    }
+                if crate::memguard::defer_oom_into(&e, driver_oom.as_deref_mut()) {
                     return None;
                 }
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
