@@ -74,6 +74,8 @@ pub use victory_gpu::heap_twin_layout;
 /// `VICTORY_CBV_ALIGN`'s level (0 without `VICTORY_HEAP_TWIN=1`).
 #[cfg(windows)]
 pub use victory_gpu::cbv_align_level;
+#[cfg(windows)]
+pub use victory_gpu::mapped_card_memory;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

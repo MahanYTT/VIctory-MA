@@ -49,7 +49,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -418,7 +418,7 @@ pub(crate) fn removal_note() -> String {
             );
         }
     }
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    let (at, len) = mapped_view();
     if at == 0 {
         text.push_str("; its file is not mapped");
         return text;
@@ -466,6 +466,22 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// Returns `(addr, len)` of a mapped library view once published, or `(0, 0)`.
+/// `view[0]` is stored with `Release` after `view[1]` and loaded with `Acquire`
+/// so readers never observe a non-zero address paired with a zero/stale length.
+fn mapped_view_from(view: &[AtomicUsize; 2]) -> (usize, usize) {
+    let at = view[0].load(Ordering::Acquire);
+    if at == 0 {
+        return (0, 0);
+    }
+    let len = view[1].load(Ordering::Relaxed);
+    if len == 0 { (0, 0) } else { (at, len) }
+}
+
+fn mapped_view() -> (usize, usize) {
+    mapped_view_from(&VIEW)
+}
+
 /// Lets the mapped library file's pages go from the process's memory once
 /// no pipeline has been loaded for ten seconds. The host reads nearly the
 /// whole file while the early pipelines load (run 65: all 1,490 MB of it
@@ -478,7 +494,7 @@ pub(crate) fn removal_note() -> String {
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    let (at, len) = mapped_view();
     if at == 0
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
@@ -486,7 +502,7 @@ pub(crate) fn trim() {
         return;
     }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
+    if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed).saturating_add(quiet_ms)
         || TRIMMED.swap(true, Ordering::Relaxed)
     {
         return;
@@ -697,7 +713,7 @@ fn library() -> Option<&'static Library> {
                 if let Blob::Mapped(file) = &library._blob {
                     library.mapped_scoped = loaded_scoped;
                     VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                    VIEW[0].store(file.at.Value as usize, Ordering::Release);
                 }
                 library
             });
@@ -1233,7 +1249,7 @@ pub(crate) fn save(now: bool) {
     };
     let quiet = save_quiet_ms();
     if !now && (last.is_some_and(|t| t.elapsed() < every)
-        || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
+        || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed).saturating_add(quiet))
     {
         return;
     }
@@ -2327,5 +2343,15 @@ mod tests {
         assert!(!compacted.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
         assert!(!library_path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn mapped_view_returns_zero_when_unpublished_or_zero_len() {
+        let view = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        assert_eq!(mapped_view_from(&view), (0, 0));
+        view[0].store(0x1000, Ordering::Release);
+        assert_eq!(mapped_view_from(&view), (0, 0));
+        view[1].store(4096, Ordering::Relaxed);
+        assert_eq!(mapped_view_from(&view), (0x1000, 4096));
     }
 }

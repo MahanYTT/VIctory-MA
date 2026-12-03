@@ -82,8 +82,9 @@ const DLSS: &str = "VICTORY_MENU_DLSS";
 const FSR: &str = "VICTORY_MENU_FSR";
 const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
-/// NIS sharpening after DLSS (`crate::sharpen`), live.
+/// Sharpening after DLSS (`crate::sharpen`) and which filter, live.
 const SHARPEN: &str = crate::sharpen::SWITCH;
+const SHARPENER: &str = crate::sharpen::SHARPENER;
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
@@ -98,6 +99,11 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
+/// The Series S picture's size (the output; `S_RES` is the scene's).
+const S_OUT: &str = "VICTORY_MENU_S_OUT";
+/// Shown when 3840x2160 is picked: the one run of it (2026-12-02) peaked at
+/// 5.6 GB of the card's memory, too near an 8 GB card's budget to trust.
+const S_OUT_4K_NOTE: &str = "UNDER 10 GB OF VIDEO MEMORY 4K MAY STRUGGLE OR CRASH";
 /// Which top corner the frame-rate line and the stats panel are in ([`hud_right`]).
 const HUD_SIDE: &str = "VICTORY_HUD_SIDE";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
@@ -209,9 +215,12 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("3440", "3440X1440 (ULTRAWIDE)"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // Series S's picture above 1920x1080 (VICTORY_NATIVE_1440P, VICTORY_NATIVE_SIZE): needs DLSS.
+    Item { var: S_OUT, label: "PICTURE SIZE", values: &[("", "1920X1080 (THE GAME)"), ("1440", "2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    // NIS sharpening of the DLSS output (crate::sharpen); nothing without DLSS.
-    Item { var: SHARPEN, label: "SHARPEN (NIS)", values: &[("0", "OFF"), ("0.2", "0.2"), ("0.35", "0.35"), ("0.5", "0.5"), ("0.7", "0.7"), ("1", "1.0 (MAX)")], live: true },
+    // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
+    Item { var: SHARPEN, label: "SHARPEN AMOUNT", values: &[("0", "OFF"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "2.0 (MAX)")], live: true },
+    Item { var: SHARPENER, label: "SHARPENER", values: &[("", "NIS"), ("cas", "CAS")], live: true },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -348,6 +357,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         S_RES => ABOUT_S_RES,
+        S_OUT => [
+            "THE PICTURE'S SIZE. LARGER NEEDS DLSS, NEXT START.",
+            "3840X2160 (ULTRA PERF) MAY STRUGGLE OR CRASH ON CARDS",
+            "UNDER 10 GB: IT USED 5.6 GB IN A SHORT TEST.",
+        ],
         "VICTORY_DLSS_PRESET" => [
             "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
             "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
@@ -472,9 +486,14 @@ fn about_item(var: &str) -> [&'static str; 3] {
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
         SHARPEN => [
-            "SHARPENS THE PICTURE DLSS MAKES (NVIDIA IMAGE SCALING),",
-            "BEFORE THE INTERFACE IS DRAWN. HIGHER IS SHARPER. ONLY",
-            "WITH DLSS ON. APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+            "SHARPENS THE PICTURE DLSS MAKES, BEFORE THE INTERFACE IS",
+            "DRAWN. HIGHER IS SHARPER. ONLY WITH DLSS ON. APPLIES LIVE",
+            "AND SAVES. ABOVE 1.0 GOES PAST THE FILTER'S OWN MOST.",
+        ],
+        SHARPENER => [
+            "NIS FOLLOWS EDGES. CAS SHARPENS FINE TEXTURE TOO. AMOUNT",
+            "IS SHARPEN AMOUNT. CAS ONLY WORKS ON A PICTURE OF 8-BIT",
+            "COLOUR (THE PRESENTED SCENE); ELSE NIS. LIVE, SAVED.",
         ],
         _ => [""; 3],
     }
@@ -1112,7 +1131,7 @@ impl Menu {
 
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT })
     }
 
     fn rows(&self) -> Vec<usize> {
@@ -1470,6 +1489,9 @@ impl Menu {
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
+        if item.var == S_OUT && self.values[i] == "4k" {
+            S_OUT_4K_NOTE.clone_into(&mut self.note);
+        }
         self.match_series_s(item.var);
         true
     }
@@ -1517,6 +1539,7 @@ impl Menu {
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
             SHARPEN => crate::sharpen::set(value),
+            SHARPENER => crate::sharpen::set_sharpener(value),
             _ => {}
         }
     }
@@ -1853,6 +1876,8 @@ impl Menu {
                     SAVE_QUIT => {
                         if self.save() {
                             tracing::info!("settings menu: saved, closing the game");
+                            #[cfg(windows)]
+                            crate::pipeline::save_pipeline_cache();
                             #[cfg(windows)]
                             // SAFETY: this is the current process and save & quit was requested.
                             unsafe {
@@ -2359,5 +2384,60 @@ mod tests {
         assert!(rtx50.change(fg_type_idx, 1));
         assert_eq!(rtx50.value(FG_TYPE), "fsr");
         assert_eq!(rtx50.value(FRAMEGEN), "2");
+    }
+
+    #[test]
+    fn sharpen_amount_and_sharpener_apply_live_and_save() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_amount = std::env::var_os(SHARPEN);
+        let saved_filter = std::env::var_os(SHARPENER);
+        let saved_file = std::env::var_os("VICTORY_MENU_FILE");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: serialised by `ENV_LOCK`.
+        unsafe {
+            std::env::remove_var(SHARPEN);
+            std::env::remove_var(SHARPENER);
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+        }
+        let mut menu = settings_test_menu_for(crate::streamline::GpuCaps::unrestricted());
+        let amount_row = Menu::item_idx(SHARPEN).unwrap();
+        let filter_row = Menu::item_idx(SHARPENER).unwrap();
+        assert!(live(&ITEMS[amount_row]) && live(&ITEMS[filter_row]));
+        menu.change_and_save(amount_row, 1);
+        assert_eq!(menu.values[amount_row], "0.05");
+        assert_eq!(crate::sharpen::strength(), 0.05);
+        menu.change_and_save(amount_row, -2);
+        assert_eq!(menu.values[amount_row], "2");
+        assert_eq!(crate::sharpen::strength(), 2.0);
+        menu.change_and_save(filter_row, 1);
+        assert_eq!(menu.values[filter_row], "cas");
+        assert!(crate::sharpen::sharpener());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("VICTORY_SHARPEN=2") && saved.contains("VICTORY_SHARPENER=cas"), "{saved}");
+        // SAFETY: serialised by `ENV_LOCK`.
+        unsafe {
+            match saved_amount { Some(v) => std::env::set_var(SHARPEN, v), None => std::env::remove_var(SHARPEN) }
+            match saved_filter { Some(v) => std::env::set_var(SHARPENER, v), None => std::env::remove_var(SHARPENER) }
+            match saved_file { Some(v) => std::env::set_var("VICTORY_MENU_FILE", v), None => std::env::remove_var("VICTORY_MENU_FILE") }
+        }
+        crate::sharpen::set("0");
+        crate::sharpen::set_sharpener("");
+    }
+
+    #[test]
+    fn series_s_picture_size_hides_on_series_x_and_warns_at_4k() {
+        let mut menu = settings_test_menu_for(crate::streamline::GpuCaps::unrestricted());
+        let console = Menu::item_idx(CONSOLE).unwrap();
+        let out = Menu::item_idx(S_OUT).unwrap();
+        "series-x".clone_into(&mut menu.values[console]);
+        assert!(!menu.rows().contains(&out));
+        "series-s".clone_into(&mut menu.values[console]);
+        assert!(menu.rows().contains(&out));
+        "1440".clone_into(&mut menu.values[out]);
+        menu.change(out, 1);
+        assert_eq!((menu.values[out].as_str(), menu.note.as_str()), ("4k", S_OUT_4K_NOTE));
+        menu.change(out, 1);
+        assert!(menu.note.is_empty());
     }
 }

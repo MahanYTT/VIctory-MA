@@ -1,6 +1,7 @@
 //! What was recorded, put in order: the Chrome trace, and the text summary
 //! with the chain each present came out of.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -343,9 +344,22 @@ impl Trace {
         edges.sort_unstable();
         edges.dedup();
         let mut parts: Vec<Part> = Vec::new();
+        let mut active: Vec<&Event> = Vec::new();
+        let mut next = 0usize;
         for pair in edges.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            let inner = touching.iter().filter(|e| e.t0 <= a && e.t1 >= b).max_by_key(|e| (e.t0, std::cmp::Reverse(e.t1)));
+            active.retain(|e| e.t1 > a);
+            while let Some(&e) = touching.get(next)
+                && e.t0 <= a
+            {
+                if e.t1 > a {
+                    active.push(e);
+                }
+                next += 1;
+            }
+            // `touching` is sorted by `(t0, Reverse(t1))` and `retain` preserves order,
+            // so the last active span is always the innermost one.
+            let inner = active.last().copied();
             let cause = match inner {
                 Some(e) if e.kind == Kind::Calls => {
                     // Of a run of list calls, the part that was ours.
@@ -501,10 +515,12 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
-    let Some((&(start, _), &(stop, _))) = trace.frames.first().zip(trace.frames.last()) else {
+    if trace.frames.len() < 2 {
         return "no frames\n".into();
-    };
-    let frames = (trace.frames.len() - 1).max(1) as f64;
+    }
+    let (start, _) = trace.frames[0];
+    let (stop, _) = trace.frames[trace.frames.len() - 1];
+    let frames = (trace.frames.len() - 1) as f64;
     let mut labels: HashMap<u32, String> = HashMap::new();
     for (&id, (_, name, begun)) in after.all.iter().chain(before.all.iter()) {
         labels.entry(id).or_insert_with(|| match name.is_empty() {
@@ -687,15 +703,20 @@ fn self_waker(trace: &Trace, thread: u32, w: &Wait) -> Option<(u32, u64)> {
     trace.waker(thread, w)
 }
 
-fn escaped(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            c if (c as u32) < 32 => vec![' '],
-            c => vec![c],
-        })
-        .collect()
+fn escaped(text: &str) -> Cow<'_, str> {
+    if !text.bytes().any(|b| b == b'"' || b == b'\\' || b < 32) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 32 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// The Chrome trace.
@@ -731,14 +752,19 @@ pub(super) fn chrome(
             )?,
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
-                let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"",
                     escaped(&names.of(e.a as usize)),
                     e.a,
-                    stack.join(" ")
                 )?;
+                for (i, &addr) in stack.iter().take_while(|&&a| a != 0).enumerate() {
+                    if i > 0 {
+                        out.write_all(b" ")?;
+                    }
+                    write!(out, "{addr:#x}")?;
+                }
+                out.write_all(b"\"}}")?;
             }
             Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
             Kind::Wait => {
@@ -747,7 +773,7 @@ pub(super) fn chrome(
                     out,
                     ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"wait\",\"cname\":\"grey\",\
                      \"name\":\"wait\",\"args\":{{\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\"}}}}",
-                    e.name,
+                    escaped(e.name),
                     e.a,
                     e.b,
                     escaped(&site)
@@ -798,6 +824,15 @@ pub(super) fn chrome(
     writeln!(out, "\n]}}")
 }
 
+/// Path for the text summary beside `file`, always distinct from `file`.
+fn summary_path(file: &std::path::Path) -> std::path::PathBuf {
+    if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+        file.with_extension("summary.txt")
+    } else {
+        file.with_extension("txt")
+    }
+}
+
 /// Writes both files.
 pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
     let mut names = Names::new();
@@ -807,11 +842,7 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
-    let beside = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
-        file.with_extension("summary.txt")
-    } else {
-        file.with_extension("txt")
-    };
+    let beside = summary_path(file);
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
@@ -1021,6 +1052,7 @@ mod tests {
                 open = gate.1.wait(open).unwrap();
             }
         }
+        record::frame();
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
@@ -1069,5 +1101,54 @@ mod tests {
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
+    }
+
+    #[test]
+    fn chrome_escapes_wait_labels_borrows_plain_labels_and_streams_sample_stacks() {
+        assert!(matches!(escaped("plain label"), Cow::Borrowed("plain label")));
+        assert_eq!(escaped("a\"b\\c\nd"), "a\\\"b\\\\c d");
+
+        let events = vec![
+            event(Kind::Wait, "Wait\"On\\Line\nBreak", 1, (100, 200), 7, 0),
+            Event {
+                t0: 250,
+                t1: 250,
+                a: 0x1000,
+                b: 0,
+                name: "a sample",
+                thread: 1,
+                stack: 1,
+                cpu: 0,
+                kind: Kind::Sample,
+            },
+        ];
+        let mut stack = [0usize; DEPTH];
+        stack[0] = 0x1234;
+        stack[1] = 0x5678;
+        let trace = Trace::new(events, &[]);
+        let mut names = Names { known: HashMap::new(), symbols: None };
+        let mut out = Vec::new();
+        chrome(&trace, &mut names, &[stack], &Threads::default(), &mut out).unwrap();
+        let json = String::from_utf8(out).unwrap();
+        assert!(json.contains(r#""what":"Wait\"On\\Line Break""#), "{json}");
+        assert!(json.contains(r#""stack":"0x1234 0x5678""#), "{json}");
+    }
+
+    #[test]
+    fn summary_reports_only_complete_frame_intervals() {
+        let mut names = Names { known: HashMap::new(), symbols: None };
+        let threads = Threads::default();
+        let single = Trace::new(vec![event(Kind::Frame, "present", 1, (1000, 1000), 0, 0)], &[]);
+        assert_eq!(summary(&single, &mut names, &[], &threads, &threads), "no frames\n");
+
+        let complete = Trace::new(
+            vec![
+                event(Kind::Frame, "present", 1, (1000, 1000), 0, 0),
+                event(Kind::Frame, "present", 1, (2000, 2000), 0, 0),
+            ],
+            &[],
+        );
+        let text = summary(&complete, &mut names, &[], &threads, &threads);
+        assert!(text.starts_with("1 frames in "), "{text}");
     }
 }

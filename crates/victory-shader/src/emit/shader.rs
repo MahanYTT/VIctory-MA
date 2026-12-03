@@ -190,8 +190,11 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // DXIL.rst / DxilConstants.h: both candidate matrices (186, 187), then both committed
+    // ones (188, 189). These two were swapped, so a committed hit's object-to-world rows read
+    // the candidate's world-to-object matrix (interior light flicker with hardware RT).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -800,7 +803,12 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    #[cfg(test)]
+    pub fn finish(self) -> Vec<u8> {
+        self.try_finish().expect("test DXIL")
+    }
+
+    pub fn try_finish(mut self) -> Result<Vec<u8>, crate::ShaderError> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1200,15 +1208,18 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         self.m.single_latches();
-        let bitcode = self.m.write();
+        let bitcode = self.m.try_write()?;
         super::bitcode::census::note(&self.m, &bitcode);
-        let mut dxil = Vec::with_capacity(24 + bitcode.len());
+        let bitcode_size = u32::try_from(bitcode.len()).map_err(|_| crate::ShaderError::Malformed("DXIL bitcode size exceeds limit"))?;
+        let size = bitcode_size.checked_add(24).ok_or(crate::ShaderError::Malformed("DXIL program size exceeds limit"))?;
+        let mut dxil = Vec::new();
+        dxil.try_reserve_exact(size as usize).map_err(|_| crate::ShaderError::Malformed("cannot allocate DXIL program"))?;
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
-        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
+        dxil.extend((size / 4).to_le_bytes());
         dxil.extend(b"DXIL");
         dxil.extend(0x106u32.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
-        dxil.extend((bitcode.len() as u32).to_le_bytes());
+        dxil.extend(bitcode_size.to_le_bytes());
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
@@ -1252,14 +1263,14 @@ impl Shader {
             features |= 0x1000_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        let isg1 = container::try_signature(&self.inputs, true)?;
+        let osg1 = container::try_signature(&self.outputs, false)?;
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
             self.outputs.iter().any(|o| o.kind == 3)
         };
-        let psv0 = container::psv(&Psv {
+        let psv0 = container::try_psv(&Psv {
             stage: kind as u8,
             flag: flag && self.threads.is_none(),
             inputs: &self.inputs,
@@ -1270,9 +1281,9 @@ impl Shader {
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,
-        });
+        })?;
         let hash = [0u8; 20];
-        let psg1 = container::signature(&self.prims, false);
+        let psg1 = container::try_signature(&self.prims, false)?;
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {

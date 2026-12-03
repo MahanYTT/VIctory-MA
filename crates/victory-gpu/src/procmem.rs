@@ -36,9 +36,31 @@ const BIGGEST: usize = 4;
 /// Blocks of the title's general allocator that are alive (`XMemAlloc`
 /// without a hook of the title's own: the layer's heap), and their bytes.
 static HEAP_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Physical-memory sections made (`XMemAllocatePhysicalPages`), and the
-/// bytes they reserve; their committed part is in the census.
+/// Physical-memory sections made since the start (`XMemAllocatePhysicalPages`)
+/// and the bytes they reserved, for the log.
 static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Private bytes at console addresses that the last walk found (the
+/// committed part of the title's own allocations; its sections' reserved
+/// size is tracked live via `crate::inplace::live_section_bytes`).
+static TITLE_PRIVATE: AtomicU64 = AtomicU64::new(0);
+static WALKED: AtomicBool = AtomicBool::new(false);
+
+fn own_sum(private: u64, sections: u64, heap_blocks: u64) -> u64 {
+    private.saturating_add(sections).saturating_add(heap_blocks)
+}
+
+/// The memory the title itself holds, as the console would count it: the
+/// private pages at console addresses from the last walk, the reserved bytes
+/// of live physical-page sections (each section once, however many views show
+/// it), and its live `XMemAlloc` blocks. `None` until a walk has run.
+/// Not the layer's own memory: host copies, shaders and the card's driver
+/// are not the title's.
+pub fn title_own() -> Option<u64> {
+    WALKED.load(Relaxed).then(|| {
+        own_sum(TITLE_PRIVATE.load(Relaxed), crate::inplace::live_section_bytes(), HEAP_BLOCKS[1].load(Relaxed))
+    })
+}
 
 /// An `XMemAlloc` block of `size` bytes was made (`made`) or freed.
 pub fn heap_block(size: usize, made: bool) {
@@ -231,6 +253,8 @@ fn log() {
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
+    TITLE_PRIVATE.store(census.private[0], Relaxed);
+    WALKED.store(true, Relaxed);
     let walked = started.elapsed();
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
@@ -344,6 +368,43 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    #[test]
+    fn own_sum_saturates() {
+        assert_eq!(own_sum(u64::MAX, 1, 1), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn the_titles_own_memory_counts_only_live_sections() {
+        // Isolate the walk flag and the section registry from other tests.
+        const CHILD: &str = "VICTORY_TEST_TITLE_OWN_LIVE_SECTIONS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "procmem::tests::the_titles_own_memory_counts_only_live_sections"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        const SECTION: usize = 1;
+        assert_eq!(title_own(), None);
+        WALKED.store(true, Relaxed);
+        assert_eq!(title_own(), Some(0));
+        for bytes in [64 << 10, 128 << 10] {
+            crate::inplace::title_memory_section(SECTION, bytes, false);
+            section_made(bytes);
+            assert_eq!(title_own(), Some(bytes));
+            crate::inplace::title_memory_section_gone(SECTION);
+            assert_eq!(title_own(), Some(0), "released sections no longer belong to the title");
+        }
     }
 
     #[test]

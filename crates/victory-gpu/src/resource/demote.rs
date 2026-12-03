@@ -168,7 +168,7 @@ fn tick() {
     let frame = crate::frame::current();
     let now_ms = crate::host::now_ms();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
+    if st.ring.back().is_none_or(|&(_, ms)| now_ms >= ms.saturating_add(1000)) {
         st.ring.push_back((frame, now_ms));
     }
     while st.ring.len() > 120 {
@@ -182,13 +182,13 @@ fn tick() {
         line(&st, used, budget, headroom);
     }
     st.back.retain(|_, &mut at| !crate::host::long_ago(at, PROTECT_MS, 0));
-    st.pending.retain(|&(ms, _)| now_ms < ms + PENDING_MS);
+    st.pending.retain(|&(ms, _)| now_ms < ms.saturating_add(PENDING_MS));
     if now_ms < st.next_ms {
         return;
     }
-    st.next_ms = now_ms + EVERY_MS;
+    st.next_ms = now_ms.saturating_add(EVERY_MS);
     let Some([budget, used, ..]) = memory else { return };
-    let pending = st.pending.iter().map(|&(_, b)| b).sum();
+    let pending = st.pending.iter().fold(0u64, |acc, &(_, b)| acc.saturating_add(b));
     let (demoting, need) = plan(st.demoting, used, budget, headroom, cap, pending);
     st.demoting = demoting;
     if need == 0 {
@@ -216,7 +216,7 @@ fn tick() {
     }
     if bytes > 0 {
         st.pending.push_back((now_ms, bytes));
-        st.next_ms = now_ms + SETTLE_MS;
+        st.next_ms = now_ms.saturating_add(SETTLE_MS);
     }
 }
 
@@ -319,7 +319,7 @@ fn choose(mut found: Vec<Candidate>, idle: impl Fn(usize) -> bool, need: u64) ->
         .into_iter()
         .take_while(|c| {
             let more = sum < need;
-            sum += c.bytes;
+            sum = sum.saturating_add(c.bytes);
             more
         })
         .collect()
@@ -549,5 +549,13 @@ mod tests {
         assert!(!unknown.idle() && unknown.unknown && !unknown.used);
         // No title slot: not known.
         assert!(!of(&[(false, false, false, None)]).idle());
+    }
+
+    #[test]
+    fn choose_handles_large_byte_counts_without_overflow() {
+        let a = Candidate { at: 1, used: 1, bytes: u64::MAX, raw: 1, base: 2 };
+        let b = Candidate { at: 2, used: 2, bytes: 1024, raw: 2, base: 2 };
+        let picked = choose(vec![a, b], |_| true, u64::MAX);
+        assert_eq!(picked.len(), 1);
     }
 }

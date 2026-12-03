@@ -294,6 +294,23 @@ pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Stamps the current host list and any cut earlier parts of `this` with `seq`
+/// for the graphics heap twin (`crate::heap_twin`).
+#[cfg(windows)]
+pub(crate) fn stamp_twin_seq(this: This, seq: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; called at submission when no cut mutates `earlier`.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        part.host.twin_seq.store(seq, Ordering::SeqCst);
+    }
+    if let Some(host) = list.host.as_ref() {
+        host.twin_seq.store(seq, Ordering::SeqCst);
+    }
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its

@@ -160,15 +160,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_CARD_CPU_FILE", "1"),
-    // Phase 2 CPU/GPU ports (Darner 58a9c07a/ee4bfd2b/ea36ba94/48dab5c9/5f72767b/79548f7e):
+    // Phase 2 CPU/GPU ports (Darner 58a9c07a/ea36ba94/48dab5c9/5f72767b/79548f7e):
     // cost-fitted write-watch joining gap, free thread affinity (scheduler), noncoherent
-    // graphics memory without copy-back, castable HDR alias sharing, graphics heap twin,
-    // 256-byte constant buffers at level 1 (level 2 stays off: exhausts material heap),
-    // and auto write-site pre-check.
+    // graphics memory without copy-back, graphics heap twin, 256-byte constant buffers at
+    // level 1 (level 2 stays off: exhausts material heap), and auto write-site pre-check.
+    // (`VICTORY_ALIAS_SHARE` stays off by default: removed the device 0x887A0001 on
+    // Win11 23H2 and some 4080 SUPER setups; `--set VICTORY_ALIAS_SHARE=1|force`.)
     ("VICTORY_ASK_JOIN_COST", "1"),
     ("VICTORY_TITLE_AFFINITY", "free"),
     ("VICTORY_NONCOHERENT_NO_BACK", "1"),
-    ("VICTORY_ALIAS_SHARE", "1"),
     ("VICTORY_HEAP_TWIN", "1"),
     ("VICTORY_CBV_ALIGN", "1"),
     ("VICTORY_WRITE_SITES", "auto"),
@@ -178,9 +178,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // Capped texture park (`Darner 3390c88d`/`0537154e`/`463abe47`): cuts commit ~3.5 GB while
     // respecting DXGI shared GPU reserve, 1 GiB RAM floor, and 2 GiB instant commit floor.
     ("VICTORY_TEX_PARK", "1"),
-    // Fold wave-wide skip-list programs (temporal resolves & SSR pre-pass) exactly with an
-    // LDS barrier instead of dropping them (`Darner 79548f7e`). Keyed in shader_cache.
-    ("VICTORY_EXACT64", "1"),
+    // Fold only the two temporal-resolve skip-list programs (`Darner c8973968`): folding the
+    // SSR pre-pass (34992f2b65a789a5) washed out phone screens and glass (#267). Keyed in shader_cache.
+    ("VICTORY_EXACT64", "71883e40620a567a+7168dd781ca7efb9"),
+    // Hold the title's [4 GiB, 128 GiB) address window while DLSS/CUDA load so NGX reservations
+    // do not split it and starve the title's heap (Darner 0509cad9/c8973968).
+    ("VICTORY_DLSS_WINDOW_HOLD", "1"),
+    // Hold highest / above-normal title thread priorities at normal (time-critical kept).
+    ("VICTORY_TITLE_PRIORITY_MAX", "0"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
@@ -471,7 +476,11 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
 /// deleted; the mark then names `id`.
 fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
-    let old = std::fs::read_to_string(&mark).ok();
+    let old = match std::fs::read(&mark) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
@@ -613,11 +622,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
 
 /// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
 fn home() -> Result<PathBuf> {
-    if let Some(home) = victory_core::config::home_override() {
-        return Ok(home);
-    }
-    let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
-    Ok(PathBuf::from(base).join("victory"))
+    victory_core::config::default_home()
 }
 
 /// `victory pads`: the pad settings `victory-settings.txt` holds (`VICTORY_PAD_BUTTONS`,
@@ -664,15 +669,15 @@ fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
-/// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
-/// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
-/// a repository's `amd-sdk`, or the files themselves). `upscaler`: AMD's
-/// PC upscaler has to be there too.
-fn fidelityfx_dir(here: &Path, upscaler: bool) -> Option<PathBuf> {
-    let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+fn has_fidelityfx(dir: &Path, upscaler: bool, framegen: bool) -> bool {
+    (!upscaler || dir.join(FSR_UPSCALER).is_file()) && (!framegen || has_fsr(dir))
+}
+
+/// The folder with the requested AMD FidelityFX DLLs.
+fn fidelityfx_dir(here: &Path, named: Option<PathBuf>, upscaler: bool, framegen: bool) -> Option<PathBuf> {
     let ours = amd_home().ok();
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d) && (!upscaler || d.join(FSR_UPSCALER).is_file()))
+    named.into_iter().chain(ours).chain(beside).find(|d| has_fidelityfx(d, upscaler, framegen))
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -765,6 +770,8 @@ fn settings_for_gpu(
             S_SIZES.iter().find(|(_, m)| *m == active)
         })
         .map_or("720", |(h, _)| *h);
+    // Series S picture above 1920x1080 (needs DLSS, like the sizes above).
+    let s_out = saved("VICTORY_MENU_S_OUT").filter(|o| series_s && s_output_switches(Some(o)).is_some());
     if series_s
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
     {
@@ -835,6 +842,18 @@ fn settings_for_gpu(
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+        for (k, v) in s_output_switches(s_out).unwrap_or_default() {
+            set(k, v);
+        }
+        // DLAA at the Series X's 4K output, for which the title's render-target heap and
+        // scene pool are too small (`heap_budget`: it stops a few seconds in). Made as big as
+        // ran on an RTX 5090 (8,000 MB and 1,600 MB). The scene stays the title's 2560x1440:
+        // a 3840x2160 one (VICTORY_NATIVE_SIZE) stops the title at once on Series X
+        // (0x80000003 at +0x56a2afd, RTX 5070, 2026-12-02).
+        if !series_s && res == "4k" && dlss == "dlaa" {
+            set("VICTORY_RT_HEAP_MB", "8000");
+            set("VICTORY_SCENE_POOL_MB", "1600");
+        }
         let dlss_fg_supported = caps.can_dlss_fg || (caps.is_rtx_20_30() && mfg_on);
         if dlss_fg_supported && fg_type != "fsr" {
             if framegen {
@@ -881,8 +900,9 @@ fn settings_for_gpu(
         }
     }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
-        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
+        if matches!(k.as_str(), "VICTORY_TEXTURE_ROOM_PERCENT" | "VICTORY_TEX_PARK_CARD_MB") {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+            s.remove("VICTORY_TEX_PARK_LESS_MB");
         }
         if v.is_empty() {
             s.remove(k);
@@ -908,8 +928,9 @@ fn settings_for_gpu(
         s.insert("VICTORY_TEXTURE_MAX".to_owned(), o.texture_max.to_string());
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+        if matches!(k.trim(), "VICTORY_TEXTURE_ROOM_PERCENT" | "VICTORY_TEX_PARK_CARD_MB") {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+            s.remove("VICTORY_TEX_PARK_LESS_MB");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
@@ -919,6 +940,7 @@ fn settings_for_gpu(
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on || pc_s { s_res } else { "720" });
+    set("VICTORY_MENU_S_OUT", s_out.filter(|_| dlss_on).unwrap_or(""));
     // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
     set("VICTORY_MENU_DLSS", if !caps.dlss { "off" } else if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
     set("VICTORY_MENU_FSR", if !caps.fsr_upscale || fsr_off(fsr_choice) { "off" } else { fsr_choice });
@@ -948,11 +970,26 @@ fn settings_for_gpu(
                 "SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS OR FSR"
             });
         }
+        if series_s && s_out.is_some() {
+            off.push("SERIES S PICTURE SIZE SET BACK TO 1920X1080: LARGER NEEDS DLSS");
+        }
         if !off.is_empty() {
             set(NO_DLSS_NOTE, &off.join("\n"));
         }
     }
     (s, series_s)
+}
+
+/// F1's Series S PICTURE SIZE (`VICTORY_MENU_S_OUT`): the switches of a larger
+/// output, `None` for the game's 1920x1080. The 3840x2160 one also makes the
+/// game's render-target heap and scene pool the Series X's sizes (run.rs
+/// does that by itself; a `--set` of either still wins).
+fn s_output_switches(saved: Option<&str>) -> Option<&'static [(&'static str, &'static str)]> {
+    match saved? {
+        "1440" => Some(&[("VICTORY_NATIVE_1440P", "1")]),
+        "4k" => Some(&[("VICTORY_NATIVE_1440P", "1"), ("VICTORY_NATIVE_SIZE", "3840x2160")]),
+        _ => None,
+    }
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1002,6 +1039,22 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 /// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
 /// are `victory-ma-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "victory-ma-play-";
+
+/// Preparation can fail before the tracing subscriber has a log file.
+/// Keep that error where a player can find it after the console closes.
+pub(crate) fn record_startup_error(error: &anyhow::Error) {
+    let write = || -> Result<PathBuf> {
+        let log = log_file(&home()?.join("logs"))?;
+        let version = env!("VICTORY_BUILD");
+        std::fs::write(&log, format!("# version={version}\nError preparing to play: {error:#}\n"))
+            .with_context(|| format!("writing {}", log.display()))?;
+        Ok(log)
+    };
+    match write() {
+        Ok(log) => eprintln!("Log: {}", log.display()),
+        Err(log_error) => eprintln!("Could not save the play log: {log_error:#}"),
+    }
+}
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1102,10 +1155,11 @@ fn fsr_auto(here: &Path, caps: &victory_hle::streamline::GpuCaps) -> &'static st
         return "off";
     }
     let card = victory_hle::streamline::adapter_name().unwrap_or_default();
-    if fidelityfx_dir(here, true).is_none() {
+    let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if fidelityfx_dir(here, named.clone(), true, false).is_none() {
         offer_fsr(&card, true, true);
     }
-    if fidelityfx_dir(here, true).is_none() {
+    if fidelityfx_dir(here, named, true, false).is_none() {
         return "off";
     }
     println!(
@@ -1799,20 +1853,24 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         };
         s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), abs.to_string_lossy().into_owned());
     }
-    // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
-    // or a card without DLSS Frame Generation).
     let uses_pc_fsr = s.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
-    if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if uses_pc_fsr && !fsr_off(&o.fsr) && fidelityfx_dir(&here, true).is_none() {
-            offer_fsr("", true, false);
-        } else if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
+    let uses_fsr_fg = s.contains_key("VICTORY_FSR_FRAMEGEN");
+    if uses_pc_fsr || uses_fsr_fg {
+        let named = s.get("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let find = |framegen| fidelityfx_dir(&here, named.clone(), uses_pc_fsr, framegen);
+        let mut dir = find(uses_fsr_fg);
+        if dir.is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
-            if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
-                offer_fsr(if chosen { "" } else { &card }, uses_pc_fsr, false);
+            if uses_pc_fsr || chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
+                offer_fsr(if uses_pc_fsr || chosen { "" } else { &card }, uses_pc_fsr, false);
+            }
+            dir = find(uses_fsr_fg);
+            if uses_pc_fsr {
+                dir = dir.or_else(|| find(false));
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here, uses_pc_fsr).or_else(|| fidelityfx_dir(&here, false)) {
+        if let Some(dir) = dir {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
@@ -2510,8 +2568,51 @@ mod tests {
         for name in ["VICTORY_HOME", "VICTORY_Home", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
             assert!(!stale_switch(name), "{name}");
         }
+        assert!(!stale_switch("VICTORY_KEEP_OLD_SHADERS"));
+        assert!(!stale_switch("Victory_Keep_Old_Shaders"));
         assert!(stale_switch("VICTORY_PRELOAD"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
+    }
+
+    #[test]
+    fn dlaa_at_4k_makes_room_for_the_full_scene() {
+        let mut o = options();
+        (o.res, o.dlss) = ("4k".to_owned(), "dlaa".to_owned());
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_RT_HEAP_MB"), get("VICTORY_SCENE_POOL_MB")), (Some("8000"), Some("1600")));
+        assert_eq!(get("VICTORY_NATIVE_SIZE"), None);
+        // Not at 1440p, not with another mode, not on Series S.
+        for (res, dlss, series_s) in [("1440", "dlaa", false), ("4k", "quality", false), ("4k", "dlaa", true)] {
+            let mut o = options();
+            (o.res, o.dlss, o.series_s) = (res.to_owned(), dlss.to_owned(), series_s);
+            let (s, _) = settings(&o, &[], Some(Path::new("x")));
+            assert!(!s.contains_key("VICTORY_RT_HEAP_MB") && !s.contains_key("VICTORY_NATIVE_SIZE"), "{res} {dlss} {series_s}");
+        }
+    }
+
+    #[test]
+    fn the_series_s_picture_size_sets_its_switches() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let s_menu = |more: &str| parse_menu(&format!("VICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_DLSS=performance\n{more}"));
+        let (s, _) = settings(&options(), &s_menu(""), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_NATIVE_1440P"), get(&s, "VICTORY_MENU_S_OUT").as_deref()), (None, Some("")));
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_S_OUT=1440\n"), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_NATIVE_1440P").as_deref(), get(&s, "VICTORY_NATIVE_SIZE")), (Some("1"), None));
+        assert_eq!(get(&s, "VICTORY_MENU_S_OUT").as_deref(), Some("1440"));
+        // 4K: the output size too (run.rs gives it the Series X's heap and pool sizes)
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_S_OUT=4k\n"), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_NATIVE_1440P").as_deref(), get(&s, "VICTORY_NATIVE_SIZE").as_deref()), (Some("1"), Some("3840x2160")));
+        // no DLSS (no NVIDIA files): the game's 1920x1080, and a note says so
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_S_OUT=4k\n"), None);
+        assert_eq!((get(&s, "VICTORY_NATIVE_1440P"), get(&s, "VICTORY_MENU_S_OUT").as_deref()), (None, Some("")));
+        assert!(get(&s, NO_DLSS_NOTE).is_some_and(|n| n.contains("1920X1080")));
+        // Series X: not its row
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_CONSOLE=series-x\nVICTORY_MENU_DLSS=quality\nVICTORY_MENU_S_OUT=4k\n"), Some(Path::new("x")));
+        assert!(!series_s);
+        // (VICTORY_NATIVE_1440P there is RESOLUTION's 2560x1440, not this row's.)
+        assert_eq!(get(&s, "VICTORY_NATIVE_SIZE"), None);
+        assert_eq!(get(&s, "VICTORY_MENU_S_OUT").as_deref(), Some(""));
     }
 
     #[test]
@@ -2582,6 +2683,30 @@ mod tests {
         let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")));
         assert_eq!(installed["VICTORY_DLSS_MODE"], "balanced");
         assert_eq!(installed["VICTORY_DLSS"], "1");
+    }
+
+    #[test]
+    fn pc_upscaler_can_be_installed_without_framegeneration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FSR_UPSCALER), []).unwrap();
+        assert!(has_fidelityfx(dir.path(), true, false));
+        assert!(!has_fidelityfx(dir.path(), true, true));
+        for file in FSR_FILES {
+            std::fs::write(dir.path().join(file), []).unwrap();
+        }
+        assert!(has_fidelityfx(dir.path(), true, true));
+    }
+
+    #[test]
+    fn rdna35_auto_uses_the_pc_upscaler_with_fsr3_framegeneration() {
+        let caps = victory_hle::streamline::GpuCaps::from_adapter(Some(0x1002), "AMD Radeon 890M");
+        let mut o = options();
+        o.fsr = "auto".to_owned();
+        o.framegen = Some(2);
+        let (s, _) = settings_for_gpu(&o, &[], None, Some(&caps));
+        assert_eq!(s["VICTORY_PC_FSR"], "1");
+        assert_eq!(s["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
     }
 
     #[test]

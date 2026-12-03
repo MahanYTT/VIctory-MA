@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     DebugBreak, FlushInstructionCache, IsDebuggerPresent,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+    VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -90,7 +91,13 @@ pub(crate) struct ThunkBlock {
 impl ThunkBlock {
     /// Reserves room for `count` stubs (writable until [`Self::seal`]).
     pub(crate) fn new(count: usize) -> Result<Self> {
-        let len = (count.max(1) * THUNK_SIZE).next_multiple_of(4096);
+        let Some(len) = count
+            .max(1)
+            .checked_mul(THUNK_SIZE)
+            .and_then(|bytes| bytes.checked_next_multiple_of(4096))
+        else {
+            bail!("import stub block size overflow for {count} stubs");
+        };
         // SAFETY: fresh anonymous allocation; no existing memory is touched.
         let base = unsafe {
             VirtualAlloc(
@@ -111,7 +118,7 @@ impl ThunkBlock {
 
     /// Emits a stub for `site` and returns its address.
     pub(crate) fn emit(&mut self, site: &'static ImportSite) -> Result<usize> {
-        if self.used + THUNK_SIZE > self.len {
+        if self.used.checked_add(THUNK_SIZE).is_none_or(|end| end > self.len) {
             bail!("import stub block is full");
         }
         let mut code = [0xCC_u8; THUNK_SIZE]; // int3 padding
@@ -145,7 +152,18 @@ impl ThunkBlock {
         }
         // SAFETY: flushing our own process's instruction cache for our own block.
         unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        // Sealed stubs stay mapped for the life of the process; suppress Drop.
+        std::mem::forget(self);
         Ok(())
+    }
+}
+
+impl Drop for ThunkBlock {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: unsealed allocation made by `VirtualAlloc` in `ThunkBlock::new`.
+            unsafe { VirtualFree(self.base as _, 0, MEM_RELEASE) };
+        }
     }
 }
 
@@ -183,5 +201,10 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let named = text.contains("VIctory: unimplemented import probe.dll!Missing called");
         assert!(named, "crash log: {text:?}");
+    }
+
+    #[test]
+    fn thunk_block_rejects_overflowing_count() {
+        assert!(ThunkBlock::new(usize::MAX).is_err());
     }
 }

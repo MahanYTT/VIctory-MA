@@ -156,20 +156,20 @@ fn tick() {
     let frame = crate::frame::current();
     let now_ms = crate::host::now_ms();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
+    if st.ring.back().is_none_or(|&(_, ms)| now_ms >= ms.saturating_add(1000)) {
         st.ring.push_back((frame, now_ms));
     }
     while st.ring.len() > 120 {
         st.ring.pop_front();
     }
-    st.moved.retain(|_, &mut ms| now_ms < ms + PROTECT_MS);
-    st.pending.retain(|&(ms, _)| now_ms < ms + PENDING_MS);
+    st.moved.retain(|_, &mut ms| now_ms < ms.saturating_add(PROTECT_MS));
+    st.pending.retain(|&(ms, _)| now_ms < ms.saturating_add(PENDING_MS));
     if now_ms < st.next_ms {
         return;
     }
-    st.next_ms = now_ms + EVERY_MS;
+    st.next_ms = now_ms.saturating_add(EVERY_MS);
     let Some([_, used, ..]) = host.video_memory() else { return };
-    let pending = st.pending.iter().map(|&(_, b)| b).sum();
+    let pending = st.pending.iter().fold(0u64, |acc, &(_, b)| acc.saturating_add(b));
     let (mut park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
     if !crate::pool::park_shared_room() {
         park_need = 0;
@@ -238,7 +238,7 @@ fn choose_promote(mut found: Vec<Candidate>, room: u64) -> Vec<Candidate> {
     found
         .into_iter()
         .filter(|c| {
-            let fits = sum + c.bytes <= room;
+            let fits = sum.checked_add(c.bytes).is_some_and(|total| total <= room);
             if fits {
                 sum += c.bytes;
             }
@@ -253,7 +253,7 @@ fn covering(ordered: impl Iterator<Item = Candidate>, need: u64) -> Vec<Candidat
     ordered
         .take_while(|c| {
             let more = sum < need;
-            sum += c.bytes;
+            sum = sum.saturating_add(c.bytes);
             more
         })
         .collect()
@@ -453,5 +453,15 @@ mod tests {
     #[test]
     fn uses_order_as_parking_takes_them() {
         assert!(Use::NoSlot < Use::Idle && Use::Idle < Use::Unknown && Use::Unknown < Use::Used);
+    }
+
+    #[test]
+    fn choose_promote_and_covering_handle_large_byte_counts_without_overflow() {
+        let huge = Candidate { at: 1, raw: 1, bytes: u64::MAX, used: 10, parked: true, block_full: 0 };
+        let small = Candidate { at: 2, raw: 2, bytes: 1024, used: 5, parked: true, block_full: 0 };
+        let promoted = choose_promote(vec![huge, small], 2048);
+        assert_eq!(promoted.iter().map(|c| c.at).collect::<Vec<_>>(), [2]);
+        let covered = covering([huge, small].into_iter(), u64::MAX);
+        assert_eq!(covered.len(), 1);
     }
 }

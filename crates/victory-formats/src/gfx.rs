@@ -304,6 +304,19 @@ impl<'a> Movie<'a> {
         &self.shape_counts
     }
 
+    /// The bounds and the first fill of the shape `id`, when one
+    /// `DefineShape3` defines it and its fields can be read.
+    #[must_use]
+    pub fn shape_look(&self, id: u16) -> Option<ShapeLook> {
+        if self.shape_counts.get(&id) != Some(&1) {
+            return None;
+        }
+        let body = self
+            .bodies(DEFINE_SHAPE_3)
+            .find(|body| u16_at(body, 0) == Some(id))?;
+        look(body.get(2..)?)
+    }
+
     /// Whether the movie defines buttons, whose records place characters
     /// this module does not read.
     #[must_use]
@@ -386,6 +399,56 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+}
+
+/// A defined shape seen from outside: its bounds in twips, and the colour
+/// of its first fill style when that fill is solid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeLook {
+    /// The left and top edges.
+    pub low: Point,
+    /// The right and bottom edges.
+    pub high: Point,
+    pub rgba: Option<[u8; 4]>,
+}
+
+/// A shape's look from the bytes after its id: the bounds (a 5-bit field
+/// width, then x min, x max, y min, y max), then the fill styles (a count,
+/// `0xFF` and a `u16` for a long one; a solid one is a type 0 and RGBA).
+fn look(bytes: &[u8]) -> Option<ShapeLook> {
+    let width = u32::from(*bytes.first()? >> 3);
+    let field = |index: u32| -> Option<i32> {
+        let start = 5 + index * width;
+        let mut value = 0u32;
+        for bit in start..start + width {
+            let byte = *bytes.get(usize::try_from(bit / 8).ok()?)?;
+            value = (value << 1) | u32::from((byte >> (7 - bit % 8)) & 1);
+        }
+        // Sign-extended from the field's top bit; a field of no bits is 0.
+        let unused = 32 - width.max(1);
+        Some((value << unused).cast_signed() >> unused)
+    };
+    let [left, right, top, bottom] = [field(0)?, field(1)?, field(2)?, field(3)?];
+    let mut at = usize::try_from((5 + 4 * width).div_ceil(8)).ok()?;
+    let count = match *bytes.get(at)? {
+        0xFF => {
+            at += 2;
+            u16_at(bytes, at - 1)?
+        }
+        short => u16::from(short),
+    };
+    let rgba = match (count, bytes.get(at + 1)) {
+        (1.., Some(0)) => Some(*bytes.get(at + 2..)?.first_chunk()?),
+        _ => None,
+    };
+    Some(ShapeLook {
+        low: Point { x: left, y: top },
+        high: Point {
+            x: right,
+            y: bottom,
+        },
+        rgba,
+    })
 }
 
 /// Bits written most significant first.
@@ -716,6 +779,37 @@ mod tests {
             once.replace_shapes(&[body(7, &[7, 0, 1]), body(7, &[7, 0, 2])]),
             None
         );
+    }
+
+    #[test]
+    fn a_shape_gives_its_bounds_and_solid_colour() {
+        let point = |x, y| Point { x, y };
+        let outline = Contour {
+            start: point(-40, 10),
+            edges: [point(300, 10), point(300, 700), point(-40, 10)]
+                .map(Edge::Line)
+                .to_vec(),
+        };
+        let written = shape(7, [1, 2, 3, 4], &[outline]).unwrap();
+        // A gradient fill (type 0x10) has no one colour; a long count is
+        // read past.
+        let gradient = [&[8, 0, 0x08, 0][..], &[0xFF, 1, 0, 0x10]].concat();
+        let long = [&[9, 0, 0x08, 0][..], &[0xFF, 1, 0, 0, 9, 8, 7, 6]].concat();
+        let movie = movie(&[
+            long_tag(DEFINE_SHAPE_3, &written.bytes),
+            tag(DEFINE_SHAPE_3, &gradient),
+            tag(DEFINE_SHAPE_3, &long),
+            tag(END, &[]),
+        ]);
+
+        let parsed = Movie::parse(&movie).unwrap();
+
+        let look = parsed.shape_look(7).unwrap();
+        assert_eq!((look.low, look.high), (point(-40, 10), point(300, 700)));
+        assert_eq!(look.rgba, Some([1, 2, 3, 4]));
+        assert_eq!(parsed.shape_look(8).unwrap().rgba, None);
+        assert_eq!(parsed.shape_look(9).unwrap().rgba, Some([9, 8, 7, 6]));
+        assert_eq!(parsed.shape_look(10), None);
     }
 
     #[test]

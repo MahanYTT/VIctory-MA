@@ -59,7 +59,15 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, image_size)?, index)?;
+    let page = near(base, image_size)?;
+    let thunks = match thunks(page, index) {
+        Ok(t) => t,
+        Err(e) => {
+            // SAFETY: `page` was allocated by `near` and nothing jumps to it yet.
+            unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+            return Err(e);
+        }
+    };
     let mut patched = 0;
     for section in info
         .sections

@@ -771,7 +771,7 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
             half: false,
         });
     }
-    Ok(stub(false, outputs))
+    stub(false, outputs).map_err(|e| e.to_string())
 }
 
 /// A pixel shader that reads nothing and writes target 0.
@@ -788,10 +788,10 @@ pub fn stub_ps() -> HostShader {
         usage: 0,
         half: false,
     };
-    stub(true, vec![target])
+    stub(true, vec![target]).expect("fixed pixel shader")
 }
 
-fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
+fn stub(pixel: bool, outputs: Vec<SigElement>) -> Result<HostShader, crate::ShaderError> {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
     let b = s.entry;
@@ -821,14 +821,14 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         })
         .collect();
     s.m.terminate(b, Term::Ret);
-    HostShader {
+    Ok(HostShader {
         ray_queries: Default::default(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
             crate::native::HwStage::Vs
         },
-        dxil: s.finish(),
+        dxil: s.try_finish()?,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -836,7 +836,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
-    }
+    })
 }
 
 /// A root argument for [`Host::draw`].

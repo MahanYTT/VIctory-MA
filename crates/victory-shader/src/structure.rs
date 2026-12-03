@@ -45,9 +45,9 @@ pub enum Atom {
     /// `s_wqm` result: some lane of the quad is in the source mask.
     Quad(Value),
     /// A mask the pass cannot see into (loaded, built from scalars, an
-    /// EXEC write it does not follow): the lane's bit of the register pair
-    /// this value is a dword of.
-    Opaque(Value),
+    /// EXEC write it does not follow): the lane's bit of the low and, in
+    /// wave64, high dword. The two words may have different definitions.
+    Opaque(Value, Option<Value>),
     /// A constant mask other than all lanes or none.
     Constant(u64),
 }
@@ -526,7 +526,7 @@ pub fn structure_wide_host(
     let mut l = Lanes::new(program)?;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();
-    loop {
+    for _ in 0..MAX_ROUNDS {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
         let (wrong, new_derived) = l.check_joins(&cond);
@@ -540,6 +540,7 @@ pub fn structure_wide_host(
         l.derived_phis.extend(new_derived);
         l.reset();
     }
+    Err(TOO_LARGE)
 }
 
 /// A lane mask by the values of its low and high dword (both the low one in
@@ -630,6 +631,20 @@ const MAX_ROUNDS: usize = 256;
 impl<'a> Lanes<'a> {
     fn new(p: &'a Program) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
+        if blocks.is_empty() {
+            return Err(ShaderError::Malformed("empty shader control flow"));
+        }
+        let mut preds = vec![Vec::new(); blocks.len()];
+        for (b, block) in blocks.iter().enumerate() {
+            for s in block.exit.successors() {
+                preds.get_mut(s).ok_or(ShaderError::Malformed("shader successor out of bounds"))?.push(b);
+            }
+        }
+        if blocks.iter().zip(&preds).any(|(b, preds)| {
+            b.preds != *preds || b.phis.iter().any(|phi| phi.args.len() != preds.len())
+        }) {
+            return Err(ShaderError::Malformed("shader predecessors and phi inputs disagree"));
+        }
         let order = crate::ir::reverse_postorder(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
         for (i, &b) in order.iter().enumerate() {
@@ -937,7 +952,7 @@ impl<'a> Lanes<'a> {
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
         let lo = value(Reg::S(code))?;
         let hi = if self.p.wave64 {
-            value(Reg::S(code + 1))?
+            value(Reg::S(code.checked_add(1)?))?
         } else {
             lo
         };
@@ -1000,15 +1015,10 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
-                // shortcut: the atom names the pair by its low dword, and
-                // lowering takes the high dword written beside it. For halves
-                // written apart (two `s_mov_b32`) lanes 32-63 are wrong unless
-                // lowering has no value for the low dword (EXEC, compares)
-                // and refuses. Give the atom both dwords when such code
-                // turns up.
                 let m = m.unwrap_or_else(|| {
-                    let born = self.born(k.0);
-                    self.b.atom(Atom::Opaque(k.0), born)
+                    let hi = p.wave64.then_some(k.1);
+                    let born = hi.map_or(self.born(k.0), |h| self.born(k.0).max(self.born(h)));
+                    self.b.atom(Atom::Opaque(k.0, hi), born)
                 });
                 (m, derived)
             }
@@ -1023,7 +1033,10 @@ impl<'a> Lanes<'a> {
     }
 
     fn move_source(&self, mut value: Value) -> Value {
-        while let Some(&(b, i)) = self.defs.get(&value) {
+        // SSA copies follow older definitions. A cyclic graph supplied by
+        // a caller must not keep this search running.
+        for _ in 0..self.defs.len() {
+            let Some(&(b, i)) = self.defs.get(&value) else { break };
             let inst = &self.p.blocks[b].insts[i];
             let [(Reg::S(_), source)] = inst.reads.as_slice() else {
                 break;
@@ -1520,6 +1533,24 @@ mod tests {
     use crate::ir;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn wave64_opaque_masks_keep_each_upper_dword() {
+        let p = build(&[0xBF81_0000], true);
+        let mut lanes = Lanes::new(&p).unwrap();
+        let mask_a = lanes.mask((Value(1), Value(2))).0;
+        let mask_b = lanes.mask((Value(1), Value(3))).0;
+        assert_ne!(mask_a, mask_b);
+        assert!(lanes.b.ids.contains_key(&Atom::Opaque(Value(1), Some(Value(2)))));
+        assert!(lanes.b.ids.contains_key(&Atom::Opaque(Value(1), Some(Value(3)))));
+    }
+
+    #[test]
+    fn refuses_cfg_edges_outside_the_program() {
+        let mut p = build(&[0xBF81_0000], false);
+        p.blocks[0].exit = Exit::Jump(1);
+        assert!(structure(&p).is_err());
+    }
 
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

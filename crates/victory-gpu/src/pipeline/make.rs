@@ -1738,13 +1738,19 @@ impl Queue {
     }
 
     #[allow(dead_code)]
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
     }
 
     /// As [`Queue::pop`]; `asked_only`: of what draws are waiting on alone
     /// ([`asked_workers`]), never the early or slow lists.
+    #[cfg(test)]
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_claimed(screens_only, asked_only, slow_limit).map(|c| c.pending)
+    }
+
+    fn pop_claimed(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Claimed> {
         // Requested work can keep stale early entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
         let early_slots = self.early.len() + self.slow.len();
@@ -1766,6 +1772,8 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         let mut unasked = false;
+        let mut slow = false;
+        let mut early_compute = false;
         if p.is_none() && screens_only {
             p = unclaimed(&mut self.screen_early);
         }
@@ -1794,6 +1802,7 @@ impl Queue {
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
+                    slow = true;
                     unasked = true;
                 }
             }
@@ -1801,19 +1810,44 @@ impl Queue {
             if let Some(p) = p.as_ref().filter(|p| early && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
                 p.was_early_compute.store(true, Ordering::Relaxed);
                 self.early_compute_now += 1;
+                early_compute = true;
             }
         }
         let p = p?;
-        if unasked && keep_free() > 0 {
+        let counted_unasked = unasked && keep_free() > 0;
+        if counted_unasked {
             p.was_unasked.store(true, Ordering::Relaxed);
             self.unasked_now += 1;
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        if p.graphics.is_none() && compute_ahead_places().is_some() {
+        let compute = p.graphics.is_none() && compute_ahead_places().is_some();
+        if compute {
             self.compute_now += 1;
         }
-        Some(p)
+        Some(Claimed { pending: p, slow, unasked: counted_unasked, early_compute, compute })
     }
+
+    fn release_claimed(&mut self, claimed: &Claimed) -> bool {
+        if !(claimed.slow || claimed.unasked || claimed.early_compute || claimed.compute) {
+            return false;
+        }
+        self.slow_now = self.slow_now.saturating_sub(usize::from(claimed.slow));
+        self.unasked_now = self.unasked_now.saturating_sub(usize::from(claimed.unasked));
+        self.early_compute_now = self.early_compute_now.saturating_sub(usize::from(claimed.early_compute));
+        self.compute_now = self.compute_now.saturating_sub(usize::from(claimed.compute));
+        true
+    }
+}
+
+/// Per-pop worker accounting kept on the claiming worker's stack so a deferred
+/// `Pending` that is re-queued and popped again cannot clobber the first
+/// worker's counter decrements.
+struct Claimed {
+    pending: Arc<Pending>,
+    slow: bool,
+    unasked: bool,
+    early_compute: bool,
+    compute: bool,
 }
 
 /// `VICTORY_COMPUTE_FIRST=1`: compute pipelines dispatches have asked for go
@@ -2002,13 +2036,13 @@ fn asked_workers() -> usize {
     })
 }
 
-fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool, asked_only: bool) -> Claimed {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let quiet = quiet_slow_limit() > slow_limit();
         let cap = if quiet { queue.slow_cap() } else { slow_limit() };
-        if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
-            return p;
+        if let Some(claimed) = queue.pop_claimed(screens_only, asked_only, cap) {
+            return claimed;
         }
         if quiet {
             // (Woken again after QUIET: the slow list's limit can have risen.)
@@ -2085,12 +2119,13 @@ fn workers() -> bool {
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     };
                     loop {
-                        let p = next(screens_only, asked_only);
+                        let claimed = next(screens_only, asked_only);
+                        let p = &claimed.pending;
                         // Set at every pipeline: a waiting draw may have
                         // raised this thread during the last one ([`boost`]).
                         p.maker.store(me, Ordering::SeqCst);
                         let long = longest_first()
-                            && p.was_slow.load(Ordering::Relaxed)
+                            && claimed.slow
                             && super::library::slow_ms(&p.key) >= LONG_MS;
                         let waited = boosting() && p.waiters.load(Ordering::SeqCst) > 0;
                         if waited {
@@ -2099,7 +2134,7 @@ fn workers() -> bool {
                         set(if long || waited { THREAD_PRIORITY_NORMAL } else { base });
                         // (`LONG_MS` is also the slow-list time for a worker to be held on the fast cores.)
                         let hold = crate::cores::hold_long_on_fast_cores()
-                            && p.was_slow.load(Ordering::Relaxed)
+                            && claimed.slow
                             && super::library::slow_ms(&p.key) >= LONG_MS;
                         if hold {
                             crate::cores::hold_on_fast_cores(true);
@@ -2118,17 +2153,20 @@ fn workers() -> bool {
                         if long {
                             set(base);
                         }
-                        let slow = p.was_slow.swap(false, Ordering::Relaxed);
-                        let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
-                        let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
-                        let compute = p.graphics.is_none() && compute_ahead_places().is_some();
-                        if slow || unasked || early_compute || compute {
+                        if claimed.slow {
+                            p.was_slow.store(false, Ordering::Relaxed);
+                        }
+                        if claimed.unasked {
+                            p.was_unasked.store(false, Ordering::Relaxed);
+                        }
+                        if claimed.early_compute {
+                            p.was_early_compute.store(false, Ordering::Relaxed);
+                        }
+                        if claimed.slow || claimed.unasked || claimed.early_compute || claimed.compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= usize::from(slow);
-                            queue.unasked_now -= usize::from(unasked);
-                            queue.early_compute_now -= usize::from(early_compute);
-                            queue.compute_now -= usize::from(compute);
-                            AVAILABLE.notify_all();
+                            if queue.release_claimed(&claimed) {
+                                AVAILABLE.notify_all();
+                            }
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -3365,5 +3403,29 @@ mod tests {
         finish.send(()).unwrap();
         builder.join().unwrap();
         assert!(matches!(p.made.get(), Some(None)), "made all the same");
+    }
+
+    #[test]
+    fn overlapping_requeue_claims_release_counters_without_drift() {
+        let mut queue = Queue::new();
+        queue.early_compute_cap = 2;
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        // Push as slow compute, claim once, simulate OOM deferral resetting queue_state,
+        // re-push and claim a second time before the first claim releases.
+        p.queue_state.store(EARLY, Ordering::Relaxed);
+        queue.slow.push_back(p.clone());
+        let first = queue.pop_claimed(false, false, 2).unwrap();
+        assert!(first.slow && first.early_compute);
+        assert_eq!((queue.slow_now, queue.early_compute_now), (1, 1));
+
+        p.queue_state.store(EARLY, Ordering::Relaxed);
+        queue.slow.push_back(p.clone());
+        let second = queue.pop_claimed(false, false, 2).unwrap();
+        assert_eq!((queue.slow_now, queue.early_compute_now), (2, 2));
+
+        assert!(queue.release_claimed(&first));
+        assert_eq!((queue.slow_now, queue.early_compute_now), (1, 1));
+        assert!(queue.release_claimed(&second));
+        assert_eq!((queue.slow_now, queue.early_compute_now), (0, 0));
     }
 }

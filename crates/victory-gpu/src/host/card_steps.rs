@@ -297,19 +297,21 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
         let joins = open
             && mirrored
             && spans.last().is_some_and(|s| {
-                places[s.first].from == p.from && s.level == p.level && p.src.saturating_sub(s.src + s.len) <= gap
+                places[s.first].from == p.from
+                    && s.level == p.level
+                    && p.src.saturating_sub(s.src.saturating_add(s.len)) <= gap
             });
         if joins {
             let s = spans.last_mut().unwrap_or_else(|| unreachable!());
-            s.len = s.len.max(p.src + p.len - s.src);
-            places[i].at = s.at + (p.src - s.src) as u64;
-            end = end.max(s.at + s.len as u64);
+            s.len = s.len.max(p.src.saturating_add(p.len).saturating_sub(s.src));
+            places[i].at = s.at.saturating_add(p.src.saturating_sub(s.src) as u64);
+            end = end.max(s.at.saturating_add(s.len as u64));
         } else {
-            let base = end.next_multiple_of(256);
-            let at = if mirrored { base + (p.src % 256) as u64 } else { base };
+            let base = end.checked_next_multiple_of(256).unwrap_or(u64::MAX);
+            let at = if mirrored { base.saturating_add((p.src % 256) as u64) } else { base };
             places[i].at = at;
             spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
-            end = at + p.len as u64;
+            end = at.saturating_add(p.len as u64);
             open = mirrored;
         }
     }
@@ -3306,5 +3308,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
         assert_eq!(got_l0, &[0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]);
         assert_eq!(got_l1, &[0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10]);
         POOL.lock().unwrap().push(own);
+    }
+
+    #[test]
+    fn lay_out_does_not_panic_on_extreme_offsets() {
+        let mut places = [
+            Place { from: 1, src: 0, len: usize::MAX - 16, level: 0, slot: false, at: 0 },
+            Place { from: 2, src: 0x100, len: 64, level: 0, slot: true, at: 0 },
+        ];
+        let spans = lay_out(&mut places, 0);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].at, u64::MAX);
     }
 }

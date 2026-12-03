@@ -276,6 +276,29 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
+/// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
+/// connected, read from the HID device paths alone, without opening one:
+/// Startup prompts follow this detection by default. `VICTORY_DUALSENSE=0`
+/// disables detection.
+#[cfg(windows)]
+pub(super) fn present() -> bool {
+    mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+}
+
+/// The PlayStation pad a HID device path names by its vendor and product
+/// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
+#[cfg(any(windows, test))]
+fn in_path(path: &str) -> Option<Sony> {
+    let path = path.to_ascii_lowercase();
+    let hex = |key: &str| -> Option<u16> {
+        let at = path.find(key)? + key.len();
+        u16::from_str_radix(path.get(at..at + 4)?, 16).ok()
+    };
+    let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
+    let product = hex("pid_").or_else(|| hex("pid&"))?;
+    Sony::of(vendor, product)
+}
+
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
@@ -941,6 +964,27 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_playstation_pad_is_found_by_its_device_path() {
+        use super::{Sony, in_path};
+        let usb = r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let bluetooth = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let edge = r"\\?\HID#VID_054C&PID_0DF2#7&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4 = r"\\?\HID#VID_054C&PID_09CC#7&bb&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let xbox = r"\\?\HID#VID_045E&PID_0B13&IG_00#7&cc&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let sony_other = r"\\?\HID#VID_054C&PID_1234#7&dd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(in_path(usb), Some(Sony::DualSense));
+        assert_eq!(in_path(bluetooth), Some(Sony::DualSense));
+        assert_eq!(in_path(edge), Some(Sony::DualSense));
+        assert_eq!(in_path(ds4), Some(Sony::DualShock4));
+        assert_eq!(in_path(xbox), None);
+        assert_eq!(in_path(sony_other), None);
+        // Sony headphones share the vendor id: not a pad.
+        let headphones = r"\\?\hid#{0000111e-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0d58#a&2&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(in_path(headphones), None);
+        assert_eq!(in_path("no ids here"), None);
+    }
+
     use super::*;
 
     #[test]

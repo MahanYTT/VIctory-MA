@@ -55,6 +55,11 @@ pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
 
+pub use gameinput::{
+    TrainerPad, bindings_only, layout_key, set_trainer_pad_open, trainer_enabled, trainer_pad,
+    trainer_pad_open,
+};
+
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {

@@ -668,6 +668,12 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Reserved bytes of the title's live physical-page sections. Aliased views
+/// share a section and do not add to its size.
+pub(crate) fn live_section_bytes() -> u64 {
+    views().sections.iter().fold(0u64, |total, &(_, bytes, _, _)| total.saturating_add(bytes))
+}
+
 /// The runtime made a section of `bytes` for physical pages;
 /// `native_importable` says this exact backing may be opened as a host heap.
 /// In particular, disk-backed mappings under Wine are never eligible even
@@ -752,7 +758,13 @@ static STATS_SECTIONS: AtomicU64 = AtomicU64::new(0);
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
-    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != section);
+    let whole = {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        v.committed.retain(|c| c.0 != section);
+        let at = v.whole.iter().position(|w| w.0 == section);
+        at.map(|i| v.whole.swap_remove(i).1)
+    };
     crate::alias_rt::section_gone(section);
     // Nothing of ours may outlive the section: both inplace and port regions
     // over it are forgotten here (views stay mapped while placed buffers hold them).
@@ -761,13 +773,20 @@ pub fn title_memory_section_gone(section: usize) {
         regions.retain(|r| r.section != section);
     }
     crate::port::section_gone(section);
-    let whole = {
-        let mut v = views_mut();
-        v.sections.retain(|s| s.0 != section);
-        v.committed.retain(|c| c.0 != section);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+    let gone_heaps = {
+        let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        let mut gone = Vec::new();
+        while i < heaps.len() {
+            if heaps[i].0 == section {
+                gone.push(heaps.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        gone
     };
+    drop(gone_heaps);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -1196,6 +1215,9 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
 /// placed over it opens the whole section, which locks no pages, so the
 /// in-place byte cap ([`most`]) is not for it.
 fn committed_run(at: usize, len: usize) -> bool {
+    if SECTION_REFUSED.load(Ordering::Relaxed) {
+        return false;
+    }
     let v = views();
     let Some((first, _, section, _)) = importable_stretch_in(&v, at, len) else {
         return false;

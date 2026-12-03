@@ -173,15 +173,31 @@ fn retire_uavs_at(buffers: Vec<(ID3D12Resource, u64)>, started: u64, finished: u
         .push_back((started, buffers));
 }
 
-/// Drains UAV batches whose in-flight submission fence `finished` has completed.
+/// Splits `retired` into batches whose fence `at <= finished` (returned) and
+/// still-in-flight batches (kept in `retired`), regardless of queue order.
+fn take_ready_batches<T>(retired: &mut VecDeque<(u64, T)>, finished: u64) -> Vec<T> {
+    if !retired.iter().any(|(at, _)| *at <= finished) {
+        return Vec::new();
+    }
+    let mut ready = Vec::new();
+    let mut keep = VecDeque::with_capacity(retired.len());
+    for (at, list) in retired.drain(..) {
+        if at <= finished {
+            ready.push(list);
+        } else {
+            keep.push_back((at, list));
+        }
+    }
+    *retired = keep;
+    ready
+}
+
+/// Drains UAV batches whose in-flight submission fence `finished` has completed,
+/// regardless of queue order (concurrent `retire_uavs` calls can enqueue out of order).
 pub(super) fn drain_retired_uavs(finished: u64) {
     let ready: Vec<Vec<(ID3D12Resource, u64)>> = {
         let mut retired = RETIRED_UAVS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).map(|(_, list)| list).collect()
+        take_ready_batches(&mut retired, finished)
     };
     for list in ready {
         give_uavs(list);
@@ -312,6 +328,22 @@ mod tests {
         assert_eq!(uav_bucket_size((16 << 20) + 1), (16 << 20) + (64 << 10));
         assert_eq!(CARD_BUDGET_BYTES, 64 << 10);
         assert_eq!(BATCH_ARGS_BYTES, 64 << 10);
+    }
+
+    #[test]
+    fn drain_takes_completed_batches_regardless_of_queue_order() {
+        let mut retired = VecDeque::from([(12, "later"), (5, "first"), (8, "second"), (10, "third")]);
+        assert_eq!(take_ready_batches(&mut retired, 4), Vec::<&str>::new());
+        assert_eq!(retired.len(), 4);
+
+        assert_eq!(take_ready_batches(&mut retired, 8), vec!["first", "second"]);
+        assert_eq!(retired, VecDeque::from([(12, "later"), (10, "third")]));
+
+        assert_eq!(take_ready_batches(&mut retired, 10), vec!["third"]);
+        assert_eq!(retired, VecDeque::from([(12, "later")]));
+
+        assert_eq!(take_ready_batches(&mut retired, 12), vec!["later"]);
+        assert!(retired.is_empty());
     }
 
     #[test]

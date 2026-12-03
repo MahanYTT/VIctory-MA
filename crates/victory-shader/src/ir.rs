@@ -135,9 +135,12 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    if vgprs > MAX_VGPRS {
+        return Err(ShaderError::Malformed("IR VGPR count exceeds register capacity"));
+    }
     let mut list = gfx10::decode(code)?;
     // A folded program's VGPR bases (`crate::fold`)
-    let bases = crate::fold::vgpr_bases(code);
+    let bases = crate::fold::vgpr_bases(code)?;
     if !bases.is_empty() {
         for inst in &mut list {
             if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
@@ -160,6 +163,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             list[..list.partition_point(|i| i.offset < at)].last()
         })?;
         if let Flow::Jump(t) | Flow::Branch(t) = flow {
+            // A far jump is resolved again here with the complete decoded
+            // instruction list. It must still point at an instruction.
+            if list.binary_search_by_key(&t, |i| i.offset).is_err() {
+                return Err(isa(inst.offset, "branch target is not a decoded instruction"));
+            }
             leaders.push(t);
         }
         if flow != Flow::Next
@@ -1200,7 +1208,8 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     let mut seen = vec![false; blocks.len()];
     let mut post = Vec::with_capacity(blocks.len());
     let mut stack = vec![(0, 0)];
-    seen[0] = true;
+    let Some(entry) = seen.first_mut() else { return post };
+    *entry = true;
     while let Some(top) = stack.last_mut() {
         let (b, i) = *top;
         top.1 += 1;
@@ -1933,7 +1942,7 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if reg + u16::from(dwords) > MAX_VGPRS {
+            if reg.checked_add(u16::from(dwords)).is_none_or(|end| end > MAX_VGPRS) {
                 return Err(());
             }
             out.extend((0..dwords).map(|i| Reg::V(reg + u16::from(i))));
@@ -1952,6 +1961,14 @@ mod tests {
     use super::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn refuses_out_of_range_vector_registers() {
+        let code = S_ENDPGM.to_le_bytes();
+        assert!(build(&code, false, MAX_VGPRS + 1).is_err());
+        let op = Operand::Vector { reg: u16::MAX, dwords: 2 };
+        assert!(add_regs(&op, 1, &mut Vec::new()).is_err());
+    }
 
     /// [`members`] gives what a test of every place gives, in the same order:
     /// for no register, every one, and random sets of a few to many.

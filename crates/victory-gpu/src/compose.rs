@@ -43,10 +43,14 @@ impl Placement {
     /// The shader's constants: the source as texture coordinates, then the
     /// place on the screen.
     pub(crate) fn uv(&self, width: u64, height: u32) -> [f32; 8] {
-        let [w, h] = [width as f32, height as f32];
-        let source = self.source.map_or([0.0, 0.0, 1.0, 1.0], |[l, t, r, b]| {
-            [l as f32 / w, t as f32 / h, r as f32 / w, b as f32 / h]
-        });
+        let source = if width == 0 || height == 0 {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            let [w, h] = [width as f32, height as f32];
+            self.source.map_or([0.0, 0.0, 1.0, 1.0], |[l, t, r, b]| {
+                [l as f32 / w, t as f32 / h, r as f32 / w, b as f32 / h]
+            })
+        };
         let dest = self.dest.unwrap_or([0.0, 0.0, 1.0, 1.0]);
         [source[0], source[1], source[2], source[3], dest[0], dest[1], dest[2], dest[3]]
     }
@@ -163,11 +167,14 @@ fn ensure_ring_plane(
     flags: D3D12_RESOURCE_FLAGS,
     what: &str,
 ) -> Option<ID3D12Resource> {
-    if item.size != size {
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    if item.size != size || item.texture.is_none() {
         if let Some(old) = item.texture.take() {
             crate::host::retire(old);
         }
-        item.size = size;
+        item.size = [0, 0];
         match crate::streamline::texture(
             &host.device,
             size,
@@ -175,7 +182,10 @@ fn ensure_ring_plane(
             flags,
             D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
         ) {
-            Ok(texture) => item.texture = Some(texture),
+            Ok(texture) => {
+                item.size = size;
+                item.texture = Some(texture);
+            }
             Err(error) => tracing::warn!(%error, ?size, "could not allocate the {what}"),
         }
     }
@@ -412,6 +422,9 @@ impl Composer {
         back: &ID3D12Resource,
         size: (u32, u32),
     ) -> windows::core::Result<()> {
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(());
+        }
         self.ensure_slot(host, slot * 2)?;
         self.draw(host, slot * 2, list, base, overlay, (back, size), false);
         Ok(())
@@ -487,8 +500,8 @@ impl Composer {
             list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: i32::try_from(width).unwrap_or(i32::MAX),
+                bottom: i32::try_from(height).unwrap_or(i32::MAX),
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
@@ -1005,5 +1018,9 @@ mod placement_tests {
         assert_eq!(&uv[4..], &[0.0, 0.0, 1.0, 1.0]);
         let placed = Placement { source: None, dest: Some([0.25, 0.0, 0.75, 1.0]) };
         assert_eq!(placed.uv(8, 8), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
+        // Zero-dimension textures fall back to full-plane UVs rather than producing NaN/Inf.
+        assert!(part.uv(0, 1080).iter().all(|v| v.is_finite()));
+        assert!(part.uv(1920, 0).iter().all(|v| v.is_finite()));
+        assert_eq!(part.uv(0, 0), [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
     }
 }

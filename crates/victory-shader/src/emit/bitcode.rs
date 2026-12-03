@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::ShaderError;
+
 pub mod census;
 pub mod opt;
 
@@ -832,7 +834,12 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.try_write().expect("test bitcode")
+    }
+
+    pub fn try_write(&self) -> Result<Vec<u8>, ShaderError> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -1270,20 +1277,38 @@ struct Writer {
     bits: u32,
     /// Per open block: abbreviation width, index of its length word.
     stack: Vec<(u32, usize)>,
+    failed: bool,
 }
 
 impl Writer {
+    // The DXIL part has a 24-byte program header and a u32 byte count.
+    const MAX_WORDS: usize = (u32::MAX as usize - 24) / 4;
+
+    fn word(&mut self, word: u32) {
+        if self.failed {
+            return;
+        }
+        if self.words.len() == Self::MAX_WORDS || self.words.try_reserve(1).is_err() {
+            self.failed = true;
+        } else {
+            self.words.push(word);
+        }
+    }
+
     fn width(&self) -> u32 {
         self.stack.last().map_or(2, |b| b.0)
     }
 
     fn emit(&mut self, v: u64, width: u32) {
         // At most one word can fill: each emission starts with fewer than 32 bits.
-        debug_assert!(width <= 32 && v >> width == 0);
+        if width > 32 || v >> width != 0 {
+            self.failed = true;
+            return;
+        }
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.word(self.cur as u32);
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1300,7 +1325,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.word(self.cur as u32);
             self.cur = 0;
             self.bits = 0;
         }
@@ -1317,15 +1342,21 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
+        self.word(0);
         self.stack.push((width, self.words.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
-        let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let Some((_, start)) = self.stack.pop() else {
+            self.failed = true;
+            return;
+        };
+        if !self.failed {
+            // word() caps the stream at well under u32::MAX words.
+            self.words[start - 1] = (self.words.len() - start) as u32;
+        }
     }
 
     /// An unabbreviated record.
@@ -1338,15 +1369,37 @@ impl Writer {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> Result<Vec<u8>, ShaderError> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        if self.failed || !self.stack.is_empty() {
+            return Err(ShaderError::Malformed("invalid or oversized DXIL bitstream"));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.words.len() * 4)
+            .map_err(|_| ShaderError::Malformed("cannot allocate DXIL bitstream"))?;
+        bytes.extend(self.words.iter().flat_map(|w| w.to_le_bytes()));
+        Ok(bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_invalid_bitstream_fields_and_unbalanced_blocks() {
+        let mut w = Writer::default();
+        w.emit(256, 8);
+        assert!(w.finish().is_err());
+
+        let mut w = Writer::default();
+        w.enter(1, 3);
+        assert!(w.finish().is_err());
+
+        let mut w = Writer::default();
+        w.exit();
+        assert!(w.finish().is_err());
+    }
 
     #[test]
     fn vbr_and_blocks() {
@@ -1358,7 +1411,7 @@ mod tests {
         w.enter(8, 3);
         w.record(1, &[1]);
         w.exit();
-        let bytes = w.finish();
+        let bytes = w.finish().unwrap();
         // header word, length word, one record word, end word.
         assert_eq!(bytes.len() % 4, 0);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);

@@ -333,6 +333,24 @@ fn upscaler_mode(
     }
 }
 
+/// The host PC upscaler can take the title's FidelityFX path on either
+/// console. Experimental FSR 4 frame generation keeps the Series S scene
+/// at its stock 720p, even though its upscaler now creates a PC context.
+#[cfg(windows)]
+fn pc_upscaler_scale(
+    console: Console,
+    asked: victory_hle::streamline::Mode,
+    fsr4: bool,
+    series_s_enabled: bool,
+) -> Option<victory_hle::streamline::Mode> {
+    use victory_hle::streamline::Mode;
+    match console {
+        Console::SeriesX => Some(asked),
+        Console::SeriesS if series_s_enabled => Some(if fsr4 { Mode::Quality } else { asked }),
+        Console::SeriesS => None,
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -380,7 +398,10 @@ pub fn run(
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P", "VICTORY_NATIVE_ULTRAWIDE"]
         .iter()
         .any(|v| std::env::var(v).as_deref() == Ok("1"));
-    let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
+    let full_size_fits = matches!(console, Console::SeriesX)
+        && (output_1440p
+            || (heap_budget::rt_heap_asked(&heap_budget::SERIES_X).is_some()
+                && heap_budget::scene_pool_asked().is_some()));
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
         println!(
@@ -390,7 +411,39 @@ pub fn run(
         );
         asked.mode = mode;
     }
+    // Series S with the larger output (`VICTORY_NATIVE_1440P`, and `VICTORY_NATIVE_SIZE=3840x2160`)
+    // and DLSS: a scene no larger than the 1280x720 the title has room for.
+    let s_output = [native_1440p::width(), native_1440p::height()];
+    let s_larger = asked.series_s && asked.dlss && output_1440p;
+    let mode = if s_larger { asked.mode.for_series_s_output(s_output) } else { asked.mode };
+    if mode != asked.mode {
+        println!(
+            "upscaling      Series S at a {}x{} output: {} instead of {} (a scene of 1280x720 at most)",
+            s_output[0],
+            s_output[1],
+            mode.name(),
+            asked.mode.name()
+        );
+    }
+    let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = victory_hle::streamline::init(&asked);
+    if s_larger && !available.dlss {
+        // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
+        asked.mode = mode_asked;
+    }
+    // Series S with a larger output but no DLSS (not asked, off, or not available): the scene
+    // would be 2560x1440 and the title stops at boot with a scene of 1080 lines or more (cafe,
+    // #313). Keep the game's 1920x1080: the output patch is not written. Known here, before
+    // any patch: `available.dlss` is what `streamline::init` made of the files and the request.
+    if series_s_larger_output_left_out(asked.series_s, output_1440p, available.dlss) {
+        println!("display        Series S: VICTORY_NATIVE_1440P left out: a larger output needs DLSS (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
+        // SAFETY: nothing else runs yet; the later readers (the patch below, the draw path) see it unset.
+        unsafe {
+            for v in ["VICTORY_NATIVE_1440P", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_SIZE"] {
+                std::env::remove_var(v);
+            }
+        }
+    }
     let pc_fsr = execute
         && !available.dlss
         && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
@@ -405,17 +458,18 @@ pub fn run(
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    // Series X uses the existing startup scale patch only when the host upscaler passed preflight.
-    // Series S keeps its stock dimensions for FSR 4, and uses the title's FidelityFX path at
-    // the mode's scale for FSR 3 / PC FSR upscaling unless `VICTORY_PC_FSR_S=0`.
-    let pc_s = !victory_hle::streamline::fsr4_requested()
-        && std::env::var("VICTORY_PC_FSR_S").as_deref() != Ok("0");
-    let pc_mode = pc_fsr && (matches!(console, Console::SeriesX) || pc_s);
+    let pc_scale = if pc_fsr {
+        let fsr4 = victory_hle::streamline::fsr4_requested()
+            || std::env::var("VICTORY_MENU_FG_TYPE").as_deref() == Ok("fsr4");
+        pc_upscaler_scale(console, asked.mode, fsr4, std::env::var("VICTORY_PC_FSR_S").as_deref() != Ok("0"))
+    } else {
+        None
+    };
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        available.dlss || pc_mode,
+        available.dlss || available.framegen || available.fsr_framegen || pc_scale.is_some() || fsr_path,
+        available.dlss || pc_scale.is_some(),
         asked.series_s,
-        asked.mode,
+        pc_scale.unwrap_or(asked.mode),
     );
     if pc_fsr {
         let fg = match (pc_fg, victory_hle::streamline::fsr4_requested()) {
@@ -499,11 +553,12 @@ pub fn run(
     let native_1440p =
         render_1080p || ultrawide || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        // Series S: its UI pool grown as well (`native_1440p::prepare`).
+        let series_s = matches!(console, Console::SeriesS);
         if upscaler.is_some() && render_1080p && !ultrawide {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide)
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide, series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
@@ -522,14 +577,26 @@ pub fn run(
                     native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
+                cfg.cache_subdir(&format!(
+                    "images/native-{}x{}-upscaler-{}-sdr{}",
+                    native_1440p::width(),
+                    native_1440p::height(),
+                    mode.name(),
+                    if series_s { "-s" } else { "" }
+                ))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
-                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
+                cfg.cache_subdir(&format!(
+                    "images/{}-{}x{}-sdr{}",
+                    if render_1080p { "1080p-to" } else { "native" },
+                    native_1440p::width(),
+                    native_1440p::height(),
+                    if series_s { "-s" } else { "" }
+                ))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -584,18 +651,38 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
+    // Room for a full-size scene on Series X, or for a larger output on
+    // Series S (`heap_budget`): the title's render-target heap (both) and its
+    // scene pool (both) made bigger, each in a folder of its own beside
+    // the others.
     let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
-        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+    let rt_heap = if series_x { &heap_budget::SERIES_X } else { &heap_budget::SERIES_S };
+    // Series S at 3840x2160 with DLSS: the Series X's sizes unless others are asked for.
+    let s_4k = !series_x && s_larger && available.dlss && s_output == [3840, 2160];
+    if s_4k {
+        println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap).or(s_4k.then_some(heap_budget::S_4K_RT_HEAP)) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
                 image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
             }
             Err(e) => {
                 println!("memory         the render-target heap was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_s_asked().or(s_4k.then_some(heap_budget::S_4K_SCENE_POOL)).filter(|_| !series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
+            Ok(()) => {
+                println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
                 images
             }
         },
@@ -740,14 +827,16 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings only, nothing is detected: keyboard keys
-    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
-    // Xbox pictures otherwise. (Keys used to be drawn unless
-    // VICTORY_PROMPTS said otherwise, so players on a pad saw keys.)
-    if execute && keyboard_selected() {
-        show_keys_in_prompts(&image, build);
-    } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+    if execute {
+        let controls = std::env::var("VICTORY_CONTROLS").ok();
+        let prompts = std::env::var("VICTORY_PROMPTS").ok();
+        let mnk = std::env::var("VICTORY_MNK").ok();
+        let pad_present = victory_hle::modules::gameinput::playstation_pad_present;
+        if let Some(style) = prompt_style(controls.as_deref(), mnk.as_deref(), prompts.as_deref(), pad_present) {
+            redraw_prompts(&image, build, style);
+        } else {
+            println!("prompts        Xbox buttons");
+        }
     }
     // The known build's graphics heap, for `VICTORY_HEAP_TWIN=1` (with the
     // switch off, or for another build, nothing changes: `victory-gpu`'s `heap_twin`).
@@ -763,25 +852,29 @@ pub fn run(
         && let Some(cbv) = build.and_then(|b| b.cbv_align)
         && victory_hle::cbv_align_level() > 0
     {
-        use victory_loader::cbv_align::{Detour, Plan, Swap, install};
-        let swap = |p: &victory_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
-        let plan = Plan {
-            pool: cbv.pool.iter().map(swap).collect(),
-            view_block: Some(swap(&cbv.view_block)),
-            heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
-            heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
-        };
-        let level = victory_hle::cbv_align_level();
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the original executable's hash matched this build; the
-        // image stays mapped and nothing of it has run yet.
-        let done = unsafe { install(image.base(), size, level, &plan) };
-        println!(
-            "constants      at 256 bytes (VICTORY_CBV_ALIGN={level}): {} of {} pool places{}",
-            done.pool,
-            plan.pool.len(),
-            if level >= 2 { format!(", per-view block {}, material heap {}", if done.view_block { "changed" } else { "left" }, if done.heap { "changed" } else { "left" }) } else { String::new() }
-        );
+        if !victory_hle::mapped_card_memory() {
+            println!("constants      at 256 bytes left off: card memory cannot be mapped (Resizable BAR off or no GPU upload heaps)");
+        } else {
+            use victory_loader::cbv_align::{Detour, Plan, Swap, install};
+            let swap = |p: &victory_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
+            let plan = Plan {
+                pool: cbv.pool.iter().map(swap).collect(),
+                view_block: Some(swap(&cbv.view_block)),
+                heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+                heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
+            };
+            let level = victory_hle::cbv_align_level();
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the original executable's hash matched this build; the
+            // image stays mapped and nothing of it has run yet.
+            let done = unsafe { install(image.base(), size, level, &plan) };
+            println!(
+                "constants      at 256 bytes (VICTORY_CBV_ALIGN={level}): {} of {} pool places{}",
+                done.pool,
+                plan.pool.len(),
+                if level >= 2 { format!(", per-view block {}, material heap {}", if done.view_block { "changed" } else { "left" }, if done.heap { "changed" } else { "left" }) } else { String::new() }
+            );
+        }
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -922,10 +1015,26 @@ pub fn run(
     Ok(())
 }
 
-/// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD
-/// (`VICTORY_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`VICTORY_MNK=1`).
-fn keyboard_selected() -> bool {
-    keyboard_selected_by(std::env::var("VICTORY_CONTROLS").ok().as_deref(), std::env::var("VICTORY_MNK").ok().as_deref())
+/// Input settings win over HID detection. The title reads its icon movie
+/// once, so controller changes take effect at the next start.
+fn prompt_style(
+    controls: Option<&str>,
+    mnk: Option<&str>,
+    prompts: Option<&str>,
+    pad_present: impl FnOnce() -> bool,
+) -> Option<victory_game::prompts::Style> {
+    use victory_game::prompts::Style;
+    let asked = |family| prompts.is_some_and(|p| p.trim().eq_ignore_ascii_case(family));
+    if !asked("xbox") && keyboard_selected_by(controls, mnk) {
+        Some(Style::KeyCaps)
+    } else if controls.is_some_and(|c| c.eq_ignore_ascii_case("dualsense"))
+        || asked("playstation")
+        || !asked("xbox") && pad_present()
+    {
+        Some(Style::PlayStation)
+    } else {
+        None
+    }
 }
 
 fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
@@ -934,7 +1043,19 @@ fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod prompt_choice_tests {
-    use super::keyboard_selected_by;
+    use super::{keyboard_selected_by, prompt_style};
+    use victory_game::prompts::Style;
+
+    #[test]
+    fn startup_detects_playstation_unless_settings_choose_prompts() {
+        assert_eq!(prompt_style(None, None, None, || true), Some(Style::PlayStation));
+        assert_eq!(prompt_style(None, None, Some("auto"), || false), None);
+        let offline = || panic!("an explicit choice should skip HID detection");
+        assert_eq!(prompt_style(None, Some("1"), None, offline), Some(Style::KeyCaps));
+        assert_eq!(prompt_style(None, None, Some(" Xbox "), offline), None);
+        assert_eq!(prompt_style(Some("dualsense"), None, None, offline), Some(Style::PlayStation));
+        assert_eq!(prompt_style(None, None, Some("PlayStation"), offline), Some(Style::PlayStation));
+    }
 
     /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
     #[test]
@@ -948,29 +1069,45 @@ mod prompt_choice_tests {
     }
 }
 
+#[cfg(all(windows, test))]
+#[test]
+fn pc_upscaling_uses_stock_series_s_dimensions_with_fsr4_framegeneration() {
+    use victory_hle::streamline::Mode;
+    assert_eq!(pc_upscaler_scale(Console::SeriesS, Mode::Performance, true, true), Some(Mode::Quality));
+    assert_eq!(pc_upscaler_scale(Console::SeriesS, Mode::Performance, false, true), Some(Mode::Performance));
+    assert_eq!(pc_upscaler_scale(Console::SeriesS, Mode::Performance, true, false), None);
+    assert_eq!(pc_upscaler_scale(Console::SeriesX, Mode::Performance, true, false), Some(Mode::Performance));
+}
+
 #[cfg(windows)]
-fn show_keys_in_prompts(
+fn redraw_prompts(
     image: &victory_loader::LoadedImage,
     build: Option<&victory_game::KnownBuild>,
+    style: victory_game::prompts::Style,
 ) {
     let Some(build) = build else {
-        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        println!("prompts        Xbox buttons: prompt replacement requires a known build");
         return;
     };
-    if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
-        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
-        return;
-    }
-    // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in
-    // pad's own keys whatever was bound. Read once, here: a key bound while playing
-    // shows after the next start.
-    if let Some(keys) = victory_hle::modules::gameinput::prompt_keys() {
-        victory_game::prompts::use_bound_keys(keys);
-    }
+    let family = match style {
+        victory_game::prompts::Style::KeyCaps => {
+            if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
+                println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+                return;
+            }
+            // Read the bindings once, before the title opens its icon movie.
+            if let Some(keys) = victory_hle::modules::gameinput::prompt_keys() {
+                victory_game::prompts::use_bound_keys(keys);
+            }
+            let _ = victory_game::prompts::use_key_layout(victory_hle::modules::gameinput::layout_key);
+            "keyboard keys"
+        }
+        victory_game::prompts::Style::PlayStation => "PlayStation buttons",
+    };
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
-    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
-        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts, style) } {
+        Ok(()) => println!("prompts        {family}: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
 }
@@ -1463,6 +1600,26 @@ mod absent_tests {
         let wanted = |dll: &str| dll.starts_with("Title");
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
         assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+/// Whether Series S's larger output (`VICTORY_NATIVE_1440P`, `VICTORY_RENDER_1080P`) is left out:
+/// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
+/// a scene of 1080 lines or more). Series X is not affected.
+fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
+    series_s && output_1440p && !dlss_available
+}
+
+#[cfg(test)]
+mod larger_output_tests {
+    use super::series_s_larger_output_left_out as left_out;
+
+    #[test]
+    fn series_s_larger_output_needs_dlss() {
+        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS: left out");
+        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS: applied");
+        assert!(!left_out(false, true, false), "Series X, no DLSS: unchanged");
+        assert!(!left_out(true, false, false), "Series S, no larger output asked: nothing to leave out");
     }
 }
 

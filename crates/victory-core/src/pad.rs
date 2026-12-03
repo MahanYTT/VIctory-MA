@@ -97,9 +97,52 @@ pub const fn fallback_key(control: PadControl) -> u8 {
     }
 }
 
+/// The set-1 scan code of a US QWERTY letter key (`b'A'..=b'Z'`), so input
+/// and keyboard prompts can translate physical key positions to the player's
+/// active keyboard layout (for example, W/A/S/D to Z/Q/S/D on AZERTY).
+#[must_use]
+pub const fn letter_scan_code(vk: u8) -> Option<u32> {
+    Some(match vk {
+        b'Q' => 0x10,
+        b'W' => 0x11,
+        b'E' => 0x12,
+        b'R' => 0x13,
+        b'T' => 0x14,
+        b'Y' => 0x15,
+        b'U' => 0x16,
+        b'I' => 0x17,
+        b'O' => 0x18,
+        b'P' => 0x19,
+        b'A' => 0x1E,
+        b'S' => 0x1F,
+        b'D' => 0x20,
+        b'F' => 0x21,
+        b'G' => 0x22,
+        b'H' => 0x23,
+        b'J' => 0x24,
+        b'K' => 0x25,
+        b'L' => 0x26,
+        b'Z' => 0x2C,
+        b'X' => 0x2D,
+        b'C' => 0x2E,
+        b'V' => 0x2F,
+        b'B' => 0x30,
+        b'N' => 0x31,
+        b'M' => 0x32,
+        _ => return None,
+    })
+}
+
+/// The set-1 scan code of `control` on the keyboard's stand-in gamepad when it
+/// is a letter key; `None` for non-letter keys (Esc, Tab, Enter, Back, arrows).
+#[must_use]
+pub const fn fallback_scan_code(control: PadControl) -> Option<u32> {
+    letter_scan_code(fallback_key(control))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PadControl, fallback_key};
+    use super::{PadControl, fallback_key, fallback_scan_code, letter_scan_code};
 
     #[test]
     fn every_control_has_a_key_of_its_own() {
@@ -108,5 +151,16 @@ mod tests {
         keys.dedup();
 
         assert_eq!(keys.len(), 24);
+    }
+
+    #[test]
+    fn letter_scan_codes_cover_all_us_letters_uniquely() {
+        let mut scans: Vec<u32> = (b'A'..=b'Z').map(|vk| letter_scan_code(vk).unwrap()).collect();
+        scans.sort_unstable();
+        scans.dedup();
+        assert_eq!(scans.len(), 26);
+        assert_eq!(fallback_scan_code(PadControl::LeftStickUp), Some(0x11));
+        assert_eq!(fallback_scan_code(PadControl::LeftStickLeft), Some(0x1E));
+        assert_eq!(fallback_scan_code(PadControl::A), None);
     }
 }

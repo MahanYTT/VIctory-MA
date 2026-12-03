@@ -89,7 +89,7 @@ impl Contention {
         if busy {
             self.active = true;
             self.quiet_since = None;
-        } else if self.active && now - *self.quiet_since.get_or_insert(now) >= 2 * SECOND {
+        } else if self.active && now.saturating_sub(*self.quiet_since.get_or_insert(now)) >= 2 * SECOND {
             self.active = false;
         }
     }
@@ -138,17 +138,17 @@ pub(crate) fn presented() {
     if let Some(&(last, _)) = samples.window.back()
         && samples.contention.active
     {
-        samples.mode_us += now - last;
+        samples.mode_us = samples.mode_us.saturating_add(now.saturating_sub(last));
     }
     samples.window.push_back((now, waited));
-    while samples.window.get(1).is_some_and(|&(at, _)| now - at >= SECOND) {
+    while samples.window.get(1).is_some_and(|&(at, _)| now.saturating_sub(at) >= SECOND) {
         samples.window.pop_front();
     }
     if let Some(&(start, waited_then)) = samples.window.front() {
-        samples.contention.update(now, contended(waited.wrapping_sub(waited_then), now - start, wait_pct()));
+        samples.contention.update(now, contended(waited.wrapping_sub(waited_then), now.saturating_sub(start), wait_pct()));
     }
     CONTENDED.store(samples.contention.active, Relaxed);
-    if now - samples.reported >= 5 * SECOND {
+    if now.saturating_sub(samples.reported) >= 5 * SECOND {
         samples.reported = now;
         tracing::info!(
             active = samples.contention.active,
@@ -165,7 +165,7 @@ fn reservation(in_flight: u64, bytes: u64, limit: u64) -> Option<u64> {
 }
 
 fn remaining_gap(now: u64, last: Option<u64>, gap: u64) -> u64 {
-    last.map_or(0, |last| gap.saturating_sub(now - last))
+    last.map_or(0, |last| gap.saturating_sub(now.saturating_sub(last)))
 }
 
 /// Shared only by the two COPY workers, at queue submission itself. A
@@ -468,7 +468,7 @@ impl Worker {
                     SPACED_BATCHES.fetch_add(1, Relaxed);
                     let began = crate::host::now_us();
                     while admit() && CONTENDED.load(Relaxed) {
-                        let left = gap.saturating_sub(crate::host::now_us() - began);
+                        let left = gap.saturating_sub(crate::host::now_us().saturating_sub(began));
                         if left == 0 {
                             break;
                         }
@@ -793,5 +793,18 @@ mod tests {
         assert!(!job.staging.uploaded.load(Relaxed));
         assert!(!ran.load(Acquire));
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn remaining_gap_and_contention_handle_non_monotonic_timestamps() {
+        assert_eq!(remaining_gap(100, Some(200), 500), 500);
+        let mut c = Contention::default();
+        c.update(1000, true);
+        c.update(1500, false);
+        // Timestamp moving backwards must not panic or clear contention early.
+        c.update(1200, false);
+        assert!(c.active);
+        c.update(1500 + 2 * SECOND, false);
+        assert!(!c.active);
     }
 }

@@ -555,11 +555,11 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+/// An execution reading arguments a shader wrote since the last clamp
+/// ([`HostList::batch_written`]) opens its own batch.
 ///
 /// `VICTORY_INDIRECT_BATCH=3`: as 2, but neither the title's waits nor its
-/// draws end the batch: an execution whose record lies in a range shaders
-/// were declared to write since the pass ([`HostList::batch_written`])
-/// opens a new one. After a shader that stores by address (it may write
+/// draws end the batch. After a shader that stores by address (it may write
 /// anywhere) the batch ends as with 2.
 pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -569,6 +569,16 @@ pub(crate) fn batches() -> u8 {
         Ok("3") => 3,
         _ => 1,
     })
+}
+
+fn batch_tracks_writes(mode: u8) -> bool {
+    mode >= 2
+}
+
+#[cfg(test)]
+#[test]
+fn both_relaxed_batch_modes_track_dispatch_writes() {
+    assert_eq!([0, 1, 2, 3].map(batch_tracks_writes), [false, false, true, true]);
 }
 
 /// Whether a full wait (a title barrier on buffers, a pipeline sync or
@@ -2192,6 +2202,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         snapshot.for_each(|(shadow, from, to)| {
             crate::shadow::heap_used(&shadow);
             bytes += to - from;
+            if shadow.in_place() {
+                return;
+            }
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -2213,6 +2226,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         snapshot.for_each(|(shadow, from, to)| {
             crate::shadow::heap_used(&shadow);
             bytes += to - from;
+            if shadow.in_place() {
+                return;
+            }
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         });
@@ -3110,22 +3126,15 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n_heaps = 0;
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if n_heaps > 0 {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
-            }
+            let (Some(view), Some(sampler)) = (view_heap, sampler_heap) else {
+                self.host_heaps_set = false;
+                once!("descriptor heap unavailable; skipping draw or dispatch until both heaps can be bound");
+                return false;
+            };
+            list.keep(&view);
+            list.keep(&sampler);
+            // SAFETY: an open list, with both shader-visible heaps ready.
+            unsafe { l.SetDescriptorHeaps(&[Some(view), Some(sampler)]) };
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
@@ -3811,6 +3820,10 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
+        // (`VICTORY_THIN_HEAP_ORDER`: opened before the frame's pass is
+        // marked done, held until what it finds is queued for the next
+        // submission, `crate::host::heap_order`.)
+        let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -3819,16 +3832,24 @@ impl State {
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
                 })
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(open) = ordered {
+                    crate::host::heap_order::push(open, &found);
+                }
+                found
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            let found = heap_buffer_pass(heap, host, frame);
+            if let Some(open) = ordered {
+                crate::host::heap_order::push(open, &found);
+            }
+            for (shadow, from, to) in found {
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -3927,7 +3948,9 @@ impl State {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&*view)) {
                         let resource = resource as This;
-                        let Ok(texture) = crate::resource::host_resource_for_upload(resource) else {
+                        let Ok(texture) = crate::resource::with_bake_fallback(|| {
+                            crate::resource::host_resource_for_upload(resource)
+                        }) else {
                             host.restore_pending_list_flip(item);
                             continue;
                         };
@@ -4140,7 +4163,7 @@ impl State {
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(texture) = crate::resource::with_bake_fallback(|| crate::resource::host_resource(resource)) else {
                 // The host refused it (its creation failed).
                 n[8] += 1;
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
@@ -4602,9 +4625,17 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: open from before
+        // slots are taken out of the queue until the pass ends, so that a
+        // submission claims the uploads it records ahead of a list that
+        // reads a slot it took out (`crate::texture::hoist`).
+        let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        if due.is_empty() {
+            drop(hoisting.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -5551,17 +5582,16 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// surfaces, left out when the title's rays find nothing to hit: ray tracing off (no
+    /// structure builder, no hardware ray tracing, [`crate::pipeline::rays_found`]).
+    /// `VICTORY_RAYMISS_KEEP=1` runs it always, `0` never.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !ASKED
+                .get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").map(|v| v != "0"))
+                .unwrap_or_else(crate::pipeline::rays_found)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7333,7 +7363,10 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        // The last of three meshlet dispatches reads arguments written by
+        // the first two, even with no title wait (Arc A770, docs/arc-a770.md).
+        let track_writes = batch_tracks_writes(batches());
+        if track_writes && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -7354,7 +7387,7 @@ impl State {
         self.root_cache.side_changed(true);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if track_writes {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))
@@ -7398,7 +7431,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and transparent surfaces: ray tracing off or VICTORY_RAYMISS_KEEP=0 (=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -8271,13 +8304,19 @@ fn constant_direct(view: &View) -> bool {
     let &View::Constant(address, size) = view else {
         return false;
     };
-    let bytes = u64::from(size).next_multiple_of(256).max(256);
-    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+    const LARGEST: u64 = 64 << 10;
+    let bytes = u64::from(size).min(LARGEST).next_multiple_of(256);
+    bytes > 0
+        && address.is_multiple_of(256)
+        && crate::heap_twin::has_constants_at(address, bytes).is_some_and(|gpu| gpu.is_multiple_of(256))
 }
 
 /// Whether every constant buffer view of `group`'s table at `table` reads in
 /// the twin ([`constant_direct`]).
 fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
+    if !group.indexed.is_empty() {
+        return false;
+    }
     group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         crate::descriptor::view(handle).is_some_and(|view| constant_direct(&view))

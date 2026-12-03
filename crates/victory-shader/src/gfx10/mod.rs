@@ -20,7 +20,7 @@ mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::ShaderError;
 
@@ -86,13 +86,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     let mut found = BTreeMap::new();
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while !found.contains_key(&offset) {
+        while let Entry::Vacant(slot) = found.entry(offset) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
-            let flow = control(&inst, code.len(), |at| {
-                found.range(..at).next_back().map(|(_, i)| i)
-            })?;
-            found.insert(offset, inst);
+            let flow = flow(&inst, next, code.len())?;
+            let is_setpc = flow == Flow::Stop && inst.name() == Some("s_setpc_b64");
+            slot.insert(inst);
+            let flow = if is_setpc {
+                far_jump(
+                    |at| found.range(..at).next_back().map(|(_, i)| i),
+                    &found[&offset],
+                    code.len(),
+                )?
+                .map_or(Flow::Stop, Flow::Jump)
+            } else {
+                flow
+            };
             match flow {
                 Flow::Next => offset = next,
                 Flow::Stop => break,
@@ -296,11 +305,19 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         }
     };
     let opcode = opcode as u16;
+    let bytes = offset
+        .checked_add(4 * len)
+        .and_then(|end| code.get(offset..end))
+        .ok_or(isa(offset, "instruction runs past the end of the code"))?;
+    let words = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
     Ok(Instruction {
         offset,
         encoding,
         opcode,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
         vgpr_base: (0, 0),
         name: name(encoding, opcode),
     })

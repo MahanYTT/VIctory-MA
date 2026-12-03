@@ -527,19 +527,24 @@ fn fit(sizes: impl Iterator<Item = u64>, size: u64) -> Option<usize> {
 /// a step each they would never take more than a step past what they need,
 /// but [`Own::record`], its scatter pass and the copy queue's copy of
 /// [`Own::source`] (`upq`) each address one buffer.
-fn made_for(size: u64) -> u64 {
+fn checked_made_for(size: u64) -> Option<u64> {
     let size = size.max(LEAST);
     if size <= STEP {
-        size.next_power_of_two()
+        size.checked_next_power_of_two()
     } else if size <= BIG {
-        size.next_multiple_of(STEP)
+        size.checked_next_multiple_of(STEP)
     } else {
-        size.next_multiple_of(64 << 10)
+        size.checked_next_multiple_of(64 << 10)
     }
 }
 
+#[cfg(test)]
+fn made_for(size: u64) -> u64 {
+    checked_made_for(size).unwrap_or(u64::MAX)
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    let need = made_for(size);
+    let need = checked_made_for(size)?;
     let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
@@ -954,15 +959,16 @@ fn plan_dirty_ranges<'a>(
         let mut chunk_words = 0usize;
         let mut chunk_rel_words = 0usize;
         for (idx, &(a, b)) in ranges.iter().enumerate() {
-            let len = b - a;
+            let len = b.saturating_sub(a);
             if short(a, len) {
                 let w = len / 4;
-                words += w;
-                chunk_words += w;
+                words = words.saturating_add(w);
+                chunk_words = chunk_words.saturating_add(w);
             } else {
                 plan.runs.push((a, at, len));
-                at += (len as u64).next_multiple_of(32);
-                total_run_bytes += len as u64;
+                let step = (len as u64).checked_next_multiple_of(32).unwrap_or(u64::MAX);
+                at = at.saturating_add(step);
+                total_run_bytes = total_run_bytes.saturating_add(len as u64);
             }
             if idx + 1 - chunk_start == RUNS_AT_A_TIME || idx + 1 == ranges.len() {
                 if chunk_words > 0 {
@@ -974,9 +980,13 @@ fn plan_dirty_ranges<'a>(
             }
         }
         let runs_len = plan.runs.len() - runs_start;
-        total_pair_words += words as u64;
-        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        total_pair_words = total_pair_words.saturating_add(words as u64);
+        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, u32::try_from(words).unwrap_or(u32::MAX)) });
+        let pair_bytes = (words as u64)
+            .saturating_mul(8)
+            .checked_next_multiple_of(16)
+            .unwrap_or(u64::MAX);
+        at = at.saturating_add(pair_bytes);
     }
     PlanSummary {
         used: at,
@@ -1955,5 +1965,12 @@ mod tests {
             words
         };
         assert_eq!(actual, expected, "changed words and untouched neighbors");
+    }
+
+    #[test]
+    fn checked_made_for_rejects_near_max_overflow() {
+        assert_eq!(checked_made_for(u64::MAX), None);
+        assert_eq!(checked_made_for(u64::MAX - (64 << 10) + 2), None);
+        assert_eq!(checked_made_for(LEAST), Some(LEAST));
     }
 }

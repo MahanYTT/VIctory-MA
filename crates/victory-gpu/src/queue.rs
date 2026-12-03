@@ -914,14 +914,18 @@ fn placement(parameters: *const Plane, index: usize, texture: This) -> crate::co
     {
         let mut rect = [0; 16];
         if crate::host::read_into(plane.source_rects.cast(), &mut rect) {
-            let r: [i32; 4] = std::array::from_fn(|i| i32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+            let r: [i32; 4] = std::array::from_fn(|i| {
+                i32::from_ne_bytes([rect[i * 4], rect[i * 4 + 1], rect[i * 4 + 2], rect[i * 4 + 3]])
+            });
             whole.source = source_rect(r, width, height);
         }
     }
     if !plane.destination.is_null() {
         let mut rect = [0; 16];
         if crate::host::read_into(plane.destination.cast(), &mut rect) {
-            let r: [f32; 4] = std::array::from_fn(|i| f32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+            let r: [f32; 4] = std::array::from_fn(|i| {
+                f32::from_ne_bytes([rect[i * 4], rect[i * 4 + 1], rect[i * 4 + 2], rect[i * 4 + 3]])
+            });
             whole.dest = dest_rect(r);
         }
     }
@@ -1681,6 +1685,44 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Applies one `PageBatch`'s ranges to `map`, rejecting `u64` address
+/// wraparound in destination or pool offsets instead of panicking or mapping
+/// wrapped addresses.
+fn apply_page_ranges(
+    destination: u64,
+    ranges: &[PageRange],
+    pool: u64,
+    pool_pages: u32,
+    map: &mut impl FnMut(u64, u64, u64) -> bool,
+) -> bool {
+    let mut ok = true;
+    let mut at = destination;
+    for r in ranges {
+        let len = u64::from(r.count) * PAGE;
+        let Some(next_at) = at.checked_add(len) else {
+            return false;
+        };
+        let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+        ok &= match r.kind {
+            0 if inside(r.count) => match pool.checked_add(u64::from(r.start) * PAGE) {
+                Some(source) if source.checked_add(len).is_some() => map(at, source, len),
+                _ => false,
+            },
+            1 if inside(1) => match pool.checked_add(u64::from(r.start) * PAGE) {
+                Some(source) if source.checked_add(PAGE).is_some() => {
+                    (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE))
+                }
+                _ => false,
+            },
+            2 => map(at, 0, len),
+            3 => true,
+            _ => false,
+        };
+        at = next_at;
+    }
+    ok
+}
+
 /// Contiguous `(address, bytes)` spans of `ranges` from `destination` on that
 /// change page mappings (`kind <= 2`), leaving out ranges left as they are
 /// (`kind == 3`).
@@ -1814,20 +1856,7 @@ extern "system" fn copy_page_mappings(
         }
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
-            at += len;
-        }
+        ok &= apply_page_ranges(b.destination, ranges, pool, pool_pages, &mut map);
     }
     if let Some(many) = many {
         ok &= many(&gathered);
@@ -2316,5 +2345,45 @@ mod tests {
                 (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
             ]
         );
+    }
+
+    #[test]
+    fn apply_page_ranges_rejects_destination_and_pool_overflow() {
+        let mut mapped = Vec::new();
+        // Destination wraps past u64::MAX.
+        assert!(!apply_page_ranges(
+            u64::MAX - PAGE + 1,
+            &[PageRange { kind: 2, start: 0, count: 2 }],
+            0x1000_0000,
+            16,
+            &mut |to, from, len| {
+                mapped.push((to, from, len));
+                true
+            },
+        ));
+        assert!(mapped.is_empty());
+
+        // Pool address wraps past u64::MAX for kind 0, but kind 2/3 ignore pool.
+        assert!(!apply_page_ranges(
+            0x2000_0000,
+            &[PageRange { kind: 0, start: 2, count: 1 }],
+            u64::MAX - PAGE,
+            16,
+            &mut |to, from, len| {
+                mapped.push((to, from, len));
+                true
+            },
+        ));
+        assert!(apply_page_ranges(
+            0x2000_0000,
+            &[PageRange { kind: 2, start: 2, count: 1 }],
+            u64::MAX - PAGE,
+            16,
+            &mut |to, from, len| {
+                mapped.push((to, from, len));
+                true
+            },
+        ));
+        assert_eq!(mapped, vec![(0x2000_0000, 0, PAGE)]);
     }
 }

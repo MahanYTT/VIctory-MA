@@ -630,7 +630,9 @@ fn main() -> Result<()> {
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         let own_console = play::console_is_ours();
-        let done = play::prepare(options).and_then(|ready| {
+        let done = play::prepare(options)
+            .inspect_err(play::record_startup_error)
+            .and_then(|ready| {
             // Explicit opt-in can remove shader caches made by an earlier translator.
             play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
@@ -644,6 +646,7 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
+            print_home_fallback_notice();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
@@ -828,6 +831,7 @@ fn main() -> Result<()> {
 
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
+    print_home_fallback_notice();
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
@@ -877,12 +881,29 @@ fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
     !all && (requested || recorded)
 }
 
+#[cfg(windows)]
+fn print_home_fallback_notice() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(notice) = victory_core::config::fallback_notice() {
+        SAID.call_once(|| eprintln!("{notice}"));
+    }
+}
+
+#[cfg(not(windows))]
+fn print_home_fallback_notice() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(notice) = victory_core::config::fallback_notice() {
+        SAID.call_once(|| eprintln!("{notice}"));
+    }
+}
+
 /// Paths given on the command line, or the configured game + test titles.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
     let cfg = victory_core::Config::load()?;
+    print_home_fallback_notice();
     let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
     anyhow::ensure!(
         !all.is_empty(),

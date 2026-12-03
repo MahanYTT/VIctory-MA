@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -155,6 +155,16 @@ struct Checks<'a> {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// Checks that every input root exists before walking it (`WalkDir` errors on
+/// missing roots are otherwise dropped by `filter_map(Result::ok)`).
+fn check_roots(paths: &[PathBuf]) -> Result<()> {
+    for root in paths {
+        std::fs::metadata(root)
+            .with_context(|| format!("input path not found: {}", root.display()))?;
+    }
+    Ok(())
+}
+
 /// `translate --warm <file>`: the containers whose hash the file names are
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
@@ -180,6 +190,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
+    check_roots(&paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
     // Resolve and validate the optional dump directory once. Doing this inside
@@ -276,6 +287,7 @@ pub fn run(
         victory_core::ensure_outside_repo(Path::new(&file))?;
     }
     let paths = crate::default_paths(paths)?;
+    check_roots(&paths)?;
     // `VICTORY_HOST_WAVE=32` (or legacy `VICTORY_HOST_MAX_WAVE=32`): translate as for a host
     // whose waves have at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
@@ -570,6 +582,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
+    check_roots(&paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
@@ -1130,7 +1143,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
         for &g in guards.iter().flatten() {
             t.guarded += 1;
             let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
+            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
         }
     }
     for exit in &s.exits {
@@ -1193,5 +1206,17 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn missing_input_root_is_reported() {
+        let missing = std::env::temp_dir().join("victory-translate-missing-root-test");
+        let _ = std::fs::remove_dir_all(&missing);
+        let err = super::check_roots(std::slice::from_ref(&missing)).unwrap_err().to_string();
+        assert!(err.contains("input path not found"), "{err}");
+        assert!(err.contains("victory-translate-missing-root-test"), "{err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(super::check_roots(&[tmp.path().to_path_buf()]).is_ok());
     }
 }

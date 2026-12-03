@@ -84,7 +84,7 @@ fn patches_clzero() -> bool {
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
 pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
-    let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
+    let rel = i32::try_from(to as i128 - (at as i128 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
     Some([0xe9, a, b, c, d])
 }
@@ -764,7 +764,7 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
         return None;
     }
-    let (from, to) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
+    let (from, to) = (m.BaseAddress as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize));
     if remember {
         WRITABLE.with(|w| {
             let (mut regions, answers) = w.get();
@@ -1220,12 +1220,13 @@ mod tests {
 
             RemoveVectoredExceptionHandler(handler);
             GUARDED.store(0, Relaxed);
-            // Free memory: the exception stays the title's.
-            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            // Free memory: use an address below Windows' 64 KiB minimum user allocation
+            // address so parallel tests' `VirtualAlloc` calls can never reclaim it.
             let mut context: CONTEXT = std::mem::zeroed();
             context.Rip = code as u64 + 16;
-            context.Rax = page as u64;
+            context.Rax = 0x1000;
             assert_eq!(emulate(&mut context), 0, "a clzero on free memory");
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
             VirtualFree(code as *mut _, 0, MEM_RELEASE);
         }
     }
@@ -1541,5 +1542,12 @@ mod tests {
         // (other tests may reserve a region or two meanwhile)
         let more = regions() - before;
         assert!(more < 10, "{more} regions reserved for a loop that was not replaced");
+    }
+
+    #[test]
+    fn jump_rejects_extreme_addresses_without_overflow() {
+        assert_eq!(jump(usize::MAX, 0), None);
+        assert_eq!(jump(0, usize::MAX), None);
+        assert_eq!(jump(0x1000, 0x1005), Some([0xe9, 0, 0, 0, 0]));
     }
 }

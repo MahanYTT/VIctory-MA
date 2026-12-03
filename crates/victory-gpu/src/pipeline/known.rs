@@ -98,13 +98,13 @@ impl Book {
     }
 
     fn note(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) {
-        if shaders.is_empty() || self.keys.contains(&id) {
+        if shaders.is_empty() || shaders.len() > usize::from(u8::MAX) || self.keys.contains(&id) {
             return;
         }
         // Length prefix, key, stage count, stage/hash pairs, state flag and state.
         let pipeline_bytes = 22usize.saturating_add(shaders.len().saturating_mul(33))
             .saturating_add(state.map_or(0, <[u8]>::len));
-        if !accepts_more(self, pipeline_bytes) {
+        if u32::try_from(pipeline_bytes.saturating_sub(4)).is_err() || !accepts_more(self, pipeline_bytes) {
             return;
         }
         if !self.loaded {
@@ -120,9 +120,15 @@ impl Book {
             let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
             let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _, _)| seen == hash);
             let packed = if new {
+                if u32::try_from(shader.container.len()).is_err() {
+                    return;
+                }
                 let p = crate::shader_cache::pack_zlib(&shader.container)
                     .filter(|p| 4 + p.len() < shader.container.len());
                 let payload_len = p.as_ref().map_or(shader.container.len(), |p| 4 + p.len());
+                if u32::try_from(payload_len).is_err() {
+                    return;
+                }
                 shader_bytes = shader_bytes.saturating_add(37).saturating_add(payload_len);
                 if !accepts_more(self, pipeline_bytes.saturating_add(shader_bytes)) {
                     return;
@@ -185,7 +191,7 @@ impl Book {
 const MAX_PENDING_BYTES: usize = 64 << 20;
 
 fn accepts_more(book: &Book, more: usize) -> bool {
-    more <= MAX_PENDING_BYTES - book.pending_bytes
+    more <= MAX_PENDING_BYTES.saturating_sub(book.pending_bytes)
 }
 
 static BOOK: OnceLock<Option<&'static Mutex<Book>>> = OnceLock::new();
@@ -356,12 +362,17 @@ fn flush_with(
 
     if commit(0, &mut batch.iter().map(|entry| entry.shaders.as_slice())) {
         let freed: usize = batch.iter_mut().map(|entry| std::mem::take(&mut entry.shaders).len()).sum();
-        book.lock().unwrap_or_else(|e| e.into_inner()).pending_bytes -= freed;
+        {
+            let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            locked.pending_bytes = locked.pending_bytes.saturating_sub(freed);
+        }
         if commit(1, &mut batch.iter().map(|entry| entry.pipeline.as_slice())) {
             let done = batch.len();
             let freed: usize = batch.iter().map(|entry| entry.pipeline.len()).sum();
             drop(batch);
-            book.lock().unwrap_or_else(|e| e.into_inner()).pending_bytes -= freed;
+            let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            locked.pending_bytes = locked.pending_bytes.saturating_sub(freed);
+            drop(locked);
             tracing::info!(pipelines = done, "title pipelines written down");
             return;
         }
@@ -378,17 +389,20 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
-    let mut at = 0;
+    let mut at = 0u64;
     let mut head = [0u8; 37];
     while file.read_exact(&mut head).is_ok() {
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        let Some(end) = at.checked_add(37).and_then(|p| p.checked_add(u64::from(size))) else {
+            break;
+        };
+        if end > len || file.seek_relative(i64::from(size)).is_err() {
             break;
         }
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..33]);
         f(head[0], hash, at + 37, size);
-        at += 37 + u64::from(size);
+        at = end;
     }
     at
 }
@@ -505,7 +519,7 @@ fn read_at_exact(file: &std::fs::File, at: u64, buf: &mut [u8]) -> Option<()> {
         use std::os::windows::fs::FileExt;
         let mut done = 0;
         while done < buf.len() {
-            let n = file.seek_read(&mut buf[done..], at + done as u64).ok()?;
+            let n = file.seek_read(&mut buf[done..], at.checked_add(done as u64)?).ok()?;
             if n == 0 {
                 return None;
             }
@@ -1429,5 +1443,20 @@ mod tests {
         assert!(loaded[0].0[1].masked);
         assert!(loaded[0].0[1].hash.ends_with("-mask"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_shaders_stops_on_oversized_entry_and_accepts_more_never_underflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = vec![0u8; 37];
+        raw[33..37].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(dir.path().join(SHADERS), &raw).unwrap();
+        let mut seen = 0;
+        assert_eq!(walk_shaders(dir.path(), |_, _, _, _| seen += 1), 0);
+        assert_eq!(seen, 0);
+
+        let mut book = Book::new(dir.path().to_path_buf());
+        book.pending_bytes = MAX_PENDING_BYTES + 128;
+        assert!(!accepts_more(&book, 1));
     }
 }

@@ -192,14 +192,9 @@ extern "system" fn create_source_voice(
         return E_INVALIDARG;
     };
     let (channels, rate) = (xma2.wfx.channels, xma2.wfx.rate);
-    let pcm = WaveFormat {
-        tag: WAVE_FORMAT_PCM,
-        channels,
-        rate,
-        bytes_per_second: rate * u32::from(channels) * 2,
-        block_align: channels * 2,
-        bits: 16,
-        extra: 0,
+    let Some(pcm) = pcm_wave_format(channels, rate) else {
+        tracing::warn!(channels, rate, "XAudio2: invalid or overflowing PCM wave format");
+        return E_INVALIDARG;
     };
     let hr = create(this, voice, &pcm, flags, max_ratio, callback, sends, effects);
     if hr < 0 || voice.is_null() {
@@ -220,7 +215,7 @@ extern "system" fn create_source_voice(
         ],
     );
     let decoders = streams.iter().map(|&c| (xma::Decoder::new(c, rate), c)).collect();
-    voices().insert(made as usize, Arc::new(Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new() })));
+    voices().insert(made as usize, Arc::new(Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new(), in_flight: 0 })));
     once!(info, channels, rate, "XAudio2: an XMA2 source voice, decoded here into a PCM voice");
     hr
 }
@@ -257,6 +252,24 @@ extern "system" fn create_mastering_voice(
     create(this, voice, channels, rate, flags & !XBOX_FLAGS, device, effects, category)
 }
 
+/// Builds a 16-bit PCM `WaveFormat`, rejecting zero rate or overflowing byte rates.
+fn pcm_wave_format(channels: u16, rate: u32) -> Option<WaveFormat> {
+    if channels == 0 || rate == 0 {
+        return None;
+    }
+    let block_align = channels.checked_mul(2)?;
+    let bytes_per_second = rate.checked_mul(u32::from(block_align))?;
+    Some(WaveFormat {
+        tag: WAVE_FORMAT_PCM,
+        channels,
+        rate,
+        bytes_per_second,
+        block_align,
+        bits: 16,
+        extra: 0,
+    })
+}
+
 /// The channels of each stream of an XMA2 format: one each when there are
 /// as many streams as channels, else pairs and a last one of what is left.
 fn streams(channels: u16, streams: u16) -> Option<Vec<usize>> {
@@ -279,6 +292,8 @@ struct Xma {
     channels: usize,
     /// PCM submitted and maybe not read yet, oldest first.
     kept: VecDeque<Box<[i16]>>,
+    /// Submissions currently inside the host `SubmitSourceBuffer` call.
+    in_flight: usize,
 }
 
 type Voices = HashMap<usize, Arc<Mutex<Xma>>>;
@@ -339,7 +354,7 @@ fn fit(buffer: &Buffer, frames: u32) -> Buffer {
     }
     let play_end = if b.play_length == 0 { frames } else { b.play_begin + b.play_length };
     let loop_end = if b.loop_length == 0 { play_end } else { b.loop_begin.saturating_add(b.loop_length) };
-    if b.loop_count != 0 && (b.loop_begin >= play_end || loop_end > play_end) {
+    if b.loop_count != 0 && (b.loop_begin < b.play_begin || b.loop_begin >= play_end || loop_end > play_end) {
         (b.loop_begin, b.loop_length, b.loop_count) = (0, 0, 0);
     }
     if b.loop_count == 0 {
@@ -376,26 +391,43 @@ extern "system" fn submit_source_buffer(this: Ptr, buffer: *const Buffer, wma: P
         }
         (pcm.into_boxed_slice(), v.channels)
     };
+    let Ok(bytes) = pcm.len().checked_mul(2).and_then(|n| u32::try_from(n).ok()).ok_or(E_INVALIDARG) else {
+        return E_INVALIDARG;
+    };
     let frames = (pcm.len() / channels) as u32;
     let mut shown = fit(&asked, frames);
-    shown.bytes = (pcm.len() * 2) as u32;
-    shown.data = pcm.as_ptr().cast();
+    shown.bytes = bytes;
+    let data_ptr = pcm.as_ptr();
+    shown.data = data_ptr.cast();
+    // Push before calling the host so a recursive callback submitting another
+    // buffer keeps `kept` in the same FIFO order as the host voice's queue.
+    {
+        let mut v = lock(&voice);
+        v.kept.push_back(pcm);
+        v.in_flight += 1;
+    }
     // Not under our lock: the host may be calling the title back, which
     // submits again.
     let hr = submit(this, &shown, std::ptr::null_mut());
     if hr < 0 {
+        let mut v = lock(&voice);
+        v.in_flight = v.in_flight.saturating_sub(1);
+        if let Some(pos) = v.kept.iter().rposition(|b| b.as_ptr() == data_ptr) {
+            v.kept.remove(pos);
+        }
         return hr;
     }
-    lock(&voice).kept.push_back(pcm);
     // SAFETY: the host's `GetState`.
     let get_state: extern "system" fn(Ptr, *mut VoiceState, u32) =
         unsafe { original(this, SOURCE_METHODS, GET_STATE) };
     let mut state = VoiceState { context: std::ptr::null_mut(), queued: u32::MAX, samples_played: 0 };
     get_state(this, &mut state, NO_SAMPLES_PLAYED);
     let mut v = lock(&voice);
+    v.in_flight = v.in_flight.saturating_sub(1);
     // The buffers still queued are the newest; one more is kept in case the
-    // count was read while the voice was finishing one.
-    while v.kept.len() > state.queued as usize + 1 {
+    // count was read while the voice was finishing one, plus any still inside
+    // an outer `submit` call on this voice.
+    while v.kept.len() > (state.queued as usize).saturating_add(1).saturating_add(v.in_flight) {
         v.kept.pop_front();
     }
     hr
@@ -650,6 +682,22 @@ mod tests {
         let destroy: extern "system" fn(Ptr) = unsafe { std::mem::transmute(*table(mastering).add(DESTROY_VOICE)) };
         destroy(mastering);
         release(engine);
+    }
+
+    #[test]
+    fn pcm_wave_format_rejects_zero_and_overflow_and_fit_rejects_loop_before_play() {
+        assert!(pcm_wave_format(0, 48_000).is_none());
+        assert!(pcm_wave_format(2, 0).is_none());
+        assert!(pcm_wave_format(40_000, 48_000).is_none());
+        assert!(pcm_wave_format(2, u32::MAX).is_none());
+        let ok = pcm_wave_format(2, 48_000).unwrap();
+        assert_eq!((ok.block_align, ok.bytes_per_second), (4, 192_000));
+
+        // Loop starting before `play_begin` is invalid in XAudio2 and must be cleared.
+        let b = buffer((100, 200), (50, 100, 1));
+        let f = fit(&b, 500);
+        assert_eq!((f.play_begin, f.play_length), (100, 200));
+        assert_eq!((f.loop_begin, f.loop_length, f.loop_count), (0, 0, 0));
     }
 
     fn release(object: Ptr) {

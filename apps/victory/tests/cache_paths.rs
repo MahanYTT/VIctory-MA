@@ -29,3 +29,29 @@ fn warming_an_empty_folder_uses_the_configured_cache() {
     assert!(explicit.join("shaders").is_dir());
     assert!(!local.exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn a_play_error_before_tracing_is_saved_under_the_configured_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("VIctory 空 é");
+    let title = tmp.path().join("missing.exe");
+    let output = Command::new(env!("CARGO_BIN_EXE_victory"))
+        .current_dir(tmp.path())
+        .arg("play")
+        .arg(&title)
+        .env("LOCALAPPDATA", tmp.path().join("AppData"))
+        .env("VICTORY_HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let mut logs = fs::read_dir(home.join("logs")).unwrap();
+    let log = logs.next().unwrap().unwrap().path();
+    assert!(logs.next().is_none());
+    assert!(log.file_name().unwrap().to_string_lossy().starts_with("victory-ma-play-"));
+    let contents = fs::read_to_string(&log).unwrap();
+    assert!(contents.starts_with("# version="));
+    assert!(contents.contains(&format!("Error preparing to play: no {}", title.display())));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("Log: {}", log.display())));
+}

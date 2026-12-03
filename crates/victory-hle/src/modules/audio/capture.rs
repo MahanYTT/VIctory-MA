@@ -145,17 +145,24 @@ fn play_tone() -> Result<(), Box<dyn std::error::Error>> {
             let free = size.saturating_sub(padding);
             if free > 0 {
                 let buf = render.GetBuffer(free)?;
-                let samples = std::slice::from_raw_parts_mut(buf.cast::<i16>(), free as usize * 2);
-                for pair in samples.chunks_mut(2) {
-                    let value = (phase.sin() * 8000.0) as i16;
-                    phase += step;
-                    if phase > std::f32::consts::TAU {
-                        phase -= std::f32::consts::TAU;
+                let sample_count = (free as usize).checked_mul(2);
+                if !buf.is_null()
+                    && let Some(sample_count) = sample_count
+                {
+                    let samples = std::slice::from_raw_parts_mut(buf.cast::<i16>(), sample_count);
+                    for pair in samples.chunks_mut(2) {
+                        let value = (phase.sin() * 8000.0) as i16;
+                        phase += step;
+                        if phase > std::f32::consts::TAU {
+                            phase -= std::f32::consts::TAU;
+                        }
+                        pair[0] = value;
+                        pair[1] = value;
                     }
-                    pair[0] = value;
-                    pair[1] = value;
+                    render.ReleaseBuffer(free, 0)?;
+                } else {
+                    render.ReleaseBuffer(0, 0)?;
                 }
-                render.ReleaseBuffer(free, 0)?;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -163,7 +170,9 @@ fn play_tone() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn header(frames: u64) -> [u8; 44] {
-    let data = u32::try_from(frames * FRAME_BYTES as u64).unwrap_or(u32::MAX - 36);
+    let data = frames
+        .saturating_mul(FRAME_BYTES as u64)
+        .min(u64::from(u32::MAX - 36)) as u32;
     let mut h = [0u8; 44];
     let fields: [(&[u8], usize); 11] = [
         (b"RIFF", 0),
@@ -289,28 +298,41 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                // Where this packet belongs, from its time stamp (100 ns).
-                let at = qpc.saturating_sub(*first.get_or_insert(qpc)) * u64::from(RATE) / 10_000_000;
-                if at > written + u64::from(RATE / 500) {
-                    missed += 1;
-                    missed_ms += (at - written) * 1000 / u64::from(RATE);
-                    let silence = vec![0u8; (at - written) as usize * FRAME_BYTES];
-                    file.write_all(&silence)?;
-                    written = at;
-                }
-                let bytes = frames as usize * FRAME_BYTES;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    silent += 1;
-                    silent_ms += u64::from(frames) * 1000 / u64::from(RATE);
-                    file.write_all(&vec![0u8; bytes])?;
-                } else {
-                    file.write_all(std::slice::from_raw_parts(data, bytes))?;
-                }
-                if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && written > 0 {
-                    tracing::debug!("audio capture: discontinuity");
-                }
-                written += u64::from(frames);
-                capture.ReleaseBuffer(frames)?;
+                // Always release the WASAPI capture buffer even if writing to disk fails.
+                let step: Result<(), std::io::Error> = (|| {
+                    // Where this packet belongs, from its time stamp (100 ns).
+                    let at = qpc_to_frames(qpc.saturating_sub(*first.get_or_insert(qpc)));
+                    if at > written.saturating_add(u64::from(RATE / 500)) {
+                        let gap_frames = at - written;
+                        missed = missed.saturating_add(1);
+                        missed_ms = missed_ms
+                            .saturating_add(gap_frames.saturating_mul(1000) / u64::from(RATE));
+                        write_silence(&mut file, gap_frames.saturating_mul(FRAME_BYTES as u64))?;
+                        written = at;
+                    }
+                    let bytes = (frames as usize).checked_mul(FRAME_BYTES);
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                        silent = silent.saturating_add(1);
+                        silent_ms = silent_ms
+                            .saturating_add(u64::from(frames).saturating_mul(1000) / u64::from(RATE));
+                        write_silence(&mut file, u64::from(frames) * FRAME_BYTES as u64)?;
+                    } else if let Some(bytes) = bytes
+                        && bytes > 0
+                    {
+                        // SAFETY: `data` is non-null and valid for `frames * FRAME_BYTES` bytes
+                        // until `ReleaseBuffer` runs below.
+                        let pcm = std::slice::from_raw_parts(data, bytes);
+                        file.write_all(pcm)?;
+                    }
+                    if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && written > 0 {
+                        tracing::debug!("audio capture: discontinuity");
+                    }
+                    written = written.saturating_add(u64::from(frames));
+                    Ok(())
+                })();
+                let release_res = capture.ReleaseBuffer(frames);
+                step?;
+                release_res?;
             }
             if ended || patched.elapsed() >= Duration::from_secs(1) {
                 // Valid sizes at any time: runs end by being killed.
@@ -324,9 +346,52 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if ended {
+                let _ = client.Stop();
                 file.flush()?;
                 return Ok(());
             }
         }
+    }
+}
+
+fn qpc_to_frames(delta_100ns: u64) -> u64 {
+    (u128::from(delta_100ns) * u128::from(RATE) / 10_000_000) as u64
+}
+
+fn write_silence<W: Write>(writer: &mut W, mut remaining: u64) -> std::io::Result<()> {
+    const ZEROS: [u8; 4096] = [0u8; 4096];
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(ZEROS.len());
+        writer.write_all(&ZEROS[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_header_clamps_huge_frame_counts_without_overflow() {
+        for frames in [u64::MAX, u64::from(u32::MAX) / 4, u64::from(u32::MAX)] {
+            let h = header(frames);
+            let riff_size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+            let data_size = u32::from_le_bytes([h[40], h[41], h[42], h[43]]);
+            assert_eq!(data_size, u32::MAX - 36);
+            assert_eq!(riff_size, u32::MAX);
+        }
+    }
+
+    #[test]
+    fn qpc_to_frames_and_write_silence_handle_large_values() {
+        assert_eq!(qpc_to_frames(10_000_000), u64::from(RATE));
+        // Would overflow `delta * RATE` in u64, succeeds in u128.
+        let big = u64::MAX / 1000;
+        assert!(qpc_to_frames(big) > 0);
+        let mut out = Vec::new();
+        write_silence(&mut out, 10_000).unwrap();
+        assert_eq!(out.len(), 10_000);
+        assert!(out.iter().all(|&b| b == 0));
     }
 }

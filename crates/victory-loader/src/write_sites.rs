@@ -348,6 +348,10 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
 
 /// The list [`apply`] takes for the image `name`: one line a place of `known` (offsets in the
 /// image, the known build's two "drawn this frame" flag stores).
+fn is_auto(value: &std::ffi::OsStr) -> bool {
+    value.to_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+}
+
 fn known_list(name: &str, known: &[u32]) -> String {
     known.iter().map(|offset| format!("{name} {offset:x}\n")).collect()
 }
@@ -365,7 +369,8 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize, known: &[u32]) {
     let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
         return;
     };
-    let list = if file == "auto" {
+    let auto = is_auto(&file);
+    let list = if auto {
         known_list(name, known)
     } else {
         let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
@@ -374,7 +379,9 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize, known: &[u32]) {
         list
     };
     if list.is_empty() {
-        tracing::info!(image = name, "VICTORY_WRITE_SITES=auto: no places known for this build");
+        if auto {
+            tracing::info!(image = name, "VICTORY_WRITE_SITES=auto: no places known for this build");
+        }
         return;
     }
     // SAFETY: by the caller.
@@ -398,6 +405,16 @@ mod tests {
             .collect();
         assert_eq!(offsets, [0x4e9_d2ae, 0x10]);
         assert!(known_list("x", &[]).is_empty());
+    }
+
+    #[test]
+    fn auto_matching_is_trimmed_and_ascii_case_insensitive() {
+        use std::ffi::OsStr;
+        assert!(is_auto(OsStr::new("auto")));
+        assert!(is_auto(OsStr::new("AUTO")));
+        assert!(is_auto(OsStr::new("  Auto \t\n")));
+        assert!(!is_auto(OsStr::new("")));
+        assert!(!is_auto(OsStr::new("sites.txt")));
     }
 
     #[test]

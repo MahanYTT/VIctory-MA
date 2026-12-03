@@ -566,12 +566,7 @@ impl Work for Job {
         // When the title submitted them, for the graphics heap's twin.
         if crate::heap_twin::active() {
             for (r, &l) in recordings.iter().zip(&lists) {
-                if let Some(host) = crate::list::host_list_held(l) {
-                    host.twin_seq.store(
-                        r.twin_seq.load(std::sync::atomic::Ordering::SeqCst),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                }
+                crate::list::stamp_twin_seq(l, r.twin_seq.load(std::sync::atomic::Ordering::SeqCst));
             }
         }
         let jobs = jobs_of(queue as This, &lists);

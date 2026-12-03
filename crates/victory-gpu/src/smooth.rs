@@ -44,12 +44,20 @@ struct Pace {
 static PACE: Mutex<Pace> = Mutex::new(Pace { last: None, mean_us: 0.0 });
 
 fn next_mean(mean_us: f64, us: f64) -> f64 {
+    let prev = if mean_us.is_finite() && mean_us >= 0.0 { mean_us } else { 0.0 };
+    if !us.is_finite() || us < 0.0 {
+        return prev;
+    }
     let us = us.min(MAX_US);
-    if mean_us == 0.0 { us } else { mean_us + WEIGHT * (us - mean_us) }
+    if prev == 0.0 { us } else { prev + WEIGHT * (us - prev) }
 }
 
 fn hold_for(fraction: f64, mean_us: f64, since: Duration) -> Duration {
-    Duration::from_micros((mean_us * fraction) as u64).saturating_sub(since)
+    let target = mean_us * fraction;
+    if !target.is_finite() || target <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::from_micros(target.min(MAX_US) as u64).saturating_sub(since)
 }
 
 pub(crate) fn hold() -> Duration {
@@ -94,5 +102,17 @@ mod tests {
         assert_eq!(next_mean(70_000.0, 900_000.0), 73_000.0);
         assert_eq!(hold_for(0.9, 70_000.0, Duration::from_millis(50)), Duration::from_millis(13));
         assert_eq!(hold_for(0.9, 70_000.0, Duration::from_millis(70)), Duration::ZERO);
+    }
+
+    #[test]
+    fn non_finite_and_negative_intervals_do_not_corrupt_pacing() {
+        assert_eq!(next_mean(50_000.0, f64::NAN), 50_000.0);
+        assert_eq!(next_mean(50_000.0, f64::INFINITY), 50_000.0);
+        assert_eq!(next_mean(50_000.0, -5_000.0), 50_000.0);
+        assert_eq!(next_mean(f64::NAN, 20_000.0), 20_000.0);
+        assert_eq!(hold_for(0.9, f64::NAN, Duration::ZERO), Duration::ZERO);
+        assert_eq!(hold_for(0.9, f64::INFINITY, Duration::ZERO), Duration::ZERO);
+        assert_eq!(hold_for(0.9, -1000.0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(hold_for(2.0, MAX_US, Duration::ZERO), Duration::from_micros(MAX_US as u64));
     }
 }

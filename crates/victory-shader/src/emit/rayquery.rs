@@ -1367,8 +1367,10 @@ fn analyze_bvh32_structure(
     let mut inner_bvh_opt = None;
     for &b in &outer_blocks {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if inst.name() == "image_bvh_intersect_ray" && (b, i) != outer_bvh {
-                inner_bvh_opt = Some((b, i));
+            if inst.name() == "image_bvh_intersect_ray" && (b, i) != outer_bvh
+                && inner_bvh_opt.replace((b, i)).is_some()
+            {
+                return Err("multiple inner image_bvh_intersect_ray sites".to_owned());
             }
         }
     }
@@ -2236,7 +2238,7 @@ fn find_leaf_fetch_info_bvh32(
     //    fetching `[tri_node + 48]` and its companion `v_mov_b32 v_cur_tri, inner_v_node`!
     let mut cur_tri_val = None;
     let mut tri_dw12_val = None;
-    for &b in inner_blocks {
+    for b in inner_blocks.iter().copied().collect::<BTreeSet<_>>() {
         if !ir.dominates(inner_bvh.0, b) {
             continue;
         }
@@ -2244,10 +2246,10 @@ fn find_leaf_fetch_info_bvh32(
         let mut blk_has_tri_load = false;
         for inst in &blk.insts {
             if inst.name() == "global_load_dword"
-                && let Fields::Flat { addr: Some(addr_op), .. } = &inst.fields
+                && let Fields::Flat { addr: Some(addr_op), offset, .. } = &inst.fields
                 && let Some(alo) = read_op_word(inst, addr_op, 0)
             {
-                let (_, off) = strip_const_byte_offset(ir, alo, 0);
+                let (_, off) = strip_const_byte_offset(ir, alo, *offset);
                 if off == 48 {
                     blk_has_tri_load = true;
                     tri_dw12_val = primary_write(inst);
@@ -2672,7 +2674,7 @@ fn extract_cull_opacity_from_bfi60(
     loop_blocks: &HashSet<usize>,
 ) -> Result<(u32, u32, Option<Value>, Value), String> {
     let mut bfi_site = None;
-    for &b in loop_blocks {
+    for b in loop_blocks.iter().copied().collect::<BTreeSet<_>>() {
         for (i, inst) in ir.p.blocks[b].insts.iter().enumerate() {
             if inst.name() == "v_bfi_b32"
                 && let Fields::Valu(v) = &inst.fields
@@ -6039,21 +6041,34 @@ fn peel_const_byte_offset_step(inst: &Inst) -> Option<(Value, u32)> {
 
 /// Strips small constant byte offsets (`< 256`) added via `v_or_b32`, `s_or_b32`,
 /// or `v_add_co_u32`/`v_add_nc_u32`/`s_add_u32`.
-fn strip_const_byte_offset(ir: &IrIndex<'_>, mut v: Value, initial_off: i16) -> (Value, u32) {
-    let mut off = initial_off.max(0) as u32;
+fn strip_const_byte_offset(ir: &IrIndex<'_>, mut v: Value, initial_off: i16) -> (Value, i32) {
+    let mut off = i32::from(initial_off);
     for _ in 0..4 {
         v = ir.strip_mov(v);
         let Some(&site) = ir.def_inst.get(&v) else {
             break;
         };
         if let Some((next, k)) = peel_const_byte_offset_step(ir.inst(site)) {
-            off += k;
+            off += k as i32;
             v = next;
             continue;
         }
         break;
     }
     (v, off)
+}
+
+#[cfg(test)]
+#[test]
+fn leaf_fetch_keeps_the_signed_instruction_offset() {
+    // s_add_u32 s2, s0, 64; s_endpgm
+    let words = [0x8002_C000u32, 0xbf81_0000];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = crate::ir::build(&code, false, 4).unwrap();
+    let at = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
+    let ir = IrIndex::build(&p);
+    assert_eq!(strip_const_byte_offset(&ir, at, -16).1, 48);
+    assert_eq!(strip_const_byte_offset(&ir, at, 4).1, 68);
 }
 
 /// Matches a TLAS base value (possibly plus a small constant byte offset `< 256`),
@@ -6760,12 +6775,12 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .position(|&x| x == ep)
-                .unwrap();
+                .ok_or_else(|| fail("a ray query has no entry edge"))?;
             for phi in &p.blocks[header_block].phis {
                 if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                     continue;
                 }
-                let arg = phi.args[ep_idx];
+                let arg = *phi.args.get(ep_idx).ok_or_else(|| fail("a ray query entry phi has no input"))?;
                 let val = match self.get(arg) {
                     Ok(v) => v,
                     Err(w) => Val::Missing(w),
@@ -7098,18 +7113,22 @@ impl<'a> Lower<'a> {
                             .iter()
                             .any(|&pr| cb_set.contains(&pr) && self.rpo[b] <= self.rpo[pr]);
                         if is_hdr {
-                            let blk = self.block[b].expect("reachable");
+                            let blk = self.block.get(b).copied().flatten()
+                                .ok_or_else(|| fail("an unreachable ray query callback loop"))?;
                             let phi = self.s.m.phi(blk, self.s.t.i32);
                             self.counters.insert(b, (phi, Vec::new()));
                         }
                     }
 
-                    let cb_entry_dxil = self.block[blocks[0]].expect("reachable");
-                    self.enter_loop(header_block, blocks[0], cb_body);
+                    let &entry = blocks.first().ok_or_else(|| fail("an empty ray query callback"))?;
+                    let cb_entry_dxil = self.block.get(entry).copied().flatten()
+                        .ok_or_else(|| fail("an unreachable ray query callback entry"))?;
+                    self.enter_loop(header_block, entry, cb_body);
                     self.s.m.terminate(cb_body, Term::Br(cb_entry_dxil));
 
                     for &b in blocks {
-                        self.cur = self.block[b].expect("reachable");
+                        self.cur = self.block.get(b).copied().flatten()
+                            .ok_or_else(|| fail("an unreachable ray query callback block"))?;
                         self.cur_ir = b;
                         for (pi, phi) in p.blocks[b].phis.iter().enumerate() {
                             let val = match phi.reg {
@@ -7330,7 +7349,8 @@ impl<'a> Lower<'a> {
         if self.rpo[q.exit] > self.rpo[q.latch] {
             self.enter_loop(q.latch, q.exit, final_blk);
         }
-        let exit_dxil = self.block[q.exit].expect("reachable exit");
+        let exit_dxil = self.block.get(q.exit).copied().flatten()
+            .ok_or_else(|| fail("an unreachable ray query exit"))?;
         self.s.m.terminate(final_blk, Term::Br(exit_dxil));
         Ok(())
     }

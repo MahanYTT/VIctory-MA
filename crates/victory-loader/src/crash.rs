@@ -785,6 +785,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         write_stderr(&said);
         text.push_str(&said);
         append_to_log(&text);
+        // Into the play log too, the file players send: the crash log stays
+        // on their PC (the title only attaches it to its own report, which
+        // never leaves it), and the play log otherwise ends with no reason.
+        // (A lock-up here could only come from a fault inside the logger
+        // itself, while it held its file.)
+        tracing::error!("{}", text.trim_end());
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {

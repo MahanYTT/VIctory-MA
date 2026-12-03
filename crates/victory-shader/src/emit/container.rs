@@ -3,6 +3,11 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
+use crate::ShaderError::{self, Malformed};
+
+/// The PSV vector count and signature element count are byte fields.
+pub(super) const MAX_SIGNATURE_ROWS: usize = u8::MAX as usize;
+
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -65,16 +70,17 @@ impl SigElement {
 }
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
-pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+pub(super) fn try_signature(elements: &[SigElement], input: bool) -> Result<Vec<u8>, ShaderError> {
+    let count = signature_count(elements)?;
     let mut out = Vec::new();
-    out.extend((elements.len() as u32).to_le_bytes());
+    out.extend(u32::from(count).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
     // the rows sorted by register (unallocated last), then name offset.
     let mut offsets: Vec<u32> = Vec::new();
-    let mut next = 8 + 32 * elements.len() as u32;
+    let mut next = 8 + 32 * u32::from(count);
     let mut names = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
@@ -84,11 +90,15 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
             Some(j) => offsets.push(offsets[j]),
             None => {
                 offsets.push(next);
-                next += e.name.len() as u32 + 1;
+                next = u32::try_from(e.name.len()).ok()
+                    .and_then(|len| next.checked_add(len)?.checked_add(1))
+                    .ok_or(Malformed("signature names exceed the DXIL size limit"))?;
                 names.push(&e.name);
             }
         }
     }
+    out.try_reserve_exact(next as usize - out.len())
+        .map_err(|_| Malformed("cannot allocate DXIL signature"))?;
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
@@ -112,7 +122,20 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         out.extend(name.as_bytes());
         out.push(0);
     }
-    out
+    Ok(out)
+}
+
+fn signature_count(elements: &[SigElement]) -> Result<u8, ShaderError> {
+    let count = u8::try_from(elements.len()).map_err(|_| Malformed("too many signature elements"))?;
+    if elements.iter().any(|e| e.col >= 4 || !(1..=4 - e.col).contains(&e.cols)) {
+        return Err(Malformed("signature element extends beyond its register"));
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+    try_signature(elements, input).expect("test signature")
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
@@ -164,15 +187,16 @@ pub(crate) struct Psv<'a> {
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
-pub(crate) fn psv(p: &Psv) -> Vec<u8> {
-    let vectors = |els: &[SigElement]| {
-        els.iter()
-            .filter_map(|e| e.row)
-            .map(|r| r + 1)
-            .max()
-            .unwrap_or(0)
+pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
+    let vectors = |els: &[SigElement]| -> Result<u8, ShaderError> {
+        match els.iter().filter_map(|e| e.row).max() {
+            Some(row) if row < MAX_SIGNATURE_ROWS as u32 => Ok(row as u8 + 1),
+            Some(_) => Err(Malformed("signature register exceeds the PSV vector limit")),
+            None => Ok(0),
+        }
     };
-    let (in_vectors, out_vectors) = (vectors(p.inputs), vectors(p.outputs));
+    let in_vectors = vectors(p.inputs)?;
+    let out_vectors = vectors(p.outputs)?;
     let mut out = Vec::new();
     let u32s = |out: &mut Vec<u8>, vs: &[u32]| {
         for v in vs {
@@ -198,17 +222,19 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     for (k, n) in p.threads.into_iter().enumerate() {
         info[36 + 4 * k..40 + 4 * k].copy_from_slice(&n.to_le_bytes());
     }
-    info[28] = p.inputs.len() as u8;
-    info[29] = p.outputs.len() as u8;
-    info[31] = in_vectors as u8;
-    info[32] = out_vectors as u8;
+    info[28] = signature_count(p.inputs)?;
+    info[29] = signature_count(p.outputs)?;
+    info[31] = in_vectors;
+    info[32] = out_vectors;
     if let Some((mesh, shared)) = p.mesh {
         info[0..4].copy_from_slice(&shared.to_le_bytes());
-        info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
-        info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
-        info[26] = vectors(p.prims) as u8;
+        let vertices = u16::try_from(mesh.max_vertices).map_err(|_| Malformed("mesh vertex count exceeds PSV limit"))?;
+        let primitives = u16::try_from(mesh.max_primitives).map_err(|_| Malformed("mesh primitive count exceeds PSV limit"))?;
+        info[12..14].copy_from_slice(&vertices.to_le_bytes());
+        info[14..16].copy_from_slice(&primitives.to_le_bytes());
+        info[26] = vectors(p.prims)?;
         info[27] = mesh.topology;
-        info[30] = p.prims.len() as u8;
+        info[30] = signature_count(p.prims)?;
     }
     if let Some(max_vertices) = p.geometry {
         // Input primitive (3: triangles), output topology (5: triangle
@@ -217,10 +243,12 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[4..8].copy_from_slice(&5u32.to_le_bytes());
         info[8..12].copy_from_slice(&1u32.to_le_bytes());
         info[12] = u8::from(p.flag);
-        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
+        let vertices = u16::try_from(max_vertices).map_err(|_| Malformed("geometry vertex count exceeds PSV limit"))?;
+        info[26..28].copy_from_slice(&vertices.to_le_bytes());
     }
     out.extend(info);
-    u32s(&mut out, &[p.bindings.len() as u32]);
+    let size32 = |len| u32::try_from(len).map_err(|_| Malformed("PSV table exceeds the DXIL size limit"));
+    u32s(&mut out, &[size32(p.bindings.len())?]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
         for b in p.bindings {
@@ -241,9 +269,14 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
         let name = if e.kind == 0 {
-            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            strings.extend(&needle);
-            strings.len() - needle.len()
+            let offset = strings.len();
+            let end = offset.checked_add(e.name.len()).and_then(|n| n.checked_add(1))
+                .ok_or(Malformed("PSV name table size overflows"))?;
+            size32(end)?;
+            strings.try_reserve(end - offset).map_err(|_| Malformed("cannot allocate PSV names"))?;
+            strings.extend(e.name.as_bytes());
+            strings.push(0);
+            offset
         } else {
             0
         };
@@ -258,12 +291,12 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             Some(r) => (r as u8, 0x40 | (e.col << 4)),
             None => (0, 0),
         };
-        elements.push((name as u32, index as u32, start, e.cols | alloc, e));
+        elements.push((size32(name)?, size32(index)?, start, e.cols | alloc, e));
     }
     strings.resize(strings.len().next_multiple_of(4), 0);
-    u32s(&mut out, &[strings.len() as u32]);
+    u32s(&mut out, &[size32(strings.len())?]);
     out.extend(&strings);
-    u32s(&mut out, &[indices.len() as u32]);
+    u32s(&mut out, &[size32(indices.len())?]);
     u32s(&mut out, &indices);
     if !elements.is_empty() {
         u32s(&mut out, &[16]);
@@ -282,8 +315,8 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
                 .unwrap_or(0)
         };
         let (ni, no) = (scalars(p.inputs), scalars(p.outputs));
-        let per = (out_vectors * 4).div_ceil(32);
-        for i in 0..in_vectors * 4 {
+        let per = (u32::from(out_vectors) * 4).div_ceil(32);
+        for i in 0..u32::from(in_vectors) * 4 {
             for k in 0..per {
                 let bits = if i < ni {
                     no.saturating_sub(32 * k).min(32)
@@ -299,24 +332,40 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+fn psv(p: &Psv) -> Vec<u8> {
+    try_psv(p).expect("test PSV")
+}
+
+fn container_size(count: usize, sizes: impl Iterator<Item = usize>) -> Result<(u32, u32), ShaderError> {
+    let too_large = Malformed("parts exceed the DXIL container size limit");
+    let table = u32::try_from(count).ok().and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_add(0x20)).ok_or(too_large)?;
+    let total = sizes.map(|size| u32::try_from(size).ok())
+        .try_fold(table, |offset, size| offset.checked_add(8)?.checked_add(size?))
+        .ok_or(Malformed("parts exceed the DXIL container size limit"))?;
+    Ok((table, total))
 }
 
 /// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let table = 0x20 + 4 * parts.len();
-    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
+pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Result<Vec<u8>, ShaderError> {
+    let (table, total) = container_size(parts.len(), parts.iter().map(|(_, d)| d.len()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total as usize).map_err(|_| Malformed("cannot allocate DXIL container"))?;
     out.extend(b"DXBC");
     out.extend([0; 16]);
     out.extend(1u16.to_le_bytes());
     out.extend(0u16.to_le_bytes());
-    out.extend((total as u32).to_le_bytes());
-    out.extend((parts.len() as u32).to_le_bytes());
+    out.extend(total.to_le_bytes());
+    // Each part's size and the offset sums fit, as checked by container_size.
+    out.extend(((table - 0x20) / 4).to_le_bytes());
     let mut offset = table;
     for (_, d) in parts {
-        out.extend((offset as u32).to_le_bytes());
-        offset += 8 + d.len();
+        out.extend(offset.to_le_bytes());
+        offset += 8 + d.len() as u32;
     }
     for (fourcc, d) in parts {
         out.extend(*fourcc);
@@ -325,7 +374,33 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     }
     let digest = hash(&out[20..]);
     out[4..20].copy_from_slice(&digest);
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_container_offsets_that_do_not_fit_in_dwords() {
+    assert_eq!(container_size(2, [4, 8].into_iter()).unwrap(), (40, 68));
+    assert!(container_size(1, [u32::MAX as usize].into_iter()).is_err());
+    assert!(container_size(usize::MAX, std::iter::empty()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_signature_fields_that_do_not_fit_in_psv() {
+    let mut element = SigElement {
+        name: "TEXCOORD".to_owned(), index: 0, kind: 0, comp: 9, interp: 0,
+        row: Some(u32::MAX), col: 0, cols: 1, usage: 1, half: false,
+    };
+    let p = Psv {
+        stage: 1, flag: false, inputs: std::slice::from_ref(&element),
+        outputs: &[], prims: &[], mesh: None, geometry: None, bindings: &[],
+        threads: [0; 3], wave_size: None,
+    };
+    assert!(try_psv(&p).is_err());
+    assert!(try_signature(&vec![element.clone(); 256], true).is_err());
+    element.col = 7;
+    assert!(try_signature(&[element], true).is_err());
 }
 
 /// The container hash D3D12 checks: MD5 whose last block carries the bit

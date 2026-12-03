@@ -91,8 +91,37 @@ pub(crate) fn ticks() -> u64 {
     ticks as u64
 }
 
-pub(super) fn micros(ticks: u64) -> u64 {
-    ticks.saturating_mul(1_000_000) / frequency()
+/// Recording cutoffs converted once from microseconds to performance-counter ticks.
+struct Cutoffs {
+    shortest: u64,
+    deep: u64,
+    run_gap: u64,
+    wait_min: u64,
+    kernel_min: u64,
+    poll_gap: u64,
+    poll_min: u64,
+}
+
+/// Minimum tick delta whose truncated microsecond count is at least `us`
+/// (`delta * 1_000_000 / freq >= us`).
+fn ticks_for_micros(us: u64, freq: u64) -> u64 {
+    (u128::from(us) * u128::from(freq)).div_ceil(1_000_000) as u64
+}
+
+fn cutoffs() -> &'static Cutoffs {
+    static CUTOFFS: OnceLock<Cutoffs> = OnceLock::new();
+    CUTOFFS.get_or_init(|| {
+        let freq = frequency();
+        Cutoffs {
+            shortest: ticks_for_micros(SHORTEST, freq),
+            deep: ticks_for_micros(DEEP, freq),
+            run_gap: ticks_for_micros(RUN_GAP, freq),
+            wait_min: ticks_for_micros(2, freq),
+            kernel_min: ticks_for_micros(20, freq),
+            poll_gap: ticks_for_micros(1000, freq),
+            poll_min: ticks_for_micros(100, freq),
+        }
+    })
 }
 
 /// Whether events are recorded now.
@@ -207,7 +236,7 @@ impl Span {
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
-            if micros(now - began) >= SHORTEST {
+            if now.saturating_sub(began) >= cutoffs().shortest {
                 put(Kind::Span, self.name, (began, now), 0, 0, 0);
             }
         }
@@ -233,14 +262,15 @@ pub(crate) fn called(took: std::time::Duration) {
     }
     let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
     let t1 = ticks();
-    let t0 = t1 - inside;
+    let t0 = t1.saturating_sub(inside);
+    let c = cutoffs();
     thread_local! {
         /// The run under way: from, to, calls, ticks inside them.
         static RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
     }
     RUN.with(|run| {
         let (from, to, calls, sum) = run.get();
-        if calls > 0 && micros(t0.saturating_sub(to)) < RUN_GAP {
+        if calls > 0 && t0.saturating_sub(to) < c.run_gap {
             run.set((from, t1, calls + 1, sum + inside));
             return;
         }
@@ -249,7 +279,7 @@ pub(crate) fn called(took: std::time::Duration) {
         }
         run.set((t0, t1, 1, inside));
     });
-    if micros(inside) >= DEEP {
+    if inside >= c.deep {
         put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
     }
 }
@@ -278,9 +308,10 @@ impl Drop for CardWait {
 /// This thread waited on `object` with `name` since `t0`.
 pub(super) fn waited(name: &'static str, object: u64, t0: u64) {
     let t1 = ticks();
-    let us = micros(t1 - t0);
-    if us >= 2 {
-        let stack = if us >= DEEP { stack() } else { 0 };
+    let delta = t1.saturating_sub(t0);
+    let c = cutoffs();
+    if delta >= c.wait_min {
+        let stack = if delta >= c.deep { stack() } else { 0 };
         put(Kind::Wait, name, (t0, t1), object, CARD.with(Cell::get), stack);
     }
 }
@@ -294,7 +325,7 @@ pub(super) fn woken(name: &'static str, object: u64) {
 /// A call of the kernel's on `bytes` began at `t0`.
 pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
     let t1 = ticks();
-    if micros(t1 - t0) >= 20 {
+    if t1.saturating_sub(t0) >= cutoffs().kernel_min {
         put(Kind::Kernel, name, (t0, t1), bytes, 0, 0);
     }
 }
@@ -333,13 +364,14 @@ pub(crate) fn polled(at: usize, value: u64) {
         static SAME: Cell<(usize, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
     }
     let t = ticks();
+    let c = cutoffs();
     SAME.with(|same| {
         let (fence, was, from, to) = same.get();
-        if (fence, was) == (at, value) && micros(t.saturating_sub(to)) < 1000 {
+        if (fence, was) == (at, value) && t.saturating_sub(to) < c.poll_gap {
             same.set((at, value, from, t));
             return;
         }
-        if fence != 0 && micros(to.saturating_sub(from)) >= 100 {
+        if fence != 0 && to.saturating_sub(from) >= c.poll_min {
             put(Kind::Poll, "asks a fence", (from, to), fence as u64, was, 0);
         }
         same.set((at, value, t, t));
@@ -600,18 +632,32 @@ fn watch() {
     }
 }
 
+/// Output path for capture `index` (at `after` seconds) of a recording series.
+/// Keeps every capture in a distinct file even when two timestamps round to the
+/// same integer second.
+fn capture_path(base: &std::path::Path, schedule: &[f64], index: usize, after: f64, mark: &str) -> std::path::PathBuf {
+    let kind = base.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
+    match (schedule.len(), mark) {
+        (1, "") => base.to_path_buf(),
+        (1, _) => base.with_extension(format!("{mark}{kind}")),
+        _ => {
+            let rounded = format!("{after:.0}");
+            let collides = schedule.iter().filter(|&&t| format!("{t:.0}") == rounded).count() > 1;
+            if collides {
+                base.with_extension(format!("{rounded}-{}.{mark}{kind}", index + 1))
+            } else {
+                base.with_extension(format!("{rounded}.{mark}{kind}"))
+            }
+        }
+    }
+}
+
 /// The recording ends and is written, on a thread of its own; `mark` goes
 /// ahead of the file's extension.
 fn write(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>, after: f64, mark: &str) {
     stage.writing = true;
     let before = stage.before.take().unwrap_or_default();
-    let kind = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
-    // Several recordings: a file each.
-    let file = match (asked.after.len(), mark) {
-        (1, "") => asked.file.clone(),
-        (1, _) => asked.file.with_extension(format!("{mark}{kind}")),
-        _ => asked.file.with_extension(format!("{after:.0}.{mark}{kind}")),
-    };
+    let file = capture_path(&asked.file, &asked.after, stage.made, after, mark);
     drop(stage);
     let write = move || {
         let after = super::report::Threads::now();
@@ -724,7 +770,8 @@ pub(super) fn stood_at(object: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{capture_path, parse, ticks_for_micros};
+    use std::path::Path;
 
     #[test]
     fn a_timeline_is_asked_for_by_seconds_frames_and_a_file() {
@@ -732,5 +779,28 @@ mod tests {
         assert_eq!(parse("120+130.5,20,D:/a,b.json"), (Some((vec![120.0, 130.5], 20)), "D:/a,b.json"));
         assert_eq!(parse("D:/a,1,2.json"), (None, "D:/a,1,2.json"));
         assert_eq!(parse("D:/a.json"), (None, "D:/a.json"));
+    }
+
+    #[test]
+    fn tick_cutoffs_match_microsecond_thresholds() {
+        for freq in [1_000_000u64, 3_579_545, 10_000_000, 24_000_000] {
+            for us in [2u64, 5, 10, 20, 50, 100, 1000] {
+                let cutoff = ticks_for_micros(us, freq);
+                assert!(cutoff * 1_000_000 / freq >= us, "freq={freq} us={us} cutoff={cutoff}");
+                if cutoff > 0 {
+                    assert!((cutoff - 1) * 1_000_000 / freq < us, "freq={freq} us={us} cutoff={cutoff}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_paths_stay_distinct_for_colliding_seconds() {
+        let base = Path::new("timeline.json");
+        assert_eq!(capture_path(base, &[60.0], 0, 60.0, ""), Path::new("timeline.json"));
+        assert_eq!(capture_path(base, &[60.0], 0, 60.0, "stall."), Path::new("timeline.stall.json"));
+        assert_eq!(capture_path(base, &[10.0, 20.0], 1, 20.0, ""), Path::new("timeline.20.json"));
+        assert_eq!(capture_path(base, &[10.1, 10.4], 0, 10.1, ""), Path::new("timeline.10-1.json"));
+        assert_eq!(capture_path(base, &[10.1, 10.4], 1, 10.4, ""), Path::new("timeline.10-2.json"));
     }
 }

@@ -286,6 +286,12 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// The layout of the first console texture plane, moved from the full layout.
+#[cfg(windows)]
+pub(crate) fn first_texture_plane_layout(desc: &ResourceDesc) -> Option<texture::Layout> {
+    texture_layout(desc)?.planes.into_iter().next().map(|plane| plane.layout)
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -935,10 +941,82 @@ pub(crate) fn casting_support() -> (bool, bool) {
 /// texture both name, and the next use of the other sees the state it left.
 /// The change's author tested under the D3D12 debug layer and found the
 /// texture, both views and legacy barriers on it valid (RTX 5080, driver 621.40).
+/// Windows 11 23H2 (builds 22631 and 22635; RTX 4070 on 621.40, RTX 5070 on
+/// 610.47, upstream #226) reports relaxed casting and then removes the device
+/// (0x887A0001, invalid call) at the first such texture, 0.2-0.6 ms after it is
+/// made; builds 26200 and 26320 run it. So below [`SHARE_FROM_BUILD`] it stays
+/// off on Microsoft's Direct3D 12 (Wine's is vkd3d-proton: not held back);
+/// `VICTORY_ALIAS_SHARE=force` turns it on there too.
 #[cfg(windows)]
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_SHARE").is_some_and(|v| v == "1")) && casting_support().1
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_ALIAS_SHARE").unwrap_or_default();
+        let on = match asked.as_str() {
+            "force" => true,
+            "1" => {
+                let build = windows_build();
+                let held = !on_wine() && build.is_some_and(|b| b < SHARE_FROM_BUILD);
+                if held {
+                    tracing::info!(
+                        build = build.unwrap_or(0),
+                        "VICTORY_ALIAS_SHARE stays off on this Windows build (#226: its Direct3D 12 removes the device at the first shared texture); VICTORY_ALIAS_SHARE=force turns it on"
+                    );
+                }
+                !held
+            }
+            _ => false,
+        };
+        on && casting_support().1
+    })
+}
+
+/// The first Windows build [`alias_share`] runs on (24H2).
+#[cfg(windows)]
+pub(crate) const SHARE_FROM_BUILD: u32 = 26100;
+
+/// Windows' build number from `RtlGetVersion` (no compatibility shim changes it);
+/// `VICTORY_WINDOWS_BUILD` stands in for it, as in the program's own check.
+#[cfg(windows)]
+pub(crate) fn windows_build() -> Option<u32> {
+    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(build);
+    }
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo {
+        size: size_of::<OsVersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+}
+
+/// Whether this runs under Wine (Proton included): its ntdll exports `wine_get_version`.
+#[cfg(windows)]
+pub(crate) fn on_wine() -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: ntdll is always loaded; the names are NUL-terminated literals.
+    unsafe {
+        GetModuleHandleW(windows::core::w!("ntdll.dll"))
+            .ok()
+            .is_some_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+    }
 }
 
 /// The formats of 32 bits a texel that a host texture shaders write in one
@@ -1961,6 +2039,8 @@ struct Hosted {
     /// Its host copy was moved whole ([`park`]) and the new one's upload has not
     /// been seen run by a slot yet.
     moved: std::sync::atomic::AtomicBool,
+    /// `made` currently borrows another target's `Arc<HostTexture>` ([`shared_source`]).
+    shared_alias: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2879,6 +2959,7 @@ fn hosted_with(
                 );
             }
             *made = Some(shared);
+            r.host.shared_alias.store(true, Relaxed);
             crate::descriptor::texture_made(this as usize);
             r.host.used.store(crate::host::moment(), Relaxed);
             return Ok(made.clone());
@@ -3016,6 +3097,8 @@ fn hosted_with(
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
+        r.host.shared_alias.store(false, Relaxed);
+        r.host.moved.store(false, Relaxed);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -4177,7 +4260,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 on_demand[1] += bytes;
                 continue;
             }
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            let Some(layout) = first_texture_plane_layout(&desc) else {
                 c[6] += 1;
                 continue;
             };
@@ -4414,8 +4497,18 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         // Also held only here: a slot that still shows the copy keeps it (`HostHeap::kept`),
         // and a copy with tiles of ours gives them back when dropped, not at last release.
-        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, (host, _))| {
-            crate::host::long_ago(*at, 1000, IDLE_FRAMES) && crate::host::references(&host.texture) == 1
+        // Once only `REPLACED` holds `Arc<HostTexture>` (+ any `Twin`) and a descriptor slot
+        // holds its own COM ref past 30 s (e.g., an unflipped slot), retire `REPLACED`'s Arc.
+        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, (host, twin))| {
+            let unique_arcs = std::sync::Arc::strong_count(host) == 1
+                && twin.as_ref().is_none_or(|t| std::sync::Arc::strong_count(&t.colour) == 1);
+            if !unique_arcs {
+                return false;
+            }
+            let com_free = crate::host::references(&host.texture) == 1
+                && twin.as_ref().is_none_or(|t| crate::host::references(&t.colour.texture) == 1);
+            (crate::host::long_ago(*at, 1000, IDLE_FRAMES) && com_free)
+                || crate::host::long_ago(*at, 30_000, IDLE_FRAMES)
         });
         *replaced = keep;
         drop(replaced);
@@ -4525,8 +4618,10 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
-                KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
+                if host.filled {
+                    KINDS[2].fetch_add(1, Relaxed);
+                    KINDS[3].fetch_add(host.bytes, Relaxed);
+                }
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
                 STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
                 went += 1;
@@ -4718,8 +4813,10 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            if host.filled {
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+            }
             went += 1;
             bytes += host.bytes;
             if first.is_none() {
@@ -5253,8 +5350,10 @@ fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collect
         drop(made);
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            if host.filled {
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+            }
             went += 1;
             bytes += host.bytes;
             crate::host::retire(host);
@@ -5420,6 +5519,8 @@ fn reclaim_dead_render_targets_with(
     let mut slot_rts = 0u64;
     let mut dead_bytes = 0u64;
     let mut slot_candidates: Vec<(usize, usize, u64, bool)> = Vec::new();
+    let mut shared_blocked: std::collections::HashMap<usize, (usize, u64, bool)> =
+        std::collections::HashMap::new();
     {
         let all = textures();
         for &at in all.iter() {
@@ -5444,17 +5545,20 @@ fn reclaim_dead_render_targets_with(
                 continue;
             }
             let min_idle_ms = if is_superseded { superseded_idle_ms } else { unmapped_idle_ms };
-            let (gone, slot_raw) = {
+            let (gone, slot_raw, shared_key) = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let mut pinned_raw = None;
+                let mut blocked_ptr = None;
                 let idle = made.as_ref().is_some_and(|(host, twin)| {
-                    let basic = crate::host::long_ago(r.host.used.load(Relaxed), min_idle_ms, idle_frames)
-                        && std::sync::Arc::strong_count(host) == 1
-                        && twin.as_ref().is_none_or(|t| {
-                            std::sync::Arc::strong_count(&t.colour) == 1
-                                && crate::host::references(&t.colour.texture) == 1
-                        });
-                    if !basic {
+                    let twin_free = twin.as_ref().is_none_or(|t| {
+                        std::sync::Arc::strong_count(&t.colour) == 1
+                            && crate::host::references(&t.colour.texture) == 1
+                    });
+                    if !crate::host::long_ago(r.host.used.load(Relaxed), min_idle_ms, idle_frames) || !twin_free {
+                        return false;
+                    }
+                    if std::sync::Arc::strong_count(host) > 1 {
+                        blocked_ptr = Some(std::sync::Arc::as_ptr(host) as usize);
                         return false;
                     }
                     if crate::host::references(&host.texture) == 1 {
@@ -5472,9 +5576,9 @@ fn reclaim_dead_render_targets_with(
                         r.host.used.store(0, Relaxed);
                         r.host.twin_tried.store(false, Relaxed);
                     }
-                    (copy, None)
+                    (copy, None, None)
                 } else {
-                    (None, pinned_raw)
+                    (None, pinned_raw, blocked_ptr)
                 }
             };
             if let Some((host, twin)) = gone {
@@ -5490,6 +5594,92 @@ fn reclaim_dead_render_targets_with(
                 }
             } else if let Some(raw) = slot_raw {
                 slot_candidates.push((at, raw, min_idle_ms, is_superseded));
+            } else if let Some(ptr) = shared_key {
+                shared_blocked.insert(ptr, (at, min_idle_ms, is_superseded));
+            }
+        }
+        // Audit H4: break mutual `Arc<HostTexture>` cycle between superseded/unmapped RT/UAV
+        // sources and placed SRV views that borrowed them under `VICTORY_ALIAS_SHARE`.
+        if !shared_blocked.is_empty() && alias_share() {
+            let mut freed_sources = Vec::new();
+            for &v_at in all.iter() {
+                // SAFETY: table lock `all` is held.
+                let v = unsafe { &*(v_at as *const Resource) };
+                if !v.host.shared_alias.load(Relaxed) {
+                    continue;
+                }
+                let detached = {
+                    let mut v_made = v.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((v_host, _)) = v_made.as_ref()
+                        && let Some(&src) = shared_blocked.get(&(std::sync::Arc::as_ptr(v_host) as usize))
+                    {
+                        freed_sources.push(src);
+                        v.host.shared_alias.store(false, Relaxed);
+                        crate::texture::unstage(v_at as This);
+                        v.host.wanted.store(u32::MAX, Relaxed);
+                        v.host.used.store(0, Relaxed);
+                        v_made.take().is_some()
+                    } else {
+                        false
+                    }
+                };
+                if detached {
+                    crate::descriptor::texture_made(v_at);
+                }
+            }
+            freed_sources.sort_unstable();
+            freed_sources.dedup();
+            for (s_at, min_idle_ms, is_superseded) in freed_sources {
+                if !all.contains(&s_at) {
+                    continue;
+                }
+                // SAFETY: `all` is held and contains `s_at`.
+                let r = unsafe { &*(s_at as *const Resource) };
+                let (gone, slot_raw) = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pinned_raw = None;
+                    let idle = made.as_ref().is_some_and(|(host, twin)| {
+                        let basic = crate::host::long_ago(r.host.used.load(Relaxed), min_idle_ms, idle_frames)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && twin.as_ref().is_none_or(|t| {
+                                std::sync::Arc::strong_count(&t.colour) == 1
+                                    && crate::host::references(&t.colour.texture) == 1
+                            });
+                        if !basic {
+                            return false;
+                        }
+                        if crate::host::references(&host.texture) == 1 {
+                            true
+                        } else {
+                            pinned_raw = Some(windows::core::Interface::as_raw(&host.texture) as usize);
+                            false
+                        }
+                    });
+                    if idle {
+                        let copy = if is_superseded { made.take() } else { r.take_unmapped_host(&mut made) };
+                        if copy.is_some() {
+                            r.host.used.store(0, Relaxed);
+                            r.host.twin_tried.store(false, Relaxed);
+                        }
+                        (copy, None)
+                    } else {
+                        (None, pinned_raw)
+                    }
+                };
+                if let Some((host, twin)) = gone {
+                    if is_superseded {
+                        superseded_rts += 1;
+                    } else {
+                        unmapped_rts += 1;
+                    }
+                    dead_bytes += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+                    crate::host::retire(host);
+                    if let Some(twin) = twin {
+                        crate::host::retire(twin);
+                    }
+                } else if let Some(raw) = slot_raw {
+                    slot_candidates.push((s_at, raw, min_idle_ms, is_superseded));
+                }
             }
         }
     }
@@ -5824,6 +6014,16 @@ fn slot_choose(look: SlotLook, job: &SlotJob, bounded: bool) -> Vec<SlotVictim> 
         return Vec::new();
     }
     let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff, job.cold_cutoff);
+    if job.evict_idle_ms == 3_000 && !crate::sampled::warmed() && blocked > 0 {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            tracing::warn!(
+                blocked,
+                total = raws.len(),
+                "VRAM is over budget while sampled-texture slot marks are not warmed (VICTORY_SAMPLED_MARKS=0 or warming): bindless slot eviction is blocked; set VICTORY_SAMPLED_MARKS=1 or VICTORY_TEX_PARK=2 if VRAM spills"
+            );
+        });
+    }
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -6099,8 +6299,10 @@ fn slot_apply_drain(
         match outcome {
             Some(Some((host, _))) => {
                 let bytes = host.bytes;
-                KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(bytes, Relaxed);
+                if host.filled {
+                    KINDS[2].fetch_add(1, Relaxed);
+                    KINDS[3].fetch_add(bytes, Relaxed);
+                }
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
                 SLOT_EVICT[1].fetch_add(bytes, Relaxed);
                 SLOT_ASIDE[3].fetch_add(u64::from(again), Relaxed);
@@ -6801,6 +7003,43 @@ fn host_texture(
     host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// When set (inside a one-shot decoration bake such as `PS_BakeDecorations_*`),
+    /// `Pooled::Deferred` falls back to a committed host texture instead of
+    /// deferring and baking `neutral()` (white/gray skin) permanently onto a ped.
+    static BAKE_ALLOW_COMMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` allowing `Pooled::Deferred` to fall back to a committed host
+/// texture (unless commit headroom is critical) so one-shot decoration bakes
+/// never lose a skin/decal source texture.
+#[cfg(windows)]
+pub(crate) fn with_bake_fallback<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BAKE_ALLOW_COMMITTED.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = BAKE_ALLOW_COMMITTED.with(|flag| flag.replace(true));
+    let _guard = Restore(prev);
+    f()
+}
+
+#[cfg(any(windows, test))]
+fn bake_committed_fallback(critical_commit: bool) -> bool {
+    #[cfg(windows)]
+    {
+        !critical_commit && BAKE_ALLOW_COMMITTED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = critical_commit;
+        false
+    }
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -6922,7 +7161,9 @@ fn try_host_texture(
                 return Ok(Some((t, None)));
             }
             crate::pool::Pooled::Deferred => {
-                return Err(TextureAllocError::ParkDeferred);
+                if !bake_committed_fallback(crate::residency::critical_commit()) {
+                    return Err(TextureAllocError::ParkDeferred);
+                }
             }
             crate::pool::Pooled::Unpooled => {}
         }
@@ -7259,6 +7500,7 @@ fn hand_out_resource(
             small: std::sync::atomic::AtomicU32::new(0),
             park: std::sync::atomic::AtomicBool::new(false),
             moved: std::sync::atomic::AtomicBool::new(false),
+            shared_alias: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -11667,5 +11909,20 @@ mod alias_share_tests {
         if std::env::var_os("VICTORY_ALIAS_SHARE").is_none() {
             assert!(!alias_share());
         }
+    }
+
+    #[test]
+    fn bake_fallback_allows_committed_only_inside_scope_and_not_when_critical() {
+        assert!(!super::bake_committed_fallback(false));
+        assert!(!super::bake_committed_fallback(true));
+        super::with_bake_fallback(|| {
+            assert!(super::bake_committed_fallback(false));
+            assert!(!super::bake_committed_fallback(true));
+            super::with_bake_fallback(|| {
+                assert!(super::bake_committed_fallback(false));
+            });
+            assert!(super::bake_committed_fallback(false));
+        });
+        assert!(!super::bake_committed_fallback(false));
     }
 }

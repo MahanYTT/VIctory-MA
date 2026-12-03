@@ -159,8 +159,10 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let inst = &insts[i];
         // EXEC becomes every lane: `s_or_saveexec -1` or `s_nand_saveexec 0`.
         let all = match inst.name() {
-            "s_or_saveexec_b64" | "s_or_saveexec_b32" => Some(Operand::Const(193)),
-            "s_nand_saveexec_b64" | "s_nand_saveexec_b32" => Some(Operand::Const(128)),
+            "s_or_saveexec_b64" => Some(Operand::Const(193)),
+            "s_nand_saveexec_b64" => Some(Operand::Const(128)),
+            "s_or_saveexec_b32" if !p.wave64 => Some(Operand::Const(193)),
+            "s_nand_saveexec_b32" if !p.wave64 => Some(Operand::Const(128)),
             _ => None,
         };
         let start = all.is_some_and(
@@ -177,9 +179,20 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             i += 1;
             continue;
         };
+        let code = saved_code(inst);
         let end = (i + 1..insts.len()).find(|&j| {
-            insts[j].write(Reg::S(EXEC)).is_some()
-                && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+            let restore = &insts[j];
+            restore.write(Reg::S(EXEC)).is_some()
+                && restore.read(Reg::S(code)) == Some(saved)
+                && match restore.name() {
+                    "s_mov_b32" => !p.wave64,
+                    "s_mov_b64" if !p.wave64 => true,
+                    "s_mov_b64" => restore.write(Reg::S(EXEC + 1)).is_some()
+                        && code.checked_add(1).is_some_and(|hi| {
+                            inst.write(Reg::S(hi)).is_some_and(|saved_hi| restore.read(Reg::S(hi)) == Some(saved_hi))
+                        }),
+                    _ => false,
+                }
         });
         let Some(end) = end else {
             break;
@@ -927,6 +940,19 @@ mod tests {
             0xD400_0000 | (op as u32) << 16 | vdst as u32,
             (src0 as u32 & 0x1FF) | ((src1 as u32 & 0x1FF) << 9) | ((src2 as u32 & 0x1FF) << 18),
         ]
+    }
+
+    #[test]
+    fn a_wave64_section_requires_both_words_of_exec() {
+        let partial_open = sop1(4, 0x3D, 193);
+        let full_open = sop1(4, 0x25, 193);
+        let partial_close = sop1(EXEC, 0x03, 4);
+        let full_close = sop1(EXEC, 0x04, 4);
+        let end = 0xBF81_0000;
+        assert!(sections(&build(&[partial_open, partial_close, end], false), 0).contains_key(&0));
+        assert!(sections(&build(&[partial_open, full_close, end], true), 0).is_empty());
+        assert!(sections(&build(&[full_open, partial_close, end], true), 0).is_empty());
+        assert!(sections(&build(&[full_open, full_close, end], true), 0).contains_key(&0));
     }
 
     fn build(words: &[u32], wave64: bool) -> Program {

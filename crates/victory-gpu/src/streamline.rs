@@ -1091,6 +1091,7 @@ pub enum GpuTier {
     NvidiaRtx50,
     AmdRx500,
     AmdRx5000_7000,
+    AmdRdna35,
     AmdRx9000,
     Other,
 }
@@ -1199,7 +1200,7 @@ impl GpuCaps {
                     can_fsr4_fg: true,
                     max_fg_x: 2,
                 },
-                GpuTier::AmdRx5000_7000 => Self {
+                GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => Self {
                     tier,
                     unrestricted: false,
                     dlss: false,
@@ -1255,7 +1256,8 @@ impl GpuCaps {
             GpuTier::NvidiaRtx20_30 if mfg_unlocker => &["auto", "dlss", "fsr"],
             GpuTier::AmdRx9000 => &["auto", "fsr", "fsr4"],
             GpuTier::AmdRx500 => &["auto"],
-            GpuTier::NvidiaGtx | GpuTier::NvidiaRtx20_30 | GpuTier::AmdRx5000_7000 | GpuTier::Other => &["auto", "fsr"],
+            GpuTier::NvidiaGtx | GpuTier::NvidiaRtx20_30 | GpuTier::AmdRx5000_7000
+            | GpuTier::AmdRdna35 | GpuTier::Other => &["auto", "fsr"],
         }
     }
 
@@ -1286,6 +1288,9 @@ fn amd_tier(words: &[&str]) -> GpuTier {
     if words.iter().any(|&w| matches!(w, "VEGA" | "R9" | "R7" | "HD")) {
         return GpuTier::AmdRx500;
     }
+    if words.iter().any(|&w| matches!(w, "8050S" | "8060S" | "880M" | "890M")) {
+        return GpuTier::AmdRdna35;
+    }
     for (i, &w) in words.iter().enumerate() {
         let model = w
             .strip_prefix("RX")
@@ -1308,9 +1313,6 @@ fn amd_tier(words: &[&str]) -> GpuTier {
         {
             return GpuTier::AmdRx5000_7000;
         }
-    }
-    if words.iter().any(|&w| matches!(w, "8050S" | "8060S")) {
-        return GpuTier::AmdRx5000_7000;
     }
     if words.contains(&"RX") {
         return GpuTier::AmdRx500;
@@ -1717,6 +1719,9 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // NGX and CUDA reserve tens of GB of address space as they load; with
+    // `VICTORY_DLSS_WINDOW_HOLD=1` none of it lands in the title's window.
+    let _window = crate::title_window::hold();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -4961,6 +4966,19 @@ mod card_tests {
         assert!(!rx9070.dlss && rx9070.fsr_upscale && rx9070.can_fsr3_fg && rx9070.can_fsr4_fg);
         assert_eq!(rx9070.allowed_fg_types(false), &["auto", "fsr", "fsr4"]);
         assert_eq!(rx9070.max_framegen_x("fsr4", false, false), 2);
+    }
+
+    #[test]
+    fn rdna35_allows_pc_upscaling_and_keeps_fsr3_framegen_limits() {
+        use super::{GpuCaps, GpuTier};
+
+        for name in ["AMD Radeon(TM) 8060S Graphics", "AMD Radeon 890M Graphics"] {
+            let caps = GpuCaps::from_adapter(Some(0x1002), name);
+            assert_eq!(caps.tier, GpuTier::AmdRdna35);
+            assert!(caps.fsr_upscale && caps.can_fsr3_fg && !caps.can_fsr4_fg);
+            assert_eq!(caps.allowed_fg_types(false), &["auto", "fsr"]);
+            assert_eq!(caps.max_framegen_x("fsr", false, false), 2);
+        }
     }
 
     #[test]

@@ -499,7 +499,7 @@ impl Converter {
         let channels = self.channels;
         let frames = self.input.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
-        let ramp = ramp.abs();
+        let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -617,7 +617,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
-    state.queued[stream] -= 1;
+    state.queued[stream] = state.queued[stream].saturating_sub(1);
     state.dequeued = state.dequeued.wrapping_add(1);
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
@@ -694,6 +694,11 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+        // Non-finite ramp is treated as 0 (step straight to clamped target) without NaN pitch.
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend([0.0, 1.0, 2.0, 3.0]);
+        c.run(2.0, f32::NAN);
+        assert_eq!(c.pitch, 2.0);
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {

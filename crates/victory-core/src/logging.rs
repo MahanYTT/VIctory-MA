@@ -21,7 +21,9 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -40,6 +42,39 @@ const QUEUE: usize = 16_384;
 /// Lines dropped because the queue was full, since the last time that was said.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+enum Message {
+    Line(To, Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+static LOG_QUEUE: OnceLock<SyncSender<Message>> = OnceLock::new();
+
+/// Waits for queued lines to reach stderr and the log file, up to `timeout`.
+/// The synchronous subscriber writes each line on the calling thread.
+pub fn flush(timeout: Duration) {
+    if let Some(queue) = LOG_QUEUE.get() {
+        let _ = flush_queue(queue, timeout);
+    }
+}
+
+fn flush_queue(queue: &SyncSender<Message>, timeout: Duration) -> bool {
+    let start = Instant::now();
+    let (ack, done) = std::sync::mpsc::sync_channel(1);
+    let mut message = Message::Flush(ack);
+    loop {
+        match queue.try_send(message) {
+            Ok(()) => return done.recv_timeout(timeout.saturating_sub(start.elapsed())).is_ok(),
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(pending)) => message = pending,
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
 /// Where a line goes.
 #[derive(Clone, Copy)]
 enum To {
@@ -52,7 +87,7 @@ enum To {
 struct Line {
     to: To,
     bytes: Vec<u8>,
-    queue: SyncSender<(To, Vec<u8>)>,
+    queue: SyncSender<Message>,
 }
 
 impl Write for Line {
@@ -71,7 +106,7 @@ impl Drop for Line {
             return;
         }
         let bytes = std::mem::take(&mut self.bytes);
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send((self.to, bytes)) {
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send(Message::Line(self.to, bytes)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -80,7 +115,7 @@ impl Drop for Line {
 /// Makes a [`Line`] for each event, for one destination.
 struct Queued {
     to: To,
-    queue: SyncSender<(To, Vec<u8>)>,
+    queue: SyncSender<Message>,
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
@@ -92,17 +127,25 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
 
 /// The writing thread: lines in the order they were handed over, to the
 /// console and the file; a note of lines dropped, when there were some.
-fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) {
+fn write_lines(lines: Receiver<Message>, mut file: Option<std::fs::File>) {
     let mut console = std::io::stderr();
-    while let Ok((to, bytes)) = lines.recv() {
-        match to {
-            To::Console => {
+    while let Ok(message) = lines.recv() {
+        match message {
+            Message::Line(To::Console, bytes) => {
                 let _ = console.write_all(&bytes);
             }
-            To::File => {
+            Message::Line(To::File, bytes) => {
                 if let Some(file) = file.as_mut() {
                     let _ = file.write_all(&bytes);
                 }
+            }
+            Message::Flush(ack) => {
+                let _ = console.flush();
+                if let Some(file) = file.as_mut() {
+                    let _ = file.flush();
+                }
+                let _ = ack.send(());
+                continue;
             }
         }
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
@@ -143,7 +186,7 @@ pub fn init(default_level: &str) {
     let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
     let sync = std::env::var_os("VICTORY_LOG_SYNC").is_some_and(|v| v == "1");
     if !sync {
-        let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
+        let (queue, lines) = std::sync::mpsc::sync_channel::<Message>(QUEUE);
         let has_file = file.is_some();
         let writer_file = file;
         let started = std::thread::Builder::new()
@@ -157,12 +200,16 @@ pub fn init(default_level: &str) {
                     .with_ansi(false)
                     .with_writer(Queued { to: To::File, queue: queue.clone() })
             });
-            let _ = tracing_subscriber::registry()
+            if tracing_subscriber::registry()
                 .with(CAP)
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue }))
+                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue: queue.clone() }))
                 .with(file_layer)
-                .try_init();
+                .try_init()
+                .is_ok()
+            {
+                let _ = LOG_QUEUE.set(queue);
+            }
             return;
         }
         // No thread for the lines: written where they are logged after all
@@ -188,4 +235,30 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_acknowledges_after_writing_queued_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let file = std::fs::File::create(&path).unwrap();
+        let (queue, lines) = std::sync::mpsc::sync_channel(2);
+        queue.try_send(Message::Line(To::File, b"before exit\n".to_vec())).unwrap();
+        let writer = std::thread::spawn(move || write_lines(lines, Some(file)));
+        assert!(flush_queue(&queue, Duration::from_secs(2)));
+        assert_eq!(std::fs::read(path).unwrap(), b"before exit\n");
+        drop(queue);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn flush_times_out_when_the_queue_is_full() {
+        let (queue, _lines) = std::sync::mpsc::sync_channel(1);
+        queue.try_send(Message::Line(To::File, vec![b'x'])).unwrap();
+        assert!(!flush_queue(&queue, Duration::ZERO));
+    }
 }

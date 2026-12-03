@@ -87,16 +87,13 @@ fn modrm_len(b: &[u8]) -> Option<usize> {
 /// The console-only instruction at the start of `code` and its length.
 pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     let mut i = 0;
-    // `rep`: the last of F2 / F3, which decides between them (and over 66) for SSE4a
-    let (mut p66, mut pf3, mut rep, mut rex) = (false, false, 0u8, 0u8);
+    // `rep`: the last of F2 / F3, which decides between them (and over 66) for SSE4a/CLWB/RDPID
+    let (mut p66, mut rep, mut rex) = (false, 0u8, 0u8);
     while let Some(&b) = code.get(i) {
         match b {
             0x66 => p66 = true,
             0xF2 => rep = 0xF2,
-            0xF3 => {
-                pf3 = true;
-                rep = 0xF3;
-            }
+            0xF3 => rep = 0xF3,
             0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65 | 0x67 => {}
             // REX counts only right before the opcode: one before a legacy prefix is ignored
             0x40..=0x4F => {
@@ -112,7 +109,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     if *code.get(i)? != 0x0F {
         return None;
     }
-    match (*code.get(i + 1)?, code.get(i + 2).copied()) {
+    let decoded = match (*code.get(i + 1)?, code.get(i + 2).copied()) {
         (0x01, Some(0xFC)) => {
             // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
             // Require no prefix (`i == 0`), since `jb -12` jumps directly to `0F`, and verify
@@ -151,12 +148,14 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
                 _ => None,
             }
         }
-        // 66 0F AE /6 with a memory operand (without 66 it is xsaveopt)
-        (0xAE, Some(m)) if p66 && (m >> 3) & 7 == 6 && m >> 6 != 3 => Some((ConsoleOnly::Clwb, i + 2 + modrm_len(&code[i + 2..])?)),
-        // F3 0F C7 /7 with a register operand
-        (0xC7, Some(m)) if pf3 && (m >> 3) & 7 == 7 && m >> 6 == 3 => Some((ConsoleOnly::Rdpid((m & 7) | (rex & 1) << 3), i + 3)),
+        // 66 0F AE /6 with a memory operand and no F2/F3 prefix (without 66 it is xsaveopt)
+        (0xAE, Some(m)) if p66 && rep == 0 && (m >> 3) & 7 == 6 && m >> 6 != 3 => Some((ConsoleOnly::Clwb, i + 2 + modrm_len(&code[i + 2..])?)),
+        // F3 0F C7 /7 with a register operand (F2 after F3 overrides it to #UD)
+        (0xC7, Some(m)) if rep == 0xF3 && (m >> 3) & 7 == 7 && m >> 6 == 3 => Some((ConsoleOnly::Rdpid((m & 7) | (rex & 1) << 3), i + 3)),
         _ => None,
-    }
+    }?;
+    // x86-64 architectural maximum instruction length is 15 bytes.
+    (decoded.1 <= 15).then_some(decoded)
 }
 
 
@@ -242,5 +241,14 @@ mod tests {
         assert_eq!(decode(&[0x48, 0x8B, 0x01]), None);
         assert_eq!(decode(&[0x66, 0x0F, 0xAE, 0x74, 0x24]), None);
         assert_eq!(decode(&[0x0F]), None);
+        // F2 after F3 overrides RDPID to #UD; F2/F3 on 66 0F AE /6 is not CLWB.
+        assert_eq!(decode(&[0xF3, 0xF2, 0x0F, 0xC7, 0xF8]), None);
+        assert_eq!(decode(&[0xF2, 0xF3, 0x0F, 0xC7, 0xF8]), Some((ConsoleOnly::Rdpid(0), 5)));
+        assert_eq!(decode(&[0xF3, 0x66, 0x0F, 0xAE, 0x30]), None);
+        assert_eq!(decode(&[0xF2, 0x66, 0x0F, 0xAE, 0x30]), None);
+        // Overlong (>15 byte) prefix sequence is rejected.
+        let mut overlong = [0x67u8; 16];
+        overlong[13..16].copy_from_slice(&[0x0F, 0x01, 0xFC]);
+        assert_eq!(decode(&overlong), None);
     }
 }

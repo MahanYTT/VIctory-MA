@@ -35,6 +35,12 @@ pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
+/// Immediate commit plus up to 1536 MiB of growable system-managed pagefile
+/// headroom, shared by `memguard` and commit-floor checks.
+pub(crate) fn effective_free_commit(status: &MEMORYSTATUSEX) -> u64 {
+    status.ullAvailPageFile.saturating_add(commit_growth(status).min(1536 * MIB))
+}
+
 /// A possible future pagefile expansion is not usable memory for a driver
 /// compile now. On constrained hosts use the same current commit headroom
 /// as memguard; otherwise texture admission can consume its entire reserve.
@@ -96,23 +102,18 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
         let mut roots: Vec<&str> = Vec::new();
         for file in files {
             let Some((total, free)) = volume_space(&file.root) else { continue };
-            most += match file.max_mb {
-                Some(mb) => mb * MIB,
-                None => (3 * status.ullTotalPhys).max(4 * GIB).min(total / 8),
-            };
+            most = most.saturating_add(match file.max_mb {
+                Some(mb) => mb.saturating_mul(MIB),
+                None => 3u64.saturating_mul(status.ullTotalPhys).max(4 * GIB).min(total / 8),
+            });
             if !roots.contains(&file.root.as_str()) {
                 roots.push(&file.root);
-                room += free.saturating_sub(8 * GIB);
+                room = room.saturating_add(free.saturating_sub(8 * GIB));
             }
         }
         GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
     }
     GROWTH.load(Ordering::Relaxed)
-}
-
-/// Cached amount by which active pagefiles can still grow before exhaustion.
-pub(crate) fn commit_growth_now(status: &MEMORYSTATUSEX) -> u64 {
-    commit_growth(status)
 }
 
 /// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
@@ -721,15 +722,18 @@ mod trim {
     /// Asked once a second with the PC's free and whole memory.
     pub(super) fn look(physical: u64, total: u64) {
         let min_ws = super::WORKING_SET_MIN.load(Ordering::Relaxed);
-        if min_ws > 0 && working_set() <= min_ws {
+        let ws = working_set();
+        if min_ws > 0 && ws <= min_ws {
             return;
         }
         let (line, set) = asked(total);
         let quiet = super::quiet();
         let short = line.filter(|line| physical < *line && (quiet >= 10_000 || physical < *line / 3));
-        // (The process's size is asked for only where the PC is not short already.)
+        // (The process's size is asked for only where the PC is not short already;
+        // 1 GiB hysteresis above `min_ws` stops repeated trims right at the floor.)
         let large = if short.is_none() && quiet >= 60_000 {
-            set.map(|s| s.max(min_ws)).filter(|line| working_set() >= *line)
+            let floor = if min_ws > 0 { min_ws.saturating_add(1024 * super::MIB) } else { 0 };
+            set.map(|s| s.max(floor)).filter(|line| ws >= *line)
         } else {
             None
         };

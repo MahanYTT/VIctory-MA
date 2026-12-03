@@ -126,7 +126,7 @@ pub(crate) fn figures_now() -> Option<Figures> {
     Some(Figures {
         physical: m.ullTotalPhys,
         free_physical: m.ullAvailPhys,
-        free_commit: m.ullAvailPageFile.saturating_add(crate::residency::commit_growth_now(&m).min(1536 << 20)),
+        free_commit: crate::residency::effective_free_commit(&m),
     })
 }
 

@@ -584,15 +584,21 @@ pub(crate) fn swap_chain(
                 swap_chain: provider(query, device, CREATE_SWAPCHAIN_FOR_HWND_DX12, b"4.0.0")?,
             })
         });
-        let Some(selected) = selected else {
-            tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents");
-            return None;
-        };
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
-            return None;
+        match selected {
+            // Not on this card (FSR 4's generator is RDNA 4's): AMD's default
+            // generator and swap chain instead, as FSR 3 frame generation has
+            // them, from the same upscalings (RX 6900 XT under Proton,
+            // 2026-12-01: "does not expose", and frame generation was off).
+            None => {
+                tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; AMD's default frame generation instead");
+                None
+            }
+            Some(_) if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM => {
+                tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
+                return None;
+            }
+            selected => selected,
         }
-        Some(selected)
     } else {
         None
     };

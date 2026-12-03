@@ -5543,18 +5543,31 @@ impl HostHeap {
     /// `retired`, before another allocation can publish a new one in them.
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
-            if slots.is_taken(slot) == Some(true)
-                && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                retired.push(resource);
+            if slots.is_taken(slot) == Some(true) {
+                self.take_kept_of(slot, retired);
             }
+        }
+    }
+
+    /// Takes the resource dynamic slot `slot` (a taken one) keeps into
+    /// `retired`.
+    fn take_kept_of(&self, slot: u32, retired: &mut Vec<ID3D12Resource>) {
+        if let Some(kept) = self.kept.get((self.count + slot) as usize)
+            && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            retired.push(resource);
         }
     }
 
     /// Gives back a batch of `(first, n)` dynamic slot ranges belonging to
     /// `id` under a single lock acquisition, retiring what they keep as
     /// [`HostHeap::release`] does.
+    ///
+    /// What the slots keep is taken out of them between two short holds of
+    /// the lock, not under it ([`kept_apart`]): the first notes which of the
+    /// slots are taken, the second gives them back. In between they are
+    /// still taken, so no list can be handed one and keep something new in
+    /// it, which is all the lock was held for.
     pub(crate) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>, retire_resources: bool) {
         if id != self.id {
             return;
@@ -5562,7 +5575,31 @@ impl HostHeap {
         let base = self.count;
         let ranges = ranges.into_iter().filter_map(|(first, n)| Some((first.checked_sub(base)?, n)));
         let mut retired = Vec::new();
-        {
+        if retire_resources && kept_apart() {
+            let ranges: Vec<(u32, u32)> = ranges.collect();
+            let mut taken: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+            {
+                let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                for &(at, n) in &ranges {
+                    for slot in at..at.saturating_add(n).min(self.dynamic) {
+                        if slots.is_taken(slot) == Some(true) {
+                            match taken.last_mut() {
+                                Some((first, count)) if *first + *count == slot => *count += 1,
+                                _ => taken.push((slot, 1)),
+                            }
+                        }
+                    }
+                }
+            }
+            for (first, count) in taken {
+                for slot in first..first + count {
+                    self.take_kept_of(slot, &mut retired);
+                }
+            }
+            let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            slots.release_batch(ranges);
+            self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        } else {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
                 let ranges: Vec<(u32, u32)> = ranges.collect();
@@ -6093,7 +6130,13 @@ impl HostHeap {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            if let Some((_, mut slots)) = waiting.pop_front() {
+                if out.is_empty() {
+                    out = slots;
+                } else {
+                    out.append(&mut slots);
+                }
+            }
         }
         drop(waiting);
         out.sort_unstable();
@@ -6207,6 +6250,7 @@ impl HostHeap {
             }
             return None;
         };
+        note_highest_slot(index, self.count);
         let mut already_tabled = false;
         if shown != key {
             let frame = crate::frame::current();
@@ -6715,6 +6759,13 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
 fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
+}
+
+/// Whether what a batch of dynamic slots keeps is taken out of them without
+/// the heap's dynamic-slot lock held ([`HostHeap::release_batch`];
+/// `VICTORY_KEPT_APART=0`: under it, as before).
+fn kept_apart() -> bool {
+    crate::toggled!("VICTORY_KEPT_APART")
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -7399,6 +7450,35 @@ fn constant_twinned(
     true
 }
 
+/// Log the highest mirrored title slot when it crosses a 16K boundary,
+/// to measure how much room a capped host heap leaves for raw twins.
+fn note_highest_slot(index: u32, count: u32) {
+    static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if crossed_slot_boundary(&HIGHEST, index) {
+        tracing::info!(index, count, "highest title slot with a view so far");
+    }
+}
+
+fn crossed_slot_boundary(highest: &std::sync::atomic::AtomicU32, index: u32) -> bool {
+    if index <= highest.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = highest.fetch_max(index, Ordering::Relaxed);
+    index >> 14 > previous >> 14
+}
+
+#[cfg(test)]
+#[test]
+fn mirrored_slot_logging_only_advances_across_boundaries() {
+    let highest = std::sync::atomic::AtomicU32::new(0);
+    assert!(!crossed_slot_boundary(&highest, 16_383));
+    assert!(crossed_slot_boundary(&highest, 16_384));
+    assert!(!crossed_slot_boundary(&highest, 16_385));
+    assert!(crossed_slot_boundary(&highest, 49_152));
+    assert!(!crossed_slot_boundary(&highest, 32_768));
+    assert_eq!(highest.load(Ordering::Relaxed), 49_152);
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -7419,14 +7499,16 @@ fn make_twinned(
         &View::Constant(address, size) => {
             // `VICTORY_CBV_ALIGN`: read in the graphics heap's twin, where the
             // title wrote it (`crate::heap_twin`), at 256 bytes.
-            if crate::heap_twin::cbv_direct()
+            let cbv_len = constant_bytes(size);
+            if cbv_len > 0
+                && crate::heap_twin::cbv_direct()
                 && address.is_multiple_of(256)
-                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(cbv_len))
                 && gpu.is_multiple_of(256)
             {
                 let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                     BufferLocation: gpu,
-                    SizeInBytes: constant_bytes(size),
+                    SizeInBytes: cbv_len,
                 };
                 // SAFETY: slots of our heap; the range lies in the twin.
                 unsafe {
@@ -8046,6 +8128,11 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    match step {
+        16 => return changed_records_fixed::<16>(last, records, first, out),
+        32 => return changed_records_fixed::<32>(last, records, first, out),
+        _ => {}
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -8057,6 +8144,30 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
                 old.copy_from_slice(new);
                 out.push(first + (b * AT_A_TIME + n) as u32);
             }
+        }
+    }
+}
+
+fn changed_records_fixed<const N: usize>(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    const GROUP: usize = 16;
+    let count = last.len().min(records.len()) / N;
+    let (blocks, tail) = last[..count * N].as_chunks_mut::<N>().0.as_chunks_mut::<GROUP>();
+    let (new_blocks, new_tail) = records[..count * N].as_chunks::<N>().0.as_chunks::<GROUP>();
+    for (b, (old, new)) in blocks.iter_mut().zip(new_blocks).enumerate() {
+        if old != new {
+            copy_changed(old, new, first, b * GROUP, out);
+        }
+    }
+    if tail != new_tail {
+        copy_changed(tail, new_tail, first, blocks.len() * GROUP, out);
+    }
+}
+
+fn copy_changed<const N: usize>(old: &mut [[u8; N]], new: &[[u8; N]], first: u32, start: usize, out: &mut Vec<u32>) {
+    for (n, (old, new)) in old.iter_mut().zip(new).enumerate() {
+        if old != new {
+            *old = *new;
+            out.push(first + (start + n) as u32);
         }
     }
 }
@@ -11296,6 +11407,40 @@ void main() {
         heap.keep_ref(attached, Some(&buffer));
         heap.release(heap.id(), attached, 1, false);
         assert!(heap.kept_in(attached).is_some());
+    }
+
+    /// A batch ([`HostHeap::release_batch`], what the slots keep taken out
+    /// between its two holds of the lock: [`kept_apart`]) gives the taken
+    /// slots back and takes what they keep; a range named twice counts once,
+    /// and a slot that is free already keeps what it has.
+    #[test]
+    fn a_batch_gives_slots_back_and_takes_what_only_the_taken_ones_keep() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
+        let a = heap.dynamic(2).expect("two dynamic slots");
+        let b = heap.dynamic(3).expect("three dynamic slots");
+        let c = heap.dynamic(1).expect("a dynamic slot");
+        for slot in a..=c {
+            heap.keep_ref(slot, Some(&buffer));
+        }
+        heap.release(heap.id(), c, 1, false);
+        assert!(heap.kept_in(c).is_some());
+        let free = heap.free.load(Relaxed);
+
+        heap.release_batch(heap.id(), [(a, 2), (b + 1, 1), (a, 2), (c, 1)], true);
+        assert_eq!(heap.free.load(Relaxed), free + 3);
+        assert!(heap.kept_in(a).is_none() && heap.kept_in(a + 1).is_none());
+        assert!(heap.kept_in(b + 1).is_none());
+        assert!(heap.kept_in(b).is_some() && heap.kept_in(b + 2).is_some());
+        assert!(heap.kept_in(c).is_some(), "a slot that is free already keeps what it has");
+
+        heap.release_batch(heap.id().wrapping_add(1), [(b, 1)], true);
+        assert!(heap.kept_in(b).is_some());
+        assert_eq!(heap.free.load(Relaxed), free + 3);
     }
 
     #[test]

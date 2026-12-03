@@ -385,31 +385,34 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     if !owned(first, last) {
         return wrote(at, len);
     }
-    if port_journal() && !is_kept() {
+    if port_journal() {
         let j = journal();
-        if !j.kept {
-            let mut held = j.notes.hold(shards_of(first, last));
-            let now = next_asking();
-            for page in first..last {
-                let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
-                let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
-                let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
-                held.note(page, parts, now, j.sync_epochs);
-            }
-            return;
+        let shards = shards_of(first, last);
+        let mut held = j.notes.hold(shards);
+        let now = next_asking();
+        for page in first..last {
+            let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
+            let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
+            let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
+            held.note(page, parts, now, j.sync_epochs);
         }
+        drop(held);
+        if j.kept {
+            j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        }
+        return;
     }
     let mut j = journal_mut();
     let now = next_asking();
-    // As in `wrote`: what is copied from now on is copied after this write.
-    if j.kept {
-        j.ahead_asked = now;
-    }
     for page in first..last {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
         j.note(page, parts, now);
+    }
+    // As in `wrote`: what is copied from now on is copied after this write.
+    if j.kept {
+        j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -441,7 +444,7 @@ struct Journal {
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
-    ahead_asked: u64,
+    ahead_asked: std::sync::atomic::AtomicU64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
@@ -614,6 +617,11 @@ impl PageEpochs {
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.collect_after(first, last, 0)
+    }
+
+    /// Collects only newer writes so a clean range needs no result allocation.
+    fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
             return Vec::new();
@@ -633,7 +641,7 @@ impl PageEpochs {
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
             let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+            return if w > since { vec![(first, w)] } else { Vec::new() };
         }
         let mut out = Vec::new();
         let mut page = first;
@@ -664,7 +672,7 @@ impl PageEpochs {
                     for bit in BitsOf(bits) {
                         let p = word_base + bit;
                         let w = leaf.epochs[p & (Self::L2_LEN - 1)].load(Acquire);
-                        if w != 0 {
+                        if w > since {
                             out.push((p, w));
                         }
                     }
@@ -746,7 +754,7 @@ static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     notes: Notes::new(),
     ahead: Vec::new(),
-    ahead_asked: 0,
+    ahead_asked: std::sync::atomic::AtomicU64::new(0),
     kept: false,
     sync_epochs: true,
 });
@@ -1224,9 +1232,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     note_hot(&written);
     let mut j = journal_mut();
-    j.ahead_asked = next_asking();
+    let now = next_asking();
+    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
     j.ahead = merged(asked);
-    let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1450,7 +1458,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     let now = next_asking();
-    j.ahead_asked = now;
+    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1634,7 +1642,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
-    j.ahead_asked = now;
+    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1664,15 +1672,37 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 || !is_kept() {
         return;
     }
+    if port_journal() {
+        let j = journal();
+        if !j.kept {
+            return;
+        }
+        let first = at / PAGE;
+        let last = at.saturating_add(len).div_ceil(PAGE);
+        let elsewhere = elsewhere(at, len);
+        let shards = shards_of(first, last)
+            | shards_of_pages(elsewhere.iter().flat_map(|(_, others)| others.iter().map(|&o| o / PAGE)));
+        let mut held = j.notes.hold(shards);
+        let now = next_asking();
+        for page in first..last {
+            held.note(page, WHOLE, now, j.sync_epochs);
+        }
+        for (_, others) in elsewhere {
+            for other in others {
+                held.note(other / PAGE, WHOLE, now, j.sync_epochs);
+            }
+        }
+        drop(held);
+        // What is copied from now on counts as copied after these writes (fork
+        // PR 410): updated after noting the pages with Release ordering.
+        j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         return;
     }
     let now = next_asking();
-    // What is copied from now on counts as copied after these writes (fork
-    // PR 410): answers older than the writes in them made every refresh
-    // until the next asking copy the pages again.
-    j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.note(page, WHOLE, now);
     }
@@ -1681,6 +1711,10 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+    // What is copied from now on counts as copied after these writes (fork
+    // PR 410): answers older than the writes in them made every refresh
+    // until the next asking copy the pages again.
+    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1775,7 +1809,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         }
     };
     if ahead_contains(&j.ahead, first, last) {
-        return Some((j.ahead_asked, of(&j)));
+        return Some((j.ahead_asked.load(std::sync::atomic::Ordering::Acquire), of(&j)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
     owned(first, last).then(|| (next_asking(), of(&j)))
@@ -1823,13 +1857,13 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
 /// heap's twin, `crate::heap_twin`).
 pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_with(start, end, guarded, |j, first, last| {
-        let mut pages = if j.sync_epochs {
-            WRITTEN_EPOCHS.collect_range(first, last)
+        if j.sync_epochs {
+            WRITTEN_EPOCHS.collect_after(first, last, after)
         } else {
-            j.notes.range(first, last)
-        };
-        pages.retain(|&(_, w)| w > after);
-        pages
+            let mut pages = j.notes.range(first, last);
+            pages.retain(|&(_, w)| w > after);
+            pages
+        }
     })
 }
 
@@ -1854,7 +1888,10 @@ fn writes_with<T>(
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j, first, last);
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| {
+        ahead_contains(&j.ahead, first, last)
+            .then(|| (j.ahead_asked.load(std::sync::atomic::Ordering::Acquire), of(j)))
+    };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1924,29 +1961,19 @@ fn writes_with<T>(
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
-    let answer = if port_journal() && !is_kept() {
+    let answer = if port_journal() {
         let j = journal();
-        if !j.kept {
-            let shards = shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0));
-            let mut held = j.notes.hold(shards);
-            let now = next_asking();
-            for &(page, parts) in &pages {
-                held.note(page, parts, now, j.sync_epochs);
-            }
-            drop(held);
-            (now, of(&j))
-        } else {
-            drop(j);
-            let mut j = journal_mut();
-            let now = next_asking();
-            for &(page, parts) in &pages {
-                j.note(page, parts, now);
-            }
-            if j.kept {
-                j.ahead_asked = j.ahead_asked.max(now);
-            }
-            (now, of(&j))
+        let shards = shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0));
+        let mut held = j.notes.hold(shards);
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            held.note(page, parts, now, j.sync_epochs);
         }
+        drop(held);
+        if j.kept {
+            j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        }
+        (now, of(&j))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
@@ -1954,7 +1981,7 @@ fn writes_with<T>(
             j.note(page, parts, now);
         }
         if j.kept {
-            j.ahead_asked = j.ahead_asked.max(now);
+            j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
         }
         (now, of(&j))
     };
@@ -3710,54 +3737,32 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    if port_journal() && !is_kept() {
+    if port_journal() {
         let j = journal();
-        if !j.kept {
-            let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
-            for &page in pages {
-                let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
-                match blocks.last_mut() {
-                    Some((last, parts)) if *last == block => *parts |= part,
-                    _ => blocks.push((block, part)),
-                }
+        let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
+        for &page in pages {
+            let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+            match blocks.last_mut() {
+                Some((last, parts)) if *last == block => *parts |= part,
+                _ => blocks.push((block, part)),
             }
-            let shards = shards_of_pages(blocks.iter().map(|b| b.0))
-                | shards_of_pages(elsewhere.iter().flat_map(|(_, o)| o.iter().map(|&a| a / PAGE)));
-            let mut held = j.notes.hold(shards);
-            let now = next_asking();
-            noted = now;
-            for (block, parts) in blocks {
-                before.push((block, held.note(block, parts, now, j.sync_epochs)));
+        }
+        let shards = shards_of_pages(blocks.iter().map(|b| b.0))
+            | shards_of_pages(elsewhere.iter().flat_map(|(_, o)| o.iter().map(|&a| a / PAGE)));
+        let mut held = j.notes.hold(shards);
+        let now = next_asking();
+        noted = now;
+        for (block, parts) in blocks {
+            before.push((block, held.note(block, parts, now, j.sync_epochs)));
+        }
+        for (_, others) in &elsewhere {
+            for other in others {
+                held.note(other / PAGE, WHOLE, now, j.sync_epochs);
             }
-            for (_, others) in &elsewhere {
-                for other in others {
-                    held.note(other / PAGE, WHOLE, now, j.sync_epochs);
-                }
-            }
-        } else {
-            drop(j);
-            let mut j = journal_mut();
-            let now = next_asking();
-            noted = now;
-            let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
-            for &page in pages {
-                let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
-                match blocks.last_mut() {
-                    Some((last, parts)) if *last == block => *parts |= part,
-                    _ => blocks.push((block, part)),
-                }
-            }
-            for (block, parts) in blocks {
-                before.push((block, j.note(block, parts, now)));
-            }
-            for (_, others) in &elsewhere {
-                for other in others {
-                    j.note(other / PAGE, WHOLE, now);
-                }
-            }
-            if j.kept {
-                j.ahead_asked = j.ahead_asked.max(now);
-            }
+        }
+        drop(held);
+        if j.kept {
+            j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
         }
     } else {
         let mut j = journal_mut();
@@ -3780,7 +3785,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
         if j.kept {
-            j.ahead_asked = j.ahead_asked.max(now);
+            j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
         }
     }
     // A placed texture there changes with no descriptor written.
@@ -4058,24 +4063,16 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     }
     drop(g);
     if !written.is_empty() {
-        if port_journal() && !is_kept() {
+        if port_journal() {
             let j = journal();
-            if !j.kept {
-                let mut held = j.notes.hold(shards_of_pages(written.iter().copied()));
-                let now = next_asking();
-                for &page in &written {
-                    held.note(page, WHOLE, now, j.sync_epochs);
-                }
-            } else {
-                drop(j);
-                let mut j = journal_mut();
-                let now = next_asking();
-                for &page in &written {
-                    j.note(page, WHOLE, now);
-                }
-                if j.kept {
-                    j.ahead_asked = j.ahead_asked.max(now);
-                }
+            let mut held = j.notes.hold(shards_of_pages(written.iter().copied()));
+            let now = next_asking();
+            for &page in &written {
+                held.note(page, WHOLE, now, j.sync_epochs);
+            }
+            drop(held);
+            if j.kept {
+                j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
             }
         } else {
             let mut j = journal_mut();
@@ -4084,7 +4081,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
                 j.note(page, WHOLE, now);
             }
             if j.kept {
-                j.ahead_asked = j.ahead_asked.max(now);
+                j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
             }
         }
     }
@@ -5559,7 +5556,7 @@ mod parts_tests {
         let mut j = Journal {
             notes: Notes::new(),
             ahead: Vec::new(),
-            ahead_asked: 0,
+            ahead_asked: std::sync::atomic::AtomicU64::new(0),
             kept: false,
             sync_epochs: false,
         };
@@ -7288,6 +7285,7 @@ mod tests {
     /// told as written keeps its guard notes too.
     #[test]
     fn a_late_fault_leaves_the_guard_taken_since() {
+        let _one = crate::watch::one_view_test();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -8352,6 +8350,23 @@ mod blocks_all_tests {
         assert!(epochs.all_within(base, base + 1200, &taken, 0));
         taken[70].store(24, std::sync::atomic::Ordering::Relaxed);
         assert!(!epochs.all_within(base, base + 1200, &taken, 0));
+    }
+
+    #[test]
+    fn page_epochs_collect_only_writes_after_the_cutoff() {
+        let table = super::PageEpochs::new();
+        let boundary = super::PageEpochs::L1_LEN * super::PageEpochs::L2_LEN;
+        table.set(boundary - 2, 4);
+        table.set(boundary - 1, 5);
+        table.set(boundary + 1, 7);
+        table.set(boundary + 2, 6);
+        assert_eq!(table.collect_after(boundary - 2, boundary + 3, 5), [(boundary + 1, 7), (boundary + 2, 6)]);
+        assert_eq!(table.collect_after(boundary + 1, boundary + 2, 5), [(boundary + 1, 7)]);
+        let clean = table.collect_after(boundary - 2, boundary + 1, 5);
+        assert!(clean.is_empty());
+        assert_eq!(clean.capacity(), 0);
+        assert_eq!(table.collect_after(boundary - 1, boundary, 5).capacity(), 0);
+        assert_eq!(table.collect_range(boundary - 2, boundary), [(boundary - 2, 4), (boundary - 1, 5)]);
     }
 
     #[test]

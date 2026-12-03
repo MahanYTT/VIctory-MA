@@ -26,6 +26,8 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
 ];
 
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
+/// Upper bound on serialized root signature blobs accepted from a title (well below `isize::MAX`).
+const MAX_BLOB_SIZE: usize = 64 << 20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -60,6 +62,7 @@ fn system_export(cache: &OnceLock<Option<usize>>, dll: &str, name: &CStr) -> Opt
     *cache.get_or_init(|| {
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::FreeLibrary;
             use windows_sys::Win32::System::LibraryLoader::{
                 GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
             };
@@ -76,11 +79,21 @@ fn system_export(cache: &OnceLock<Option<usize>>, dll: &str, name: &CStr) -> Opt
                 return None;
             }
             // SAFETY: a loaded module and a NUL-terminated name.
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize)
+            let found = unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize);
+            if found.is_none() {
+                // SAFETY: `module` was loaded above and no export from it is kept.
+                unsafe { FreeLibrary(module) };
+            }
+            found
         }
         #[cfg(not(windows))]
         None
     })
+}
+
+fn desc_pointers_valid(desc: &Desc) -> bool {
+    (desc.parameter_count == 0 || !desc.parameters.is_null())
+        && (desc.sampler_count == 0 || !desc.samplers.is_null())
 }
 
 fn without_console_flags(desc: Desc) -> Desc {
@@ -103,10 +116,16 @@ pub extern "system" fn serialize(
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
 ) -> HRESULT {
+    if blob.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if !desc_pointers_valid(&desc) {
+        return E_INVALIDARG;
+    }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
         tracing::warn!("no host d3d12.dll to serialize root signatures");
@@ -129,10 +148,16 @@ pub extern "system" fn serialize_versioned(
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
 ) -> HRESULT {
+    if blob.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if !desc_pointers_valid(&desc.desc) {
+        return E_INVALIDARG;
+    }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
         tracing::warn!("no host d3d12.dll to serialize root signatures");
@@ -236,10 +261,10 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if blob.is_null() || size == 0 {
+    if blob.is_null() || size == 0 || size > MAX_BLOB_SIZE {
         return E_INVALIDARG;
     }
-    // SAFETY: the title passes `size` bytes.
+    // SAFETY: `blob` is non-null and `size` is bounded by `MAX_BLOB_SIZE <= isize::MAX`.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
     tracing::debug!(size, "root signature");
     let root = Box::new(RootSignature {
@@ -346,6 +371,33 @@ mod tests {
             serialize_versioned(std::ptr::null(), &mut blob, &mut error),
             E_INVALIDARG
         );
+        let missing_params = Desc {
+            parameter_count: 1,
+            parameters: std::ptr::null(),
+            sampler_count: 0,
+            samplers: std::ptr::null(),
+            flags: 0,
+        };
+        assert_eq!(
+            serialize(&missing_params, 1, &mut blob, &mut error),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            serialize(&missing_params, 1, std::ptr::null_mut(), &mut error),
+            E_INVALIDARG
+        );
+        let versioned = VersionedDesc {
+            version: 1,
+            desc: missing_params,
+        };
+        assert_eq!(
+            serialize_versioned(&versioned, &mut blob, &mut error),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            serialize_versioned(&versioned, std::ptr::null_mut(), &mut error),
+            E_INVALIDARG
+        );
         assert!(blob.is_null() && error.is_null());
     }
 
@@ -421,6 +473,10 @@ mod tests {
         );
         assert_eq!(
             create(std::ptr::null(), 0, BLOB.as_ptr(), 0, &iid, &mut out),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create(std::ptr::null(), 0, BLOB.as_ptr(), MAX_BLOB_SIZE + 1, &iid, &mut out),
             E_INVALIDARG
         );
         assert!(out.is_null());

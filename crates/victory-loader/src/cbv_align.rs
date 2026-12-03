@@ -21,7 +21,7 @@
 
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
-    Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect},
+    Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualFree, VirtualProtect},
     Threading::GetCurrentProcess,
 };
 
@@ -129,32 +129,70 @@ unsafe fn install_heap(base: usize, read: &dyn Fn(usize, usize) -> Option<Vec<u8
     let Some(first) = plan.heap_rounds.first() else {
         return false;
     };
-    let Some(stubs) = crate::console_insn::near(base + first.rva, PAGE_EXECUTE_READWRITE) else {
+    let Some(stub_bytes) = plan.heap_rounds.len().checked_mul(64) else {
         return false;
     };
-    let mut entries = Vec::new();
+    if stub_bytes > crate::console_insn::STUBS_LEN {
+        return false;
+    }
+    let Some(stubs) = crate::console_insn::near(base + first.rva, PAGE_READWRITE) else {
+        return false;
+    };
+    let free_stubs = || {
+        // SAFETY: `stubs` was allocated by `console_insn::near` with `VirtualAlloc` and nothing jumps to it.
+        unsafe {
+            VirtualFree(stubs as *mut _, 0, MEM_RELEASE);
+        }
+    };
+    let mut entries = Vec::with_capacity(plan.heap_rounds.len());
     for (k, d) in plan.heap_rounds.iter().enumerate() {
         let at = base + d.rva;
         let stub = stubs + k * 64;
         let (Some(code), Some(entry)) = (stub_code(d.body, stub, at + d.expect.len()), entry_code(at, stub, d.expect.len())) else {
+            free_stubs();
             return false;
         };
         if code.len() > 64 {
+            free_stubs();
             return false;
         }
-        // SAFETY: the fresh memory `near` made for code, which nothing runs yet.
+        // SAFETY: `stubs` is a writable `STUBS_LEN`-byte allocation and `k * 64 + code.len() <= stub_bytes <= STUBS_LEN`.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len()) };
-        entries.push((at, entry));
+        entries.push((at, d.expect, entry));
     }
-    // SAFETY: the checked places, before any title code runs.
-    unsafe {
-        FlushInstructionCache(GetCurrentProcess(), stubs as *const _, 64 * plan.heap_rounds.len());
-        for s in &plan.heap_shifts {
-            put(base + s.rva, s.write);
+    let mut old = 0;
+    // SAFETY: `stubs` is a live `STUBS_LEN`-byte allocation; sealing to RX before patching any title site.
+    let sealed = unsafe { VirtualProtect(stubs as *const _, crate::console_insn::STUBS_LEN, PAGE_EXECUTE_READ, &mut old) } != 0;
+    if !sealed {
+        free_stubs();
+        return false;
+    }
+    // SAFETY: `stubs` is a live executable allocation covering `stub_bytes`.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), stubs as *const _, stub_bytes) };
+    let mut patched: Vec<(usize, &[u8])> = Vec::with_capacity(plan.heap_shifts.len() + entries.len());
+    let rollback = |patched: &[(usize, &[u8])]| {
+        for &(at, orig) in patched.iter().rev() {
+            // SAFETY: restoring original bytes at a checked title site before any title code runs.
+            let _ = unsafe { put(at, orig) };
         }
-        for (at, entry) in entries {
-            put(at, &entry);
+        free_stubs();
+    };
+    for s in &plan.heap_shifts {
+        let at = base + s.rva;
+        // SAFETY: the checked place, before any title code runs.
+        if !unsafe { put(at, s.write) } {
+            rollback(&patched);
+            return false;
         }
+        patched.push((at, s.expect));
+    }
+    for (at, orig, entry) in entries {
+        // SAFETY: the checked place, before any title code runs.
+        if !unsafe { put(at, &entry) } {
+            rollback(&patched);
+            return false;
+        }
+        patched.push((at, orig));
     }
     true
 }

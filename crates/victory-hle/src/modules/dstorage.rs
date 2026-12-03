@@ -222,6 +222,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return super::xgameruntime::E_POINTER;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -714,7 +717,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     BUFFER.with_borrow_mut(|buffer| {
         let skip = buffer.as_ptr().align_offset(SECTOR);
         let before = (offset % sector) as usize;
-        let len = (before + out.len()).next_multiple_of(SECTOR).min(MOST);
+        let len = before.saturating_add(out.len()).min(MOST).next_multiple_of(SECTOR).min(MOST);
         let aligned = &mut buffer[skip..skip + len];
         let read = read_overlapped(file, aligned, offset - before as u64)?;
         let n = read.saturating_sub(before).min(out.len());
@@ -1584,7 +1587,7 @@ impl Lanes {
         let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
             return false;
         };
-        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+        self.staged == 0 || self.staged.saturating_add(staging_bytes(&read.request)) <= self.staging
     }
 
     /// The lane `start` would pick among those whose head fits.
@@ -2818,16 +2821,25 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     let len = out.slice().len();
     let result = loop {
         if done == len { break Ok(()); }
+        let Some(offset) = request.offset.checked_add(done as u64) else {
+            break Err(E_INVALIDARG);
+        };
         let read = match &mut out {
             ReadBuffer::Guest(bytes) => {
                 GUEST_WIN32_READS.fetch_add(1, Ordering::Relaxed);
-                files.read_at(&mut bytes[done..], request.offset + done as u64)
+                files.read_at(&mut bytes[done..], offset)
             }
-            ReadBuffer::Owned(bytes) => files.read_owned_at(bytes, done, request.offset + done as u64),
+            ReadBuffer::Owned(bytes) => files.read_owned_at(bytes, done, offset),
         };
         let error = match read {
             Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => { done += n; continue; }
+            Ok(n) => {
+                if n > len - done {
+                    break Err(E_INVALIDARG);
+                }
+                done += n;
+                continue;
+            }
             Err(error) => error,
         };
         tracing::warn!(%error, offset = request.offset, size = len, done, tries,
@@ -2953,7 +2965,7 @@ fn into_pages(
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
 fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    (0..(offset + len).div_ceil(PAGE))
+    (0..offset.saturating_add(len).div_ceil(PAGE))
         // SAFETY: the title passes a page number per 64 KiB of
         // destination, which holds at least `len` bytes from `offset`;
         // it may be writing them.
@@ -4683,6 +4695,25 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn create_status_array_rejects_null_out_and_read_checks_offset_overflow() {
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                16,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            crate::modules::xgameruntime::E_POINTER
+        );
+        let (_dir, file) = file_with(&[1u8; 32]);
+        let mut out = [0u8; 16];
+        let r = request(0, out.as_mut_ptr().cast(), 16, file, u64::MAX, 16);
+        assert!(read_into(&r, &mut out).is_err());
+        void(file, 2);
     }
 }
 

@@ -55,7 +55,15 @@ pub(super) fn size() -> (u32, u32) {
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
         match asked {
-            Some(size) if usable(size) => size,
+            Some(size) if usable(size) && starts(size) => size,
+            Some(size) if usable(size) && held_to_1440(size).is_some() => {
+                let held = held_to_1440(size).unwrap_or(DEFAULT);
+                println!(
+                    "display        VICTORY_NATIVE_SIZE={}x{}: the game does not start with more than 1440 lines in a shape wider than 16:9; {}x{} is used",
+                    size.0, size.1, held.0, held.1
+                );
+                held
+            }
             _ if std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1") => ULTRAWIDE,
             // The monitor's shape only with VICTORY_NATIVE_WIDE=1: a wider
             // output (3440x1440) breaks the picture past 2560 columns (the
@@ -73,6 +81,27 @@ pub(super) fn size() -> (u32, u32) {
 const DEFAULT: (u32, u32) = (2560, 1440);
 /// Opt-in 21:9 ultrawide output (`VICTORY_NATIVE_ULTRAWIDE=1` / `-Res 3440`).
 const ULTRAWIDE: (u32, u32) = (3440, 1440);
+
+/// Whether the title starts with an output of this size: 1440 lines and no
+/// taller than 16:9 (see [`for_monitor`]), or more lines in 16:9 exactly
+/// (3840x2160). A wider shape with more than 1440 lines does not start
+/// (3840x1600 on the release, 2026-12-03): [`held_to_1440`] gives it 1440.
+fn starts((w, h): (u32, u32)) -> bool {
+    let wide = u64::from(w) * 9 >= u64::from(h) * 16;
+    let sixteen_nine = u64::from(w) * 9 == u64::from(h) * 16;
+    wide && (h == DEFAULT.1 || (h > DEFAULT.1 && sixteen_nine))
+}
+
+/// A shape wider than 16:9 with more than 1440 lines, held to 1440 lines
+/// with its width in proportion (a multiple of 8): 3840x1600 gives 3456x1440.
+fn held_to_1440((w, h): (u32, u32)) -> Option<(u32, u32)> {
+    if h <= DEFAULT.1 || u64::from(w) * 9 <= u64::from(h) * 16 {
+        return None;
+    }
+    let width = ((u64::from(DEFAULT.1) * u64::from(w) / u64::from(h)) as u32 / 8 * 8).min(7680);
+    let size = (width, DEFAULT.1);
+    (usable(size) && starts(size)).then_some(size)
+}
 
 fn usable((w, h): (u32, u32)) -> bool {
     (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
@@ -134,6 +163,10 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
+/// The same pool's Series S size, five bytes before: `mov eax, 0x5200000`
+/// (82 MiB), which the `cmovne` takes on Series S only. Patched only on
+/// Series S, so Series X images stay byte for byte as they were.
+const UI_POOL_S: u32 = 0x0247_ad45;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -181,12 +214,20 @@ fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
-/// The UI pool: two legacy UI surfaces and two UI targets of the default
-/// output size (see [`prepare`]), rounded up to 2 MiB. The same for every
-/// output size.
-fn ui_pool_bytes() -> Result<u64> {
-    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-        .next_multiple_of(2 << 20))
+/// The UI memory pool: two legacy UI surfaces and two UI targets of
+/// `targets`' size, rounded to 2 MiB. Series S's stock pool is this with its
+/// 1920x1080 targets.
+fn ui_pool_bytes(targets: (u32, u32)) -> Result<u32> {
+    let bytes = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(targets.0, targets.1)? * 2;
+    Ok(u32::try_from(bytes.next_multiple_of(2 << 20))?)
+}
+
+/// The Series S UI pool for `output`: the 2560x1440 targets' size (as on
+/// Series X), and at a 3840x2160 output (`VICTORY_NATIVE_SIZE=3840x2160`,
+/// experimental, with DLSS) room for 3840x2160 targets, 0x8000000 (128 MiB),
+/// with which a Series S start reached the world (2026-12-02).
+fn ui_pool_s_bytes(output: (u32, u32)) -> Result<u32> {
+    ui_pool_bytes(if output == (3840, 2160) { output } else { DEFAULT })
 }
 
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
@@ -206,8 +247,11 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
 }
 
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+/// or at 1920x1080 with `render_1080p`. Returns the scene's size. With
+/// `series_s` the Series S pool size is grown too: its stock 82 MiB holds
+/// two 3840x2160 legacy surfaces and two 1920x1080 targets, not 1440p ones
+/// ([`ui_pool_s_bytes`]).
+pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: bool) -> Result<(u32, u32)> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
@@ -230,10 +274,15 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // 3440x1440 and 100 MiB at 3024x1440, the title used the same 93.75 MiB
     // of it, and the 12.25 MiB (`rax` 0xC40000) or 6.25 MiB left over
     // stopped it at that assert, in System Init (#2055, #2260, #2339, #2391).
-    let pool_size = u32::try_from(ui_pool_bytes()?)?;
+    let pool_size = ui_pool_bytes(DEFAULT)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
+    if series_s {
+        let pool_s = field::<5>(image, UI_POOL_S)?;
+        ensure!(*pool_s == [0xb8, 0, 0, 0x20, 5], "unexpected Series S UI pool size");
+        pool_s[1..].copy_from_slice(&ui_pool_s_bytes(size())?.to_le_bytes());
+    }
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
     // legacy UI size 3840x2160), with a 2560x1440 output, written into the
@@ -442,11 +491,23 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 mod tests {
     use super::*;
 
+    /// The pool sizes by the formula: Series S's stock one (1920x1080
+    /// targets), the 1440p one, and Series S's at a 3840x2160 output.
     #[test]
-    fn the_ui_pool_is_the_same_for_every_output_size() {
-        // 0x5E00000: what the title's UI setup leaves less than 2 MiB of
-        // (its assert at 0x247AF25), as with a 2560x1440 output.
-        assert_eq!(ui_pool_bytes().unwrap(), 0x5e0_0000);
+    fn ui_pool_sizes() {
+        assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 0x520_0000);
+        assert_eq!(ui_pool_bytes(DEFAULT).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes(DEFAULT).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes((3440, 1440)).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes((3840, 2160)).unwrap(), 0x800_0000);
+    }
+
+    #[test]
+    fn held_to_1440_keeps_3440_and_clamps_taller_wider_sizes() {
+        assert!(starts((2560, 1440)) && starts((3840, 2160)) && starts((3440, 1440)));
+        assert!(!starts((1920, 1080)) && !starts((3840, 1600)));
+        assert_eq!(held_to_1440((3440, 1440)), None);
+        assert_eq!(held_to_1440((3840, 1600)), Some((3456, 1440)));
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
@@ -479,7 +540,7 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
+            assert_eq!(prepare(&mut image, render_1080p, false).unwrap(), scene);
             assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
             assert_eq!((width() as f32 * scale) as u32, scene.0);
@@ -494,7 +555,7 @@ mod tests {
             let back = i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
             assert_eq!((SETTINGS_CAVE + code.len() as u32).wrapping_add_signed(back), SETTINGS_COPY + SETTINGS_COPY_LEN as u32);
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+            assert!(prepare(&mut image, render_1080p, false).is_err());
         }
     }
 
@@ -526,7 +587,7 @@ mod tests {
             for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
                 let mut image = victory_loader::prepare(&bytes).unwrap();
                 if native {
-                    prepare(&mut image, false).unwrap();
+                    prepare(&mut image, false, false).unwrap();
                 }
                 prepare_upscaler(&mut image, mode).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);

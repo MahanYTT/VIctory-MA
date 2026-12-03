@@ -130,15 +130,23 @@ impl Drop for Front {
 
 /// Drops heap-owned `UPLOAD` and `EXTERNAL` records embedded in a command
 /// word stream that will never be replayed through [`translate`].
+/// Returns the payload slice and next word index for the command at `i`, or
+/// `None` if `len` overflows `usize` or runs past the end of `stream`.
+#[inline]
+fn stream_payload(stream: &[u64], i: usize, len: usize) -> Option<(&[u64], usize)> {
+    let start = i.checked_add(1)?;
+    let end = start.checked_add(len)?;
+    (end <= stream.len()).then(|| (&stream[start..end], end))
+}
+
 fn free_unreplayed(stream: &[u64]) {
     let mut i = 0;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
-        if i + 1 + len > stream.len() {
+        let Some((w, next)) = stream_payload(stream, i, len) else {
             break;
-        }
-        let w = &stream[i + 1..i + 1 + len];
-        i += 1 + len;
+        };
+        i = next;
         if op == UPLOAD && !w.is_empty() && w[0] != 0 {
             // SAFETY: boxed by `allocate_upload` and never replayed by `translate`.
             drop(unsafe { Box::from_raw(w[0] as *mut Upload) });
@@ -397,6 +405,17 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// Unblocks any threads waiting in [`Self::wait`] or [`Self::caught_up`]
+    /// if a translation worker panics while draining this recording.
+    fn abort_after_panic(&self) {
+        let mut inner = held(&self.inner);
+        inner.scheduled = false;
+        inner.translated = inner.handed;
+        inner.closed = true;
+        self.done.store(true, Release);
+        self.moved.notify_all();
+    }
+
     /// Translates what there is.
     fn run(&self) {
         loop {
@@ -571,6 +590,7 @@ fn start() {
                 };
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                    recording.abort_after_panic();
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -825,8 +845,11 @@ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
         return &[];
     }
-    // SAFETY: the title passes `count` items.
-    unsafe { std::slice::from_raw_parts(items.cast(), count * size_of::<T>()) }
+    let Some(bytes) = count.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize) else {
+        return &[];
+    };
+    // SAFETY: `items` is non-null, `bytes <= isize::MAX`, and the title passes `count` items.
+    unsafe { std::slice::from_raw_parts(items.cast(), bytes) }
 }
 
 /// Where the things are in a stream (null for none).
@@ -973,6 +996,17 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
         &[bytes_of(views, count as usize)],
     );
 }
+/// Returns the `i`-th RTV handle in a single contiguous range starting at
+/// `base` (128-byte stride), keeping null (`0`) null and rejecting `u64`
+/// address overflow.
+fn range_target_handle(base: u64, i: usize) -> u64 {
+    if base == 0 {
+        0
+    } else {
+        base.checked_add(128 * i as u64).unwrap_or(0)
+    }
+}
+
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
@@ -982,7 +1016,13 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     for i in 0..count {
         // SAFETY: the title passes `count` handles, or the first of a range
         // of views of 128 bytes.
-        let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
+        let handle = unsafe {
+            if one_range != 0 {
+                range_target_handle(*handles, i)
+            } else {
+                *handles.add(i)
+            }
+        };
         present |= u64::from(handle != 0) << i;
         records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
     }
@@ -1114,8 +1154,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     });
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
-        let w = &stream[i + 1..i + 1 + len];
-        i += 1 + len;
+        let Some((w, next)) = stream_payload(stream, i, len) else {
+            break;
+        };
+        i = next;
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
@@ -1370,8 +1412,10 @@ mod repeat {
             while i < stream.len() {
                 let head = stream[i];
                 let (op, len) = (head & 0xffff, (head >> 16) as usize);
-                let w = &stream[i + 1..i + 1 + len];
-                i += 1 + len;
+                let Some((w, next)) = stream_payload(stream, i, len) else {
+                    break;
+                };
+                i = next;
                 if op == UPLOAD {
                     continue;
                 }
@@ -1793,5 +1837,36 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn bounds_and_panic_recovery_helpers() {
+        // `bytes_of` rejects overflow and sizes above isize::MAX.
+        let dummy = 0u64;
+        assert!(bytes_of(&dummy as *const u64, usize::MAX).is_empty());
+
+        // `stream_payload` rejects overflow and truncated streams.
+        let malformed = [u64::MAX << 16];
+        assert!(stream_payload(&malformed, 0, usize::MAX).is_none());
+        assert!(stream_payload(&[1u64 << 16], 0, 1).is_none());
+        free_unreplayed(&malformed);
+
+        // `range_target_handle` keeps null handles null and rejects overflow.
+        assert_eq!(range_target_handle(0, 0), 0);
+        assert_eq!(range_target_handle(0, 3), 0);
+        assert_eq!(range_target_handle(0x1000, 2), 0x1100);
+        assert_eq!(range_target_handle(u64::MAX - 64, 1), 0);
+
+        // `abort_after_panic` unblocks `wait()` and `caught_up()`.
+        let rec = Recording::new(0);
+        {
+            let mut inner = held(&rec.inner);
+            inner.handed = 2;
+            inner.scheduled = true;
+        }
+        rec.abort_after_panic();
+        assert!(rec.done());
+        rec.wait();
+        rec.caught_up();
     }
 }

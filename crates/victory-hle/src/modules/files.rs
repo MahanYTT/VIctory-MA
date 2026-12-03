@@ -1261,7 +1261,12 @@ fn bounced_read(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_NOACCESS, GetLastError, SetLastError};
+    if buffer.is_null() {
+        // SAFETY: plain thread-local error setter.
+        unsafe { SetLastError(ERROR_NOACCESS) };
+        return 0;
+    }
     let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
     let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
     const CHUNK: usize = 8 << 20;
@@ -1296,13 +1301,17 @@ fn bounced_read(
         if got == 0 {
             break;
         }
+        let got = got.min(want);
         // From user mode: a guarded block faults into the guard as the title's own writes do.
-        // SAFETY: `got` bytes of ours into the title's buffer, which holds `len`.
+        // SAFETY: `buffer` is non-null and `total + got <= len`, so `[buffer + total, +got)` is in bounds.
         unsafe {
             std::ptr::copy_nonoverlapping(tmp.as_ptr(), buffer.add(total as usize), got as usize)
         };
         total += got;
-        offset += u64::from(got);
+        let Some(next_offset) = offset.checked_add(u64::from(got)) else {
+            break;
+        };
+        offset = next_offset;
         if got < want {
             break;
         }
@@ -2063,5 +2072,20 @@ mod tests {
             storage.join("escaped.bin").is_file(),
             "a path one level above the drive's root stays in the folder"
         );
+    }
+
+    #[test]
+    fn bounced_read_rejects_null_buffer_without_dereferencing() {
+        let mut got = 0u32;
+        let ok = bounced_read(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x1_0000,
+            &mut got,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(ok, 0);
+        // SAFETY: plain Win32 query.
+        assert_eq!(unsafe { windows_sys::Win32::Foundation::GetLastError() }, windows_sys::Win32::Foundation::ERROR_NOACCESS);
     }
 }

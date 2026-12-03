@@ -88,7 +88,12 @@ impl Model {
         if self.samples < WARM || self.n <= 0.0 {
             return DEFAULT;
         }
-        let density = if self.p > 0.0 { self.f / self.p } else { 0.0 };
+        let density = if self.p > 0.0 {
+            let d = self.f / self.p;
+            if d.is_finite() { d.max(0.0) } else { 0.0 }
+        } else {
+            0.0
+        };
         // [n p f; p pp pf; f pf ff] x = [t tp tf]
         let m = [[self.n, self.p, self.f], [self.p, self.pp, self.pf], [self.f, self.pf, self.ff]];
         let r = [self.t, self.tp, self.tf];
@@ -127,12 +132,15 @@ impl Cost {
     /// The widest gap, in 64 KiB pages, whose walk (and the written pages
     /// found in it) costs less than a call more; at most `most`.
     pub(crate) fn gap(&self, most: usize) -> usize {
+        if !self.call.is_finite() {
+            return most;
+        }
         let per_page = self.page + self.found * self.density;
-        if per_page <= 0.0 {
+        if !per_page.is_finite() || per_page <= 0.0 {
             return most;
         }
         let gap = (self.call / per_page).floor();
-        if gap >= most as f64 { most } else { gap.max(0.0) as usize }
+        if !gap.is_finite() || gap >= most as f64 { most } else { gap.max(0.0) as usize }
     }
 }
 
@@ -248,5 +256,13 @@ mod tests {
         let clean = Cost { call: 40_000.0, page: 100.0, found: 1_400.0, density: 0.0 };
         let written = Cost { density: 1.0, ..clean };
         assert!(written.gap(10_000) < clean.gap(10_000) / 10);
+    }
+
+    #[test]
+    fn gap_handles_non_finite_values_safely() {
+        let nan_density = Cost { call: 40_000.0, page: 100.0, found: 1_400.0, density: f64::NAN };
+        assert_eq!(nan_density.gap(128), 128);
+        let inf_call = Cost { call: f64::INFINITY, page: 100.0, found: 1_400.0, density: 1.0 };
+        assert_eq!(inf_call.gap(128), 128);
     }
 }

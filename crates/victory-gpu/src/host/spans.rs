@@ -6,14 +6,14 @@
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
 //! around each submission.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::Host;
 
-/// Query/list pairs kept in the ring; reuse is guarded by their actual fence.
+/// Number of timestamp pairs available for pending submissions.
 const SPANS: usize = 512;
 
 /// The stamps of one queue's submissions.
@@ -25,9 +25,8 @@ pub(super) struct Spans {
     data: usize,
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
-    next: usize,
-    /// Last submission fence using each query/list/readback pair; 0 is unused.
-    last_fence: [u64; SPANS],
+    fence: ID3D12Fence,
+    ring: Ring,
     sums: Sums,
 }
 
@@ -44,27 +43,70 @@ struct Sums {
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
-    /// Sampling attempts skipped instead of waiting for a slot or lost device.
+    /// Sampling attempts refused by the ring.
     skipped: u64,
 }
 
-/// Whether a slot has an earlier result that must be read before reuse.
-#[derive(Debug, PartialEq, Eq)]
-enum SlotRead {
-    Unused,
-    Completed,
+/// Reservations occupy the `pending` slots immediately before `next`.
+struct Ring {
+    fences: [u64; SPANS],
+    next: usize,
+    pending: usize,
+    newest: u64,
 }
 
-/// Reserves a slot without waiting. The existing queue signal for `target`
-/// must follow the lists using it. A failed reservation leaves its old fence
-/// intact, so a later attempt cannot mistake pending results for an unused slot.
-fn reserve_slot(last_fence: &mut u64, completed: u64, target: u64) -> Option<SlotRead> {
-    if completed == u64::MAX || target == 0 || target == u64::MAX || (*last_fence != 0 && completed < *last_fence) {
-        return None;
+impl Ring {
+    fn new() -> Self {
+        Self { fences: [0; SPANS], next: 0, pending: 0, newest: 0 }
     }
-    let read = if *last_fence == 0 { SlotRead::Unused } else { SlotRead::Completed };
-    *last_fence = target;
-    Some(read)
+
+    fn take_ready(&mut self, completed: u64, signalled: u64) -> Option<usize> {
+        if completed == u64::MAX || self.pending == 0 {
+            return None;
+        }
+        let oldest = (self.next + SPANS - self.pending) % SPANS;
+        let fence = self.fences[oldest];
+        debug_assert_ne!(fence, 0);
+        if fence > completed || fence > signalled {
+            return None;
+        }
+        self.fences[oldest] = 0;
+        self.pending -= 1;
+        Some(oldest)
+    }
+
+    /// Returns the reserved slot and whether its old result needs reading.
+    fn reserve(&mut self, completed: u64, signalled: u64, target: u64) -> Option<(usize, bool)> {
+        if target == u64::MAX || target <= completed || target <= self.newest || self.newest != signalled {
+            return None;
+        }
+        let slot = self.next;
+        let reused = self.pending == SPANS;
+        if reused {
+            let ready = self.take_ready(completed, signalled)?;
+            debug_assert_eq!(ready, slot);
+        }
+        debug_assert_eq!(self.fences[slot], 0);
+        self.fences[slot] = target;
+        self.newest = target;
+        self.pending += 1;
+        self.next = (slot + 1) % SPANS;
+        Some((slot, reused))
+    }
+}
+
+impl Spans {
+    /// Both timestamps follow a completed, signalled reservation and the
+    /// spans lock prevents the slot from being submitted again while read.
+    fn collect(&mut self, slot: usize) {
+        // SAFETY: the slot is inside the mapped readback. Its queue fence
+        // follows both resolves. The CPU never writes the mapped results.
+        let (start, end) = unsafe {
+            let at = (self.data as *const u64).add(2 * slot);
+            (at.read_volatile(), at.add(1).read_volatile())
+        };
+        self.sums.add(start, end);
+    }
 }
 
 impl Sums {
@@ -94,11 +136,18 @@ fn on() -> bool {
 
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
+// The singleton host sends brackets in queue order. A failed or pending
+// signal never publishes its target, even if the fence advances later.
+static SIGNALLED: AtomicU64 = AtomicU64::new(0);
+
+/// Called only after the drawing queue accepts the bracket's signal.
+pub(super) fn signal_done(target: u64) {
+    SIGNALLED.store(target, Ordering::Release);
+}
+
 impl Host {
-    /// The lists that go in front of and behind a submission about to be
-    /// sent to the drawing queue, if stamps are asked for. The caller holds
-    /// the submission lock and has reserved `target` on this host's fence;
-    /// its signal follows the returned lists in the existing submission.
+    /// The lists that bracket a drawing queue submission. The caller
+    /// sends both lists before signalling `target` on the host fence.
     pub(super) fn span_lists(&self, target: u64) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
@@ -111,27 +160,17 @@ impl Host {
                     .ok()
             })
             .as_mut()?;
-        let i = spans.next;
-        // SAFETY: a plain query of the fence that follows this ring's lists.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        let Some(read) = reserve_slot(&mut spans.last_fence[i], completed, target) else {
+        let signalled = SIGNALLED.load(Ordering::Acquire);
+        // SAFETY: a read-only query of the fence that follows the bracket lists.
+        let completed = unsafe { spans.fence.GetCompletedValue() };
+        let Some((slot, reused)) = spans.ring.reserve(completed, signalled, target) else {
             spans.sums.skipped += 1;
             return None;
         };
-        if read == SlotRead::Completed {
-            // SAFETY: both results are inside the mapping, and the recorded
-            // submission fence proves their resolves and earlier list use
-            // completed. No new use can be enqueued until this call returns
-            // under the submission lock. An unused slot is never read, and
-            // the CPU never writes the readback buffer.
-            let (start, end) = unsafe {
-                let at = (spans.data as *const u64).add(2 * i);
-                (at.read_volatile(), at.add(1).read_volatile())
-            };
-            spans.sums.add(start, end);
+        if reused {
+            spans.collect(slot);
         }
-        spans.next = (i + 1) % SPANS;
-        Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
+        Some([spans.lists[2 * slot].clone(), spans.lists[2 * slot + 1].clone()])
     }
 
     fn make_spans(&self) -> windows::core::Result<Spans> {
@@ -169,8 +208,8 @@ impl Host {
                 data: data as usize,
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
-                next: 0,
-                last_fence: [0; SPANS],
+                fence: self.fence.clone(),
+                ring: Ring::new(),
                 sums: Sums::default(),
             })
         }
@@ -212,87 +251,105 @@ pub(crate) fn viewport(width: u32, height: u32) {
     }
 }
 
-/// For the frame-rate line: what the stamps read since the last one say, per
-/// frame (they are of some [`SPANS`] submissions ago). This divides completed
-/// older samples by the current meter's frame count: a steady-scene average,
-/// not completed per-frame durations. Brackets include title lists, preludes,
-/// comparisons and present copies. Upload/rehash and fetch lists outside the
-/// brackets can run between samples, so that interval is not all GPU idle time.
-pub(super) fn line(frames: f64) {
+/// Collect ready brackets in order before logging this window's totals.
+/// Completion can carry older brackets into this window. A gap can span
+/// multiple windows and is charged when the following valid bracket arrives.
+/// Upload, fetch and other unmeasured work can run between brackets.
+pub(super) fn line(_frames: f64) {
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 > 0 {
             tracing::info!(
                 "GPU timestamps the title asked for per frame: {:.1}, in {:.1} groups written at one time",
-                s.0 as f64 / frames,
-                s.1 as f64 / frames
+                s.0 as f64 / _frames,
+                s.1 as f64 / _frames
             );
         }
         (s.0, s.1) = (0, 0);
     }
-    let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(spans)) = made.as_mut() else {
-        return;
+    let (sums, ticks_per_ms, pending) = {
+        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(spans)) = made.as_mut() else {
+            return;
+        };
+        if spans.ring.pending != 0 {
+            let signalled = SIGNALLED.load(Ordering::Acquire);
+            // SAFETY: a read-only query of the fence stored with this ring.
+            let completed = unsafe { spans.fence.GetCompletedValue() };
+            while let Some(slot) = spans.ring.take_ready(completed, signalled) {
+                spans.collect(slot);
+            }
+        }
+        let last = spans.sums.last;
+        let sums = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
+        (sums, spans.ticks_per_ms, spans.ring.pending)
     };
-    let last = spans.sums.last;
-    let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
-    let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let ms = |ticks: u64| ticks as f64 / ticks_per_ms;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working inside their brackets {:.1} ms, \
-         between brackets {:.1} ms (includes unmeasured helpers and idle), the longest {:.1} ms, {:.1} samples skipped",
-        s.count as f64 / frames,
-        ms(s.busy),
-        ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms,
-        s.skipped as f64 / frames
+        "GPU submission brackets collected since the previous line: {} valid samples, {:.3} ms inside, \
+         {:.3} ms between (includes unmeasured work and idle), longest contribution {:.3} ms, \
+         {} sampling attempts skipped, {pending} pending results",
+        sums.count,
+        ms(sums.busy),
+        ms(sums.between),
+        ms(sums.longest),
+        sums.skipped
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SlotRead, Sums, reserve_slot};
+    use super::{Ring, SPANS, Sums};
 
     #[test]
-    fn unused_timestamp_slot_is_reserved_without_reading_a_result() {
-        let mut last = 0;
-        assert_eq!(reserve_slot(&mut last, 0, 10), Some(SlotRead::Unused));
-        assert_eq!(last, 10);
+    fn a_completed_bracket_can_be_collected_before_reuse() {
+        let mut ring = Ring::new();
+        assert_eq!(ring.reserve(0, 0, 1), Some((0, false)));
+        assert_eq!(ring.take_ready(1, 0), None);
+        assert_eq!(ring.take_ready(0, 1), None);
+        assert_eq!(ring.take_ready(1, 1), Some(0));
+        assert_eq!(ring.take_ready(1, 1), None);
     }
 
     #[test]
-    fn pending_timestamp_slot_keeps_its_fence_until_completion() {
-        let mut last = 10;
-        for completed in [0, 8, 9] {
-            assert_eq!(reserve_slot(&mut last, completed, 11), None);
-            assert_eq!(last, 10);
+    fn a_full_ring_defers_reuse_until_the_oldest_bracket_completes() {
+        let mut ring = Ring::new();
+        for slot in 0..SPANS {
+            assert_eq!(ring.reserve(0, slot as u64, slot as u64 + 1), Some((slot, false)));
         }
-        // Exactly the old fence suffices; the new execution is pending again.
-        assert_eq!(reserve_slot(&mut last, 10, 11), Some(SlotRead::Completed));
-        assert_eq!(last, 11);
-        assert_eq!(reserve_slot(&mut last, 10, 12), None);
-        assert_eq!(last, 11);
-        assert_eq!(reserve_slot(&mut last, 15, 16), Some(SlotRead::Completed));
-        assert_eq!(last, 16);
+        let last = SPANS as u64;
+        assert_eq!(ring.reserve(0, last, last + 1), None);
+        assert_eq!(ring.reserve(1, last, last + 1), Some((0, true)));
+        for slot in 1..SPANS {
+            assert_eq!(ring.take_ready(last, last), Some(slot));
+        }
+        assert_eq!(ring.take_ready(last + 1, last), None);
+        assert_eq!(ring.take_ready(last + 1, last + 1), Some(0));
+        assert_eq!(ring.pending, 0);
     }
 
     #[test]
-    fn device_loss_never_authorizes_timestamp_slot_access() {
-        for mut last in [0, 10, u64::MAX] {
-            let before = last;
-            assert_eq!(reserve_slot(&mut last, u64::MAX, 11), None);
-            assert_eq!(last, before);
-        }
+    fn an_unconfirmed_reservation_remains_pending_when_the_fence_advances() {
+        let mut ring = Ring::new();
+        assert_eq!(ring.reserve(0, 0, 5), Some((0, false)));
+        assert_eq!(ring.reserve(0, 5, 7), Some((1, false)));
+        assert_eq!(ring.take_ready(100, 5), Some(0));
+        assert_eq!(ring.take_ready(100, 5), None);
+        assert_eq!(ring.reserve(100, 5, 101), None);
+        assert_eq!(ring.pending, 1);
     }
 
     #[test]
-    fn timestamp_slot_requires_a_real_reserved_target() {
-        for mut last in [0, 10] {
-            for target in [0, u64::MAX] {
-                let before = last;
-                assert_eq!(reserve_slot(&mut last, 10, target), None);
-                assert_eq!(last, before);
-            }
+    fn loss_and_invalid_targets_do_not_release_slots() {
+        let mut ring = Ring::new();
+        for (completed, target) in [(0, 0), (0, u64::MAX), (12, 12), (u64::MAX, 12)] {
+            assert_eq!(ring.reserve(completed, 0, target), None);
         }
+        assert_eq!(ring.reserve(0, 0, 12), Some((0, false)));
+        assert_eq!(ring.reserve(0, 12, 11), None);
+        assert_eq!(ring.reserve(0, 12, 12), None);
+        assert_eq!(ring.take_ready(u64::MAX, 12), None);
+        assert_eq!(ring.pending, 1);
     }
 
     #[test]

@@ -47,6 +47,9 @@ impl PreparedImage {
     /// is written, so a patch made for another build of the title changes
     /// nothing and is an error.
     pub fn patch(&mut self, patches: &[(u32, Vec<u8>, Vec<u8>)]) -> Result<(), PrepareError> {
+        if patches.is_empty() {
+            return Ok(());
+        }
         let mut at = Vec::with_capacity(patches.len());
         for (rva, old, new) in patches {
             if old.len() != new.len() || new.is_empty() {
@@ -60,7 +63,15 @@ impl PreparedImage {
                 .ok_or(PrepareError::Patch(
                     "a title patch's RVA is not file-backed",
                 ))? as usize;
-            if self.bytes.get(offset..offset + old.len()) != Some(old.as_slice()) {
+            let last_delta = u32::try_from(old.len() - 1)
+                .ok()
+                .and_then(|d| rva.checked_add(d))
+                .and_then(|end_rva| self.info.rva_to_file_offset(end_rva))
+                .map(|end_off| end_off as usize);
+            let end = offset.checked_add(old.len());
+            if last_delta != offset.checked_add(old.len() - 1)
+                || end.and_then(|e| self.bytes.get(offset..e)) != Some(old.as_slice())
+            {
                 return Err(PrepareError::Patch(
                     "a title patch's expected bytes are not there (another build?)",
                 ));
@@ -130,9 +141,13 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
                 .and_then(|term_end| {
                     let start = info.rva_to_file_offset(terminator)?;
                     let end = info.rva_to_file_offset(term_end)?;
-                    (end == start + IMPORT_DESCRIPTOR_SIZE - 1).then_some(start as usize)
+                    (start.checked_add(IMPORT_DESCRIPTOR_SIZE - 1) == Some(end))
+                        .then_some(start as usize)
                 })
-                .and_then(|start| bytes.get(start..start + IMPORT_DESCRIPTOR_SIZE as usize))
+                .and_then(|start| {
+                    let end = start.checked_add(IMPORT_DESCRIPTOR_SIZE as usize)?;
+                    bytes.get(start..end)
+                })
                 .is_some_and(|slice| slice == [0u8; IMPORT_DESCRIPTOR_SIZE as usize]);
             if has_zero_terminator {
                 write_u32(&mut bytes, at, terminator)?;
@@ -253,8 +268,11 @@ fn write_u64(bytes: &mut [u8], at: usize, v: u64) -> Result<(), PrepareError> {
     write(bytes, at, &v.to_le_bytes())
 }
 fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
+    let end = at
+        .checked_add(v.len())
+        .ok_or(PrepareError::Patch("header field outside of file"))?;
     bytes
-        .get_mut(at..at + v.len())
+        .get_mut(at..end)
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
@@ -543,5 +561,12 @@ mod tests {
         let patched = prepared.file_name();
         assert_ne!(patched, plain, "a patched copy has a file name of its own");
         assert!(patched.starts_with(plain.trim_end_matches(".dll")));
+    }
+
+    #[test]
+    fn write_rejects_overflowing_offset() {
+        let mut buf = [0u8; 8];
+        assert!(write(&mut buf, usize::MAX, &[1, 2]).is_err());
+        assert_eq!(buf, [0u8; 8]);
     }
 }

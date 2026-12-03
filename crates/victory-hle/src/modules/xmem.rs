@@ -272,6 +272,91 @@ fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
     (best, runs)
 }
 
+/// The eight largest allocations (by allocation base) inside
+/// `[lowest, highest)`, as "base+MB kind", kind being private, mapped or
+/// image memory, for the log when the title's reservation does not fit.
+fn window_occupants(lowest: usize, highest: usize) -> Vec<String> {
+    const MEM_FREE: u32 = 0x1_0000;
+    let mut by_base: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
+    let mut at = lowest;
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.State != MEM_FREE {
+            let entry = by_base.entry(info.AllocationBase as usize).or_insert((0, info.Type));
+            entry.0 += info.RegionSize;
+        }
+        at = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    let mut all: Vec<(usize, usize, u32)> = by_base.into_iter().map(|(b, (s, t))| (b, s, t)).collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.1));
+    all.into_iter()
+        .take(8)
+        .map(|(base, size, kind)| {
+            let kind = match kind {
+                0x2_0000 => "private",
+                0x4_0000 => "mapped",
+                0x100_0000 => "image",
+                _ => "other",
+            };
+            format!("{base:#x}+{} {kind}", size >> 20)
+        })
+        .collect()
+}
+
+/// File names of the modules (DLLs) mapped inside `[lowest, highest)`.
+/// Programs that inject DLLs into every process (overlays, desktop tweakers,
+/// GPU tools) can land inside the title's window and split it so that the
+/// title's large reservations no longer fit (a Fluxer report, 2026-12-02:
+/// Windhawk and its mods plus an OSD DLL; largest free run 6,143 MB for a
+/// 6,236 MB reservation, then 1,863 MB for 2,414 MB).
+fn modules_in_window(lowest: usize, highest: usize) -> Vec<String> {
+    const MEM_IMAGE: u32 = 0x100_0000;
+    let mut names: Vec<String> = Vec::new();
+    let mut at = lowest;
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.Type == MEM_IMAGE {
+            let mut buf = [0u16; 520];
+            // SAFETY: the allocation base of an image region is its module
+            // handle; `buf` is writable for its length.
+            let len = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
+                    info.AllocationBase as _,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            } as usize;
+            if len > 0 {
+                let name = String::from_utf16_lossy(&buf[..len]);
+                // The title's own image and ours belong there.
+                let file = name.rsplit(['\\', '/']).next().unwrap_or(&name).to_ascii_lowercase();
+                let ours = file.starts_with("victory");
+                if !ours && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        at = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    names
+}
+
 /// Whether the title's reservations in its window are placed at an address
 /// our own walk of the window found ([`reserve_first_fit`]), not by the
 /// system's search (`VICTORY_XMEM_OWN_SEARCH=0`: the system's, as before).
@@ -418,16 +503,22 @@ fn address_range(flags: u64) -> (usize, usize) {
 ///
 /// The heap's range, `[start, end)` (end 0: none).
 static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static PRIVATE_HEAP_INIT: Mutex<()> = Mutex::new(());
 
 /// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
 fn in_private_heap(at: usize, len: usize) -> bool {
-    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    let end = PRIVATE_HEAP[1].load(Ordering::Acquire);
     end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
 }
 
 /// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused,
 /// the heap is reserved as always).
 fn private_heap(size: usize) -> Option<usize> {
+    let _guard = PRIVATE_HEAP_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if PRIVATE_HEAP[1].load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let end = size;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: 0x1_0000 as *mut c_void,
         HighestEndingAddress: u32::MAX as usize as *mut c_void,
@@ -454,7 +545,7 @@ fn private_heap(size: usize) -> Option<usize> {
         return None;
     }
     PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
-    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at.saturating_add(end), Ordering::Release);
     victory_gpu::title_memory_allocated(at, size);
     victory_gpu::title_heap_private(at, size);
     tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "the title's graphics heap is private memory the kernel watches for writes (VICTORY_HEAP_TWIN)");
@@ -472,6 +563,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // A reservation that picks its place waits while the window is held for NVIDIA's
+    // libraries (`VICTORY_DLSS_WINDOW_HOLD=1`).
+    let _window = base.is_null().then(victory_gpu::title_window::allocating);
     // The title's graphics heap as private memory ([`private_heap`]; only
     // with `VICTORY_HEAP_TWIN=1` and the build's heap known).
     if base.is_null()
@@ -487,6 +581,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // One of its parts made: already there (its protection is noted).
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
         note_gpu_protection(base as usize, size, protect);
+        noncoherent_no_back(protect as u64, flags, base as usize, size);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -597,6 +692,22 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc: no room at first in the title's window"
         );
+        static NAMED: std::sync::Once = std::sync::Once::new();
+        NAMED.call_once(|| {
+            tracing::warn!(
+                largest = window_occupants(lowest, highest).join(", "),
+                "XMemVirtualAlloc: the largest things in the title's window (base+size MB kind)"
+            );
+            let modules = modules_in_window(lowest, highest);
+            if !modules.is_empty() {
+                tracing::warn!(
+                    modules = modules.join(", "),
+                    "XMemVirtualAlloc: DLLs are loaded inside the title's window and split it; \
+                     programs that inject into every process (overlays, desktop tweakers such as Windhawk, \
+                     GPU tools' on-screen displays) do this: exclude victory.exe in them or close them"
+                );
+            }
+        });
     }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
@@ -630,10 +741,15 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
+            let largest_mb = constrained.then(|| largest_free_gap(lowest, highest).0 >> 20);
             tracing::warn!(
                 size,
+                alignment = requirements.Alignment,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                ?largest_mb,
                 %error,
                 "XMemVirtualAlloc refused"
             );
@@ -2319,7 +2435,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     let base = address as usize;
     // In the private graphics heap ([`private_heap`]): its memory stays, the
     // physical pages the title gives for it stay unused.
-    if in_private_heap(base, n * PAGE) {
+    if in_private_heap(base, n.saturating_mul(PAGE)) {
         return address;
     }
     // Read before any lock is taken: a fault in title memory may wait for
@@ -2413,8 +2529,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let has_private = PRIVATE_HEAP[1].load(Ordering::Acquire) != 0;
     // All in the private graphics heap ([`private_heap`]): nothing to map.
-    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
+    if has_private {
         // SAFETY: the title passes `n` addresses.
         let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
         if all {
@@ -2424,10 +2541,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
+        let mut wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
+        if has_private {
+            wanted.retain(|&(addr, _)| !in_private_heap(addr, PAGE));
+            if wanted.is_empty() {
+                return 1;
+            }
+        }
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
             return scatter(&wanted).into();
         }
@@ -4140,6 +4263,9 @@ fn title_memory() -> (usize, usize) {
 enum TitleMemory {
     /// Unset: the process's commit, but never more than 85 % of the title's limit.
     Kept,
+    /// `own`: the title's own memory from [`victory_gpu::procmem::title_own`],
+    /// falling back to `Kept` until the first census walk runs.
+    Own,
     /// `process`: the process's commit as it is (the behaviour until v2026.12.01).
     Process,
 }
@@ -4152,6 +4278,7 @@ fn title_memory_mode() -> TitleMemory {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
+            Ok("own") => TitleMemory::Own,
             Ok("process") => TitleMemory::Process,
             _ => TitleMemory::Kept,
         }
@@ -4159,7 +4286,7 @@ fn title_memory_mode() -> TitleMemory {
 }
 
 /// What the title is told it uses: the process's commit, held to 85 % of the
-/// title's limit unless `VICTORY_TITLE_MEMORY=process`.
+/// title's limit unless `VICTORY_TITLE_MEMORY=process` or `own`.
 ///
 /// The process's commit is mostly the layer's (host copies of title memory,
 /// translated shaders, the driver: 30 to 70 GB in a long run) and passes the
@@ -4170,6 +4297,9 @@ fn title_memory_mode() -> TitleMemory {
 fn title_used(process_commit: usize, limit: usize, mode: TitleMemory) -> usize {
     match mode {
         TitleMemory::Process => process_commit,
+        TitleMemory::Own => victory_gpu::procmem::title_own()
+            .map(|bytes| (bytes.min(limit as u64)) as usize)
+            .unwrap_or_else(|| process_commit.min(limit / 100 * 85)),
         TitleMemory::Kept => process_commit.min(limit / 100 * 85),
     }
 }

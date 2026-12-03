@@ -112,6 +112,31 @@ impl Mode {
     pub fn on_console(self, series_s: bool) -> Self {
         if series_s && self == Mode::Dlaa { Mode::Quality } else { self }
     }
+
+    /// The highest-quality mode at or below `self` whose scene for `output`
+    /// fits within the Series S title's 1280x720 scene budget. At 1080p that
+    /// steps DLAA down to Quality (matching [`Self::on_console`]); at 1440p
+    /// it steps down to Performance, and at 2160p to UltraPerformance, so the
+    /// Series S allocator does not fail on an oversized render target.
+    pub fn for_series_s_output(self, output: [u32; 2]) -> Self {
+        const SERIES_S_SCENE_MAX: [u32; 2] = [1280, 720];
+        const ORDER: [Mode; 5] = [
+            Mode::Dlaa,
+            Mode::Quality,
+            Mode::Balanced,
+            Mode::Performance,
+            Mode::UltraPerformance,
+        ];
+        let start = ORDER.iter().position(|&m| m == self).unwrap_or(0);
+        ORDER[start..]
+            .iter()
+            .copied()
+            .find(|m| {
+                let [w, h] = m.render_size(output);
+                w <= SERIES_S_SCENE_MAX[0] && h <= SERIES_S_SCENE_MAX[1]
+            })
+            .unwrap_or(Mode::UltraPerformance)
+    }
 }
 
 /// The one render size DLSS answered for every mode, if it answered the same for all.
@@ -538,6 +563,31 @@ mod tests {
             }
             // never above the Series S title's own 1280x720 scene
             let [w, h] = mode.on_console(true).render_size([1920, 1080]);
+            assert!(w <= 1280 && h <= 720, "{mode:?}: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn series_s_output_caps_scene_to_720p_across_resolutions() {
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        // At 720p, even DLAA fits within the 1280x720 scene budget.
+        for mode in all {
+            assert_eq!(mode.for_series_s_output([1280, 720]), mode);
+        }
+        // At 1080p, DLAA steps down to Quality; lower modes stay as asked.
+        assert_eq!(Mode::Dlaa.for_series_s_output([1920, 1080]), Mode::Quality);
+        assert_eq!(Mode::Quality.for_series_s_output([1920, 1080]), Mode::Quality);
+        assert_eq!(Mode::Performance.for_series_s_output([1920, 1080]), Mode::Performance);
+        // At 1440p, DLAA/Quality/Balanced step down to Performance (1280x720).
+        assert_eq!(Mode::Dlaa.for_series_s_output([2560, 1440]), Mode::Performance);
+        assert_eq!(Mode::Quality.for_series_s_output([2560, 1440]), Mode::Performance);
+        assert_eq!(Mode::Balanced.for_series_s_output([2560, 1440]), Mode::Performance);
+        assert_eq!(Mode::Performance.for_series_s_output([2560, 1440]), Mode::Performance);
+        assert_eq!(Mode::UltraPerformance.for_series_s_output([2560, 1440]), Mode::UltraPerformance);
+        // At 4K, every mode steps down to UltraPerformance (1280x720).
+        for mode in all {
+            assert_eq!(mode.for_series_s_output([3840, 2160]), Mode::UltraPerformance);
+            let [w, h] = mode.for_series_s_output([3840, 2160]).render_size([3840, 2160]);
             assert!(w <= 1280 && h <= 720, "{mode:?}: {w}x{h}");
         }
     }

@@ -147,14 +147,31 @@ pub(crate) fn read_caps(device: &ID3D12Device) {
 
 /// The feature flags of a DXIL container (its `SFI0` part).
 fn flags(dxil: &[u8]) -> u64 {
-    let u32_at = |at: usize| dxil.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |at: usize| {
+        let end = at.checked_add(4)?;
+        let bytes: [u8; 4] = dxil.get(at..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
     if dxil.get(..4) != Some(b"DXBC") {
         return 0;
     }
-    for i in 0..u32_at(28) as usize {
-        let part = u32_at(32 + 4 * i) as usize;
-        if dxil.get(part..part + 4) == Some(b"SFI0") {
-            return dxil.get(part + 8..part + 16).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let max_parts = dxil.len().saturating_sub(32) / 4;
+    let count = (u32_at(28).unwrap_or(0) as usize).min(max_parts);
+    for i in 0..count {
+        let Some(part) = u32_at(32 + 4 * i).map(|v| v as usize) else {
+            break;
+        };
+        let Some(tag_end) = part.checked_add(4) else {
+            continue;
+        };
+        if dxil.get(part..tag_end) == Some(b"SFI0") {
+            let (Some(start), Some(end)) = (part.checked_add(8), part.checked_add(16)) else {
+                return 0;
+            };
+            return dxil
+                .get(start..end)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map_or(0, u64::from_le_bytes);
         }
     }
     0
@@ -432,5 +449,24 @@ mod tests {
         assert!(!crate::memguard::deferred());
 
         forget_for_test(&shaders);
+    }
+
+    #[test]
+    fn flags_handles_corrupt_part_count_and_overflowing_offsets_without_panicking() {
+        let mut corrupt = vec![0u8; 40];
+        corrupt[..4].copy_from_slice(b"DXBC");
+        // Claim u32::MAX parts and an out-of-range part offset: must return 0 immediately.
+        corrupt[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        corrupt[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(flags(&corrupt), 0);
+
+        // Valid SFI0 part still decodes its 64-bit feature mask.
+        let mut valid = vec![0u8; 52];
+        valid[..4].copy_from_slice(b"DXBC");
+        valid[28..32].copy_from_slice(&1u32.to_le_bytes());
+        valid[32..36].copy_from_slice(&36u32.to_le_bytes());
+        valid[36..40].copy_from_slice(b"SFI0");
+        valid[44..52].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+        assert_eq!(flags(&valid), 0x1234_5678);
     }
 }

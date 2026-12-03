@@ -262,25 +262,24 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
         dst: u64,
         count: u32,
     ) {
+        let avail = heap.desc.count.saturating_sub(first).min(count);
         if let Some(batch) = batch.as_mut() {
-            for i in 0..count {
-                let index = first + i;
-                if index >= heap.desc.count {
+            for i in 0..avail {
+                let Some(handle) = dst.checked_add(u64::from(i) * step) else {
                     break;
-                }
-                batch.mirror(index, dst + u64::from(i) * step, false);
+                };
+                batch.mirror(first + i, handle, false);
             }
             return;
         }
         if let Some(host) = heap.host.get() {
             if let Some(host) = host {
                 let mut b = host::QueueFlusher::new(host);
-                for i in 0..count {
-                    let index = first + i;
-                    if index >= heap.desc.count {
+                for i in 0..avail {
+                    let Some(handle) = dst.checked_add(u64::from(i) * step) else {
                         break;
-                    }
-                    b.mirror(index, dst + u64::from(i) * step, false);
+                    };
+                    b.mirror(first + i, handle, false);
                 }
                 *batch = Some(b);
             }
@@ -289,19 +288,17 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
         let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
         match heap.host.get() {
             None => {
-                let avail = heap.desc.count.saturating_sub(first).min(count);
                 pending.extend(first..first + avail);
             }
             Some(host) => {
                 drop(pending);
                 if let Some(host) = host {
                     let mut b = host::QueueFlusher::new(host);
-                    for i in 0..count {
-                        let index = first + i;
-                        if index >= heap.desc.count {
+                    for i in 0..avail {
+                        let Some(handle) = dst.checked_add(u64::from(i) * step) else {
                             break;
-                        }
-                        b.mirror(index, dst + u64::from(i) * step, false);
+                        };
+                        b.mirror(first + i, handle, false);
                     }
                     *batch = Some(b);
                 }
@@ -1585,7 +1582,7 @@ impl std::hash::Hasher for FxHasher {
         let mut h = self.0;
         let mut chunks = bytes.chunks_exact(8);
         for c in &mut chunks {
-            let v = u64::from_ne_bytes(c.try_into().expect("8-byte chunk"));
+            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
         }
         for &b in chunks.remainder() {
@@ -1891,7 +1888,9 @@ impl Views {
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                let Some((i, generation)) = self.ownerless.pop_front() else {
+                    break;
+                };
                 self.free_ownerless(i, generation);
             }
         }
@@ -3145,12 +3144,29 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 }
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
+/// Advances a descriptor handle by `bytes`, keeping null (`0`) null and
+/// returning `0` on `u64` address overflow so subsequent segments cannot wrap
+/// onto low memory or turn a null handle into a non-null pointer.
+fn advance_descriptor_handle(handle: u64, bytes: u64) -> u64 {
+    if handle == 0 {
+        0
+    } else {
+        handle.checked_add(bytes).unwrap_or(0)
+    }
+}
+
+/// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 && count != 0 {
+    if dst != 0
+        && src != 0
+        && count != 0
+        && dst.checked_add(len).is_some()
+        && src.checked_add(len).is_some()
+    {
         #[cfg(windows)]
         {
             // SAFETY: both ranges are descriptor slots the title owns.
@@ -3243,7 +3259,9 @@ pub(crate) extern "system" fn copy(
             }
             let n = left.min(room);
             let bytes = u64::from(n) * step;
-            if to != 0 && from != 0 {
+            let next_to = advance_descriptor_handle(to, bytes);
+            let next_from = advance_descriptor_handle(from, bytes);
+            if to != 0 && from != 0 && next_to != 0 && next_from != 0 {
                 copy_bytes(to, from, bytes as usize);
                 #[cfg(windows)]
                 if skipped_any {
@@ -3269,7 +3287,7 @@ pub(crate) extern "system" fn copy(
                     }
                 }
             }
-            (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
+            (to, from, room, left) = (next_to, next_from, room - n, left - n);
         }
     }
     #[cfg(windows)]
@@ -3333,8 +3351,8 @@ pub(crate) extern "system" fn create_heap(
         let mut raw = [0u8; 16];
         if crate::host::read_into(desc_ptr.wrapping_add(1).cast::<u8>(), &mut raw) {
             Placement {
-                address: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
-                size: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+                address: u64::from_ne_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+                size: u64::from_ne_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]),
             }
         } else {
             Placement { address: 0, size: 0 }
@@ -4419,4 +4437,39 @@ pub(crate) fn test_view_heap(count: u32) -> (This, u64) {
 #[cfg(all(test, windows))]
 pub(crate) fn test_release_heap(h: This) {
     release(h);
+}
+
+#[cfg(test)]
+mod copy_bounds_tests {
+    use super::{advance_descriptor_handle, copy};
+
+    #[test]
+    fn advance_descriptor_handle_keeps_null_and_rejects_overflow() {
+        assert_eq!(advance_descriptor_handle(0, 32), 0);
+        assert_eq!(advance_descriptor_handle(0, 128), 0);
+        assert_eq!(advance_descriptor_handle(0x1000, 32), 0x1020);
+        assert_eq!(advance_descriptor_handle(u64::MAX - 16, 32), 0);
+    }
+
+    #[test]
+    fn copy_with_null_multi_slot_dst_does_not_dereference_low_memory() {
+        let src_a = [0xAAu8; 32];
+        let src_b = [0xBBu8; 32];
+        let dst_starts = [0u64];
+        let dst_sizes = [2u32];
+        let src_starts = [src_a.as_ptr() as u64, src_b.as_ptr() as u64];
+        let src_sizes = [1u32, 1u32];
+        // Prior to fixing `to + bytes`, the second iteration advanced `to` from 0 to 32
+        // and wrote directly to address 0x20.
+        copy(
+            std::ptr::null(),
+            1,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            2,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            0,
+        );
+    }
 }

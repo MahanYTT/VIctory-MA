@@ -220,7 +220,10 @@ fn run(output: [u32; 2], iterations: u32) -> Result<Vec<String>, String> {
     let pixels = readback(d, host, &out)?;
     let stats = inspect(&pixels, output)?;
     times.sort_by(f64::total_cmp);
-    let percentile = |p: f64| times[((times.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+    let percentile = |p: f64| {
+        let idx = ((times.len() as f64 * p).ceil() as usize).saturating_sub(1);
+        times.get(idx).copied().unwrap_or(0.0)
+    };
     Ok(vec![
         format!(
             "Validated SR: mode={} render={render:?} output={output:?} iterations={iterations}; deterministic split colour, depth=0.5, motion=0, exposure=1",
@@ -261,7 +264,13 @@ fn half(bits: u16) -> f32 {
 }
 
 fn inspect(bytes: &[u8], size: [u32; 2]) -> Result<String, String> {
-    if bytes.len() != size[0] as usize * size[1] as usize * 8 {
+    if size[0] == 0 || size[1] == 0 {
+        return Err("readback dimensions must be nonzero".into());
+    }
+    let expected = (size[0] as usize)
+        .checked_mul(size[1] as usize)
+        .and_then(|pixels| pixels.checked_mul(8));
+    if expected != Some(bytes.len()) {
         return Err("readback byte count mismatch".into());
     }
     let mut sums = [[0.0f64; 3]; 2];
@@ -341,5 +350,8 @@ mod tests {
         }
         assert!(inspect(&pixels, [8, 1]).is_err());
         assert!(inspect(&pixels[..8], [8, 1]).is_err());
+        assert!(inspect(&[], [0, 0]).is_err());
+        assert!(inspect(&[], [0, 4]).is_err());
+        assert!(inspect(&[], [u32::MAX, u32::MAX]).is_err());
     }
 }

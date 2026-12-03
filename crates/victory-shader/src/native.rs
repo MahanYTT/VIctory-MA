@@ -137,6 +137,9 @@ const FSPX_RECORDS: usize = 0x18;
 const FSPX_RECORD: usize = 32;
 /// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: u64 = 16 << 20;
+// A part can contain several programs. Account for each retained copy even
+// if several records point at the same bytes in an expanded FSSM blob.
+const MAX_NATIVE_BYTES: usize = 64 << 20;
 
 /// Hardware shader stage a native program runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,11 +158,12 @@ pub enum HwStage {
 impl HwStage {
     /// The SGPR holding user-data dword `index`: merged stages (and mesh
     /// shaders, which run as one) have 8 system SGPRs first.
-    pub fn user_sgpr(self, index: u8) -> u8 {
-        match self {
-            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
-            HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
-        }
+    pub fn user_sgpr(self, index: u8) -> Option<u8> {
+        let system = match self {
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => 8,
+            HwStage::Vs | HwStage::Ps | HwStage::Cs => 0,
+        };
+        index.checked_add(system).filter(|&reg| reg < crate::ir::VCC)
     }
 }
 
@@ -447,9 +451,10 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         return Ok(Vec::new());
     }
     let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
-    if count > MAX_XDAT_ENTRIES {
-        return Err(Malformed("implausible XDAT entry count"));
+    if count > MAX_XDAT_ENTRIES || XDAT_OFFSET + 12 + 12 * count > part.len() {
+        return Err(Malformed("invalid XDAT entry table"));
     }
+    let mut budget = MAX_NATIVE_BYTES;
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
@@ -461,9 +466,11 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
         if kind == KIND_NATIVE {
-            out.extend(programs(&unpack(blob)?)?);
+            take_bytes(&mut budget, u64_at(blob, 16)?)?;
+            out.extend(programs(&unpack(blob)?, &mut budget)?);
         } else {
-            out.extend(programs(blob)?);
+            take_bytes(&mut budget, blob.len() as u64)?;
+            out.extend(programs(blob, &mut budget)?);
         }
     }
     Ok(out)
@@ -497,8 +504,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         return Err(Malformed("unknown FSPX version"));
     }
     let count = u32_at(part, 8)? as usize;
-    if count > MAX_XDAT_ENTRIES {
-        return Err(Malformed("implausible FSPX entry count"));
+    if count > MAX_XDAT_ENTRIES || FSPX_HEADER + 16 * count > part.len() {
+        return Err(Malformed("invalid FSPX entry table"));
     }
     let entry = |kind: u32| -> Result<&[u8], ShaderError> {
         for i in 0..count {
@@ -514,7 +521,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let packet = entry(FSPX_PACKET)?;
     let code = entry(FSPX_CODE)?;
     let meta = entry(FSPX_METADATA)?;
-    if u32_at(meta, 8)? as usize * 4 != code.len() {
+    if u64::from(u32_at(meta, 8)?) * 4 != code.len() as u64 {
         return Err(Malformed("FSPX code size disagrees"));
     }
     let wave64 = u16_at(packet, PACKET_FLAGS)? & PACKET_WAVE32 == 0;
@@ -522,6 +529,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    let threads = checked_threads([threads(0)?, threads(1)?, threads(2)?])?;
+    if code.len() as u64 > MAX_UNPACKED {
+        return Err(Malformed("implausible FSPX code size"));
+    }
     let (layout, used) = records(meta, FSPX_RECORDS)?;
     Ok(NativeProgram {
         stage: HwStage::Cs,
@@ -531,7 +542,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         used,
         io: StageIo::Cs(ComputeIo {
             rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
+            threads,
         }),
         code: code.to_vec(),
     })
@@ -542,11 +553,16 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
 fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta.get(from..).unwrap_or(&[]).as_chunks::<FSPX_RECORD>().0 {
+    let table = meta.get(from..).ok_or(Malformed("truncated FSPX metadata header"))?;
+    if table.len() as u64 > MAX_UNPACKED {
+        return Err(Malformed("implausible FSPX metadata size"));
+    }
+    let (entries, tail) = table.as_chunks::<FSPX_RECORD>();
+    for e in entries {
         match e[0] {
             0x41 => {}
             0x42 => continue,
-            0x43 => break,
+            0x43 => return Ok((layout, used)),
             _ => return Err(Malformed("unknown FSPX metadata record")),
         }
         let root = RootType::from_raw(e[5].into());
@@ -587,6 +603,9 @@ fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource
         }
         used.push(u);
     }
+    if !tail.is_empty() {
+        return Err(Malformed("truncated FSPX metadata record"));
+    }
     Ok((layout, used))
 }
 
@@ -624,7 +643,7 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
         0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
-    if u32_at(meta, 4)? as usize + head != meta.len() {
+    if u64::from(u32_at(meta, 4)?) + head != meta.len() as u64 {
         return Err(Malformed("loose metadata size disagrees"));
     }
     let (layout, used) = records(meta, from)?;
@@ -648,10 +667,9 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
     if packet.len() != 0x1c {
         return Err(Malformed("loose pipeline registers of an unknown size"));
     }
-    let threads: u32 = (0..3)
-        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from))
-        .product::<Result<u32, _>>()?;
-    if threads == 0 || threads > 1024 || u32_at(packet, PACKET_RSRC2)? == 0 {
+    let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    checked_threads([threads(0)?, threads(1)?, threads(2)?])?;
+    if u32_at(packet, PACKET_RSRC2)? == 0 {
         return Err(Malformed("loose pipeline registers without a thread group"));
     }
     let m = loose_metadata(meta)?;
@@ -660,8 +678,12 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
         0 => code.len() / 4,
         n => n as usize,
     };
-    let code = code.get(..dwords * 4).ok_or(Malformed("loose code shorter than its metadata"))?;
-    let records = &meta[m.records..];
+    let code_len = dwords.checked_mul(4).ok_or(Malformed("loose code size overflows"))?;
+    let code = code.get(..code_len).ok_or(Malformed("loose code shorter than its metadata"))?;
+    if code.len() as u64 > MAX_UNPACKED || meta.len() as u64 > MAX_UNPACKED {
+        return Err(Malformed("implausible loose program size"));
+    }
+    let records = meta.get(m.records..).ok_or(Malformed("truncated loose metadata header"))?;
     let mut kind7 = Vec::with_capacity(FSPX_RECORDS + records.len());
     kind7.extend(0x403u32.to_le_bytes());
     kind7.extend(((FSPX_RECORDS + records.len() - 0x14) as u32).to_le_bytes());
@@ -690,6 +712,20 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
     fspx[12..16].copy_from_slice(&size.to_le_bytes());
     fspx_program(&fspx)?;
     Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &fspx)]))
+}
+
+fn checked_threads(threads: [u32; 3]) -> Result<[u32; 3], ShaderError> {
+    let count = threads.into_iter().try_fold(1u32, u32::checked_mul);
+    if !matches!(count, Some(1..=1024)) {
+        return Err(Malformed("invalid compute thread group dimensions"));
+    }
+    Ok(threads)
+}
+
+fn take_bytes(budget: &mut usize, bytes: u64) -> Result<(), ShaderError> {
+    *budget = usize::try_from(bytes).ok().and_then(|bytes| budget.checked_sub(bytes))
+        .ok_or(Malformed("native part exceeds its expansion budget"))?;
+    Ok(())
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -744,6 +780,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
             } else {
                 out.len().saturating_mul(2).min(expected)
             };
+            out.try_reserve_exact(next_len - out.len()).ok()?;
             out.resize(next_len, 0);
         }
         let status = state
@@ -769,7 +806,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+fn programs(fssm: &[u8], budget: &mut usize) -> Result<Vec<NativeProgram>, ShaderError> {
     if fssm.get(0..4) != Some(b"FSSM") {
         return Err(Malformed("native blob lacks FSSM magic"));
     }
@@ -805,8 +842,12 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             bytes(payload, u64_at(record, at)?, len)
                 .ok_or(Malformed("FSSM root table out of bounds"))
         };
-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?;
+        let used = table(RECORD_USED, RECORD_COUNTS + 4)?;
+        take_bytes(budget, code.len() as u64)?;
+        take_bytes(budget, (layout.len() as u64 / ENTRY_SIZE) * size_of::<RootParam>() as u64)?;
+        take_bytes(budget, (used.len() as u64 / ENTRY_SIZE) * size_of::<UsedResource>() as u64)?;
+        let layout = layout.as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
             .iter()
             .map(|e| RootParam {
@@ -818,8 +859,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 slot: e[17],
             })
             .collect();
-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+        let used = used.as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
             .iter()
             .map(|e| UsedResource {
@@ -846,11 +886,11 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: [
+                threads: checked_threads([
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ],
+                ])?,
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -1043,7 +1083,13 @@ mod tests {
             payload.extend_from_slice(&flags.to_le_bytes());
             payload.resize(record as usize + RECORD_REGS, 0);
             payload.extend_from_slice(&(VGPRS | 31 << 20).to_le_bytes());
-            payload.extend_from_slice(&empty_stage_data());
+            let mut stage_data = empty_stage_data();
+            if stage == HwStage::Cs {
+                for dim in stage_data[CS_THREADS..][..12].as_chunks_mut::<4>().0 {
+                    *dim = 1u32.to_le_bytes();
+                }
+            }
+            payload.extend_from_slice(&stage_data);
             payload.extend_from_slice(code);
         }
         let mut out = b"FSSM".to_vec();
@@ -1748,6 +1794,56 @@ mod tests {
             m.layout.iter().map(|p| (p.root, p.sgprs, p.user_data)).collect::<Vec<_>>(),
             [(RootType::Table, 1, 4)]
         );
+    }
+
+    #[test]
+    fn stage_user_data_cannot_wrap_to_a_system_or_general_register() {
+        assert_eq!(HwStage::Ms.user_sgpr(0), Some(8));
+        assert_eq!(HwStage::Cs.user_sgpr(0), Some(0));
+        assert_eq!(HwStage::Ms.user_sgpr(u8::MAX), None);
+        assert_eq!(HwStage::Ms.user_sgpr(crate::ir::VCC - 8), None);
+    }
+
+    #[test]
+    fn rejects_compute_dimensions_that_overflow_or_exceed_the_group_limit() {
+        assert!(checked_threads([u32::MAX, 2, 1]).is_err());
+        assert!(checked_threads([0, 1, 1]).is_err());
+        assert!(checked_threads([1024, 2, 1]).is_err());
+        assert_eq!(checked_threads([32, 32, 1]).unwrap(), [32, 32, 1]);
+        assert!(loose_compute(&packet([u16::MAX; 3], 1), &[], &loose_v3()).is_err());
+
+        let mut blob = fssm(&[(HwStage::Cs, &VS_CODE)]);
+        let at = stage_data_at(&blob, HwStage::Cs) + CS_THREADS;
+        blob[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(native_programs(&part(&[(KIND_NATIVE_UNPACKED, &blob)])).is_err());
+    }
+
+    #[test]
+    fn rejects_a_truncated_metadata_header_and_record() {
+        let mut header = vec![0u8; 0x14];
+        header[0] = 3;
+        assert!(loose_metadata(&header).is_err());
+        let mut meta = loose_v3();
+        meta.truncate(0x38 + 1);
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(loose_metadata(&meta).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_entry_table_even_for_unknown_kinds() {
+        let mut index = vec![0u8; XDAT_OFFSET + 16];
+        index[XDAT_OFFSET..XDAT_OFFSET + 4].copy_from_slice(b"XDAT");
+        index[XDAT_OFFSET + 4] = 1;
+        assert!(native_programs(&index).is_err());
+    }
+
+    #[test]
+    fn fssm_program_copies_use_the_shared_expansion_budget() {
+        let blob = fssm(&[(HwStage::Ls, &VS_CODE)]);
+        let mut budget = VS_CODE.len();
+        assert!(programs(&blob, &mut budget).is_ok());
+        assert!(programs(&blob, &mut budget).is_err());
     }
 
     #[test]

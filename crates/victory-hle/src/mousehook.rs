@@ -255,9 +255,13 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     if !ptr_ok(block) {
         return;
     }
+    let after = AFTER.load(Ordering::Acquire);
+    if after == 0 {
+        return;
+    }
     let ret_slot = (&raw const regs.ret) as u64;
     LOOK_CALLS.with(|c| push_call(&mut c.borrow_mut(), ret_slot, (regs.ret, block)));
-    regs.ret = AFTER.load(Ordering::Relaxed) as u64;
+    regs.ret = after as u64;
 }
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
@@ -277,8 +281,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
         let sens = gameinput::mouse_sensitivity();
+        if !sens.is_finite() {
+            return;
+        }
         let invert_y = gameinput::mouse_invert_y();
 
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
@@ -302,6 +312,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // moving mouse up (-dy) increases elevation (+Pitch).
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            if !dh.is_finite() || !dp.is_finite() {
+                return;
+            }
 
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
@@ -309,6 +322,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let cur_p = pitch_ptr.read_unaligned();
             let new_h = if cur_h.is_finite() { cur_h + dh } else { dh };
             let new_p = if cur_p.is_finite() { cur_p + dp } else { dp };
+            if !new_h.is_finite() || !new_p.is_finite() {
+                return;
+            }
             heading_ptr.write_unaligned(new_h);
             pitch_ptr.write_unaligned(new_p);
 
@@ -368,7 +384,7 @@ unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
     if !ptr_ok(ac) {
         return;
     }
-    let after = AUTO_CENTER_AFTER.load(Ordering::Relaxed);
+    let after = AUTO_CENTER_AFTER.load(Ordering::Acquire);
     if after == 0 {
         return;
     }
@@ -407,12 +423,12 @@ unsafe extern "C" fn auto_center_after(_rax: u64, slot: *mut u64) {
 
 /// Returns `true` when the native 1:1 `MapCam::AddTargetDelta` drag hook is installed.
 pub fn map_drag_hook_active() -> bool {
-    MAP_DRAG_HOOK_ACTIVE.load(Ordering::Relaxed)
+    MAP_DRAG_HOOK_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Returns `true` when the native cursor-pivot `MapCam::ZoomStepWithPivot` hook is active.
 pub fn map_zoom_hook_active() -> bool {
-    MAP_ZOOM_HOOK_ACTIVE.load(Ordering::Relaxed)
+    MAP_ZOOM_HOOK_ACTIVE.load(Ordering::Acquire)
 }
 
 #[repr(C, align(16))]
@@ -452,7 +468,7 @@ fn map_drag_world_delta(
     sens: f32,
     invert: bool,
 ) -> [f32; 2] {
-    if dx_px == 0 && dy_px == 0 {
+    if (dx_px == 0 && dy_px == 0) || !sens.is_finite() {
         return [0.0, 0.0];
     }
     let sign = if invert { -1.0 } else { 1.0 };
@@ -496,7 +512,7 @@ unsafe fn raycast_map_drag_world_delta(
     sens: f32,
     invert: bool,
 ) -> Option<[f32; 2]> {
-    if !MAP_RAYCAST_OK.load(Ordering::Relaxed)
+    if !MAP_RAYCAST_OK.load(Ordering::Acquire)
         || prev_norm == cur_norm
         || !prev_norm[0].is_finite()
         || !prev_norm[1].is_finite()
@@ -546,7 +562,7 @@ unsafe fn raycast_map_drag_world_delta(
 }
 
 unsafe fn ensure_map_cursor_ready(base: usize, handler: u64) {
-    if !MAP_HELPERS_OK.load(Ordering::Relaxed) {
+    if !MAP_HELPERS_OK.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: `handler` is a validated live `MapInputHandler*` on the map update thread,
@@ -577,7 +593,7 @@ unsafe fn cancel_map_pan_lerp(map_cam: u64) {
 }
 
 unsafe fn notify_map_pan_or_zoom(base: usize, handler: u64) {
-    if !MAP_HELPERS_OK.load(Ordering::Relaxed) {
+    if !MAP_HELPERS_OK.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: `handler` and optional `MAP_MGR` are pointer-validated before calling.
@@ -689,7 +705,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     // SAFETY: `regs.rdx` points to `[rsp + 0xf0]` `[f32; 4]` cursor buffer; preserves `rcx + 0x159`.
     unsafe {
         (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
-        if MAP_HELPERS_OK.load(Ordering::Relaxed) && ((regs.rcx + 0x159) as *const u8).read() == 0 {
+        if MAP_HELPERS_OK.load(Ordering::Acquire) && ((regs.rcx + 0x159) as *const u8).read() == 0 {
             type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
             let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
             set_active(regs.rcx, 1);
@@ -700,7 +716,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
 unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
-    let after = MAP_CAM_AFTER.load(Ordering::Relaxed);
+    let after = MAP_CAM_AFTER.load(Ordering::Acquire);
     if after == 0 {
         return;
     }
@@ -758,7 +774,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         // SAFETY: `handler` and `rax` (`MapCam*`) are validated on this frame, and all
         // helper/hook prologues passed verification in `install`.
         unsafe {
-            if MAP_HELPERS_OK.load(Ordering::Relaxed) && mouse_cursor {
+            if MAP_HELPERS_OK.load(Ordering::Acquire) && mouse_cursor {
                 ensure_map_cursor_ready(base, handler);
                 // Keep `MapCam + 0x48b` non-zero while mouse cursor mode is active so
                 // `0x1422da940` never sticky-locks `[MapCam + 0x474]` past `snap_radius`
@@ -801,7 +817,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     let add_delta: AddTargetDeltaFn =
                         std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
                     let _ = add_delta(rax, &delta.0);
-                    if MAP_HELPERS_OK.load(Ordering::Relaxed) {
+                    if MAP_HELPERS_OK.load(Ordering::Acquire) {
                         ((rax + 0x48b) as *mut u8).write(2);
                         type OnDragPostFn = unsafe extern "C" fn(u64);
                         let on_drag_post: OnDragPostFn =
@@ -821,12 +837,12 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 }
             }
 
-            if wheel_delta != 0 && MAP_ZOOM_HOOK_ACTIVE.load(Ordering::Relaxed) {
+            if wheel_delta != 0 && MAP_ZOOM_HOOK_ACTIVE.load(Ordering::Acquire) {
                 ensure_map_cursor_ready(base, handler);
                 cancel_map_pan_lerp(rax);
                 let in_interior = ((rax + 0x3cc) as *const u8).read() != 0;
                 if in_interior {
-                    if wheel_delta < 0 && MAP_HELPERS_OK.load(Ordering::Relaxed) {
+                    if wheel_delta < 0 && MAP_HELPERS_OK.load(Ordering::Acquire) {
                         let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
                         let locked_interior =
                             ptr_ok(map_mgr) && ((map_mgr + 0x486) as *const u8).read() != 0;
@@ -852,7 +868,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         let zoom_step: ZoomStepPivotFn =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
                         let _ = zoom_step(rax, factor, &pivot.0);
-                        if MAP_HELPERS_OK.load(Ordering::Relaxed) {
+                        if MAP_HELPERS_OK.load(Ordering::Acquire) {
                             ((rax + 0x48b) as *mut u8).write(2);
                             type OnDragPostFn = unsafe extern "C" fn(u64);
                             let on_drag_post: OnDragPostFn =
@@ -1059,7 +1075,8 @@ fn rect_contains(rect: [f32; 4], px: f32, py: f32) -> Option<f32> {
     }
     const EPS: f32 = 0.001;
     if px >= x - EPS && px <= x + w + EPS && py >= y - EPS && py <= y + h + EPS {
-        Some(w * h)
+        let area = w * h;
+        area.is_finite().then_some(area)
     } else {
         None
     }
@@ -1795,6 +1812,9 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    if base == 0 {
+        return;
+    }
     if !gameinput::native_mouse_enabled() {
         tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
         return;
@@ -1806,7 +1826,7 @@ pub unsafe fn install(base: usize) {
             return;
         }
     };
-    AFTER.store(stub, Ordering::Relaxed);
+    AFTER.store(stub, Ordering::Release);
     BASE.store(base, Ordering::Release);
     // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
@@ -1829,7 +1849,7 @@ pub unsafe fn install(base: usize) {
 
     match callhook::after_stub(auto_center_after) {
         Ok(ac_stub) => {
-            AUTO_CENTER_AFTER.store(ac_stub, Ordering::Relaxed);
+            AUTO_CENTER_AFTER.store(ac_stub, Ordering::Release);
             // SAFETY: caller's promise; `redirect_call` verifies the 5-byte `call rel32` target.
             match unsafe {
                 callhook::redirect_call(
@@ -1904,7 +1924,7 @@ pub unsafe fn install(base: usize) {
     {
         match callhook::after_stub(map_cam_returned) {
             Ok(map_stub) => {
-                MAP_CAM_AFTER.store(map_stub, Ordering::Relaxed);
+                MAP_CAM_AFTER.store(map_stub, Ordering::Release);
                 // SAFETY: caller's promise; `redirect_call` verifies the 5-byte `call rel32` target.
                 match unsafe {
                     callhook::redirect_call(
@@ -2516,5 +2536,12 @@ mod tests {
         assert!((oob.0[0] - 0.1).abs() < 1e-6);
         assert!((oob.1[0] - 0.9).abs() < 1e-6);
         assert!((oob.0[1] - 0.5).abs() < 1e-6 && (oob.1[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_finite_sensitivity_and_overflowing_rect_area_are_rejected() {
+        assert_eq!(map_drag_world_delta(10, 20, 0.0, 2.0, f32::NAN, false), [0.0, 0.0]);
+        assert_eq!(map_drag_world_delta(10, 20, 0.0, 2.0, f32::INFINITY, false), [0.0, 0.0]);
+        assert_eq!(rect_contains([0.0, 0.0, 1e20, 1e20], 1.0, 1.0), None);
     }
 }

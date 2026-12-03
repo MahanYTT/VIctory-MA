@@ -26,6 +26,10 @@ use crate::structure::{Atom, LaneExit, Structured};
 /// Upper bound (1 MiB) on symbolic byte offsets and per-group lane footprints so 32-bit
 /// address addition cannot wrap modulo 2^32.
 const MAX_OFFSET: u64 = 1 << 20;
+// In a Windows debug build, the symbolic address evaluator can fill a
+// 2 MiB test-thread stack within 128 definitions. Longer chains make the
+// proof inconclusive so lowering can keep the console wave size.
+const MAX_ADDRESS_DEPTH: usize = 48;
 
 /// In [`AddrCtx::counter_bits`]: a bit that is zero.
 const ZERO_BIT: u8 = u8::MAX;
@@ -650,13 +654,16 @@ fn region_strided_private(accesses: &[Access], threads: [u32; 3]) -> bool {
     let Some(&(counter, shift)) = accesses.first().and_then(|a| a.strided.as_ref()) else {
         return false;
     };
-    let slot = 1u64 << shift;
+    let Some(slot) = 1u64.checked_shl(shift) else {
+        return false;
+    };
     let Some(m) = n.checked_mul(slot).filter(|&m| m <= 1 << 32) else {
         return false;
     };
     accesses
         .iter()
-        .all(|a| a.strided == Some((counter, shift)) && a.ds_off % m + a.width <= slot)
+        .all(|a| a.strided == Some((counter, shift)) && a.width <= slot
+            && a.ds_off % m <= slot - a.width)
 }
 
 fn region_disjoint_ranges(accesses: &[Access]) -> bool {
@@ -1396,6 +1403,7 @@ impl<'a> AddrCtx<'a> {
             &self.reg_inputs,
             v,
             &mut seen,
+            0,
         )
     }
 
@@ -1520,6 +1528,7 @@ impl<'a> AddrCtx<'a> {
                     &self.reg_inputs,
                     a,
                     &mut seen,
+                    0,
                 )
             });
             let res = uniform_ok.then(|| SymVal::Linear(uniform_unit(v, 0)));
@@ -1544,7 +1553,7 @@ impl<'a> AddrCtx<'a> {
         {
             return cached;
         }
-        if !visiting.insert(v) {
+        if visiting.len() >= MAX_ADDRESS_DEPTH || !visiting.insert(v) {
             *hit_cycle = true;
             return None;
         }
@@ -1570,6 +1579,7 @@ impl<'a> AddrCtx<'a> {
                 &self.reg_inputs,
                 v,
                 &mut seen,
+                0,
             ) {
                 let tz = uniform_result_tz(inst, v);
                 Some(SymVal::Linear(uniform_unit(v, tz)))
@@ -2137,6 +2147,7 @@ fn is_uniform_branch(
         reg_inputs,
         scc,
         &mut seen,
+        0,
     )
 }
 
@@ -2154,7 +2165,11 @@ fn is_group_uniform_val(
     reg_inputs: &HashMap<Value, InputKind>,
     v: Value,
     seen: &mut HashSet<Value>,
+    depth: usize,
 ) -> bool {
+    if depth >= MAX_ADDRESS_DEPTH {
+        return false;
+    }
     if let Some(&kind) = reg_inputs.get(&v) {
         return kind == InputKind::GroupUniform;
     }
@@ -2183,6 +2198,7 @@ fn is_group_uniform_val(
                 reg_inputs,
                 a,
                 seen,
+                depth + 1,
             )
         });
     }
@@ -2219,6 +2235,7 @@ fn is_group_uniform_val(
                             reg_inputs,
                             rv,
                             seen,
+                            depth + 1,
                         )
                     })
                 })
@@ -2238,6 +2255,7 @@ fn is_group_uniform_val(
                         reg_inputs,
                         rv,
                         seen,
+                        depth + 1,
                     )
                 })
             }),
@@ -2276,6 +2294,7 @@ fn is_group_uniform_val(
                     reg_inputs,
                     rv,
                     seen,
+                    depth + 1,
                 ),
             })
         }
@@ -3915,6 +3934,20 @@ mod tests {
     }
 
     #[test]
+    fn strided_slots_reject_out_of_range_shifts_and_widths() {
+        use super::{Access, Kind, region_strided_private};
+        use crate::ir::Value;
+
+        let access = |shift, width| Access {
+            kind: Kind::Write, width, expr: None, uniform_data: false,
+            data_const: None, strided: Some((Value(0), shift)), ds_off: 0,
+        };
+        assert!(region_strided_private(&[access(2, 4)], [64, 1, 1]));
+        assert!(!region_strided_private(&[access(2, u64::MAX)], [64, 1, 1]));
+        assert!(!region_strided_private(&[access(64, 4)], [64, 1, 1]));
+    }
+
+    #[test]
     fn a_loop_counter_stepping_by_the_group_keeps_each_thread_in_its_own_slots() {
         let from_tid = v_add_nc_sv(2, 128, 0); // v2 = 0 + v0
         // Step 64 (the group), arrays at 0 and 256 (= 64 << 2): thread t only ever touches
@@ -3940,6 +3973,19 @@ mod tests {
             lowered_wave(&tile_loop(v_mov_k(2, 0), 64, 256), [64, 1, 1], 2),
             64
         );
+    }
+
+    #[test]
+    fn deep_address_proofs_fall_back_instead_of_overflowing_the_stack() {
+        let mut inner = vec![v_mov_k(2, 0), v_mov_k(3, 5)];
+        for _ in 0..512 {
+            inner.push(v_add_nc_vv(2, 2, 2));
+        }
+        inner.extend(ds_write_b32(2, 3, 0));
+        inner.extend(ds_read_b32(4, 2, 4));
+        inner.extend(store_uav(4));
+        let body = if_v0_lt_s0(&inner);
+        assert!(run_analyze(&body, [64, 1, 1], 1).is_err());
     }
 
     #[test]

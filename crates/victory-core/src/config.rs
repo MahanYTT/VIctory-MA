@@ -6,6 +6,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -181,6 +182,14 @@ fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
     Ok(dir)
 }
 
+static FALLBACK_NOTICE: OnceLock<String> = OnceLock::new();
+
+/// Notice recorded when `%LOCALAPPDATA%\victory` was rejected with permission
+/// denied (`os error 5`) and defaults fell back to `AppData\LocalLow\victory`.
+pub fn fallback_notice() -> Option<&'static str> {
+    FALLBACK_NOTICE.get().map(String::as_str)
+}
+
 /// The folder for everything of ours (settings, logs, caches, saves,
 /// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
 /// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
@@ -188,18 +197,79 @@ pub fn home_override() -> Option<PathBuf> {
     std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
-/// `VICTORY_HOME/<name>`.
-fn default_dir(name: &str) -> Result<PathBuf> {
-    if let Some(home) = home_override() {
-        return Ok(home.join(name));
+/// Sibling `AppData\LocalLow\victory` directory for a `%LOCALAPPDATA%` path.
+fn local_low_sibling(local_appdata: &Path) -> Option<PathBuf> {
+    let parent = local_appdata.parent()?;
+    Some(parent.join("LocalLow").join("victory"))
+}
+
+/// Verifies that `dir` can be created and written to, surfacing permission
+/// denied (`os error 5`) before callers commit to `%LOCALAPPDATA%\victory`.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".victory-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+}
+
+fn default_home_from(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    probe: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(PathBuf, Option<String>)> {
+    if let Some(home) = env("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return Ok((home, None));
+    }
+    if let Some(local) = env("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        let primary = local.join("victory");
+        if let Err(err) = probe(&primary)
+            && err.kind() == ErrorKind::PermissionDenied
+            && let Some(fallback) = local_low_sibling(&local)
+        {
+            let notice = format!(
+                "{} is not writable ({err}); using {} instead",
+                primary.display(),
+                fallback.display()
+            );
+            return Ok((fallback, Some(notice)));
+        }
+        return Ok((primary, None));
+    }
+    let base = env("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+    Ok((base.join("victory"), None))
+}
+
+/// The default home directory (`VICTORY_HOME`, `%LOCALAPPDATA%\victory` with
+/// `AppData\LocalLow\victory` fallback on permission denied, or XDG/HOME).
+pub fn default_home() -> Result<PathBuf> {
+    let (home, notice) = default_home_from(|k| std::env::var_os(k), probe_writable)?;
+    if let Some(msg) = notice {
+        let _ = FALLBACK_NOTICE.set(msg);
+    }
+    Ok(home)
+}
+
+/// `%LOCALAPPDATA%/victory/<name>` (falling back to `AppData/LocalLow/victory/<name>`
+/// on permission denied; elsewhere the XDG or home cache), or `VICTORY_HOME/<name>`.
+fn default_dir(name: &str) -> Result<PathBuf> {
+    Ok(default_home()?.join(name))
 }
 
 #[cfg(test)]
@@ -456,5 +526,43 @@ mod tests {
         assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
         let data = tmp.path().join("data");
         assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
+    }
+
+    #[test]
+    fn falls_back_to_local_low_when_local_appdata_is_permission_denied() {
+        let local = PathBuf::from("AppData").join("Local");
+        let env = |k: &str| (k == "LOCALAPPDATA").then(|| local.clone().into_os_string());
+        let (home, notice) = default_home_from(env, |_| {
+            Err(std::io::Error::new(ErrorKind::PermissionDenied, "os error 5"))
+        })
+        .unwrap();
+        assert_eq!(home, PathBuf::from("AppData").join("LocalLow").join("victory"));
+        let notice = notice.expect("fallback notice should be returned");
+        assert!(notice.contains("LocalLow"), "{notice}");
+    }
+
+    #[test]
+    fn victory_home_and_non_permission_errors_keep_primary_home() {
+        let local = PathBuf::from("AppData").join("Local");
+        let override_home = PathBuf::from("D:").join("victory");
+        let env_with_home = |k: &str| match k {
+            "VICTORY_HOME" => Some(override_home.clone().into_os_string()),
+            "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+            _ => None,
+        };
+        let (home, notice) = default_home_from(env_with_home, |_| {
+            panic!("VICTORY_HOME must win without probing LOCALAPPDATA")
+        })
+        .unwrap();
+        assert_eq!(home, override_home);
+        assert!(notice.is_none());
+
+        let env_local = |k: &str| (k == "LOCALAPPDATA").then(|| local.clone().into_os_string());
+        let (home, notice) = default_home_from(env_local, |_| {
+            Err(std::io::Error::other("transient"))
+        })
+        .unwrap();
+        assert_eq!(home, local.join("victory"));
+        assert!(notice.is_none());
     }
 }

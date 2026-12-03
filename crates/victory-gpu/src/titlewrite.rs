@@ -249,7 +249,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
         return;
     }
     // (`auto` names the known build's places, not a file to write.)
-    let Some(file) = std::env::var_os("VICTORY_WRITE_SITES").filter(|f| f != "auto") else {
+    let Some(file) = std::env::var_os("VICTORY_WRITE_SITES").filter(|f| !f.to_str().is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))) else {
         return;
     };
     // (Not here, under a fault of the title's.)

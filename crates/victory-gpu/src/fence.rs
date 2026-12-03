@@ -286,25 +286,34 @@ pub(crate) fn set(this: This, value: u64) {
 /// console hands out its address), the events waiting for what the fence
 /// holds now are set, as a signal sets them.
 pub(crate) fn written(at: usize, bytes: usize) {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
-        return;
-    };
-    if start + size_of::<u64>() <= at {
+    if bytes == 0 {
         return;
     }
-    // SAFETY: a live fence: one being dropped is taken off the list first,
-    // under the lock held here.
-    let fence = unsafe { &*(fence as *const Fence) };
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    let value = fence.value.load(Ordering::Acquire);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
+    let end = at.saturating_add(bytes);
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for (&start, &fence) in live.range(..end).rev() {
+        if start.saturating_add(size_of::<u64>()) <= at {
+            break;
         }
-        !reached
-    });
+        // SAFETY: a live fence: one being dropped is taken off the list first,
+        // under the lock held here.
+        let fence = unsafe { &*(fence as *const Fence) };
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let value = fence.value.load(Ordering::Acquire);
+        waiters.retain(|&(wanted, event)| {
+            let reached = wanted <= value;
+            if reached {
+                set_event(event);
+            }
+            !reached
+        });
+        drop(waiters);
+        #[cfg(windows)]
+        // SAFETY: `live` keeps `fence` alive while waking any WaitOnAddress waiter on its value.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+        }
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -493,5 +502,12 @@ mod tests {
             unsafe { CloseHandle(e) };
         }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn written_ignores_empty_and_overflowing_ranges_without_panicking() {
+        written(0, 0);
+        written(usize::MAX, 0);
+        written(usize::MAX - 2, 16);
     }
 }

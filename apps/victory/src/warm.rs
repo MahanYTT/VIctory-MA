@@ -20,6 +20,8 @@ const AT_ONCE: usize = 40;
 const AT_ONCE_USED: usize = 160;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
+/// Retries when a warm worker fails to start or exits before starting any pipeline.
+const WORKER_START_RETRIES: usize = 3;
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -263,8 +265,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
                 s.spawn(|| {
                     while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let mut rest = chunk;
+                        let mut start_retries = 0usize;
                         while !rest.is_empty() {
-                            let (made, ended) = child(rest, |n, ms, there| {
+                            let outcome = child(rest, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
@@ -294,11 +297,21 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
                                     let _ = writeln!(lock(&done_out), "{marks} {name}");
                                 }
                             });
-                            rest = &rest[made.min(rest.len())..];
-                            match (ended, rest.split_first()) {
+                            if outcome.made > 0 {
+                                start_retries = 0;
+                            }
+                            rest = &rest[outcome.made.min(rest.len())..];
+                            match (outcome.ended, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
-                                    if made == 0 && why.starts_with("could not start worker:") {
-                                        println!("warm worker error: {why}");
+                                    if outcome.started != Some(n) {
+                                        start_retries += 1;
+                                        if start_retries <= WORKER_START_RETRIES {
+                                            std::thread::sleep(Duration::from_millis(
+                                                100 * start_retries as u64,
+                                            ));
+                                            continue;
+                                        }
+                                        println!("warm worker error before starting pipeline {n}: {why}");
                                         break;
                                     }
                                     // The one it was at.
@@ -306,6 +319,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
                                     let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
                                     lock(&answered).insert(n);
                                     lock(&state).2 += 1;
+                                    start_retries = 0;
                                     rest = after;
                                 }
                                 _ => break,
@@ -600,34 +614,108 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
-    let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    let spawned = std::env::current_exe().and_then(|exe| {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
+struct ChildOutcome {
+    made: usize,
+    /// The pipeline the worker reported entering (`at <n>`) without finishing, if any.
+    started: Option<usize>,
+    ended: Option<String>,
+}
+
+/// Parses one stdout line from a warm worker (`at <n>` or `made <n> <ms> <0|1>`).
+fn apply_worker_line(
+    line: &str,
+    started: &mut Option<usize>,
+    made: &mut usize,
+    each: &mut impl FnMut(usize, f64, bool),
+) {
+    let mut words = line.split(' ');
+    match words.next() {
+        Some("at") => {
+            if let Some(Ok(n)) = words.next().map(str::parse) {
+                *started = Some(n);
+            }
+        }
+        Some("made") => {
+            if let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+            {
+                if *started == Some(n) {
+                    *started = None;
+                }
+                *made += 1;
+                each(n, ms, there == "1");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_worker(arg: &str) -> std::io::Result<std::process::Child> {
+    let exe = std::env::current_exe()?;
+    let mut last_err = None;
+    for attempt in 0..=WORKER_START_RETRIES {
+        #[cfg(windows)]
+        let spawned = {
+            use std::os::windows::process::CommandExt;
+            const IDLE_PRIORITY_CLASS: u32 = 0x40;
+            Command::new(&exe)
+                .args(["warm", "--these", arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(IDLE_PRIORITY_CLASS)
+                .spawn()
+        };
+        #[cfg(not(windows))]
+        let spawned = Command::new(&exe)
+            .args(["warm", "--these", arg])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
-            .spawn()
-    });
-    let mut process = match spawned {
+            .spawn();
+        match spawned {
+            Ok(child) => return Ok(child),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < WORKER_START_RETRIES {
+                    std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.expect("at least one spawn attempt"))
+}
+
+/// Has a process make `these`; how many it made, which pipeline it was inside
+/// when it exited (if any), and how it ended if not well.
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> ChildOutcome {
+    let list: Vec<String> = these.iter().map(usize::to_string).collect();
+    let arg = list.join(",");
+    let mut process = match spawn_worker(&arg) {
         Ok(p) => p,
-        Err(e) => return (0, Some(format!("could not start worker: {e}"))),
+        Err(e) => {
+            return ChildOutcome {
+                made: 0,
+                started: None,
+                ended: Some(format!("could not start worker: {e}")),
+            };
+        }
     };
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         let _ = process.wait();
-        return (0, Some("worker stdout unavailable".to_owned()));
+        return ChildOutcome {
+            made: 0,
+            started: None,
+            ended: Some("worker stdout unavailable".to_owned()),
+        };
     };
     let process = Mutex::new(process);
     let state = Mutex::new((Instant::now(), false));
     let done_cv = Condvar::new();
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut started = None;
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut guard = lock(&state);
@@ -638,36 +726,39 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                     let _ = lock(&process).kill();
                     return;
                 }
-                let wait = (LONGEST - elapsed).min(Duration::from_secs(5));
+                let wait = LONGEST.saturating_sub(elapsed);
                 let (next, _) = done_cv.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
                 guard = next;
             }
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             lock(&state).0 = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
-            }
+            apply_worker_line(&line, &mut started, &mut made, &mut each);
         }
-        lock(&state).1 = true;
+        let mut guard = lock(&state);
+        guard.1 = true;
         done_cv.notify_all();
+        drop(guard);
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return (these.len(), None);
+        return ChildOutcome {
+            made: these.len(),
+            started: None,
+            ended: None,
+        };
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    (made, Some(why))
+    ChildOutcome {
+        made,
+        started,
+        ended: Some(why),
+    }
 }
 
 /// What such a process does.
@@ -838,5 +929,29 @@ mod tests {
         assert_ne!(a, mark_fingerprint("driver2+samplers", "p", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p2", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p", "card2", false));
+    }
+
+    #[test]
+    fn worker_lines_track_started_pipeline_separately_from_unstarted_exits() {
+        let mut started = None;
+        let mut made = 0;
+        let mut seen = Vec::new();
+
+        // Worker dies before printing `at <n>`: nothing is blamed.
+        assert_eq!(started, None);
+        assert_eq!(made, 0);
+
+        // Worker starts pipeline 10 and finishes it: `started` clears again.
+        apply_worker_line("at 10", &mut started, &mut made, &mut |n, ms, there| seen.push((n, ms, there)));
+        assert_eq!(started, Some(10));
+        apply_worker_line("made 10 12.50 1", &mut started, &mut made, &mut |n, ms, there| seen.push((n, ms, there)));
+        assert_eq!(started, None);
+        assert_eq!(made, 1);
+        assert_eq!(seen, vec![(10, 12.5, true)]);
+
+        // Worker enters pipeline 11 and dies before `made`: 11 is blamed.
+        apply_worker_line("at 11", &mut started, &mut made, &mut |n, ms, there| seen.push((n, ms, there)));
+        assert_eq!(started, Some(11));
+        assert_eq!(made, 1);
     }
 }

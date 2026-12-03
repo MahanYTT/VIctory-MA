@@ -360,6 +360,11 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+/// Whether `addr` is a non-null, 4-byte aligned GPU virtual address.
+fn valid_gpu_va(addr: u64) -> bool {
+    addr != 0 && addr.is_multiple_of(4)
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
@@ -482,7 +487,7 @@ fn record_clamp(
     };
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !valid_gpu_va(src_base) || !valid_gpu_va(dst_gpu) || !valid_gpu_va(budget) {
         return false;
     }
     let (src_gpu, args_offset) = match src_offset
@@ -501,7 +506,7 @@ fn record_clamp(
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
+            if !valid_gpu_va(base) {
                 return false;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -618,7 +623,7 @@ pub(crate) fn open_batch(
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
-        Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
+        Some(unsafe { b.GetGPUVirtualAddress() }).filter(|&at| valid_gpu_va(at))
     };
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
@@ -4712,5 +4717,14 @@ void work() {
             least.push(runs[0].0);
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
+    }
+
+    #[test]
+    fn valid_gpu_va_rejects_null_and_unaligned_addresses() {
+        assert!(!super::valid_gpu_va(0));
+        assert!(!super::valid_gpu_va(2));
+        assert!(!super::valid_gpu_va(0x1001));
+        assert!(super::valid_gpu_va(4));
+        assert!(super::valid_gpu_va(0x1000_0000));
     }
 }

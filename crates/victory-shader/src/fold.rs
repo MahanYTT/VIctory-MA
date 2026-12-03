@@ -238,23 +238,40 @@ impl Asm {
 pub(crate) const BASES_MAGIC: u32 = 0xF01D_BA5E;
 
 /// The VGPR bases a folded program's code ends with ([`BASES_MAGIC`]), by byte offset.
-pub(crate) fn vgpr_bases(code: &[u8]) -> Vec<(usize, (u16, u16))> {
-    let word = |i: usize| code.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
-    let n = code.len() / 4;
-    if n < 2 || word(n - 1) != Some(BASES_MAGIC) {
-        return Vec::new();
+pub(crate) fn vgpr_bases(code: &[u8]) -> Result<Vec<(usize, (u16, u16))>, crate::ShaderError> {
+    let word = |b: &[u8; 4]| u32::from_le_bytes(*b);
+    let (words, tail) = code.as_chunks::<4>();
+    let [body @ .., count, magic] = words else { return Ok(Vec::new()) };
+    if !tail.is_empty() || word(magic) != BASES_MAGIC {
+        return Ok(Vec::new());
     }
-    let count = word(n - 2).unwrap_or(0) as usize;
-    if 2 * count + 2 > n {
-        return Vec::new();
+    let malformed = || crate::ShaderError::Malformed("invalid folded VGPR table");
+    let count = word(count) as usize;
+    let first = count.checked_mul(2).and_then(|n| body.len().checked_sub(n)).ok_or_else(malformed)?;
+    let mut bases = Vec::new();
+    bases.try_reserve_exact(count).map_err(|_| malformed())?;
+    for [at, packed] in body[first..].as_chunks::<2>().0 {
+        let at = word(at) as usize;
+        let packed = word(packed);
+        let (dst, src) = (packed as u16, (packed >> 16) as u16);
+        if !at.is_multiple_of(4) || at / 4 >= first || bases.last().is_some_and(|(prev, _)| at <= *prev)
+            || dst > crate::ir::MAX_VGPRS || src > crate::ir::MAX_VGPRS
+        {
+            return Err(malformed());
+        }
+        bases.push((at, (dst, src)));
     }
-    let first = n - 2 - 2 * count;
-    (0..count)
-        .filter_map(|k| {
-            let (o, b) = (word(first + 2 * k)?, word(first + 2 * k + 1)?);
-            Some((o as usize, (b as u16, (b >> 16) as u16)))
-        })
-        .collect()
+    Ok(bases)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_truncated_and_unordered_folded_vgpr_tables() {
+    let read = |words: &[u32]| vgpr_bases(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    assert!(read(&[u32::MAX, BASES_MAGIC]).is_err());
+    assert!(read(&[0, 0, 4, 0, 0, 0, 2, BASES_MAGIC]).is_err());
+    assert!(read(&[0, 4, 0, 1, BASES_MAGIC]).is_err());
+    assert_eq!(read(&[0, 0, 0, 1, BASES_MAGIC]).unwrap(), [(0, (0, 0))]);
 }
 
 /// What one copy of a vector instruction reads and writes of the console's

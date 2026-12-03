@@ -355,8 +355,10 @@ fn entries<'data>(
 ) -> Result<Vec<ImportEntry>, PeError> {
     let mut entries = Vec::new();
     while let Some(thunk) = thunks.next::<ImageNtHeaders64>()? {
-        let iat_slot_rva = u32::try_from(entries.len() * 8)
-            .ok()
+        let iat_slot_rva = entries
+            .len()
+            .checked_mul(8)
+            .and_then(|bytes| u32::try_from(bytes).ok())
             .and_then(|offset| iat_rva.checked_add(offset))
             .filter(|&rva| rva.checked_add(8).is_some_and(|end| end <= size_of_image))
             .ok_or_else(|| {

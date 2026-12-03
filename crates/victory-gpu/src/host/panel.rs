@@ -661,6 +661,19 @@ impl Notice {
         Notice { done: lines.is_empty(), lines, kind, since: None, buffers: None, written: false }
     }
 
+    /// A notice of these lines, shown from its first draw for [`NOTICE_FOR`] (as the start's).
+    pub(super) fn of(lines: &[&str]) -> Notice {
+        let lines: Vec<String> = lines.iter().map(|l| l.to_ascii_uppercase()).collect();
+        let columns = lines.iter().map(|l| l.chars().count() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
+        let kind = Kind::Notice(columns, lines.len() as u32);
+        Notice { done: lines.is_empty(), lines, kind, since: None, buffers: None, written: false }
+    }
+
+    /// Whether the notice has not timed out or been hidden yet.
+    pub(super) fn showing(&self) -> bool {
+        !self.done
+    }
+
     /// Bottom Y coordinate of the notice box on a `height`-tall picture, or 0 when not showing.
     pub(super) fn bottom(&self, height: u32) -> u32 {
         if self.done {

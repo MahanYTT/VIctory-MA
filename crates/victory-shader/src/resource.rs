@@ -461,6 +461,9 @@ impl<'a> Tracer<'a> {
         stage: HwStage,
         lanes: Option<&'a Structured>,
     ) -> Result<Self, ShaderError> {
+        if layout.iter().any(|p| p.sgprs != 0 && stage.user_sgpr(p.user_data).is_none()) {
+            return Err(ShaderError::Malformed("root parameter starts outside user SGPRs"));
+        }
         let all = || {
             p.inputs
                 .iter()
@@ -630,7 +633,7 @@ impl<'a> Tracer<'a> {
     fn param_of(&self, reg: Reg) -> Option<(usize, u32)> {
         let Reg::S(code) = reg else { return None };
         self.layout.iter().enumerate().find_map(|(i, p)| {
-            let first = self.stage.user_sgpr(p.user_data);
+            let first = self.stage.user_sgpr(p.user_data)?;
             let dword = u32::from(code).checked_sub(first.into())?;
             (dword < p.sgprs).then_some((i, dword))
         })
@@ -1048,7 +1051,10 @@ impl<'a> Tracer<'a> {
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
             RootType::Descriptor => {
-                let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
+                let hi = self.stage.user_sgpr(self.layout[param].user_data)
+                    .map(|code| code + 1).filter(|&code| code < crate::ir::VCC)
+                    .ok_or("a root descriptor without a valid high SGPR")?;
+                let high = Reg::S(hi);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
                 Some(input.ok_or("a root descriptor without its high half")?.1)
             }
@@ -1304,12 +1310,7 @@ impl<'a> Tracer<'a> {
             return Ok(source);
         }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
-            let (mut hi, mut bits) = (hi, 0);
-            while let Term::Value(v) = hi
-                && let Some((x, more)) = self.set_bits(v)
-            {
-                (hi, bits) = (x, bits | more);
-            }
+            let (hi, bits) = self.peel_descriptor_bits(hi)?;
             let address = self.address(
                 lo,
                 hi,
@@ -1572,6 +1573,23 @@ impl<'a> Tracer<'a> {
             dword(src.get(1)?)?
         };
         Some((inst.read(Reg::Scc)?, set, clear))
+    }
+
+    fn peel_descriptor_bits(&self, mut term: Term) -> Result<(Term, u32), &'static str> {
+        let mut bits = 0;
+        // An acyclic chain cannot visit more definitions than the program
+        // has. Copy propagation can make a loop-carried origin point back
+        // at the operation we are currently peeling.
+        for _ in 0..=self.defs.len() {
+            if let Term::Value(v) = term
+                && let Some((next, more)) = self.set_bits(v)
+            {
+                (term, bits) = (next, bits | more);
+            } else {
+                return Ok((term, bits));
+            }
+        }
+        Err("a cyclic descriptor high dword")
     }
 
     /// `v` as some other dword with constant bits set.
@@ -2954,6 +2972,14 @@ pub(crate) mod tests {
         track(&p, layout, stage, lanes(&p).as_ref()).unwrap()
     }
 
+    #[test]
+    fn rejects_a_root_parameter_whose_sgpr_index_would_wrap() {
+        let code = S_ENDPGM.to_le_bytes();
+        let p = crate::ir::build(&code, false, 4).unwrap();
+        let layout = [param(Descriptor, u8::MAX, 2)];
+        assert!(matches!(track(&p, &layout, HwStage::Ms, None), Err(ShaderError::Malformed(_))));
+    }
+
     /// `p` as one lane runs it, if it structures.
     fn lanes(p: &Program) -> Option<Structured> {
         crate::structure::structure(p).ok()
@@ -3407,6 +3433,18 @@ pub(crate) mod tests {
         let p = crate::ir::build(&code, true, 8).unwrap();
         let insts = p.blocks.iter().flat_map(|b| &b.insts);
         insts.filter(|i| i.name() == "s_mov_b64").count()
+    }
+
+    #[test]
+    fn cyclic_descriptor_bits_are_refused() {
+        let code: Vec<u8> = [0x8802_8100u32, 0xbf81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut p = crate::ir::build(&code, false, 256).unwrap();
+        let inst = &mut p.blocks[0].insts[0];
+        assert_eq!(inst.name(), "s_or_b32");
+        let value = inst.write(Reg::S(2)).unwrap();
+        inst.reads.iter_mut().find(|r| r.0 == Reg::S(0)).unwrap().1 = value;
+        let t = Tracer::new(&p, &[], HwStage::Cs, None).unwrap();
+        assert_eq!(t.peel_descriptor_bits(Term::Value(value)), Err("a cyclic descriptor high dword"));
     }
 
     #[test]

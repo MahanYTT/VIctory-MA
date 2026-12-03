@@ -54,6 +54,9 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+/// Upper bound on impulse-response length (16M floats = 64 MiB, > 340 s at 48 kHz)
+/// so a malformed `StreamDesc::ir_floats` cannot OOM-abort the process.
+const MAX_IR_FLOATS: u32 = 16 * 1024 * 1024;
 
 pub struct Dsp {
     max_streams: u32,
@@ -199,6 +202,7 @@ pub extern "system" fn XDspActivate(
         && frames == 0x400
         && !ir.is_null()
         && ir_floats > 0
+        && ir_floats <= MAX_IR_FLOATS
         && ir_floats.is_multiple_of(2048)
     {
         let mut ir_copy = vec![0f32; ir_floats as usize];
@@ -269,7 +273,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+    *active = active.saturating_sub(1);
     S_OK
 }
 
@@ -753,6 +758,34 @@ mod tests {
             assert_eq!(status.completed.load(Ordering::Acquire), expected);
             assert_eq!(status.result.load(Ordering::Acquire), S_OK);
         }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn oversized_ir_floats_does_not_allocate_and_falls_back_to_silence() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 1, &mut dsp),
+            S_OK
+        );
+        let dummy_ir = [0f32; 4];
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: MAX_IR_FLOATS + 2048,
+            ir: dummy_ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input = vec![0.5f32; 0x400];
+        let mut output = vec![1.0f32; 0x400];
+        let command = Command { gains: [1.0, 1.0], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
+        assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }

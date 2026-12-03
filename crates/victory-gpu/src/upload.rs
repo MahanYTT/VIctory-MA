@@ -128,6 +128,12 @@ static EARLY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// The size of an [`EARLY`] piece: `memory.rs`'s `ARENA`.
 const EARLY_PIECE: usize = 64 << 20;
 
+/// Number of [`EARLY_PIECE`] (64 MiB) reservations for `mb` MiB without
+/// shifting `mb << 20` (which overflows `usize` for large values).
+fn early_piece_count(mb: usize) -> usize {
+    mb / (EARLY_PIECE >> 20)
+}
+
 /// Reserves [`EARLY`]; once, as early as the host is made.
 pub(crate) fn reserve_early() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
@@ -140,7 +146,7 @@ pub(crate) fn reserve_early() {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if builder { 3200 } else { 0 });
         let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..(mb << 20) / EARLY_PIECE {
+        for _ in 0..early_piece_count(mb) {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH) else {
                 break;
             };
@@ -489,5 +495,14 @@ mod tests {
         assert_eq!(gap(&[1, 0, 1, 0, 0, 1], 1), Some(1));
         assert_eq!(gap(&[1, 0, 1, 0, 0, 1], 2), Some(3));
         assert_eq!(gap(&[1, 0, 1, 0, 0, 1], 3), None);
+    }
+
+    #[test]
+    fn early_piece_count_does_not_overflow_on_large_mb() {
+        assert_eq!(early_piece_count(0), 0);
+        assert_eq!(early_piece_count(63), 0);
+        assert_eq!(early_piece_count(64), 1);
+        assert_eq!(early_piece_count(3200), 50);
+        assert_eq!(early_piece_count(usize::MAX), usize::MAX / 64);
     }
 }

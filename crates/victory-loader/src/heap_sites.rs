@@ -135,7 +135,8 @@ impl Site {
     /// title from another, which is all a table is asked to tell.
     pub fn tag(bytes: &[u8]) -> u64 {
         let digest = blake3::hash(bytes);
-        u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
+        let b = digest.as_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
     /// The bytes the row stands for, taken from `there` (the image's bytes at
@@ -164,10 +165,11 @@ fn recorded(len: u16, digest: u64, tls: &[Tls], there: &[u8]) -> Option<Vec<u8>>
     let mut bytes = there.to_vec();
     for t in tls {
         let (at, load) = (usize::from(t.at), tls_load_insn(t.reg));
-        match bytes.get(at..at + load.len()) {
+        let end = at.checked_add(load.len())?;
+        match bytes.get(at..end) {
             Some(here) if here == load => {}
             Some(here) if tls_call(here, 0).is_some() => {
-                bytes[at..at + load.len()].copy_from_slice(&load);
+                bytes[at..end].copy_from_slice(&load);
             }
             _ => return None,
         }
@@ -925,26 +927,27 @@ impl Asm {
     /// reaches; no constant follows.
     fn rip(&mut self, op: &[u8], to: usize) -> Option<()> {
         self.code.extend(op);
-        let from = self.at + self.code.len() + 4;
-        self.code
-            .extend(i32::try_from(to as i64 - from as i64).ok()?.to_le_bytes());
+        let from = self.at.checked_add(self.code.len())?.checked_add(4)?;
+        let rel = i128::from(to as u64) - i128::from(from as u64);
+        self.code.extend(i32::try_from(rel).ok()?.to_le_bytes());
         Some(())
     }
 
     /// `op rel32` to the address `to`, if it reaches.
     fn rel(&mut self, op: &[u8], to: usize) -> Option<()> {
         self.code.extend(op);
-        let from = self.at + self.code.len() + 4;
-        self.code
-            .extend(i32::try_from(to as i64 - from as i64).ok()?.to_le_bytes());
+        let from = self.at.checked_add(self.code.len())?.checked_add(4)?;
+        let rel = i128::from(to as u64) - i128::from(from as u64);
+        self.code.extend(i32::try_from(rel).ok()?.to_le_bytes());
         Some(())
     }
 
     fn done(mut self) -> Option<Vec<u8>> {
         for (at, label) in std::mem::take(&mut self.fixups) {
             let to = self.labels[label]?;
-            let rel = i32::try_from(to as i64 - (at as i64 + 4)).ok()?;
-            self.code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+            let from = at.checked_add(4)?;
+            let rel = i32::try_from(i128::from(to as u64) - i128::from(from as u64)).ok()?;
+            self.code[at..from].copy_from_slice(&rel.to_le_bytes());
         }
         Some(self.code)
     }
@@ -1237,7 +1240,8 @@ fn tls_load(code: &[u8]) -> Option<u8> {
 fn tls_call(code: &[u8], at: usize) -> Option<usize> {
     let c = code.get(..9)?;
     (c[0] == 0xe8 && c[5..] == [0x0f, 0x1f, 0x40, 0x00]).then(|| {
-        (at + 5).wrapping_add_signed(i32::from_le_bytes(c[1..5].try_into().unwrap()) as isize)
+        let disp = i32::from_le_bytes([c[1], c[2], c[3], c[4]]);
+        at.wrapping_add(5).wrapping_add_signed(disp as isize)
     })
 }
 
@@ -1282,13 +1286,16 @@ fn stub_with(
                 _ => asm.put(span.get(offset..offset + n)?),
             },
             Insn::Relative(n, disp) => {
-                let code = span.get(offset..offset + n)?;
-                let old = i32::from_le_bytes(code.get(disp..disp + 4)?.try_into().ok()?);
-                let target = (at + offset + n) as i64 + i64::from(old);
-                let new = i32::try_from(target - (asm.at + asm.code.len() + n) as i64).ok()?;
+                let code = span.get(offset..offset.checked_add(n)?)?;
+                let disp_end = disp.checked_add(4)?;
+                let old = i32::from_le_bytes(code.get(disp..disp_end)?.try_into().ok()?);
+                let old_end = at.checked_add(offset)?.checked_add(n)?;
+                let new_end = asm.at.checked_add(asm.code.len())?.checked_add(n)?;
+                let target = i128::from(old_end as u64) + i128::from(old);
+                let new = i32::try_from(target - i128::from(new_end as u64)).ok()?;
                 asm.put(&code[..disp]);
                 asm.put(&new.to_le_bytes());
-                asm.put(&code[disp + 4..]);
+                asm.put(&code[disp_end..]);
             }
             Insn::Store(n, note) => {
                 let store = decode(span.get(offset..offset + n)?)?;
@@ -1347,7 +1354,7 @@ pub unsafe fn apply(
     for site in sites {
         let len = usize::from(site.len);
         if site.window.checked_add(len).is_none_or(|end| end > size)
-            || site.span + site.span_len() > len
+            || site.span.checked_add(site.span_len()).is_none_or(|end| end > len)
             || site.span_len() < 5
         {
             return Err(format!(
@@ -1395,7 +1402,8 @@ pub unsafe fn apply(
     // Keep the 16-byte mirror on its own RW page (page 0) and emit slow/stubs starting at
     // page 1 (`place + 4096`), then mark code pages RX before patching title jumps.
     const PAGE: usize = 4096;
-    let place = room(base, AREA).ok_or("no room for code near the title's")?;
+    let alloc = OwnedRoom::new(base, AREA).ok_or("no room for code near the title's")?;
+    let place = alloc.base();
     let mirror = place;
     let slow_at = place + PAGE;
     let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
@@ -1426,10 +1434,12 @@ pub unsafe fn apply(
                 site.window + site.span
             ));
         };
-        if used + body.len() > AREA {
+        if used.checked_add(body.len()).is_none_or(|end| end > AREA) {
             return Err("no room for code near the title's".into());
         }
-        used += body.len().next_multiple_of(16);
+        used = used
+            .checked_add(body.len().next_multiple_of(16))
+            .ok_or("no room for code near the title's")?;
         made.push((
             Hooked {
                 name: site.name,
@@ -1487,6 +1497,8 @@ pub unsafe fn apply(
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
     }
+    // Stubs and mirror stay mapped for the life of the title image.
+    alloc.leak();
     tracing::info!(
         sites = made.len(),
         stores = sites
@@ -1570,7 +1582,8 @@ pub unsafe fn apply_pools(
         return Err("the CPU has no AVX, which the stubs keep the vector registers with".into());
     }
     const PAGE: usize = 4096;
-    let place = room(base, 1 << 20).ok_or("no room for code near the title's")?;
+    let alloc = OwnedRoom::new(base, 1 << 20).ok_or("no room for code near the title's")?;
+    let place = alloc.base();
     let mirror = place;
     let slow_at = place + PAGE;
     let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
@@ -1596,7 +1609,9 @@ pub unsafe fn apply_pools(
                         s.name, s.window
                     )
                 })?;
-            *used += body.len().next_multiple_of(16);
+            *used = used
+                .checked_add(body.len().next_multiple_of(16))
+                .ok_or("no room for code near the title's")?;
             stubs.push(Hooked {
                 name: s.name,
                 span: s.window + s.span,
@@ -1608,6 +1623,16 @@ pub unsafe fn apply_pools(
         };
     let mut spans = Vec::new();
     for s in pool_users::LINKS.iter().chain(pool_users::SPECIAL) {
+        if s.span_len() < 5
+            || s.span
+                .checked_add(s.span_len())
+                .is_none_or(|end| end > usize::from(s.len))
+        {
+            return Err(format!(
+                "{} (title+{:#x}): invalid pool hook span",
+                s.name, s.window
+            ));
+        }
         let to = make(s, &mut used, &mut code)?;
         let jump = crate::console_insn::jump(base + s.window + s.span, to).ok_or("out of reach")?;
         spans.push((base + s.window + s.span, s.span_len(), jump));
@@ -1615,13 +1640,20 @@ pub unsafe fn apply_pools(
     let table = base + pool_users::TABLE.0;
     let mut entries = Vec::new();
     for (index, s) in pool_users::CASES {
+        let entry_off = index
+            .checked_mul(4)
+            .and_then(|off| off.checked_add(4))
+            .ok_or("pool switch table entry offset overflow")?;
+        if entry_off > usize::from(table_len) {
+            return Err("pool switch table entry outside recorded table".into());
+        }
         let to = make(s, &mut used, &mut code)?;
-        let rel = i32::try_from(to as i64 - table as i64)
+        let rel = i32::try_from(i128::from(to as u64) - i128::from(table as u64))
             .map_err(|_| "the switch's table cannot reach the stubs")?;
         entries.push((table + 4 * index, rel));
     }
     let call_at = base + copy_at + call;
-    let rel = i32::try_from(tramp as i64 - (call_at + 5) as i64)
+    let rel = i32::try_from(i128::from(tramp as u64) - i128::from((call_at + 5) as u64))
         .map_err(|_| "the copy's call cannot reach its stub")?;
     if used > 1 << 20 {
         return Err("no room for code near the title's".into());
@@ -1680,6 +1712,8 @@ pub unsafe fn apply_pools(
             FlushInstructionCache(GetCurrentProcess(), *at as *const _, bytes.len());
         }
     }
+    // Stubs and mirror stay mapped for the life of the title image.
+    alloc.leak();
     tracing::info!(
         stubs = stubs.len(),
         code = used,
@@ -1691,6 +1725,36 @@ pub unsafe fn apply_pools(
 /// Bytes of code memory for the stubs.
 #[cfg(windows)]
 const AREA: usize = 4 << 20;
+
+/// Releases a `room()` allocation if patching fails before any jump is installed.
+#[cfg(windows)]
+struct OwnedRoom(usize);
+
+#[cfg(windows)]
+impl OwnedRoom {
+    fn new(at: usize, len: usize) -> Option<Self> {
+        room(at, len).map(Self)
+    }
+
+    fn base(&self) -> usize {
+        self.0
+    }
+
+    fn leak(self) {
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedRoom {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        if self.0 != 0 {
+            // SAFETY: unpublished allocation returned by `room()` (`VirtualAlloc`).
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+}
 
 /// `len` bytes of memory for code within reach of a `jmp rel32` at `at`.
 #[cfg(windows)]
@@ -2924,5 +2988,21 @@ mod stub_tests {
             }
         }
         assert_eq!(missing, 0, "windows of the tables the private copy does not have");
+    }
+
+    #[test]
+    fn asm_rip_and_rel_reject_out_of_range_without_overflow() {
+        let mut asm = Asm::new(0x1000);
+        assert!(asm.rip(&[0x48, 0x2b, 0x05], usize::MAX).is_none());
+        let mut asm2 = Asm::new(usize::MAX - 8);
+        assert!(asm2.rel(&[0xe9], 0x1000).is_none());
+    }
+
+    #[test]
+    fn tls_call_handles_wrapping_address_without_panic() {
+        let code = [0xe8, 0x10, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x40, 0x00];
+        assert_eq!(tls_call(&code, 0x1000), Some(0x1015));
+        assert_eq!(tls_call(&code, usize::MAX), Some(0x14));
+        assert_eq!(tls_call(&code[..8], 0x1000), None);
     }
 }

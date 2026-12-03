@@ -236,13 +236,14 @@ pub(crate) fn title_submits(lists: &[crate::object::This]) {
         return;
     }
     let seq = SEQ.fetch_add(1, SeqCst) + 1;
-    WAKE.1.notify_one();
+    {
+        let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        WAKE.1.notify_one();
+    }
     // (Lists translated by threads of ours, `VICTORY_THIN`, have no host list
     // yet: their recordings take the count, [`stamp`].)
     for &l in lists {
-        if let Some(host) = crate::list::host_list_held(l) {
-            host.twin_seq.store(seq, SeqCst);
-        }
+        crate::list::stamp_twin_seq(l, seq);
     }
 }
 
@@ -296,7 +297,13 @@ pub(crate) fn sync(needed: u64) {
     if covered(ours, needed, SYNCED.load(SeqCst)) {
         STATS[7].fetch_add(1, Relaxed);
     } else {
-        sync_all(true);
+        // A submission without a title stamp still needs a sync. With no
+        // pending write of ours, try one ask per contiguous run of chunks.
+        let most = if !ours && needed == 0 { None } else { Some(PIECE) };
+        let all = sync_all(true, most);
+        if ours && !all {
+            OURS.store(true, SeqCst);
+        }
         STATS[0].fetch_add(1, Relaxed);
     }
     STATS[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -309,12 +316,12 @@ static WAKE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condv
 
 /// The twin brought up to date; `parallel`: by threads of ours. False if
 /// the kernel could not answer for some of it.
-fn sync_all(parallel: bool) -> bool {
+fn sync_all(parallel: bool, most: Option<usize>) -> bool {
     // (Taken before the kernel is asked: what the title wrote before these
     // submissions is in its answer.)
     let seq = SEQ.load(SeqCst);
     let Some(t) = TWIN.get() else { return true };
-    let all = sync_one(t, parallel);
+    let all = sync_one(t, parallel, most);
     if all {
         SYNCED.fetch_max(seq, SeqCst);
     }
@@ -338,7 +345,7 @@ fn ahead() {
                 let started = std::time::Instant::now();
                 let all = {
                     let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    sync_all(false)
+                    sync_all(false, serial_piece())
                 };
                 STATS[8].fetch_add(1, Relaxed);
                 STATS[9].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -366,8 +373,16 @@ fn chunk_span(start: usize, chunks: usize, at: usize, len: usize) -> (usize, usi
 pub(crate) fn note_used(at: u64, len: u64) {
     let Some(t) = of(at, len.max(1)) else { return };
     let (first, last) = chunk_span(t.start, t.used.len(), at as usize, len as usize);
+    let mut newly = false;
     for used in &t.used[first..=last] {
-        used.store(true, SeqCst);
+        if !used.swap(true, SeqCst) {
+            newly = true;
+        }
+    }
+    if newly {
+        OURS.store(true, SeqCst);
+        let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        WAKE.1.notify_one();
     }
 }
 
@@ -424,9 +439,11 @@ fn serial_piece() -> Option<usize> {
 
 /// [`sync`] of the twin, run by run of used chunks; false if the kernel
 /// could not answer for some of it.
-fn sync_one(t: &Twin, parallel: bool) -> bool {
+fn sync_one(t: &Twin, parallel: bool, most: Option<usize>) -> bool {
     let mut after = t.after.lock().unwrap_or_else(|e| e.into_inner());
-    let pieces = pieces(t.used.len(), |c| t.used[c].load(SeqCst), if parallel { Some(PIECE) } else { serial_piece() });
+    let joined = parallel && most.is_none() && can_join(&after);
+    let most = if parallel && !joined { Some(PIECE) } else { most };
+    let pieces = pieces(t.used.len(), |c| t.used[c].load(SeqCst), most);
     let done: Vec<AtomicU64> = pieces.iter().map(|_| AtomicU64::new(0)).collect();
     let seen: &[u64] = &after;
     let one = |k: usize| {
@@ -434,6 +451,7 @@ fn sync_one(t: &Twin, parallel: bool) -> bool {
         let since = seen[first..end].iter().copied().min().unwrap_or(0);
         let (from, to) = (t.start + first * CHUNK, (t.start + end * CHUNK).min(t.end));
         if let Some(now) = sync_run(t, from, to, since) {
+            let now = if joined { now.max(since) } else { now };
             done[k].store(now, SeqCst);
         }
     };
@@ -443,7 +461,19 @@ fn sync_one(t: &Twin, parallel: bool) -> bool {
         (0..pieces.len()).for_each(one);
     }
     let done: Vec<u64> = done.iter().map(|d| d.load(SeqCst)).collect();
-    advance(&mut after, &pieces, &done)
+    let all = advance(&mut after, &pieces, &done);
+    if joined && !all {
+        // A wide ask may be refused where smaller ones can make progress.
+        drop(after);
+        return sync_one(t, parallel, Some(PIECE));
+    }
+    all
+}
+
+/// A joined range uses one prior epoch. Mixing epochs can replay an old
+/// CPU write over data written by shaders since that epoch.
+fn can_join(after: &[u64]) -> bool {
+    after.len() > PIECE && after.windows(2).all(|pair| pair[0] == pair[1])
 }
 
 /// The byte ranges to copy for written `pages` (64 KiB page numbers, each
@@ -493,9 +523,11 @@ fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<u64> {
 }
 
 /// A step of ours copied `len` bytes into title memory at `at`: the same
-/// bytes go into the twin now, if it has them.
+/// bytes go into the twin now, if it has them. Synchronized with [`SYNC_LOCK`]
+/// so it cannot race with a concurrent twin sync.
 pub(crate) fn wrote_through(at: usize, len: usize) {
     let Some(t) = of(at as u64, len as u64) else { return };
+    let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the title's memory just written and the twin at the same offset.
     unsafe { std::ptr::copy_nonoverlapping(at as *const u8, (t.mapped + (at - t.start)) as *mut u8, len) };
 }
@@ -544,6 +576,14 @@ pub(crate) fn constants_at(address: u64, bytes: u64) -> Option<(ID3D12Resource, 
     let t = of(address, bytes)?;
     note_used(address, bytes);
     Some((t.buffer.clone(), t.gpu + (address - t.start as u64)))
+}
+
+/// The host GPU address that reads `bytes` at title `address` in the twin
+/// (`None`: not there), without cloning the backing resource handle.
+pub(crate) fn has_constants_at(address: u64, bytes: u64) -> Option<u64> {
+    let t = of(address, bytes)?;
+    note_used(address, bytes);
+    Some(t.gpu + (address - t.start as u64))
 }
 
 /// For the frame-rate line.
@@ -605,6 +645,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn joining_a_large_range_requires_one_prior_epoch() {
+        assert!(!can_join(&[41; PIECE]));
+        let mut epochs = [41; PIECE + 1];
+        assert!(can_join(&epochs));
+        epochs[PIECE] = 42;
+        assert!(!can_join(&epochs));
+        epochs[PIECE] = 0;
+        assert!(!can_join(&epochs));
+    }
+
+    #[test]
     fn off_unless_asked_and_known() {
         // Nothing is made in a test: the twin is not there, and every hot
         // path's look says so.
@@ -615,6 +666,7 @@ mod tests {
         assert_eq!(needed(&[]), 0);
         assert!(!cbv_direct());
         assert_eq!(constants_at(0x1000_0000, 256).map(|(_, gpu)| gpu), None);
+        assert_eq!(has_constants_at(0x1000_0000, 256), None);
     }
 
     #[test]

@@ -792,11 +792,11 @@ extern "system" fn window_proc(
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && !super::gameinput::native_mouse_enabled()
-        && super::gameinput::mnk::enabled()
         // SAFETY: plain Win32 query returning the foreground window handle.
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // F1 open: the arrow, for the mouse is free then.
+        // Answer for controller play too so the launcher cursor clears.
+        // Show the system arrow only while the settings menu is open.
         let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: loading the standard system arrow cursor or passing null to hide the cursor.
         unsafe {
@@ -1193,6 +1193,7 @@ fn end() {
     stop_for_restart();
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    victory_core::logging::flush(std::time::Duration::from_secs(2));
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

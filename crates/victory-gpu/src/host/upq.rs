@@ -47,6 +47,21 @@ fn bounce_size(total: u64) -> u64 {
     if total > RETAINED_BYTES { total } else { total.next_power_of_two().max(4 << 20) }
 }
 
+/// Picks the free slot with the smallest bounce buffer that fits `total`.
+/// When none fits, picks the smallest bounce buffer so larger cached buffers
+/// stay in the pool for later uploads while still reusing the command allocator.
+fn pick_slot_index<T>(free: &[T], size_of: impl Fn(&T) -> u64, total: u64) -> Option<usize> {
+    if free.is_empty() {
+        return None;
+    }
+    free.iter()
+        .enumerate()
+        .filter(|(_, slot)| size_of(slot) >= total)
+        .min_by_key(|(_, slot)| size_of(slot))
+        .or_else(|| free.iter().enumerate().min_by_key(|(_, slot)| size_of(slot)))
+        .map(|(idx, _)| idx)
+}
+
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -120,8 +135,13 @@ pub(super) unsafe fn send(
     // SAFETY: free slots have completed their drawing fence; caller retains sources.
     let made = unsafe {
         (|| -> windows::core::Result<Slot> {
-            let mut slot = match q.free.pop() {
-                Some(slot) => slot,
+            let picked = pick_slot_index(
+                &q.free,
+                |slot| slot.bounce.as_ref().map_or(0, |b| b.1),
+                total,
+            );
+            let mut slot = match picked {
+                Some(idx) => q.free.swap_remove(idx),
                 None => {
                     let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
                     let list: ID3D12GraphicsCommandList =
@@ -254,6 +274,18 @@ mod tests {
         assert_eq!(bounce_size(129 << 20), RETAINED_BYTES);
         assert_eq!(bounce_size(RETAINED_BYTES), RETAINED_BYTES);
         assert_eq!(bounce_size(RETAINED_BYTES + 1), RETAINED_BYTES + 1);
+    }
+
+    #[test]
+    fn picks_smallest_fitting_bounce_buffer() {
+        let sizes = [64 << 20, 8 << 20, 16 << 20, 4 << 20];
+        assert_eq!(pick_slot_index::<u64>(&[], |&s| s, 4 << 20), None);
+        assert_eq!(pick_slot_index(&sizes, |&s| s, 4 << 20), Some(3));
+        assert_eq!(pick_slot_index(&sizes, |&s| s, 5 << 20), Some(1));
+        assert_eq!(pick_slot_index(&sizes, |&s| s, 12 << 20), Some(2));
+        assert_eq!(pick_slot_index(&sizes, |&s| s, 64 << 20), Some(0));
+        // When none fits, recycle the smallest buffer so larger ones stay pooled.
+        assert_eq!(pick_slot_index(&sizes, |&s| s, 128 << 20), Some(3));
     }
 
     #[test]

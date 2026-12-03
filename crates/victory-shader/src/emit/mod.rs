@@ -2067,14 +2067,20 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    if count > container::MAX_SIGNATURE_ROWS {
+        return Err(ShaderError::Malformed("too many signature elements"));
+    }
+    let table_end = base.checked_add(32 * count).filter(|&end| end <= part.len())
+        .ok_or(ShaderError::Malformed("signature table out of bounds"))?;
     let mut out = Vec::with_capacity(count);
+    let mut name_budget = 1 << 20;
     for i in 0..count {
         let at = base + 32 * i;
         let name_at = u32_at(part, at + 4)? as usize;
-        let name = part
-            .get(name_at..)
-            .and_then(|s| s.split(|&b| b == 0).next())
-            .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
+        let name = part.get(name_at..).filter(|_| name_at >= table_end)
+            .and_then(|s| std::ffi::CStr::from_bytes_until_nul(&s[..s.len().min(name_budget)]).ok())
+            .ok_or(ShaderError::Malformed("invalid signature name"))?.to_bytes();
+        name_budget -= name.len() + 1;
         let mask = *part
             .get(at + 24)
             .ok_or(ShaderError::Malformed("truncated"))?;
@@ -2138,6 +2144,12 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             }
         };
         let register = u32_at(part, at + 20)?;
+        if register != u32::MAX && register >= container::MAX_SIGNATURE_ROWS as u32 {
+            return Err(ShaderError::Malformed("signature register exceeds the PSV vector limit"));
+        }
+        if mask & !0xf != 0 {
+            return Err(ShaderError::Malformed("signature component mask exceeds its register"));
+        }
         out.push(container::SigElement {
             name: String::from_utf8_lossy(name).into_owned(),
             index: u32_at(part, at + 8)?,
@@ -2159,6 +2171,18 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn refuses_oversized_signature_tables_and_unterminated_names() {
+        let mut part = vec![0u8; 40];
+        part[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert!(super::signature(&part).is_err());
+        part[0..4].copy_from_slice(&1u32.to_le_bytes());
+        part[12..16].copy_from_slice(&40u32.to_le_bytes());
+        part.extend(b"POSITION");
+        assert!(super::signature(&part).is_err());
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

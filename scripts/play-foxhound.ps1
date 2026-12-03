@@ -91,6 +91,9 @@ $clearShaders = $env:VICTORY_CLEAR_SHADERS -eq '1'
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+$homeDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($homeDir)
+# The child starts in the repository folder. Keep the profile relative to this invocation.
+if ($env:VICTORY_HOME) { $env:VICTORY_HOME = $homeDir }
 $menuDir = if ($env:VICTORY_HOME) { $homeDir } else { $repo }
 $menuFile = Join-Path $menuDir 'victory-settings.txt'
 $menu = [ordered]@{}
@@ -172,7 +175,7 @@ $settings = @{
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    VICTORY_EXACT64 = '1'
+    VICTORY_EXACT64 = '71883e40620a567a+7168dd781ca7efb9'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start; helper priority
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -192,6 +195,8 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
     # Shader-keyed stability switches (must match apps/victory/src/play.rs for full shader cache hits)
     VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
+    # Hold the title's [4 GiB, 128 GiB) address window while DLSS/CUDA load
+    VICTORY_DLSS_WINDOW_HOLD = '1'
     # Big card copies compared only where written lately, table entries a list brought up to date left as they are.
     # (VICTORY_SUBMIT_SPLIT left off by default: distant tree flicker in Darner ebfbb7dc.)
     VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
@@ -204,7 +209,7 @@ $settings = @{
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
     # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
     # a face needs is dropped.
-    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
+    VICTORY_PIPELINE_WORKERS = $pipelineWorkers
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '0'; VICTORY_SAMPLED_EVICT = '0'; VICTORY_KEEP_SHOWN = '2'
     VICTORY_ALLOCATOR_TRIM = '1'
@@ -212,11 +217,14 @@ $settings = @{
     # Native 1440p route performance stack (aligned with apps/victory/src/play.rs; VICTORY_UAV_FOLD left off: #4081)
     VICTORY_CARD_ALL = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
     VICTORY_TEXTURE_SOFT_MB = '3000'; VICTORY_CARD_CPU_FILE = '1'
-    # Phase 2 CPU/GPU ports (cost-fitted watch gap, free affinity, noncoherent no-back, alias share, heap twin + CBV align L1 + write sites)
+    # Phase 2 CPU/GPU ports (cost-fitted watch gap, free affinity, noncoherent no-back, heap twin + CBV align L1 + write sites)
+    # (VICTORY_ALIAS_SHARE stays off by default: removed the device 0x887A0001 on Win11 23H2 and some 4080 SUPER setups.)
     VICTORY_ASK_JOIN_COST = '1'; VICTORY_TITLE_AFFINITY = 'free'; VICTORY_NONCOHERENT_NO_BACK = '1'
-    VICTORY_ALIAS_SHARE = '1'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1'; VICTORY_WRITE_SITES = 'auto'
+    VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1'; VICTORY_WRITE_SITES = 'auto'
     # Phase 3.1/3.2 page buffers mode 3 + capped texture park
     VICTORY_PAGE_BUFFERS = '3'; VICTORY_TEX_PARK = '1'
+    # Hold highest / above-normal title thread priorities at normal (time-critical kept)
+    VICTORY_TITLE_PRIORITY_MAX = '0'
 }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
@@ -328,7 +336,10 @@ elseif ($fpsWanted -ge 1000) {
 else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
-    if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
+    if ($k -in 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEX_PARK_CARD_MB') {
+        $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE')
+        $settings.Remove('VICTORY_TEX_PARK_LESS_MB')
+    }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
@@ -352,7 +363,10 @@ foreach ($item in $More) {
     }
 }
 foreach ($k in $moreSettings.Keys) {
-    if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
+    if ($k -in 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEX_PARK_CARD_MB') {
+        $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE')
+        $settings.Remove('VICTORY_TEX_PARK_LESS_MB')
+    }
     if ($k -eq 'VICTORY_FIDELITYFX_DIR' -and $moreSettings[$k]) {
         try { $settings[$k] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($moreSettings[$k]) }
         catch { $settings[$k] = $moreSettings[$k] }
@@ -403,8 +417,9 @@ $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
+function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
 $settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
-    $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
+    $(if ($Splash) { " -Splash $(ConvertTo-Quoted $Splash)" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -422,6 +437,13 @@ if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
 # Absolute before the folder changes below: the title is started from the repository's folder, where a
 # relative path would not be found (the check above looks from the folder the launcher was started in).
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+# If the dump's folder is provided, append the real exe to it, so it is used later (eg, with preloading
+# shaders).
+if (Test-Path -LiteralPath $Exe -PathType Container) {
+    $inside = Join-Path $Exe 'game_scarlett_master.exe'
+    if (-not (Test-Path -LiteralPath $inside -PathType Leaf)) { Write-Host "No game_scarlett_master.exe in $Exe."; exit 1 }
+    $Exe = $inside
+}
 # Every translated shader is SM 6.6. Windows 10's own Direct3D 12 stops at 6.5, and with no D3D12\D3D12Core.dll
 # beside victory.exe it makes no device at all ("none"); `victory get-d3d12` fetches Microsoft's newer runtime
 # there, as `victory play` does. Asked only while that folder is missing; nothing is fetched at 6.6 or above.

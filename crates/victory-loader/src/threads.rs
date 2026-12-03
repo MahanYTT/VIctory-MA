@@ -316,7 +316,7 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // process if their per-thread state was touched first (the current
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
-    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
+    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save).flatten();
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main, _guard): &(Arc<LoadedImage>, bool, ActiveGuard)| {
         // SAFETY: attached images have their imports bound, and `_guard` keeps
@@ -356,7 +356,7 @@ unsafe extern "C" {
 }
 
 impl OwnTls {
-    fn save() -> OwnTls {
+    fn save() -> Option<OwnTls> {
         let array: *const *mut u8;
         // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
         // image's, and Windows set up its block on this thread before
@@ -364,12 +364,19 @@ impl OwnTls {
         let (block, len) = unsafe {
             std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
             let dir = &raw const _tls_used;
+            if array.is_null() || (*dir).index.is_null() {
+                return None;
+            }
             let block = *array.add((*dir).index.read() as usize);
-            (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)
+            let len = (*dir).end.saturating_sub((*dir).start).saturating_add((*dir).zero_fill as usize);
+            (block, len)
         };
-        // SAFETY: the block is `len` bytes, live for the thread's life.
+        if block.is_null() || len == 0 {
+            return None;
+        }
+        // SAFETY: `block` is verified non-null and `len` bytes, live for the thread's life.
         let saved = unsafe { std::slice::from_raw_parts(block, len) }.to_vec();
-        OwnTls { block, saved }
+        Some(OwnTls { block, saved })
     }
 
     fn restore(self) {

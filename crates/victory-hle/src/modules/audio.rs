@@ -141,7 +141,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+            let apu = heap.take(u32::try_from(layout.size()).ok()?, u32::try_from(align).ok()?)?;
             Some((layout, apu))
         });
     let Some((layout, apu)) = fit else {
@@ -379,7 +379,15 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         if counts[i] == 0 {
             continue;
         }
-        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) {
+        let Some(bytes) = usize::try_from(counts[i])
+            .ok()
+            .and_then(|n| n.checked_mul(CONTEXT_BYTES[i]))
+        else {
+            arrays.iter().for_each(|&p| heap_free(p.cast()));
+            drop(allocated);
+            return E_OUTOFMEMORY;
+        };
+        let (ptr, apu) = match heap_alloc(bytes, 256, false) {
             Ok(block) => block,
             Err(refusal) => {
                 arrays.iter().for_each(|&p| heap_free(p.cast()));
@@ -655,7 +663,7 @@ impl Xma {
             index,
             ms = t.since.elapsed().as_millis(),
             produced = t.produced,
-            taken = t.taken * SAMPLES_PER_BLOCK / context.channels(),
+            taken = t.taken.saturating_mul(SAMPLES_PER_BLOCK) / context.channels(),
             takes = t.takes,
             partial_takes = t.partial_takes,
             frames = t.frames,
@@ -684,9 +692,9 @@ impl Xma {
         }
         if let Some(voice) = &mut *slot {
             let t = &mut voice.trace;
-            t.taken += blocks as usize;
-            t.takes += 1;
-            t.partial_takes += u32::from(blocks < size);
+            t.taken = t.taken.saturating_add(blocks as usize);
+            t.takes = t.takes.saturating_add(1);
+            t.partial_takes = t.partial_takes.saturating_add(u32::from(blocks < size));
         }
         drop(slot);
         wake_decoder();
@@ -748,7 +756,10 @@ fn pump(context: Context, voice: &mut Voice) {
         let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
         voice.pcm.drain(..take);
         voice.trace.peak = peak;
-        voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+        voice.trace.produced = voice
+            .trace
+            .produced
+            .saturating_add(SAMPLES_PER_BLOCK / context.channels());
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
         // The read block is the title's: taken modulo the ring like the
@@ -825,7 +836,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
-    voice.trace.frames += 1;
+    voice.trace.frames = voice.trace.frames.saturating_add(1);
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
@@ -855,7 +866,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = voice.skip.saturating_mul(channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
     if looping {
@@ -934,7 +945,7 @@ fn voice_log(xma: &Xma) {
         let Some(voice) = voice.as_ref() else {
             continue;
         };
-        let taken = voice.trace.taken * SAMPLES_PER_BLOCK / context.channels();
+        let taken = voice.trace.taken.saturating_mul(SAMPLES_PER_BLOCK) / context.channels();
         tracing::info!(
             index,
             ms = voice.trace.since.elapsed().as_millis(),
@@ -1192,7 +1203,7 @@ fn state(this: *mut Acp) -> MutexGuard<'static, State> {
 }
 
 extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
-    if commands == 0 {
+    if this.is_null() || commands == 0 {
         return E_INVALIDARG;
     }
     let mut state = state(this);
@@ -1202,6 +1213,9 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRES
 }
 
 extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let mut state = state(this);
     if !state.connected {
         return E_FAIL;
@@ -1222,10 +1236,24 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    if command < 64 {
+        let first = {
+            let mut seen = lock(&SEEN);
+            let bit = 1u64 << command;
+            if *seen & bit == 0 {
+                *seen |= bit;
+                true
+            } else {
+                false
+            }
+        };
+        if first {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1270,6 +1298,9 @@ extern "system" fn submit(
 }
 
 extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+    if this.is_null() {
+        return false;
+    }
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };
@@ -1281,11 +1312,17 @@ extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
 }
 
 extern "system" fn message_count(this: *mut Acp) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     state(this).messages.len() as u32
 }
 
 extern "system" fn release(this: *mut Acp) {
-    // SAFETY: made by `AcpHalCreate` with `Box::into_raw`; released once.
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null; made by `AcpHalCreate` with `Box::into_raw`; released once.
     drop(unsafe { Box::from_raw(this) });
 }
 
@@ -1931,6 +1968,17 @@ mod tests {
         assert_eq!(decoder_priority(Some("loud"), false), DecoderPriority::Audio);
         // (the pull request's own switch)
         assert_eq!(decoder_priority(Some("audio"), true), DecoderPriority::Level(0));
+    }
+
+    #[test]
+    fn acp_vtable_methods_reject_null_this() {
+        let null: *mut Acp = std::ptr::null_mut();
+        assert_eq!(connect(null, 16, 16), E_INVALIDARG);
+        assert_eq!(disconnect(null), E_INVALIDARG);
+        assert_eq!(submit(null, 0, 0, 0, std::ptr::null(), 0), E_INVALIDARG);
+        assert!(!pop_message(null, std::ptr::null_mut()));
+        assert_eq!(message_count(null), 0);
+        release(null);
     }
 }
 

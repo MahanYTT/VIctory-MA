@@ -32,6 +32,18 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+
+/// Whether a supported PlayStation pad is connected at startup.
+pub fn playstation_pad_present() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
@@ -462,11 +474,53 @@ fn same_key(bound: u8, held: u8) -> bool {
     bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
 }
 
-fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
-    #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
-        return scale_key_sticks_live(state, false);
+/// Opt-in (`VICTORY_BINDINGS_ONLY=1`, off by default): on the native mouse path,
+/// `bindings.ini` replaces the built-in stand-in pad keys instead of layering over them.
+pub fn bindings_only() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_BINDINGS_ONLY").is_some_and(|v| v == "1"));
+    *ON
+}
+
+fn fallback_with_bindings(
+    keys: &[KeyState],
+    seat: VehicleSeat,
+    profile: Option<(&[(u8, u32)], &[Vec<u8>; 6])>,
+    only_bindings: bool,
+) -> PadState {
+    let bound_held = |vk: u8| {
+        keys.iter()
+            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+    };
+    let driving = seat == VehicleSeat::Driver;
+    if only_bindings && let Some((bound_buttons, bound_axes)) = profile {
+        let buttons = bound_buttons
+            .iter()
+            .fold(0u32, |all, &(vk, bit)| if bound_held(vk) { all | bit } else { all });
+        let axis = |idx: usize| -> f32 {
+            if bound_axes[idx].iter().copied().any(bound_held) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let (left_trigger, right_trigger, left_y) = if driving {
+            (axis(0).max(axis(4)), axis(1).max(axis(5)), 0.0)
+        } else {
+            (axis(0), axis(1), axis(5) - axis(4))
+        };
+        return scale_key_sticks_live(
+            PadState {
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_x: axis(3) - axis(2),
+                left_y,
+                right_x: 0.0,
+                right_y: 0.0,
+            },
+            true,
+        );
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -476,25 +530,21 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         }
     };
     let on = |control| on_key(fallback_key(control));
-    let driving = seat == VehicleSeat::Driver;
     // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
-    #[cfg(windows)]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
+    let bound = profile.map(|(buttons, _)| buttons);
+    let rebound = |vk: u8| bound.is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+    let buttons = bound.iter().flat_map(|b| b.iter()).fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)) { all | bit } else { all }
+        if bound_held(vk) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
@@ -520,6 +570,24 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
         },
         true,
+    )
+}
+
+fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
+    #[cfg(windows)]
+    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
+        return scale_key_sticks_live(state, false);
+    }
+    #[cfg(windows)]
+    let profile = mnk::bound_profile();
+    #[cfg(not(windows))]
+    let profile: Option<(Vec<(u8, u32)>, [Vec<u8>; 6])> = None;
+    fallback_with_bindings(
+        keys,
+        seat,
+        profile.as_ref().map(|(buttons, axes)| (buttons.as_slice(), axes)),
+        bindings_only(),
     )
 }
 
@@ -1216,6 +1284,106 @@ pub fn prompt_keys() -> Option<Vec<(victory_core::pad::PadControl, Vec<u8>)>> {
 #[cfg(not(windows))]
 pub fn prompt_keys() -> Option<Vec<(victory_core::pad::PadControl, Vec<u8>)>> {
     None
+}
+
+/// Translates a US-layout letter virtual key (e.g. `b'W'`) to the virtual key
+/// at that physical scan code on the player's active Windows keyboard layout
+/// (e.g. `b'Z'` on AZERTY), for keyboard prompt display.
+#[cfg(windows)]
+pub fn layout_key(vk: u8) -> u8 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    layout_key_with(vk, |scan| {
+        // SAFETY: plain Win32 scan-code to virtual-key query.
+        let mapped = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+        u8::try_from(mapped).ok().filter(|&v| v != 0)
+    })
+}
+
+/// Translates a US-layout letter virtual key to the active keyboard layout;
+/// non-Windows builds keep `vk` unchanged.
+#[cfg(not(windows))]
+pub fn layout_key(vk: u8) -> u8 {
+    vk
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn layout_key_with(vk: u8, vsc_to_vk: impl Fn(u32) -> Option<u8>) -> u8 {
+    let Some(scan) = victory_core::pad::letter_scan_code(vk) else {
+        return vk;
+    };
+    match vsc_to_vk(scan) {
+        Some(mapped @ (b'A'..=b'Z' | b'0'..=b'9')) => mapped,
+        _ => vk,
+    }
+}
+
+/// Snapshot of the active gamepad state shared with an opt-in trainer menu
+/// (`VICTORY_TRAINER=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrainerPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+#[cfg(any(windows, test))]
+impl From<PadState> for TrainerPad {
+    fn from(pad: PadState) -> Self {
+        Self {
+            buttons: pad.buttons,
+            left_trigger: pad.left_trigger,
+            right_trigger: pad.right_trigger,
+            left_x: pad.left_x,
+            left_y: pad.left_y,
+            right_x: pad.right_x,
+            right_y: pad.right_y,
+        }
+    }
+}
+
+static TRAINER_PAD_OPEN: AtomicBool = AtomicBool::new(false);
+static TRAINER_PAD: Mutex<Option<TrainerPad>> = Mutex::new(None);
+
+/// Opt-in (`VICTORY_TRAINER=1`, off by default): share the active gamepad with
+/// a trainer menu and allow the trainer to suppress gameplay pad input while open.
+pub fn trainer_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_TRAINER").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Marks whether a trainer menu currently owns pad navigation (effective only
+/// when `VICTORY_TRAINER=1`).
+pub fn set_trainer_pad_open(open: bool) {
+    TRAINER_PAD_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Whether a trainer menu is currently claiming pad input.
+pub fn trainer_pad_open() -> bool {
+    trainer_enabled() && TRAINER_PAD_OPEN.load(Ordering::Relaxed)
+}
+
+/// Latest polled gamepad snapshot when `VICTORY_TRAINER=1`, else `None`.
+pub fn trainer_pad() -> Option<TrainerPad> {
+    if !trainer_enabled() {
+        return None;
+    }
+    *TRAINER_PAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(any(windows, test))]
+fn share_trainer_pad(pad: &mut Option<PadState>, enabled: bool, open: bool) {
+    if !enabled {
+        return;
+    }
+    *TRAINER_PAD.lock().unwrap_or_else(|e| e.into_inner()) = pad.map(TrainerPad::from);
+    if open && let Some(state) = pad.as_mut() {
+        *state = PadState::default();
+    }
 }
 
 #[cfg(windows)]
@@ -4014,6 +4182,11 @@ mod host {
                     Instant::now,
                     victory_gpu::settings_pad_key,
                 );
+                super::share_trainer_pad(
+                    &mut self.pads[0],
+                    super::trainer_enabled(),
+                    super::TRAINER_PAD_OPEN.load(Ordering::Relaxed),
+                );
                 return self.pad_activity.first_pad(
                     &self.pads,
                     Instant::now,
@@ -4985,6 +5158,71 @@ mod tests {
         assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
         // Keys that are no letters are the same on every layout.
         assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
+    }
+
+    #[test]
+    fn layout_key_maps_us_letters_through_scan_codes() {
+        let azerty = |scan: u32| match scan {
+            0x11 => Some(b'Z'),
+            0x1E => Some(b'Q'),
+            0x10 => Some(b'A'),
+            0x2C => Some(b'W'),
+            _ => None,
+        };
+        assert_eq!(layout_key_with(b'W', azerty), b'Z');
+        assert_eq!(layout_key_with(b'A', azerty), b'Q');
+        assert_eq!(layout_key_with(b'S', azerty), b'S');
+        assert_eq!(layout_key_with(0x1B, azerty), 0x1B);
+    }
+
+    #[test]
+    fn bindings_only_replaces_builtin_keys_on_native_mouse_path() {
+        let buttons = vec![(b'F', Y)];
+        let axes: [Vec<u8>; 6] = [
+            vec![],
+            vec![],
+            vec![b'A'],
+            vec![b'D'],
+            vec![b'S'],
+            vec![b'W'],
+        ];
+        // Built-in Space (A) and I (right stick up) must not fire when bindings_only is true.
+        let pad = fallback_with_bindings(
+            &[key(0x20), key(b'I'), key(b'F'), key(b'W')],
+            VehicleSeat::None,
+            Some((&buttons, &axes)),
+            true,
+        );
+        assert_eq!(pad.buttons, Y);
+        assert_eq!(pad.left_y, 1.0);
+        assert_eq!(pad.right_y, 0.0);
+        // Driving maps MoveUp to right trigger without built-in keys leaking through.
+        let driving = fallback_with_bindings(
+            &[key(b'W'), key(0x20)],
+            VehicleSeat::Driver,
+            Some((&buttons, &axes)),
+            true,
+        );
+        assert_eq!(driving.buttons, 0);
+        assert_eq!(driving.right_trigger, 1.0);
+        assert_eq!(driving.left_y, 0.0);
+    }
+
+    #[test]
+    fn trainer_mode_shares_pad_and_masks_gameplay_when_open() {
+        let active = PadState { buttons: A | UP, left_trigger: 0.5, ..Default::default() };
+        let mut pad = Some(active);
+        // Disabled: untouched.
+        share_trainer_pad(&mut pad, false, true);
+        assert_eq!(pad, Some(active));
+        // Enabled, menu closed: snapshot recorded, gameplay keeps the pad.
+        share_trainer_pad(&mut pad, true, false);
+        assert_eq!(pad, Some(active));
+        assert_eq!(*TRAINER_PAD.lock().unwrap(), Some(TrainerPad::from(active)));
+        // Enabled, menu open: snapshot recorded, gameplay receives neutral pad.
+        share_trainer_pad(&mut pad, true, true);
+        assert_eq!(pad, Some(PadState::default()));
+        assert_eq!(*TRAINER_PAD.lock().unwrap(), Some(TrainerPad::from(active)));
     }
 
     #[test]

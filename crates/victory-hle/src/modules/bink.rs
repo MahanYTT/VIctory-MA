@@ -166,7 +166,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
         tracing::warn!(dll, name, "a second Bink DLL: its movies are not skipped");
         return address;
     }
-    MODE.store(mode as u8, Ordering::Relaxed);
+    MODE.store(mode as u8, Ordering::Release);
     match WRAPPERS.get(i) {
         Some(&w) => w as usize,
         None => COPIES[i - WRAPPERS.len()] as usize,
@@ -176,9 +176,12 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
 /// Calls the DLL's own export `i`.
 fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     let address = ORIGINALS[i].load(Ordering::Acquire);
-    // SAFETY: only a wrapper calls this, and a wrapper is only bound once
-    // its original is stored; every wrapped export has this shape (see the
-    // module comment).
+    if address == 0 {
+        return 0;
+    }
+    // SAFETY: checked non-zero above; only a wrapper calls this, and a wrapper
+    // is only bound once its original is stored; every wrapped export has this
+    // shape (see the module comment).
     let original: Export = unsafe { std::mem::transmute::<usize, Export>(address) };
     original(movie, a, b, c)
 }
@@ -202,10 +205,10 @@ fn plausible(m: &Movie) -> bool {
 /// is (kept) on its last frame, and paused when first skipped (its sound
 /// comes from the DLL's own thread, which frame skipping does not stop).
 fn skipped(movie: *mut Movie) -> bool {
-    if movie.is_null() {
+    if movie.is_null() || !movie.is_aligned() {
         return false;
     }
-    let mode = MODE.load(Ordering::Relaxed);
+    let mode = MODE.load(Ordering::Acquire);
     let mut first = false;
     let skip = {
         let mut movies = movies();
@@ -328,7 +331,10 @@ macro_rules! copy_wrapper {
                 return 0;
             }
             let address = ORIGINALS[$i].load(Ordering::Acquire);
-            // SAFETY: bound once its original is stored; see `Copy`.
+            if address == 0 {
+                return 0;
+            }
+            // SAFETY: checked non-zero above; bound once its original is stored; see `Copy`.
             let original: Copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
             original(movie, a, b, c, d, e, f, g, h, i, j)
         }
@@ -541,5 +547,11 @@ mod tests {
         PAUSES.fetch_add(1, Ordering::Relaxed);
         PAUSED.store(pause, Ordering::Relaxed);
         0
+    }
+
+    #[test]
+    fn misaligned_movie_handle_is_not_dereferenced_or_skipped() {
+        assert!(!skipped(std::ptr::without_provenance_mut(1)));
+        assert!(!skipped(std::ptr::null_mut()));
     }
 }

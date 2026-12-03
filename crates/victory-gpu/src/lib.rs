@@ -241,6 +241,12 @@ pub fn title_heap_private(at: usize, len: usize) {
 pub fn cbv_align_level() -> u32 {
     heap_twin::cbv_align_level()
 }
+
+/// Whether the host adapter supports CPU-mapped card memory (`GPUUploadHeapSupported`).
+#[cfg(windows)]
+pub fn mapped_card_memory() -> bool {
+    host::mapped_card_memory_available()
+}
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -297,6 +303,7 @@ mod smooth;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+pub mod title_window;
 #[cfg(windows)]
 pub mod upscale_fallback;
 #[cfg(windows)]

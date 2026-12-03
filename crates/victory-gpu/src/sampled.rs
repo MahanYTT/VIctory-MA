@@ -130,7 +130,7 @@ fn used_words() -> usize {
 fn used_words_for(null: u32) -> usize {
     let slots = match null {
         0 => SAMPLED_MARKS as usize * 32,
-        null => null as usize + 1,
+        null => (null as usize).saturating_add(1),
     };
     slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_MARKS as usize)
 }
@@ -167,7 +167,7 @@ pub(crate) fn evicted(heap: usize, index: u32) {
     let heaps = e.entry(index).or_default();
     if !heaps.contains(&heap) {
         heaps.push(heap);
-        EVICTED_ANY.store(true, Relaxed);
+        EVICTED_ANY.store(true, Release);
         AGAIN[0].fetch_add(1, Relaxed);
     }
 }
@@ -175,10 +175,14 @@ pub(crate) fn evicted(heap: usize, index: u32) {
 /// Re-queues slots woken by the last readback, called after `Host::presenter`
 /// lock is released so `crate::descriptor::sampled_again` never nests under it.
 pub(crate) fn wake_pending() {
-    if !PENDING_AGAIN_ANY.swap(false, Relaxed) {
+    if !PENDING_AGAIN_ANY.load(Acquire) {
         return;
     }
-    let pending = std::mem::take(&mut *PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner()));
+    let pending = {
+        let mut guard = PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        PENDING_AGAIN_ANY.store(false, Release);
+        std::mem::take(&mut *guard)
+    };
     for (heap, index) in pending {
         crate::descriptor::sampled_again(heap, index);
         AGAIN[1].fetch_add(1, Relaxed);
@@ -264,7 +268,7 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// Scans the cached system-RAM readback buffer, records `frame` for every
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
-    let watched = EVICTED_ANY.load(Relaxed);
+    let watched = EVICTED_ANY.load(Acquire);
     let mut again = Vec::new();
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
@@ -281,7 +285,7 @@ fn consume_readback(m: &Marks, frame: u64) {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
             let found = again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect();
             if e.is_empty() {
-                EVICTED_ANY.store(false, Relaxed);
+                EVICTED_ANY.store(false, Release);
             }
             found
         };
@@ -292,11 +296,11 @@ fn consume_readback(m: &Marks, frame: u64) {
                     pending.push((heap, index));
                 }
             }
-            PENDING_AGAIN_ANY.store(true, Relaxed);
+            PENDING_AGAIN_ANY.store(true, Release);
         }
     }
     let now = crate::host::now_ms();
-    if now >= LAST_LOG_MS.load(Relaxed) + 5000 {
+    if now >= LAST_LOG_MS.load(Relaxed).saturating_add(5000) {
         LAST_LOG_MS.store(now, Relaxed);
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
@@ -483,5 +487,10 @@ mod tests {
         assert_eq!(sweep_cadence(false), SWEEP_EVERY);
         assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
         assert!(sweep_cadence(true) < sweep_cadence(false));
+    }
+
+    #[test]
+    fn used_words_for_handles_u32_max_without_overflow() {
+        assert_eq!(super::used_words_for(u32::MAX), super::SAMPLED_MARKS as usize);
     }
 }

@@ -445,9 +445,11 @@ impl Tiled {
     /// itself, or every level the card packs together if it is one of them.
     pub(crate) fn with_level(&self, level: u32) -> u32 {
         let first_packed = self.standard.len() as u32;
-        if level < first_packed {
+        if level >= 32 {
+            0
+        } else if level < first_packed {
             1 << level
-        } else if level < self.levels {
+        } else if level < self.levels && first_packed < 32 {
             self.every_level() & !((1u32 << first_packed) - 1)
         } else {
             0
@@ -1594,5 +1596,30 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn with_level_guards_shift_overflow_at_32_levels() {
+        let tiled = Tiled {
+            given: Mutex::new(Given {
+                levels: vec![false; 32],
+                packed: false,
+                runs: Vec::new(),
+            }),
+            standard: vec![1; 32],
+            packed: 0,
+            levels: 34,
+            full: 0,
+            shown: AtomicU32::new(u32::MAX),
+            held: AtomicU32::new(0),
+            card: AtomicU32::new(0),
+            claimed: AtomicU32::new(0),
+        };
+        assert_eq!(tiled.with_level(0), 1);
+        assert_eq!(tiled.with_level(31), 1 << 31);
+        assert_eq!(tiled.with_level(32), 0);
+        assert_eq!(tiled.with_level(33), 0);
+        // Prevent Drop from underflowing global STATS counters.
+        std::mem::forget(tiled);
     }
 }

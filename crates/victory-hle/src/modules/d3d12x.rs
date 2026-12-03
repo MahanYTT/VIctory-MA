@@ -137,6 +137,7 @@ static DATA_IDS: [(&str, Iid); 31] = [
 fn host_gpu_failed(what: &str, removal_reason: Option<HRESULT>) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    victory_core::logging::flush(std::time::Duration::from_secs(2));
     const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005_u32 as HRESULT;
     let code = removal_reason.unwrap_or(DXGI_ERROR_DEVICE_REMOVED) as u32;
     // SAFETY: ends our own process.

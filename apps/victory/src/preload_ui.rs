@@ -145,7 +145,6 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let child = Command::new(program)
         .arg("preload")
         .arg(folder)
-        .arg("--all")
         // Its own lines in this window; the start's log is the title's.
         .env_remove("VICTORY_LOG_FILE")
         .stdout(Stdio::piped())
@@ -172,6 +171,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = child.kill();
     }
     let status = child.wait();
     if let Some(reader) = reader {

@@ -45,7 +45,7 @@ pub fn loaded() -> bool {
         let mut module = std::ptr::null_mut();
         // SAFETY: a terminated module name and an out pointer. `Library` holds this reference
         // through the export lookup and status call. This never loads a DLL from disk.
-        if unsafe { GetModuleHandleExW(0, wide_name.as_ptr(), &mut module) } == 0 {
+        if unsafe { GetModuleHandleExW(0, wide_name.as_ptr(), &mut module) } == 0 || module.is_null() {
             return false;
         }
         let library = Library(module);
@@ -55,7 +55,10 @@ pub fn loaded() -> bool {
 
 /// Checks the unlocker's exports while the caller keeps the module loaded.
 pub(super) fn observe(module: HMODULE, dll: impl Display) -> bool {
-    // SAFETY: the caller keeps `module` loaded and the export names are NUL-terminated.
+    if module.is_null() {
+        return false;
+    }
+    // SAFETY: the caller keeps `module` loaded (checked non-null) and the export names are NUL-terminated.
     let active = unsafe {
         if let Some(query) = GetProcAddress(module, c"MfgUnlockSingleModuleQuery".as_ptr().cast()) {
             let query: unsafe extern "system" fn(*mut Status) -> i32 = std::mem::transmute(query);
@@ -92,5 +95,10 @@ mod tests {
         status.backend_owner = 1;
         status.version = 0;
         assert!(!status.active());
+    }
+
+    #[test]
+    fn observe_rejects_null_module() {
+        assert!(!observe(std::ptr::null_mut(), "null.dll"));
     }
 }

@@ -1274,6 +1274,9 @@ impl Memory {
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         self.stats.asked += started.elapsed().as_micros() as u64;
+        let now = answer.as_ref().map_or(1, |a| a.0.max(1));
+        // The write-watch answer has one mark per page, in page order.
+        let mut pending = answer.as_ref().map(|(_, written)| written.as_slice());
         for page in first..end {
             self.next_generation = self.next_generation.wrapping_add(1);
             let next_gen = self.next_generation;
@@ -1285,15 +1288,22 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
-            if !stale {
-                continue;
+            if held.taken != 0 && let Some(pending) = &mut pending {
+                let page = page as usize;
+                if pending.first().is_some_and(|&(at, _)| at < page) {
+                    let skipped = pending.partition_point(|&(at, _)| at < page);
+                    *pending = &pending[skipped..];
+                }
+                let Some((&(at, write), rest)) = pending.split_first() else { continue };
+                if at != page {
+                    continue;
+                }
+                *pending = rest;
+                if write <= held.taken {
+                    continue;
+                }
             }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            let never = std::mem::replace(&mut held.taken, now) == 0;
             held.generation = next_gen;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
