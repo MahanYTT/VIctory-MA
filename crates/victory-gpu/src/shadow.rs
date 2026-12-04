@@ -1476,6 +1476,147 @@ fn card_late_windows() {
     }
 }
 
+/// Title buffers created without a card side even though they are eligible for
+/// one (for example while `Host::card_ready()` was still compiling its compute
+/// shaders under `VICTORY_MADE_ASIDE=1`, or during transient VRAM pressure).
+static UNCARDED_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a non-carded title buffer of 64 KiB-aligned `size` bytes is eligible
+/// for late promotion to a card side once `Host::card_ready()` is ready.
+fn card_buffer_promotable(size: u64, least: u64, all: bool) -> bool {
+    size > 0 && size < 1 << 30 && (all || size >= least)
+}
+
+/// Promotes eligible non-carded title buffers in [`BUFFERS`] to two-sided card
+/// copies once `Host::card_ready()` is ready and no command list or in-flight
+/// shader write holds them. Mirrors [`card_late_windows`]: the old shared
+/// buffer becomes the CPU staging side (`CardCpu::Shared`), so any existing
+/// read-only descriptor slots stay valid while new lookups use the card side
+/// and GPU hash/compare instead of CPU byte-compare.
+fn card_late_buffers() {
+    if !cards() || UNCARDED_BUFFERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(h) = host() else {
+        return;
+    };
+    if !h.card_ready() {
+        return;
+    }
+    let least = card_limits().0;
+    let all = card_all();
+    let mut due: Vec<((u64, usize), Arc<Shadow>)> = {
+        let state = buffers_read();
+        state
+            .map
+            .iter()
+            .filter_map(|(&key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                if s.card.is_some() || s.place.is_some() || s.mapped || s.window {
+                    return None;
+                }
+                let size = s.len.next_multiple_of(1 << 16);
+                if !card_buffer_promotable(size, least, all) {
+                    return None;
+                }
+                if s.has_pending.load(Ordering::Acquire) || Arc::strong_count(s) != 1 {
+                    return None;
+                }
+                if s.written.load(Ordering::Relaxed) && crate::host::references(&s.buffer) != 1 {
+                    return None;
+                }
+                Some((key, s.clone()))
+            })
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    due.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.len));
+    due.truncate(LATE_AT_ONCE);
+    let mut made = Vec::new();
+    for (key, old) in due {
+        let (start, len) = (old.start, old.len);
+        let size = len.next_multiple_of(1 << 16);
+        let admission = card_admission(size);
+        let Some((on_card_buf, on_card, was_counted)) = card_for_counted(size) else {
+            continue;
+        };
+        crate::cardledger::retag(&on_card_buf, crate::cardledger::Kind::BufferCopy);
+        crate::host::name(&on_card_buf, || format!("title buffer {start:#x}+{len:#x} on the card"));
+        let paged = if on_card { None } else { crate::pagebuf::claim(&on_card_buf) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { on_card_buf.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(on_card_buf, old.data, gpu, start, len);
+        shadow.card = Some(Card {
+            staging: CardCpu::Shared(old.buffer.clone()),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            account: if was_counted && paged.is_none() { CardAccount::Card } else { CardAccount::None },
+            paged,
+            seen: crate::pagebuf::Seen::new(size),
+        });
+        if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
+            shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
+            crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+        }
+        for (to, from) in [
+            (&shadow.used, &old.used),
+            (&shadow.asked[0], &old.asked[0]),
+            (&shadow.asked[1], &old.asked[1]),
+            (&shadow.unsized_asks, &old.unsized_asks),
+        ] {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        let shadow = Arc::new(shadow);
+        made.push((key, old, shadow));
+    }
+    if made.is_empty() {
+        return;
+    }
+    let mut moved = Vec::new();
+    let mut unused = Vec::new();
+    {
+        let mut state = buffers();
+        for (key, old, shadow) in made {
+            let still_safe = state
+                .map
+                .get(&key)
+                .and_then(|e| e.shadow.as_ref())
+                .is_some_and(|s| Arc::ptr_eq(s, &old))
+                && Arc::strong_count(&old) == 2
+                && !old.has_pending.load(Ordering::Acquire)
+                && (!old.written.load(Ordering::Relaxed) || crate::host::references(&old.buffer) == 1);
+            if still_safe
+                && let Some(entry) = state.map.get_mut(&key)
+            {
+                carded(&shadow);
+                shadow.card_changed(0, shadow.len as usize);
+                entry.shadow = Some(shadow);
+                moved.push(old);
+            } else {
+                unused.push(shadow);
+            }
+        }
+    }
+    drop(unused);
+    if !moved.is_empty() {
+        let promoted = moved.len();
+        let _ = UNCARDED_BUFFERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(promoted))
+        });
+        for old in moved {
+            crate::host::retire(old);
+        }
+    }
+}
+
 /// Windows turned away from the card's memory since the start, by its budget
 /// or by [`window_card_most`]: copies and bytes.
 static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3801,18 +3942,34 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let mut any = false;
     let scans = work
         .iter()
         .map(|(shadow, address, end)| {
+            if shadow.place.is_some() {
+                return (0, 0, 0, 0, 0);
+            }
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+            if from >= to {
+                return (0, 0, 0, 0, 0);
+            }
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => {
+                    any = true;
+                    (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to)
+                }
                 None => (0, 0, 0, 0, 0),
             }
         })
         .collect();
+    if !any {
+        return vec![Vec::new(); work.len()];
+    }
     find_pieces(scans)
 }
 
@@ -3820,56 +3977,19 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// are, the title address the copy starts at, offsets from and to): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+/// (offset, bytes) in order. On several threads ([`wide_each_scoped`]), in
+/// chunks of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<Part> = Vec::new();
-    let mut bytes = 0;
-    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if group.is_empty() {
-            return;
-        }
-        let found = found.clone();
-        jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
-            }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-        }));
-    };
+    // A chunk's part of a scan: `(data, before, start, from, to, which)`.
+    type Part = (usize, usize, usize, usize, usize, usize);
     let count = scans.len();
+    let mut chunks: Vec<Vec<Part>> = Vec::new();
+    let mut group: Vec<Part> = Vec::new();
+    let mut bytes = 0usize;
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
+        let mut at = from;
         while at < to {
-            // Cut where pieces end, so that every job sees whole pieces.
+            // Cut where pieces end, so that every chunk sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
             let mut next = (at + room).min(to);
             if next < to {
@@ -3878,23 +3998,75 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which));
             bytes += next - at;
-            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                chunks.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
+    if !group.is_empty() {
+        chunks.push(group);
+    }
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        out[which].extend(pieces);
+    if chunks.is_empty() {
+        return out;
+    }
+    let scan_part = |(data, before, start, from, to, which): Part| -> (usize, Vec<(usize, usize)>) {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            // SAFETY: inside the copy's mapping and its snapshot
+            // (which holds the copy's bytes at the copy's offsets);
+            // nothing writes either while a submission's results
+            // are compared.
+            let (now, old) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at) as *const u8, n),
+                    std::slice::from_raw_parts((before + at) as *const u8, n),
+                )
+            };
+            if now != old {
+                pieces.push((at, n));
+            }
+            at += n;
+        }
+        (which, pieces)
+    };
+    if chunks.len() == 1 {
+        for part in chunks.remove(0) {
+            let (which, pieces) = scan_part(part);
+            if !pieces.is_empty() {
+                out[which].extend(pieces);
+            }
+        }
+        return out;
+    }
+    // Each chunk writes into its own slot in ascending `(which, offset)` order:
+    // no shared mutex contention and no post-sort needed.
+    let results: Vec<Mutex<Vec<(usize, Vec<(usize, usize)>)>>> =
+        (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+    wide_each_scoped(chunks.len(), 1, &|lo, hi| {
+        for idx in lo..hi {
+            let mut mine = Vec::new();
+            for &part in &chunks[idx] {
+                let (which, pieces) = scan_part(part);
+                if !pieces.is_empty() {
+                    mine.push((which, pieces));
+                }
+            }
+            if !mine.is_empty() {
+                *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+            }
+        }
+    });
+    for slot in results {
+        for (which, pieces) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -4162,6 +4334,42 @@ mod wide_tests {
         scans.push((0, 0, 0, 0, 0));
         wanted.push(Vec::new());
         assert_eq!(find_pieces(scans), wanted);
+    }
+
+    #[test]
+    fn find_pieces_fast_paths_empty_and_single_chunk_scans() {
+        assert!(find_pieces(Vec::new()).is_empty());
+        assert_eq!(find_pieces(vec![(0, 0, 0, 0, 0), (0, 0, 0, 64, 64)]), vec![Vec::new(), Vec::new()]);
+
+        let len = 2 * PIECE + 123;
+        let old: Vec<u8> = (0..len).map(|i| (i * 3) as u8).collect();
+        let mut now = old.clone();
+        // Single-chunk unchanged scan returns empty.
+        let (data, before) = (now.as_ptr() as usize, old.as_ptr() as usize);
+        assert_eq!(find_pieces(vec![(data, before, 0, 0, len)]), vec![Vec::new()]);
+        // Single-chunk changed piece in the middle is reported accurately.
+        now[PIECE + 17] ^= 0xff;
+        assert_eq!(find_pieces(vec![(data, before, 0, 0, len)]), vec![vec![(PIECE, PIECE)]]);
+    }
+
+    #[test]
+    fn exact_card_and_buffer_promotion_eligibility() {
+        use super::{EXACT_CARD_MIN, EXACT_MOST, card_buffer_promotable, exact_card_eligible};
+
+        assert!(!exact_card_eligible(0, true));
+        assert!(!exact_card_eligible(EXACT_CARD_MIN - 1, true));
+        assert!(exact_card_eligible(EXACT_CARD_MIN, true));
+        assert!(exact_card_eligible(16 << 20, true));
+        assert!(exact_card_eligible(EXACT_MOST, true));
+        assert!(!exact_card_eligible(EXACT_MOST + 1, true));
+        assert!(!exact_card_eligible(EXACT_CARD_MIN, false));
+
+        assert!(!card_buffer_promotable(0, 64 << 10, true));
+        assert!(!card_buffer_promotable(1 << 30, 64 << 10, true));
+        assert!(card_buffer_promotable(64 << 10, 64 << 10, false));
+        assert!(!card_buffer_promotable(64 << 10, 1 << 20, false));
+        assert!(card_buffer_promotable(64 << 10, 1 << 20, true));
+        assert!(card_buffer_promotable(174 << 20, 1 << 20, false));
     }
 }
 
@@ -6098,6 +6306,7 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
+    card_late_buffers();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -6979,8 +7188,13 @@ impl Shadow {
     /// (`crate::shadow::find_all`) by the thread that settles: counted as
     /// [`Shadow::copy_back_with`] counts it.
     pub(crate) fn relay_compared(&self, address: usize, len: usize) {
+        if self.place.is_some() {
+            return;
+        }
         let (from, to) = self.inside(address, len);
-        self.compared(from, to);
+        if from < to {
+            self.compared(from, to);
+        }
     }
 
     /// [`relay`], for a copy in the PC's memory: offsets `[at, at + n)`
@@ -9877,6 +10091,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if card.is_none() {
             crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CopyOf);
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+            if cards() && card_buffer_promotable(size, card_limits().0, card_all()) {
+                UNCARDED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -10646,6 +10863,16 @@ fn record_loose_len(len: u64) {
 const EXACT_MIN_ALLOC: u64 = 64 << 10;
 /// Largest view length [`exact`] accepts.
 const EXACT_MOST: u64 = 64 << 20;
+/// Smallest view length [`exact`] promotes to a two-sided card copy so shader
+/// writes use GPU hash/compare instead of CPU byte-compare. Smaller views stay
+/// on the fast [`ExactPool`] recycling path.
+const EXACT_CARD_MIN: u64 = 1 << 20;
+
+/// Whether an [`exact`] off-element view of `len` bytes should be allocated
+/// with a card side (GPU compare/hash) instead of a single-sided shared buffer.
+fn exact_card_eligible(len: u64, cards_on: bool) -> bool {
+    cards_on && (EXACT_CARD_MIN..=EXACT_MOST).contains(&len)
+}
 /// Cached exact views before throttled pruning begins.
 const EXACT_MANY: usize = 256;
 /// Frames an unreferenced exact view stays cached before moving to quarantine.
@@ -10888,7 +11115,11 @@ impl ExactStore {
                         >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
                     (idle
                         && Arc::strong_count(shadow) == 1
-                        && crate::host::references(&shadow.buffer) == 1)
+                        && crate::host::references(&shadow.buffer) == 1
+                        && shadow
+                            .card
+                            .as_ref()
+                            .is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1)))
                         .then_some(key)
                 })
                 .collect();
@@ -10915,6 +11146,10 @@ impl ExactStore {
         if policy.pool_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             for shadow in dead {
+                if shadow.card.is_some() {
+                    to_retire.push(shadow);
+                    continue;
+                }
                 let bucket = exact_bucket(shadow.len);
                 let dirty_len = shadow.len.next_multiple_of(256).min(bucket);
                 if pool.bytes.saturating_add(bucket) <= policy.pool_limit {
@@ -10967,7 +11202,10 @@ impl ExactStore {
             }
         }
 
-        let alloc_size = if policy.pool_limit > 0 {
+        let want_card = exact_card_eligible(len, cards());
+        let alloc_size = if want_card {
+            len.next_multiple_of(1 << 16)
+        } else if policy.pool_limit > 0 {
             exact_bucket(len)
         } else {
             len.next_multiple_of(256)
@@ -10975,7 +11213,7 @@ impl ExactStore {
         let now_tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
         self.maybe_prune(now_tick, now_frame, policy, sample_retired);
 
-        let pooled = if policy.pool_limit > 0 {
+        let pooled = if !want_card && policy.pool_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.pop_ready(alloc_size, now_frame, finished_sub())
         } else {
@@ -10995,6 +11233,46 @@ impl ExactStore {
             // SAFETY: a live buffer recycled after GPU retirement.
             let gpu = unsafe { recycled.buffer.GetGPUVirtualAddress() };
             (Arc::new(Shadow::new(recycled.buffer, data, gpu, address, len)), true)
+        } else if want_card {
+            // Large off-element views (>= 1 MiB) get a two-sided card copy so
+            // shader writes are compared on the GPU instead of falling back to
+            // CPU byte-compare.
+            let (buffer, data, cpu, on_card, was_counted) =
+                buffer_sides(alloc_size, card_for_counted, &CARD_BYTES[0], false)?;
+            let card = cpu.map(|staging| {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::BufferCopy);
+                crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x} on the card"));
+                if let Some(cpu) = staging.shared() {
+                    crate::host::name(cpu, || format!("title view {address:#x}+{len:#x}"));
+                }
+                let paged = if on_card { None } else { crate::pagebuf::claim(&buffer) };
+                Card {
+                    staging,
+                    before: std::sync::OnceLock::new(),
+                    before_lock: Mutex::new(()),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    me: std::sync::OnceLock::new(),
+                    size: alloc_size,
+                    account: if was_counted && paged.is_none() { CardAccount::Card } else { CardAccount::None },
+                    paged,
+                    seen: crate::pagebuf::Seen::new(alloc_size),
+                }
+            });
+            if card.is_none() {
+                crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TitleView);
+                crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+            }
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+            shadow.card = card;
+            let shadow = Arc::new(shadow);
+            if shadow.card.is_some() {
+                carded(&shadow);
+            }
+            (shadow, false)
         } else {
             // Allocate completely outside all locks so list threads never
             // serialize on D3D12 resource creation.
@@ -11031,8 +11309,9 @@ impl ExactStore {
 
         if let Some(unused) = lost_race {
             // Never seen by any GPU command: return directly to the ready pool
-            // (already zeroed), or drop outside locks if the pool is full.
-            if policy.pool_limit > 0 {
+            // (already zeroed) if single-sided, or drop outside locks if carded
+            // or if the pool is full.
+            if policy.pool_limit > 0 && unused.card.is_none() {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
                     let recycled = RecycledBuffer {

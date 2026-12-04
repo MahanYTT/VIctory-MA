@@ -5655,7 +5655,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let twin = twinned(view).then(|| self.twin(index)).flatten();
+        let kept = make_twinned(view, self.at(index), twin);
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
         } else {
@@ -5684,6 +5685,7 @@ impl HostHeap {
                 && views.recording != recording
             {
                 views.recording = recording;
+                views.next_slot = 0;
                 return Some(std::mem::take(&mut views.made));
             }
             None
@@ -5711,21 +5713,26 @@ impl HostHeap {
                 made.listed
             };
             if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+                if list_view_cache_compatible(twins, made.twin, twinned(&made.view)) {
+                    return Some(emit(made, views));
+                }
+                return None;
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw; the host
             // structure of a ray-tracing structure's view may change with a
             // build in the same list.)
-            if at >= ListViews::SLOTS
-                || matches!(&*view, View::Constant(..))
-                || tlas_view_va(&view).is_some()
-            {
+            if matches!(&*view, View::Constant(..)) || tlas_view_va(&view).is_some() {
                 return None;
             }
-            let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            let (span, want_twin) = list_view_slot_plan(twins, twinned(&view));
+            let at = views.next_slot;
+            if at.checked_add(span).is_none_or(|end| end > ListViews::SLOTS) {
+                return None;
+            }
+            let twin_slot = want_twin.then(|| views.slot(at + 1));
+            let kept = make_twinned(&view, views.slot(at), twin_slot)?;
+            views.next_slot = at + span;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -5733,7 +5740,7 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let entry = ListView { view, at, twin: want_twin, stride_word, kept, listed };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -6379,7 +6386,8 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                let twin = twinned(&view).then(|| self.twin(index)).flatten();
+                make_twinned(&view, self.at(index), twin)
             };
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.at(index))
@@ -12218,6 +12226,19 @@ struct ListView {
     listed: Listed,
 }
 
+/// Slot allocation plan for a cached [`ListView`] entry: reserves 2 slots and
+/// builds a raw twin only when both the target host heap has raw-twin slots
+/// (`heap_has_twins`) and the view itself needs a raw twin (`view_twinned`).
+fn list_view_slot_plan(heap_has_twins: bool, view_twinned: bool) -> (u32, bool) {
+    if heap_has_twins && view_twinned { (2, true) } else { (1, false) }
+}
+
+/// Whether a cached [`ListView`] entry (whose raw twin slot was populated iff
+/// `cached_has_twin`) can satisfy a lookup on a heap with `heap_has_twins`.
+fn list_view_cache_compatible(heap_has_twins: bool, cached_has_twin: bool, view_twinned: bool) -> bool {
+    !heap_has_twins || cached_has_twin || !view_twinned
+}
+
 /// The descriptors a thread made for one recording of a list, by the record
 /// they were made from, in a heap the card does not see.
 ///
@@ -12233,6 +12254,7 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
+    next_slot: u32,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
@@ -12254,7 +12276,7 @@ impl ListViews {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, next_slot: 0, made: Default::default() })
         }
     }
 
@@ -12288,6 +12310,7 @@ pub(crate) fn clear_list_views() {
         let mut views = views.borrow_mut();
         let views = views.as_mut()?;
         views.recording = 0;
+        views.next_slot = 0;
         if views.made.is_empty() {
             None
         } else {
@@ -12813,4 +12836,31 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod list_view_twin_tests {
+    use super::*;
+
+    #[test]
+    fn list_view_slot_plan_skips_raw_twins_when_heap_has_none() {
+        assert_eq!(list_view_slot_plan(false, true), (1, false));
+        assert_eq!(list_view_slot_plan(false, false), (1, false));
+        assert_eq!(list_view_slot_plan(true, false), (1, false));
+        assert_eq!(list_view_slot_plan(true, true), (2, true));
+    }
+
+    #[test]
+    fn list_view_cache_compatibility_guards_mixed_twin_heaps() {
+        // Heap without raw twins can always reuse entries with or without twins.
+        assert!(list_view_cache_compatible(false, false, true));
+        assert!(list_view_cache_compatible(false, true, true));
+        assert!(list_view_cache_compatible(false, false, false));
+
+        // Heap with raw twins reuses entries that have a twin or don't need one,
+        // and rejects a cached buffer entry built without a twin.
+        assert!(list_view_cache_compatible(true, true, true));
+        assert!(list_view_cache_compatible(true, false, false));
+        assert!(!list_view_cache_compatible(true, false, true));
+    }
 }

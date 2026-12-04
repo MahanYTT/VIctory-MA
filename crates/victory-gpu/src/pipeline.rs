@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +62,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// The full 32-byte BLAKE3 digest of `container`.
+    pub(crate) full_hash: [u8; 32],
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -84,7 +88,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -109,33 +113,67 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+fn hex_prefix_8(full_hash: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &full_hash[..8] {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+/// Returns an already-interned shader by its 32-byte BLAKE3 digest without
+/// taking the write lock or hashing/reading the container again.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn shader_cached(full_hash: &[u8; 32]) -> Option<Arc<Shader>> {
+    let shaders = SHADERS.read().unwrap_or_else(|e| e.into_inner());
+    shaders.as_ref().and_then(|map| map.get(full_hash).cloned())
+}
+
+/// Interns an owned container whose 32-byte BLAKE3 digest `full_hash` is
+/// already known (e.g. loaded from `known-shaders.bin`), avoiding a copy
+/// and a redundant BLAKE3 pass.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn shader_from_owned(stage: &'static str, full_hash: [u8; 32], container: Vec<u8>) -> Arc<Shader> {
+    if let Some(existing) = shader_cached(&full_hash) {
+        return existing;
+    }
+    let len = container.len() as u64;
+    let built = Arc::new(Shader {
+        stage,
+        hash: hex_prefix_8(&full_hash),
+        full_hash,
+        #[cfg(windows)]
+        ambient: (stage == "compute").then(|| crate::ambient::role(&container)).flatten(),
+        #[cfg(windows)]
+        mirror: (stage == "pixel").then(|| crate::mirror::part(&container)).flatten(),
+        container,
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+        #[cfg(windows)]
+        masked: false,
+        #[cfg(windows)]
+        masked_twin: OnceLock::new(),
+    });
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
+    match shaders.get_or_insert_with(HashMap::new).entry(full_hash) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            entry.insert(built).clone()
+        }
+    }
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-                #[cfg(windows)]
-                masked: false,
-                #[cfg(windows)]
-                masked_twin: OnceLock::new(),
-            })
-        })
-        .clone()
+    let full_hash = *blake3::hash(bytes).as_bytes();
+    if let Some(existing) = shader_cached(&full_hash) {
+        return existing;
+    }
+    shader_from_owned(stage, full_hash, bytes.to_vec())
 }
 
 /// A translated shader and the console resources its code reads.
@@ -230,6 +268,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
+                    full_hash: self.full_hash,
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
@@ -1386,6 +1425,19 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_from_owned_and_cached_share_interned_entry() {
+        let bytes = b"pipeline shader_from_owned_and_cached_share_interned_entry";
+        let full_hash = *blake3::hash(bytes).as_bytes();
+        let a = super::shader_from_owned("pixel", full_hash, bytes.to_vec());
+        let cached = super::shader_cached(&full_hash).expect("interned");
+        let b = super::shader("pixel", bytes);
+        assert!(std::sync::Arc::ptr_eq(&a, &cached));
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(a.full_hash, full_hash);
+        assert_eq!(a.hash, blake3::hash(bytes).to_hex()[..16]);
+    }
+
     #[test]
     fn classify_writes_keeps_image_buffer_and_raw_stores_distinct() {
         const END: u32 = 0xbf81_0000;

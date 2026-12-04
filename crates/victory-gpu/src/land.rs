@@ -204,6 +204,9 @@ struct Pool {
     idle: Condvar,
     /// Lock-free index of the next work item in the current batch.
     next: AtomicUsize,
+    /// Lock-free mirror of `state.running` so `spin_for` polls without
+    /// contending on `state`.
+    running_now: AtomicUsize,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
@@ -236,6 +239,7 @@ impl Pool {
             more: Condvar::new(),
             idle: Condvar::new(),
             next: AtomicUsize::new(0),
+            running_now: AtomicUsize::new(0),
             turn: Mutex::new(()),
             threads,
         }));
@@ -268,6 +272,7 @@ impl Pool {
                 continue;
             }
             state.running += 1;
+            self.running_now.fetch_add(1, Ordering::Relaxed);
             drop(state);
             // Hoist timeline span and catch_unwind outside the item loop so tiny
             // per-item dispatches don't pay span and unwind setup per index.
@@ -287,6 +292,7 @@ impl Pool {
             priority.keep();
             state = self.state();
             state.running -= 1;
+            self.running_now.fetch_sub(1, Ordering::Release);
             state.panicked |= panicked;
             if state.running == 0 && state.work.is_none() {
                 self.idle.notify_all();
@@ -354,7 +360,7 @@ impl Pool {
         let most = crate::shadow::wait_spin();
         if most > 0 && state.running > 0 {
             drop(state);
-            crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
+            crate::shadow::spin_for(most, || self.running_now.load(Ordering::Acquire) == 0);
             state = self.state();
         }
         while state.running > 0 {
@@ -420,41 +426,64 @@ pub(crate) type Piece = (u64, usize, usize);
 /// of the same memory, and what overlapped came down and was merged twice.
 /// Each with the number of the piece given that it begins with.
 pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    if pieces.len() == 1 {
+        return vec![(0, pieces[0].1, pieces[0].2)];
+    }
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
-    for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
+    let mut twice = 0u64;
+    for group in order.chunk_by_mut(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        let mut sorted = group.to_vec();
-        sorted.sort_by_key(|&i| pieces[i].1);
+        group.sort_unstable_by_key(|&i| pieces[i].1);
         let begun = out.len();
-        for i in sorted {
+        for &i in group.iter() {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {
                     let end = (last.1 + last.2).max(at + len);
-                    count(stat::TWICE, (last.2 + len - (end - last.1)) as u64);
+                    twice += (last.2 + len - (end - last.1)) as u64;
                     last.2 = end - last.1;
                 }
                 _ => out.push((i, at, len)),
             }
         }
     }
+    if twice > 0 {
+        count(stat::TWICE, twice);
+    }
     out
 }
 
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
-/// about [`JOB`] bytes that end where a block ends.
+/// up to [`JOB`] bytes (scaled down to [`BLOCK`] on smaller landings so all
+/// worker threads stay busy) that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    jobs_for_threads(pieces, threads())
+}
+
+fn jobs_for_threads(pieces: &[(usize, usize)], worker_threads: usize) -> Vec<std::ops::Range<usize>> {
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    let total: usize = pieces.iter().map(|&(_, len)| len).sum();
+    let target = if worker_threads > 1 {
+        total.div_ceil(worker_threads * 2).clamp(BLOCK, JOB)
+    } else {
+        JOB
+    };
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(total.div_ceil(target).min(pieces.len()));
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }
@@ -478,35 +507,76 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 /// whole, behind the flight that flags it, has nothing more of that flight.
 /// (Bytes left out of that merge, the title's that went up behind the
 /// fetch, went up behind that flight too, and stand over what it wrote.)
+/// Sorted `(copy, block, from, to)` spans brought by one fetch.
+type HadEntries = Vec<(u64, usize, usize, usize)>;
+
 #[derive(Default)]
-pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
+pub(crate) struct Had(Vec<(u64, HadEntries)>, Vec<HadEntries>);
 
 impl Had {
     /// Flights from the one behind which `fence` is signalled on are landed
     /// next: what is of no use to them is dropped.
     pub(crate) fn landing(&mut self, fence: u64) {
-        self.0.retain(|had| had.0 >= fence);
+        let mut i = 0;
+        while i < self.0.len() {
+            if self.0[i].0 >= fence {
+                i += 1;
+            } else {
+                let (_, mut entries) = self.0.swap_remove(i);
+                if self.1.len() < 16 {
+                    entries.clear();
+                    self.1.push(entries);
+                }
+            }
+        }
     }
 
     /// A fetch that ran behind every flight up to `fence` brought (copy,
     /// title address, bytes) `pieces`. They are merged before the next ask.
     pub(crate) fn fetched(&mut self, fence: u64, pieces: impl Iterator<Item = Piece>) {
-        let mut all = std::collections::HashMap::new();
+        let mut entries = self.1.pop().unwrap_or_default();
+        entries.clear();
         for (copy, at, len) in pieces {
-            // (Two parts of a block that do not touch: the longer one.)
-            let had = all.entry((copy, at / BLOCK)).or_insert((at, at + len));
-            if len > had.1 - had.0 {
-                *had = (at, at + len);
+            entries.push((copy, at / BLOCK, at, at + len));
+        }
+        if entries.is_empty() {
+            if self.1.len() < 16 {
+                self.1.push(entries);
+            }
+            return;
+        }
+        entries.sort_unstable_by_key(|&(copy, block, _, _)| (copy, block));
+        // (Two parts of a block that do not touch: the longer one.)
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            let item = entries[read];
+            if write > 0 && entries[write - 1].0 == item.0 && entries[write - 1].1 == item.1 {
+                let prev = entries[write - 1];
+                if item.3 - item.2 > prev.3 - prev.2 {
+                    entries[write - 1] = item;
+                }
+            } else {
+                entries[write] = item;
+                write += 1;
             }
         }
-        self.0.push((fence, all));
+        entries.truncate(write);
+        self.0.push((fence, entries));
     }
 
     /// Whether a fetch behind the flight of `fence` brought all of the
     /// piece.
     pub(crate) fn holds(&self, fence: u64, (copy, at, len): Piece) -> bool {
-        self.0.iter().any(|(behind, all)| {
-            *behind >= fence && all.get(&(copy, at / BLOCK)).is_some_and(|had| had.0 <= at && at + len <= had.1)
+        let block = at / BLOCK;
+        let end = at + len;
+        self.0.iter().any(|(behind, entries)| {
+            *behind >= fence
+                && entries
+                    .binary_search_by_key(&(copy, block), |&(c, b, _, _)| (c, b))
+                    .is_ok_and(|idx| {
+                        let (_, _, from, to) = entries[idx];
+                        from <= at && end <= to
+                    })
         })
     }
 }
@@ -531,6 +601,77 @@ fn anytime() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
 }
 
+/// Per-job piece counters flushed once per landing instead of per piece.
+#[derive(Default)]
+struct PieceStats {
+    pieces: u64,
+    beside: u64,
+    direct: u64,
+    new_pieces: u64,
+    pages: u64,
+    new_pages: u64,
+    new_blocks: u64,
+    dwords: u64,
+    missing: u64,
+    put_pieces: u64,
+    put_bytes: u64,
+}
+
+impl PieceStats {
+    fn merge_from(&mut self, other: &mut Self) {
+        self.pieces += other.pieces;
+        self.beside += other.beside;
+        self.direct += other.direct;
+        self.new_pieces += other.new_pieces;
+        self.pages += other.pages;
+        self.new_pages += other.new_pages;
+        self.new_blocks += other.new_blocks;
+        self.dwords += other.dwords;
+        self.missing += other.missing;
+        self.put_pieces += other.put_pieces;
+        self.put_bytes += other.put_bytes;
+        *other = Self::default();
+    }
+
+    fn flush(&mut self) {
+        if self.pieces == 0 {
+            return;
+        }
+        count(stat::PIECES, self.pieces);
+        if self.beside > 0 {
+            count(stat::BESIDE, self.beside);
+        }
+        if self.direct > 0 {
+            count(stat::DIRECT, self.direct);
+        }
+        if self.new_pieces > 0 {
+            count(stat::NEW_PIECES, self.new_pieces);
+        }
+        if self.pages > 0 {
+            count(stat::PAGES, self.pages);
+        }
+        if self.new_pages > 0 {
+            count(stat::NEW_PAGES, self.new_pages);
+        }
+        if self.new_blocks > 0 {
+            count(stat::NEW_BLOCKS, self.new_blocks);
+        }
+        if self.dwords > 0 {
+            count(stat::DWORDS, self.dwords);
+        }
+        if self.missing > 0 {
+            count(stat::MISSING, self.missing);
+        }
+        if self.put_pieces > 0 {
+            crate::shadow::PUT[0].fetch_add(self.put_pieces, Ordering::Relaxed);
+        }
+        if self.put_bytes > 0 {
+            crate::shadow::PUT[2].fetch_add(self.put_bytes, Ordering::Relaxed);
+        }
+        *self = Self::default();
+    }
+}
+
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -544,6 +685,8 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Job-local stats flushed once with the batch.
+    stats: PieceStats,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -553,6 +696,8 @@ impl Drop for Notes {
     fn drop(&mut self) {
         if !self.pages.is_empty() || !self.direct.is_empty() {
             self.flush();
+        } else {
+            self.stats.flush();
         }
     }
 }
@@ -582,9 +727,33 @@ fn taken() -> bool {
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Collapses `landed` entries by 64 KiB block: each block appears once with
+/// its copy pointer if every entry for that block came through the same copy,
+/// or null if multiple copies touched the block.
+fn collapse_landed<T>(landed: &mut Vec<(usize, *const T)>) {
+    if landed.len() <= 1 {
+        return;
+    }
+    landed.sort_unstable_by_key(|l| l.0);
+    let mut write = 0usize;
+    for read in 0..landed.len() {
+        let (block, copy) = landed[read];
+        if write > 0 && landed[write - 1].0 == block {
+            if landed[write - 1].1 != copy {
+                landed[write - 1].1 = std::ptr::null();
+            }
+        } else {
+            landed[write] = (block, copy);
+            write += 1;
+        }
+    }
+    landed.truncate(write);
+}
+
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        self.stats.flush();
         if self.pages.is_empty() && self.direct.is_empty() {
             return;
         }
@@ -596,17 +765,22 @@ impl Notes {
         if !self.pages.is_empty() {
             let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-            if taken() {
+            if taken() && !blocks.is_empty() && !self.landed.is_empty() {
+                collapse_landed(&mut self.landed);
+                let mut taken_ok = 0u64;
                 for (block, before) in blocks {
-                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                    let Some(copy) = through.next() else {
+                    let Ok(idx) = self.landed.binary_search_by_key(&block, |l| l.0) else {
                         continue;
                     };
-                    if !copy.is_null() && through.all(|other| other == copy) {
+                    let copy = self.landed[idx].1;
+                    if !copy.is_null() {
                         // SAFETY: the job holds its copies until this is done.
                         let copy = unsafe { &*copy };
-                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                        taken_ok += u64::from(copy.landed(block, before, now));
                     }
+                }
+                if taken_ok > 0 {
+                    TAKEN[1].fetch_add(taken_ok, Ordering::Relaxed);
                 }
             }
             self.pages.clear();
@@ -620,12 +794,30 @@ impl Notes {
     /// finishes, so `JOURNAL`, `VIEWS`, and `REMAPPED` are locked once per
     /// landing instead of once per job across contending worker threads.
     pub(crate) fn flush_all(all: &mut [Notes]) {
-        let mut combined = Notes::default();
+        if let [single] = all {
+            single.flush();
+            return;
+        }
+        let (mut direct_cap, mut pages_cap, mut spans_cap, mut landed_cap) = (0, 0, 0, 0);
+        for n in all.iter() {
+            direct_cap += n.direct.len();
+            pages_cap += n.pages.len();
+            spans_cap += n.spans.len();
+            landed_cap += n.landed.len();
+        }
+        let mut combined = Notes {
+            direct: Vec::with_capacity(direct_cap),
+            pages: Vec::with_capacity(pages_cap),
+            spans: Vec::with_capacity(spans_cap),
+            landed: Vec::with_capacity(landed_cap),
+            stats: PieceStats::default(),
+        };
         for n in all {
             combined.direct.append(&mut n.direct);
             combined.pages.append(&mut n.pages);
             combined.spans.append(&mut n.spans);
             combined.landed.append(&mut n.landed);
+            combined.stats.merge_from(&mut n.stats);
         }
         combined.flush();
     }
@@ -676,26 +868,36 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    notes.stats.pieces += 1;
+    if beside.is_some() {
+        notes.stats.beside += 1;
+    } else {
+        notes.stats.direct += 1;
+    }
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
-    let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
+    let mut differing_mask = u32::MAX;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
+        differing_mask = 0;
+        let mut scanned_pages = 0u64;
         for_pages(title, parts, |from, n| {
+            scanned_pages += 1;
             // SAFETY: the caller's.
             if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
+                let idx = (title + from) / PAGE - base;
+                if idx < 32 {
+                    differing_mask |= 1u32 << idx;
+                }
             }
         });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+        if differing_mask == 0 {
+            notes.stats.pages += scanned_pages;
             return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+        }
+        let first = differing_mask.trailing_zeros() as usize;
+        let last = 31 - differing_mask.leading_zeros() as usize;
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
         if reads::on() {
@@ -706,7 +908,7 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
-    let since = crate::watch::changes();
+    let since = if beside.is_none() { crate::watch::changes() } else { 0 };
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
     // Through the title's own address: the parts that changed
@@ -714,12 +916,38 @@ unsafe fn piece_at(
     let mut apart: Vec<(usize, usize)> = Vec::new();
     for_pages(title, parts, |from, n| {
         pages += 1;
-        if !differing[(title + from) / PAGE - base] {
-            return;
+        if beside.is_none() {
+            let idx = (title + from) / PAGE - base;
+            if idx < 32 && (differing_mask & (1u32 << idx)) == 0 {
+                return;
+            }
         }
+        // SIMD 128 B/iter early-out on clean pages and clean prefix/suffix trim
+        // for 32-byte-aligned page slices before invoking `safecopy::merge`.
+        let (skip, merge_len) = if (title + from).is_multiple_of(32) {
+            // SAFETY: the caller's.
+            match unsafe { diff_bounds(now.add(from), held.add(from), n) } {
+                Some((s, e)) => (s, e - s),
+                None => return,
+            }
+        } else {
+            // SAFETY: the caller's.
+            if unsafe { first_diff_offset(now.add(from), held.add(from), n) }.is_none() {
+                return;
+            }
+            (0, n)
+        };
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
-        let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        let merge = |take| unsafe {
+            crate::safecopy::merge(
+                into.wrapping_add(from + skip) as *mut u8,
+                now.add(from + skip),
+                held.add(from + skip),
+                merge_len,
+                take,
+            )
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
@@ -767,14 +995,14 @@ unsafe fn piece_at(
     if !apart.is_empty() {
         reads::watch(&apart);
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    notes.stats.new_pieces += u64::from(new_pages > 0);
+    notes.stats.pages += pages;
+    notes.stats.new_pages += new_pages;
+    notes.stats.new_blocks += blocks;
+    notes.stats.dwords += dwords;
+    notes.stats.missing += missing;
+    notes.stats.put_pieces += u64::from(dwords > 0);
+    notes.stats.put_bytes += dwords * 4;
     dwords * 4
 }
 
@@ -789,6 +1017,231 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
             at += n;
         }
     }
+}
+
+/// Returns the largest 32-byte-aligned offset `<= len` before the first byte
+/// where `a[..len]` and `b[..len]` differ, or `None` if all `len` bytes match.
+///
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes.
+unsafe fn first_diff_offset(a: *const u8, b: *const u8, len: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was verified above; `a` and `b` are valid for `len` bytes.
+        return unsafe { first_diff_offset_avx2(a, b, len) };
+    }
+    // SAFETY: `a` and `b` are valid for `len` bytes.
+    unsafe { first_diff_offset_scalar(a, b, len) }
+}
+
+/// Returns `(start, end)` aligned to 32-byte block boundaries (except `end`
+/// may equal `len` if the tail differs) covering all bytes where `a[..len]`
+/// and `b[..len]` differ, or `None` if all `len` bytes match.
+///
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes.
+unsafe fn diff_bounds(a: *const u8, b: *const u8, len: usize) -> Option<(usize, usize)> {
+    // SAFETY: caller's.
+    let start = unsafe { first_diff_offset(a, b, len) }?;
+    // SAFETY: `start < len`, caller's.
+    let end = unsafe { last_diff_end(a, b, start, len) };
+    Some((start, end))
+}
+
+/// Returns the end offset (a multiple of 32, or `len` if the tail `< 32`
+/// differs) after the last differing byte in `[start..len)`.
+///
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes and `start <= len`.
+unsafe fn last_diff_end(a: *const u8, b: *const u8, start: usize, len: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was verified above; `a` and `b` are valid for `len` bytes.
+        return unsafe { last_diff_end_avx2(a, b, start, len) };
+    }
+    // SAFETY: `a` and `b` are valid for `len` bytes.
+    unsafe { last_diff_end_scalar(a, b, start, len) }
+}
+
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes.
+unsafe fn first_diff_offset_scalar(a: *const u8, b: *const u8, len: usize) -> Option<usize> {
+    let mut at = 0usize;
+    while at + 32 <= len {
+        // SAFETY: `at + 32 <= len`.
+        let diff = unsafe {
+            (a.add(at).cast::<u64>().read_unaligned() ^ b.add(at).cast::<u64>().read_unaligned())
+                | (a.add(at + 8).cast::<u64>().read_unaligned() ^ b.add(at + 8).cast::<u64>().read_unaligned())
+                | (a.add(at + 16).cast::<u64>().read_unaligned() ^ b.add(at + 16).cast::<u64>().read_unaligned())
+                | (a.add(at + 24).cast::<u64>().read_unaligned() ^ b.add(at + 24).cast::<u64>().read_unaligned())
+        };
+        if diff != 0 {
+            return Some(at);
+        }
+        at += 32;
+    }
+    let mut tail = at;
+    while tail < len {
+        // SAFETY: `tail < len`.
+        if unsafe { a.add(tail).read_volatile() != b.add(tail).read_volatile() } {
+            return Some(at);
+        }
+        tail += 1;
+    }
+    None
+}
+
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes and `start <= len`.
+unsafe fn last_diff_end_scalar(a: *const u8, b: *const u8, start: usize, len: usize) -> usize {
+    let aligned_end = len & !31;
+    for i in aligned_end..len {
+        // SAFETY: `i < len`.
+        if unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() } {
+            return len;
+        }
+    }
+    let mut end = aligned_end;
+    while end >= start + 32 {
+        let at = end - 32;
+        // SAFETY: `at + 32 <= len`.
+        let diff = unsafe {
+            (a.add(at).cast::<u64>().read_unaligned() ^ b.add(at).cast::<u64>().read_unaligned())
+                | (a.add(at + 8).cast::<u64>().read_unaligned() ^ b.add(at + 8).cast::<u64>().read_unaligned())
+                | (a.add(at + 16).cast::<u64>().read_unaligned() ^ b.add(at + 16).cast::<u64>().read_unaligned())
+                | (a.add(at + 24).cast::<u64>().read_unaligned() ^ b.add(at + 24).cast::<u64>().read_unaligned())
+        };
+        if diff != 0 {
+            return end;
+        }
+        end = at;
+    }
+    (start + 32).min(len)
+}
+
+#[cfg(target_arch = "x86_64")]
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes and the CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn first_diff_offset_avx2(a: *const u8, b: *const u8, len: usize) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+    let mut at = 0usize;
+    while at + 128 <= len {
+        // SAFETY: `at + 128 <= len`.
+        let (d0, d1, d2, d3) = unsafe {
+            let x0 = _mm256_loadu_si256(a.add(at).cast::<__m256i>());
+            let y0 = _mm256_loadu_si256(b.add(at).cast::<__m256i>());
+            let x1 = _mm256_loadu_si256(a.add(at + 32).cast::<__m256i>());
+            let y1 = _mm256_loadu_si256(b.add(at + 32).cast::<__m256i>());
+            let x2 = _mm256_loadu_si256(a.add(at + 64).cast::<__m256i>());
+            let y2 = _mm256_loadu_si256(b.add(at + 64).cast::<__m256i>());
+            let x3 = _mm256_loadu_si256(a.add(at + 96).cast::<__m256i>());
+            let y3 = _mm256_loadu_si256(b.add(at + 96).cast::<__m256i>());
+            (
+                _mm256_xor_si256(x0, y0),
+                _mm256_xor_si256(x1, y1),
+                _mm256_xor_si256(x2, y2),
+                _mm256_xor_si256(x3, y3),
+            )
+        };
+        let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if _mm256_testz_si256(any, any) == 0 {
+            if _mm256_testz_si256(d0, d0) == 0 {
+                return Some(at);
+            }
+            if _mm256_testz_si256(d1, d1) == 0 {
+                return Some(at + 32);
+            }
+            if _mm256_testz_si256(d2, d2) == 0 {
+                return Some(at + 64);
+            }
+            return Some(at + 96);
+        }
+        at += 128;
+    }
+    while at + 32 <= len {
+        // SAFETY: `at + 32 <= len`.
+        let d = unsafe {
+            let x = _mm256_loadu_si256(a.add(at).cast::<__m256i>());
+            let y = _mm256_loadu_si256(b.add(at).cast::<__m256i>());
+            _mm256_xor_si256(x, y)
+        };
+        if _mm256_testz_si256(d, d) == 0 {
+            return Some(at);
+        }
+        at += 32;
+    }
+    for i in at..len {
+        // SAFETY: `i < len`.
+        if unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() } {
+            return Some(at);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes, `start <= len`, and the CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn last_diff_end_avx2(a: *const u8, b: *const u8, start: usize, len: usize) -> usize {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+    let aligned_end = len & !31;
+    for i in aligned_end..len {
+        // SAFETY: `i < len`.
+        if unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() } {
+            return len;
+        }
+    }
+    let mut end = aligned_end;
+    while end >= start + 128 {
+        let base = end - 128;
+        // SAFETY: `base + 128 <= len`.
+        let (d0, d1, d2, d3) = unsafe {
+            let x0 = _mm256_loadu_si256(a.add(base).cast::<__m256i>());
+            let y0 = _mm256_loadu_si256(b.add(base).cast::<__m256i>());
+            let x1 = _mm256_loadu_si256(a.add(base + 32).cast::<__m256i>());
+            let y1 = _mm256_loadu_si256(b.add(base + 32).cast::<__m256i>());
+            let x2 = _mm256_loadu_si256(a.add(base + 64).cast::<__m256i>());
+            let y2 = _mm256_loadu_si256(b.add(base + 64).cast::<__m256i>());
+            let x3 = _mm256_loadu_si256(a.add(base + 96).cast::<__m256i>());
+            let y3 = _mm256_loadu_si256(b.add(base + 96).cast::<__m256i>());
+            (
+                _mm256_xor_si256(x0, y0),
+                _mm256_xor_si256(x1, y1),
+                _mm256_xor_si256(x2, y2),
+                _mm256_xor_si256(x3, y3),
+            )
+        };
+        let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if _mm256_testz_si256(any, any) == 0 {
+            if _mm256_testz_si256(d3, d3) == 0 {
+                return end;
+            }
+            if _mm256_testz_si256(d2, d2) == 0 {
+                return base + 96;
+            }
+            if _mm256_testz_si256(d1, d1) == 0 {
+                return base + 64;
+            }
+            return base + 32;
+        }
+        end = base;
+    }
+    while end >= start + 32 {
+        let at = end - 32;
+        // SAFETY: `at + 32 <= len`.
+        let d = unsafe {
+            let x = _mm256_loadu_si256(a.add(at).cast::<__m256i>());
+            let y = _mm256_loadu_si256(b.add(at).cast::<__m256i>());
+            _mm256_xor_si256(x, y)
+        };
+        if _mm256_testz_si256(d, d) == 0 {
+            return end;
+        }
+        end = at;
+    }
+    (start + 32).min(len)
 }
 
 pub(crate) mod leave;

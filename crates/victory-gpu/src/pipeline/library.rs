@@ -1321,8 +1321,8 @@ pub(crate) fn save(now: bool) {
         return;
     }
     // Both lists describe title pipelines and stay shared across adapters.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let used: Vec<String> = used_read().iter().flatten().cloned().collect();
+    let slow: Vec<String> = slow_read().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
@@ -1752,10 +1752,10 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
-static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+static SLOW: RwLock<Option<std::collections::HashMap<String, u64>>> = RwLock::new(None);
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
-    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+fn slow_write() -> std::sync::RwLockWriteGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    let mut slow = SLOW.write().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
         *slow = Some(
@@ -1769,16 +1769,26 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
     slow
 }
 
+fn slow_read() -> std::sync::RwLockReadGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    let guard = SLOW.read().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return guard;
+    }
+    drop(guard);
+    drop(slow_write());
+    SLOW.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
 /// an earlier run.
 pub(crate) fn slow(key: &str) -> bool {
-    slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+    slow_read().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
 /// The longest making the title pipeline with `key` took, in ms (0 if it is
 /// not a slow one).
 pub(crate) fn slow_ms(key: &str) -> u64 {
-    slow_ones().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
+    slow_read().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
 }
 
 /// The title pipeline with `key` took `ms` to make. One listed as slow that
@@ -1791,12 +1801,15 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 /// world's first frame (RTX 3060).
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
-        if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
+        if !slow_read().as_ref().is_some_and(|s| s.contains_key(key)) {
+            return;
+        }
+        if slow_write().as_mut().and_then(|s| s.remove(key)).is_some() {
             USED_CHANGED.store(true, Ordering::Relaxed);
         }
         return;
     }
-    let mut slow = slow_ones();
+    let mut slow = slow_write();
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {
         *known = ms;
@@ -1806,11 +1819,11 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static USED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+fn used_write() -> std::sync::RwLockWriteGuard<'static, Option<HashSet<String>>> {
+    let mut used = USED.write().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
         let listed = DIR
             .get()
@@ -1823,6 +1836,16 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
+fn used_read() -> std::sync::RwLockReadGuard<'static, Option<HashSet<String>>> {
+    let guard = USED.read().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return guard;
+    }
+    drop(guard);
+    drop(used_write());
+    USED.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 ///
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
@@ -1833,17 +1856,23 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    used_read().as_ref().is_some_and(|s| s.contains(key))
 }
 
 /// The keys of the early list: the pipelines earlier runs drew with.
 pub(crate) fn early_keys() -> HashSet<String> {
-    used().clone().unwrap_or_default()
+    used_read().clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
-    let mut used = used();
+    {
+        let used = used_read();
+        if used.as_ref().is_some_and(|set| set.len() >= EARLY_MAX || set.contains(key)) {
+            return;
+        }
+    }
+    let mut used = used_write();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);

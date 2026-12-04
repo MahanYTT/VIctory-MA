@@ -634,6 +634,9 @@ pub(crate) struct State {
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
+    /// Batches `TextureQueue` `WRITE` updates across direct table entries in
+    /// consecutive draws of the same command list.
+    table_flusher: Option<crate::descriptor::host::QueueFlusher<'static>>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -792,6 +795,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
+        self.table_flusher = None;
         if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
@@ -1781,13 +1785,27 @@ struct Tells<'a> {
     host: &'a crate::descriptor::host::HostHeap,
     told: Vec<(u32, u64, u64, crate::descriptor::host::Told)>,
     rechecks: Vec<crate::descriptor::host::TextureRecheck<'a>>,
+    mirror_batch: crate::descriptor::host::QueueFlusher<'a>,
 }
 
-impl Tells<'_> {
+impl<'a> Tells<'a> {
     /// Few slots' work (some microseconds each), so that a pass that takes
     /// the slots due meanwhile on another thread finds few of these told
     /// late.
     const BATCH: usize = 64;
+
+    fn new(host: &'a crate::descriptor::host::HostHeap) -> Self {
+        Tells {
+            host,
+            told: Vec::with_capacity(Self::BATCH),
+            rechecks: Vec::new(),
+            mirror_batch: crate::descriptor::host::QueueFlusher::new(host),
+        }
+    }
+
+    fn mirror(&mut self, index: u32, handle: u64, for_draw: bool) -> Option<crate::descriptor::PinnedView> {
+        self.mirror_batch.mirror(index, handle, for_draw)
+    }
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
@@ -1810,6 +1828,9 @@ impl Tells<'_> {
     }
 
     fn flush(&mut self) {
+        // Flush buffered mirror queue ops strictly before `texture_slots_told`
+        // so a deferred `Write` can never re-insert a slot after `Told::Done`.
+        self.mirror_batch = crate::descriptor::host::QueueFlusher::new(self.host);
         if !self.told.is_empty() {
             let host = self.host;
             rest(0, || host.texture_slots_told(&mut self.told));
@@ -2148,7 +2169,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // retired by `keep`.
         if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
-            view = host.mirror(index, heap.handle(index)?, true)?;
+            view = batch.mirror(index, heap.handle(index)?, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -2260,6 +2281,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        self.table_flusher = None;
         crate::descriptor::host::clear_list_views();
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         self.dynamic.clear();
@@ -2313,6 +2335,7 @@ impl State {
     /// resources and descriptor-table allocations needed by previously
     /// recorded commands.
     pub(crate) fn clear_state(&mut self, pipeline: This) {
+        self.table_flusher = None;
         self.pipeline = pipeline as usize;
         self.sample_mask = None;
         self.heaps = [0; 2];
@@ -3928,6 +3951,7 @@ impl State {
                 user_data: 0,
                 slot: 0,
             };
+            let mut mirror_batch = crate::descriptor::host::QueueFlusher::new(host);
             for item in pending {
                 let (origin, index, handle, key) = (item.origin, item.index(), item.handle(), item.key());
                 if !host.slot_still_at(handle, key) {
@@ -3954,7 +3978,8 @@ impl State {
                             host.restore_pending_list_flip(item);
                             continue;
                         };
-                        let title_fills = texture.is_some_and(crate::texture::title_written);
+                        let title_fills = texture.is_some_and(crate::texture::title_written)
+                            && !crate::texture::host_wrote(resource as usize);
                         let first = match (&placed, &*view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
                             _ => 0,
@@ -3983,7 +4008,7 @@ impl State {
                 if let Some(sync) = sync.as_deref_mut() {
                     sync.publish.push((index, handle, key));
                 } else {
-                    let _ = host.mirror(index, handle, true);
+                    let _ = mirror_batch.mirror(index, handle, true);
                 }
                 promoted += 1;
             }
@@ -4743,7 +4768,7 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
+        let mut tells = Tells::new(host);
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
@@ -4897,6 +4922,7 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = None;
+            let mut already_made: Option<bool> = None;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index)
@@ -4968,6 +4994,7 @@ impl State {
             // before.
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                already_made = Some(made);
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
                     // A slot with no host texture at all is the black face:
@@ -5123,8 +5150,11 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
+            // A slot already made from this exact record cannot show an earlier
+            // view of the same placed texture, nor does it need `host.mirror`.
             let shows_other = !baking
                 && !sync_bake
+                && already_made != Some(true)
                 && crate::resource::held_only()
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
@@ -5135,29 +5165,33 @@ impl State {
                 // A budget deferral must leave the existing descriptor in
                 // place and its pending upload eligible for retry.
                 && (upload_budget.is_some()
-                    || (crate::descriptor::host::show_after()
-                        && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)))));
+                    || (crate::descriptor::host::show_after() && {
+                        let made = already_made.unwrap_or_else(|| {
+                            let m = rest(1, || {
+                                heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                            });
+                            already_made = Some(m);
+                            m
+                        });
+                        !made
+                    }));
             let (view, upload_key) = timed(6, || {
-                if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
-                        Some((view, key)) => (Some(view), Some(key)),
-                        None => (None, None),
-                    }
-                } else if shows_other || late {
-                    // The view read at the start of this slot's turn (read
-                    // again, the views' table was asked twice a slot).
+                if sync_bake || shows_other || late || already_made == Some(true) {
+                    // Reuse the view already read at the start of this slot's turn
+                    // instead of re-querying the views table or re-mirroring an
+                    // already-made slot.
                     (held.clone(), held_key)
                 } else {
-                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                    (heap.handle(index).and_then(|handle| tells.mirror(index, handle, true)), None)
                 }
             });
             let bake_key = if sync_bake { upload_key } else { None };
             // (`nothing`: the slot has nothing to bring up to date.)
-            let at_once = |nothing: bool| {
+            let at_once = |tells: &mut Tells<'_>, nothing: bool| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
                     shown(0, || {
-                        let _ = host.mirror(index, handle, true);
+                        let _ = tells.mirror(index, handle, true);
                     });
                 }
             };
@@ -5174,7 +5208,7 @@ impl State {
             let resource = match placed.as_ref().or(view.as_deref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
-                    at_once(true);
+                    at_once(&mut tells, true);
                     outcome(slot_outcome::NOTHING);
                     HEAP_TEXTURE_NOTHING[1].fetch_add(1, Ordering::Relaxed);
                     tells.tell(index, write, Told::Done(None));
@@ -5183,7 +5217,7 @@ impl State {
             };
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
-            crate::texture::seed_pending(list, resource);
+            let seeded = crate::texture::seed_pending(list, resource);
             let texture = if crate::resource::FirstUploadBudget::deferred() {
                 Err(crate::resource::TextureDeferred)
             } else {
@@ -5215,10 +5249,17 @@ impl State {
                 tells.tell(index, write, Told::Held(frame + most.min(8)));
                 continue;
             }
-            let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
+            let title_fills = rest(6, || {
+                texture.is_some_and(crate::texture::title_written)
+                    && !crate::texture::host_wrote(resource as usize)
+            });
             if !title_fills {
-                at_once(true);
-                // a render target, a depth or unordered access texture: the host's own
+                if seeded && late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                    shown(1, || host.texture_slot_show_after(list, index, handle, key));
+                } else {
+                    at_once(&mut tells, true);
+                }
+                // a render target, depth, UAV, or host-copied texture: the host's own
                 outcome(slot_outcome::NOTHING);
                 HEAP_TEXTURE_NOTHING[2].fetch_add(1, Ordering::Relaxed);
                 tells.tell(index, write, Told::Done(None));
@@ -5233,7 +5274,12 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
+            let want_same_fp = partly.is_none() && heap_recheck();
+            let (same, same_memory) = if tabled {
+                (false, None)
+            } else {
+                timed(2, || crate::texture::unchanged_with_fingerprint(resource, first, want_same_fp))
+            };
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
@@ -5245,7 +5291,7 @@ impl State {
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            let _ = tells.mirror(index, handle, true);
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
@@ -5254,14 +5300,11 @@ impl State {
                             shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
-                        at_once(false);
+                        at_once(&mut tells, false);
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = rest(2, || {
-                    let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
-                });
+                let memory = if again.is_none() { same_memory } else { None };
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => {
                         let (wait, looks) = first_look(at, again_in, looks_next);
@@ -5385,11 +5428,11 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            let unstaged_memory = rest(6, || crate::texture::unstage_memory(resource));
             let staged_fingerprint = rest(2, || {
-                let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
+                let memory = if again.is_none() && heap_recheck() { unstaged_memory } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
-            rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
             if first_upload.is_some() || (room && since_asked >= 32 << 20) {
@@ -6489,13 +6532,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
         {
-            let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            let mut flusher = self.table_flusher.take();
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
                     self.table_entry(list, &group.entries[e], compute, &mut flusher);
                 }
             }
+            self.table_flusher = flusher;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
@@ -10497,5 +10541,17 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn state_table_flusher_lifecycle_flushes_on_reset_clear_and_tables_done() {
+        let mut state = super::State::default();
+        assert!(state.table_flusher.is_none());
+        state.clear_state(std::ptr::null());
+        assert!(state.table_flusher.is_none());
+        state.tables_done(false);
+        assert!(state.table_flusher.is_none());
+        state.reset(std::ptr::null());
+        assert!(state.table_flusher.is_none());
     }
 }

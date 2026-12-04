@@ -108,6 +108,314 @@ pub(crate) fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
 
+/// Maximum root parameters tracked per shader side (D3D12 limit: 64 dwords).
+const ROOT_PARAMS: usize = 64;
+/// Maximum 32-bit constants tracked per root parameter.
+const MAX_CACHED_CONSTANTS: usize = 64;
+/// Maximum descriptor heaps tracked inline (D3D12 allows at most 2 shader-visible heaps).
+const MAX_CACHED_HEAPS: usize = 4;
+/// Maximum viewport payload bytes cached (16 D3D12 viewports).
+const MAX_CACHED_VIEWPORT_BYTES: usize = 16 * size_of::<D3D12_VIEWPORT>();
+/// Maximum scissor payload bytes cached (16 D3D12 scissor rects).
+const MAX_CACHED_SCISSOR_BYTES: usize = 16 * size_of::<RECT>();
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RootKind {
+    #[default]
+    None,
+    Table,
+    View,
+    Constants,
+}
+
+/// Shadow of one root-parameter table (graphics or compute) on a thin list.
+struct RootSide {
+    known: u64,
+    kind: [RootKind; ROOT_PARAMS],
+    value: [u64; ROOT_PARAMS],
+    constants: Vec<Vec<u32>>,
+}
+
+impl Default for RootSide {
+    fn default() -> Self {
+        Self {
+            known: 0,
+            kind: [RootKind::None; ROOT_PARAMS],
+            value: [0; ROOT_PARAMS],
+            constants: Vec::new(),
+        }
+    }
+}
+
+impl RootSide {
+    #[inline]
+    fn clear(&mut self) {
+        self.known = 0;
+    }
+
+    #[inline]
+    fn set_word(&mut self, kind: RootKind, slot: u32, value: u64) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        if self.known & bit != 0 && self.kind[s] == kind && self.value[s] == value {
+            return false;
+        }
+        self.kind[s] = kind;
+        self.value[s] = value;
+        self.known |= bit;
+        true
+    }
+
+    fn set_constants(&mut self, slot: u32, offset: u32, values: &[u32]) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        let Some(end) = (offset as usize).checked_add(values.len()) else {
+            self.known &= !bit;
+            return true;
+        };
+        if end > MAX_CACHED_CONSTANTS {
+            self.known &= !bit;
+            return true;
+        }
+        if self.constants.is_empty() {
+            self.constants.resize_with(ROOT_PARAMS, Vec::new);
+        }
+        let buf = &mut self.constants[s];
+        let was_consts = self.known & bit != 0 && self.kind[s] == RootKind::Constants;
+        if was_consts && buf.len() >= end && buf[offset as usize..end] == *values {
+            return false;
+        }
+        if !was_consts {
+            buf.clear();
+        }
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[offset as usize..end].copy_from_slice(values);
+        self.kind[s] = RootKind::Constants;
+        self.known |= bit;
+        true
+    }
+}
+
+/// Shadow of a thin list's guest-recorded state across piece splits, cleared
+/// on list reset / `ClearState` / abandon.
+#[derive(Default)]
+struct FrontState {
+    pipeline: Option<u64>,
+    topology: Option<u32>,
+    stencil_ref: Option<u32>,
+    depth_bounds: Option<(u64, u64)>,
+    sample_mask: Option<u64>,
+    blend_factor: Option<Option<[u32; 4]>>,
+    heaps_set: bool,
+    heaps_len: u8,
+    heaps: [usize; MAX_CACHED_HEAPS],
+    viewports_set: bool,
+    viewports: Vec<u8>,
+    scissors_set: bool,
+    scissors: Vec<u8>,
+    index: Option<IndexView>,
+    vertex_known: u32,
+    vertex: [VertexView; 32],
+    roots: [RootSide; 2],
+}
+
+impl FrontState {
+    fn clear(&mut self) {
+        self.pipeline = None;
+        self.topology = None;
+        self.stencil_ref = None;
+        self.depth_bounds = None;
+        self.sample_mask = None;
+        self.blend_factor = None;
+        self.heaps_set = false;
+        self.heaps_len = 0;
+        self.viewports_set = false;
+        self.scissors_set = false;
+        self.index = None;
+        self.vertex_known = 0;
+        self.roots[0].clear();
+        self.roots[1].clear();
+    }
+
+    #[inline]
+    fn set_pipeline_known(&mut self, pipeline: u64) {
+        self.pipeline = Some(pipeline);
+    }
+
+    #[inline]
+    fn invalidate_pipeline(&mut self) {
+        self.pipeline = None;
+    }
+
+    #[inline]
+    fn pipeline(&mut self, pipeline: u64) -> bool {
+        if self.pipeline == Some(pipeline) {
+            return false;
+        }
+        self.pipeline = Some(pipeline);
+        true
+    }
+
+    #[inline]
+    fn topology(&mut self, v: u32) -> bool {
+        if self.topology == Some(v) {
+            return false;
+        }
+        self.topology = Some(v);
+        true
+    }
+
+    #[inline]
+    fn stencil_ref(&mut self, v: u32) -> bool {
+        if self.stencil_ref == Some(v) {
+            return false;
+        }
+        self.stencil_ref = Some(v);
+        true
+    }
+
+    #[inline]
+    fn depth_bounds(&mut self, min_bits: u64, max_bits: u64) -> bool {
+        let pair = (min_bits, max_bits);
+        if self.depth_bounds == Some(pair) {
+            return false;
+        }
+        self.depth_bounds = Some(pair);
+        true
+    }
+
+    #[inline]
+    fn sample_mask(&mut self, mask: u64) -> bool {
+        if self.sample_mask == Some(mask) {
+            return false;
+        }
+        self.sample_mask = Some(mask);
+        true
+    }
+
+    #[inline]
+    fn table(&mut self, compute: bool, slot: u32, handle: u64) -> bool {
+        self.roots[usize::from(compute)].set_word(RootKind::Table, slot, handle)
+    }
+
+    #[inline]
+    fn view(&mut self, compute: bool, slot: u32, address: u64) -> bool {
+        self.roots[usize::from(compute)].set_word(RootKind::View, slot, address)
+    }
+
+    #[inline]
+    fn constants(&mut self, compute: bool, slot: u32, offset: u32, values: &[u32]) -> bool {
+        self.roots[usize::from(compute)].set_constants(slot, offset, values)
+    }
+
+    #[inline]
+    fn blend_factor(&mut self, bits: Option<[u32; 4]>) -> bool {
+        if self.blend_factor == Some(bits) {
+            return false;
+        }
+        self.blend_factor = Some(bits);
+        true
+    }
+
+    fn heaps(&mut self, items: &[This]) -> bool {
+        if items.len() > MAX_CACHED_HEAPS {
+            self.heaps_set = false;
+            return true;
+        }
+        let len = items.len();
+        if self.heaps_set
+            && self.heaps_len as usize == len
+            && self.heaps[..len].iter().zip(items).all(|(&a, &b)| a == b as usize)
+        {
+            return false;
+        }
+        for (dst, &src) in self.heaps[..len].iter_mut().zip(items) {
+            *dst = src as usize;
+        }
+        self.heaps_len = len as u8;
+        self.heaps_set = true;
+        true
+    }
+
+    fn viewports(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_CACHED_VIEWPORT_BYTES {
+            self.viewports_set = false;
+            return true;
+        }
+        if self.viewports_set && self.viewports.as_slice() == bytes {
+            return false;
+        }
+        self.viewports.clear();
+        self.viewports.extend_from_slice(bytes);
+        self.viewports_set = true;
+        true
+    }
+
+    fn scissors(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_CACHED_SCISSOR_BYTES {
+            self.scissors_set = false;
+            return true;
+        }
+        if self.scissors_set && self.scissors.as_slice() == bytes {
+            return false;
+        }
+        self.scissors.clear();
+        self.scissors.extend_from_slice(bytes);
+        self.scissors_set = true;
+        true
+    }
+
+    #[inline]
+    fn index_buffer(&mut self, view: Option<IndexView>) -> bool {
+        let v = view.unwrap_or_default();
+        if self.index == Some(v) {
+            return false;
+        }
+        self.index = Some(v);
+        true
+    }
+
+    fn vertex_buffers(&mut self, start: u32, count: u32, views: Option<&[VertexView]>) -> bool {
+        let first = start as usize;
+        if count == 0 || first >= self.vertex.len() {
+            return false;
+        }
+        let n = (count as usize).min(self.vertex.len() - first);
+        let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
+        match views {
+            Some(slice) => {
+                if slice.len() < n {
+                    self.vertex_known &= !mask;
+                    return true;
+                }
+                if self.vertex_known & mask == mask && self.vertex[first..first + n] == slice[..n] {
+                    return false;
+                }
+                self.vertex[first..first + n].copy_from_slice(&slice[..n]);
+                self.vertex_known |= mask;
+                true
+            }
+            None => {
+                let empty = VertexView::default();
+                if self.vertex_known & mask == mask && self.vertex[first..first + n].iter().all(|v| *v == empty) {
+                    return false;
+                }
+                self.vertex[first..first + n].fill(empty);
+                self.vertex_known |= mask;
+                true
+            }
+        }
+    }
+}
+
 /// What a title list keeps: the recording being written and the words of it
 /// not handed over yet.
 #[derive(Default)]
@@ -118,8 +426,12 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
-    /// Where in `words` the call [`Self::put`] wrote last begins.
-    last: Option<usize>,
+    /// Last observed value of [`coalesce`]; flips clear [`Self::state`].
+    cache_seen: bool,
+    /// Shadow of guest state for eliding redundant state calls.
+    state: FrontState,
+    /// Redundant state calls elided since the last batched flush into [`REPEATS`].
+    repeats: u64,
 }
 
 impl Drop for Front {
@@ -158,6 +470,69 @@ fn free_unreplayed(stream: &[u64]) {
 }
 
 impl Front {
+    /// Flushes locally counted elided calls into [`REPEATS`] in one atomic op.
+    #[inline]
+    fn flush_repeats(&mut self) {
+        if self.repeats != 0 {
+            REPEATS.fetch_add(self.repeats, Relaxed);
+            self.repeats = 0;
+        }
+    }
+
+    #[inline]
+    fn sync_state_cache(&mut self) -> bool {
+        let now = coalesce();
+        if now != self.cache_seen {
+            self.state.clear();
+            self.cache_seen = now;
+        }
+        now
+    }
+
+    /// Updates [`Self::state`] for a plain command and returns `true` when the
+    /// call is redundant and may be left out of the stream.
+    #[inline]
+    fn elide_plain(&mut self, op: u64, args: &[u64]) -> bool {
+        if op == RESET || op == plain_op::CLEAR_STATE {
+            self.state.clear();
+            if self.sync_state_cache()
+                && let Some(&p) = args.first()
+            {
+                self.state.set_pipeline_known(p);
+            }
+            return false;
+        }
+        if op == MIRROR_FRAME {
+            self.state.invalidate_pipeline();
+            return false;
+        }
+        if op > plain_op::SET_PIPELINE && op != plain_op::SAMPLE_MASK {
+            return false;
+        }
+        if !self.sync_state_cache() {
+            return false;
+        }
+        let changed = match op {
+            plain_op::TOPOLOGY => args.first().is_none_or(|&v| self.state.topology(v as u32)),
+            plain_op::STENCIL_REF => args.first().is_none_or(|&v| self.state.stencil_ref(v as u32)),
+            plain_op::DEPTH_BOUNDS => args.get(1).is_none_or(|&max| self.state.depth_bounds(args[0], max)),
+            plain_op::COMPUTE_TABLE => args.get(1).is_none_or(|&h| self.state.table(true, args[0] as u32, h)),
+            plain_op::GRAPHICS_TABLE => args.get(1).is_none_or(|&h| self.state.table(false, args[0] as u32, h)),
+            plain_op::COMPUTE_CONSTANT => args
+                .get(2)
+                .is_none_or(|&off| self.state.constants(true, args[0] as u32, off as u32, &[args[1] as u32])),
+            plain_op::GRAPHICS_CONSTANT => args
+                .get(2)
+                .is_none_or(|&off| self.state.constants(false, args[0] as u32, off as u32, &[args[1] as u32])),
+            plain_op::COMPUTE_VIEW => args.get(1).is_none_or(|&a| self.state.view(true, args[0] as u32, a)),
+            plain_op::GRAPHICS_VIEW => args.get(1).is_none_or(|&a| self.state.view(false, args[0] as u32, a)),
+            plain_op::SET_PIPELINE => args.first().is_none_or(|&p| self.state.pipeline(p)),
+            plain_op::SAMPLE_MASK => args.first().is_none_or(|&m| self.state.sample_mask(m)),
+            _ => true,
+        };
+        !changed
+    }
+
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
@@ -168,7 +543,8 @@ impl Front {
         }
         free_unreplayed(&self.words);
         self.words.clear();
-        self.last = None;
+        self.state.clear();
+        self.flush_repeats();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -229,12 +605,12 @@ impl Front {
 
     /// Translates what was written just now, here ([`Self::here`]).
     fn run_here(&mut self) {
+        self.flush_repeats();
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
-        self.last = None;
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
-            op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
+            op == plain_op::DRAW || op == plain_op::DRAW_INDEXED || op == plain_op::EXECUTE_INDIRECT
         });
         STATS[4].fetch_add(u64::from(draw), Relaxed);
         recording.translate_one(words);
@@ -245,11 +621,10 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if coalesce() && repeats(&self.words, self.last, op, args) {
-            REPEATS.fetch_add(1, Relaxed);
+        if self.elide_plain(op, args) {
+            self.repeats += 1;
             return;
         }
-        self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -265,7 +640,6 @@ impl Front {
             return;
         }
         let at = self.words.len();
-        self.last = None;
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -286,13 +660,13 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.flush_repeats();
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
-        self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -527,7 +901,7 @@ impl Drop for Recording {
         for chunk in &inner.chunks {
             free_unreplayed(chunk);
         }
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)));
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -539,7 +913,7 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
@@ -690,30 +1064,25 @@ impl Word for f32 {
     }
 }
 
-/// Whether a state call written again right after itself is left out of the
-/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+/// Whether repeated state calls are left out of the stream: follows
+/// `VICTORY_THIN_COALESCE` when explicitly set (`0` or empty turns it off),
+/// and otherwise follows `VICTORY_STATE_CACHE` (`crate::rootcache::on()`).
 fn coalesce() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var_os("VICTORY_THIN_COALESCE").map(|v| match v.to_str() {
+            Some(s) => {
+                let trimmed = s.trim_ascii();
+                !trimmed.is_empty() && trimmed != "0"
+            }
+            None => !v.is_empty(),
+        })
+    });
+    explicit.unwrap_or_else(crate::rootcache::on)
 }
 
 /// Calls left out as repeats since the last line of the log.
 static REPEATS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether the call `op` with `args` is the one that begins at `last` in
-/// `words` once more, with nothing written since, and run twice in a row it
-/// does what it does run once: true of the plain ops up to `SET_PIPELINE`
-/// (root arguments, the pipeline, topology, stencil reference, depth
-/// bounds). Draws, dispatches, copies, writes and waits behind them do their
-/// work each time and are never left out.
-fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
-    op <= Plain::SET_PIPELINE as u64
-        && last.is_some_and(|at| {
-            words.len() == at + 1 + args.len()
-                && words[at] == op | (args.len() as u64) << 16
-                && words[at + 1..] == *args
-        })
-}
 
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later.
@@ -722,6 +1091,11 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        #[allow(dead_code, non_upper_case_globals)]
+        mod plain_op {
+            use super::Plain;
+            $(pub(super) const $op: u64 = Plain::$op as u64;)*
+        }
         $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -729,7 +1103,7 @@ macro_rules! plain {
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
-                $(n if n == Plain::$op as u64 => {
+                $(plain_op::$op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -860,6 +1234,22 @@ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(items.cast(), bytes) }
 }
 
+/// `count` aligned items at `items`, or `None` if null, misaligned, or overflowing.
+#[inline]
+fn try_slice_of<'a, T>(items: *const T, count: usize) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    if items.is_null()
+        || !items.is_aligned()
+        || count.checked_mul(size_of::<T>()).is_none_or(|n| n > isize::MAX as usize)
+    {
+        return None;
+    }
+    // SAFETY: `items` is non-null, aligned for `T`, total bytes fit in `isize::MAX`, and the title passes `count` items.
+    Some(unsafe { std::slice::from_raw_parts(items, count) })
+}
+
 /// Where the things are in a stream (null for none).
 fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
     if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
@@ -964,23 +1354,80 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    let bytes = bytes_of(items, count as usize);
+    if front.sync_state_cache() && !front.state.viewports(bytes) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(VIEWPORTS, &[u64::from(count)], &[bytes]);
 }
 extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    let bytes = bytes_of(items, count as usize);
+    if front.sync_state_cache() && !front.state.scissors(bytes) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(SCISSORS, &[u64::from(count)], &[bytes]);
 }
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     let given = !factor.is_null();
-    front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+    // SAFETY: `factor` is non-null when `given` is true and points to four floats passed by the title.
+    let bits = given.then(|| unsafe { factor.read_unaligned() }.map(f32::to_bits));
+    if front.sync_state_cache() && !front.state.blend_factor(bits) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    if front.sync_state_cache() {
+        if let Some(slice) = try_slice_of(items, count as usize) {
+            if !front.state.heaps(slice) {
+                front.repeats += 1;
+                return;
+            }
+        } else {
+            front.state.heaps_set = false;
+        }
+    }
+    front.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    let compute = op == COMPUTE_CONSTANTS;
+    if front.sync_state_cache() {
+        if let Some(slice) = try_slice_of(values, count as usize) {
+            if !front.state.constants(compute, slot, offset, slice) {
+                front.repeats += 1;
+                return;
+            }
+        } else if (slot as usize) < ROOT_PARAMS {
+            front.state.roots[usize::from(compute)].known &= !(1u64 << slot);
+        }
+    }
+    front.put_with(
         op,
         &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
         &[bytes_of(values, count as usize)],
@@ -993,12 +1440,44 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
     constants(this, GRAPHICS_CONSTANTS, slot, count, values, offset);
 }
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     let given = !view.is_null();
-    front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    // SAFETY: `view` is non-null when `given` is true and points to an `IndexView` passed by the title.
+    let copied = given.then(|| unsafe { view.read_unaligned() });
+    if front.sync_state_cache() && !front.state.index_buffer(copied) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     let given = !views.is_null();
-    front(this).put_with(
+    if front.sync_state_cache() {
+        let slice = if given {
+            try_slice_of(views, count as usize)
+        } else {
+            None
+        };
+        if !given || slice.is_some() {
+            if !front.state.vertex_buffers(start, count, slice) {
+                front.repeats += 1;
+                return;
+            }
+        } else if (start as usize) < 32 && count > 0 {
+            let first = start as usize;
+            let n = (count as usize).min(32 - first);
+            let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
+            front.state.vertex_known &= !mask;
+        }
+    }
+    front.put_with(
         VERTEX_BUFFERS,
         &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
         &[bytes_of(views, count as usize)],
@@ -1110,30 +1589,11 @@ extern "system" fn copy_texture_region_x(
 /// Calls that only bind or set state: the card runs nothing for them, so a
 /// full wait after them waits for no more than one before them
 /// ([`super::wait_share`]).
+#[inline]
 fn binds_only(op: u64) -> bool {
-    [
-        Plain::TOPOLOGY as u64,
-        Plain::STENCIL_REF as u64,
-        Plain::DEPTH_BOUNDS as u64,
-        Plain::COMPUTE_TABLE as u64,
-        Plain::GRAPHICS_TABLE as u64,
-        Plain::COMPUTE_CONSTANT as u64,
-        Plain::GRAPHICS_CONSTANT as u64,
-        Plain::COMPUTE_VIEW as u64,
-        Plain::GRAPHICS_VIEW as u64,
-        Plain::SET_PIPELINE as u64,
-        Plain::CLEAR_STATE as u64,
-        Plain::SAMPLE_MASK as u64,
-        VIEWPORTS,
-        SCISSORS,
-        BLEND_FACTOR,
-        HEAPS,
-        COMPUTE_CONSTANTS,
-        GRAPHICS_CONSTANTS,
-        INDEX_BUFFER,
-        VERTEX_BUFFERS,
-    ]
-    .contains(&op)
+    op <= plain_op::CLEAR_STATE
+        || op == plain_op::SAMPLE_MASK
+        || (VIEWPORTS..=VERTEX_BUFFERS).contains(&op)
 }
 
 /// The calls that may record a full wait, and nothing else on the card.
@@ -1506,76 +1966,177 @@ mod repeat {
 
 #[cfg(test)]
 mod repeat_tests {
-    use super::{CLOSE, Plain, repeats};
+    use super::*;
 
-    /// A stream holding one call, and where it begins (behind another word).
-    fn written(op: u64, args: &[u64]) -> (Vec<u64>, Option<usize>) {
-        let mut words = vec![7, op | (args.len() as u64) << 16];
-        words.extend_from_slice(args);
-        (words, Some(1))
-    }
-
-    fn after(first: (u64, &[u64]), op: u64, args: &[u64]) -> bool {
-        let (words, last) = written(first.0, first.1);
-        repeats(&words, last, op, args)
-    }
-
-    #[test]
-    fn a_state_call_written_again_is_a_repeat() {
-        let pipeline = Plain::SET_PIPELINE as u64;
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(after((pipeline, &[0x1000]), pipeline, &[0x1000]));
-        assert!(after((table, &[2, 0x5000]), table, &[2, 0x5000]));
-    }
-
-    #[test]
-    fn another_call_or_other_words_are_not() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(!after((table, &[2, 0x5000]), table, &[2, 0x5008]));
-        assert!(!after(
-            (table, &[2, 0x5000]),
-            Plain::COMPUTE_TABLE as u64,
-            &[2, 0x5000]
-        ));
-        // The words that end a call are not taken for a call: a draw whose
-        // base vertex is 4 and first instance 0 (TOPOLOGY's number), then
-        // topology 4.
-        let draw = Plain::DRAW_INDEXED as u64;
-        assert!(!after(
-            (draw, &[36, 1, 0, 4, 0]),
-            Plain::TOPOLOGY as u64,
-            &[4]
-        ));
-        // A constant at the offset that is CLOSE's number, then the close.
-        assert!(!after(
-            (Plain::COMPUTE_CONSTANT as u64, &[0, 7, CLOSE]),
-            CLOSE,
-            &[]
-        ));
-    }
-
-    #[test]
-    fn work_is_done_each_time() {
-        for op in [
-            Plain::DRAW,
-            Plain::DISPATCH,
-            Plain::COPY_RESOURCE,
-            Plain::WRITE32,
-            Plain::SYNC,
-        ] {
-            let op = op as u64;
-            assert!(!after((op, &[1, 1, 1]), op, &[1, 1, 1]));
+    fn decode_ops(w: &[u64]) -> Vec<u64> {
+        let (mut i, mut out) = (0, Vec::new());
+        while i < w.len() {
+            let (op, len) = (w[i] & 0xffff, (w[i] >> 16) as usize);
+            let Some((_, next)) = stream_payload(w, i, len) else {
+                break;
+            };
+            out.push(op);
+            i = next;
         }
-        assert!(!after((CLOSE, &[]), CLOSE, &[]));
+        out
+    }
+
+    fn detached_front(pipeline: u64) -> Front {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(RESET, &[pipeline]);
+        f
     }
 
     #[test]
-    fn nothing_may_be_written_between() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        let (mut words, last) = written(table, &[2, 0x5000]);
-        words.push(0);
-        assert!(!repeats(&words, last, table, &[2, 0x5000]));
-        assert!(!repeats(&words, None, table, &[2, 0x5000]));
+    fn non_adjacent_and_cross_draw_state_calls_are_elided() {
+        let mut f = detached_front(0x1000);
+        // Same pipeline as initial reset pipeline is elided.
+        f.put(plain_op::SET_PIPELINE, &[0x1000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[0, 0x5000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6000]);
+        f.put(plain_op::TOPOLOGY, &[4]);
+        f.put(plain_op::SAMPLE_MASK, &[0xffff]);
+        f.put(plain_op::DRAW_INDEXED, &[36, 1, 0, 0, 0]);
+        // Re-binding the exact same non-adjacent state after a draw is elided.
+        f.put(plain_op::SET_PIPELINE, &[0x1000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[0, 0x5000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6000]);
+        f.put(plain_op::TOPOLOGY, &[4]);
+        f.put(plain_op::SAMPLE_MASK, &[0xffff]);
+        // Changing one slot or side is NOT elided.
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6008]);
+        f.put(plain_op::COMPUTE_TABLE, &[0, 0x5000]);
+        f.put(plain_op::DRAW_INDEXED, &[36, 1, 0, 0, 0]);
+
+        let ops = decode_ops(&f.words);
+        assert_eq!(
+            ops,
+            vec![
+                RESET,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::TOPOLOGY,
+                plain_op::SAMPLE_MASK,
+                plain_op::DRAW_INDEXED,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::COMPUTE_TABLE,
+                plain_op::DRAW_INDEXED,
+            ]
+        );
+        assert_eq!(f.repeats, 6);
+    }
+
+    #[test]
+    fn work_commands_are_never_elided() {
+        let mut f = detached_front(0);
+        for op in [
+            plain_op::DRAW,
+            plain_op::DISPATCH,
+            plain_op::COPY_RESOURCE,
+            plain_op::WRITE32,
+            plain_op::SYNC,
+        ] {
+            f.put(op, &[1, 1, 1]);
+            f.put(op, &[1, 1, 1]);
+        }
+        let ops = decode_ops(&f.words);
+        // RESET + 2x each of the 5 work ops
+        assert_eq!(ops.len(), 11);
+        assert_eq!(f.repeats, 0);
+    }
+
+    #[test]
+    fn state_persists_across_piece_splits_and_resets_on_clear_state_and_reset() {
+        let mut f = detached_front(0x1000);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]);
+        // Simulate a chunk split (words drained + repeats flushed) without touching global READY.
+        f.words.clear();
+        f.flush_repeats();
+        assert_eq!(f.repeats, 0);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]);
+        assert!(f.words.is_empty());
+        assert_eq!(f.repeats, 2);
+
+        // CLEAR_STATE invalidates all state and sets the new pipeline.
+        f.put(plain_op::CLEAR_STATE, &[0x2000]);
+        f.put(plain_op::SET_PIPELINE, &[0x2000]); // elided
+        f.put(plain_op::STENCIL_REF, &[4]); // must be recorded again
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]); // must be recorded again
+        assert_eq!(
+            decode_ops(&f.words),
+            vec![plain_op::CLEAR_STATE, plain_op::STENCIL_REF, plain_op::GRAPHICS_VIEW]
+        );
+        assert_eq!(f.repeats, 3);
+
+        // RESET clears everything again.
+        f.words.clear();
+        f.flush_repeats();
+        assert_eq!(f.repeats, 0);
+        f.put(RESET, &[0]);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        assert_eq!(decode_ops(&f.words), vec![RESET, plain_op::STENCIL_REF]);
+    }
+
+    #[test]
+    fn front_state_root_constants_views_and_ia_semantics() {
+        let mut s = FrontState::default();
+        // Root constants: single and multi-dword share the same slot state.
+        assert!(s.constants(false, 0, 0, &[10, 20, 30]));
+        assert!(!s.constants(false, 0, 0, &[10, 20, 30]));
+        assert!(!s.constants(false, 0, 1, &[20]));
+        assert!(s.constants(false, 0, 1, &[21]));
+        assert!(!s.constants(false, 0, 0, &[10, 21, 30]));
+        // Overwriting the same slot with a view invalidates constants there.
+        assert!(s.view(false, 0, 0xdead));
+        assert!(!s.view(false, 0, 0xdead));
+        assert!(s.constants(false, 0, 0, &[10, 21, 30]));
+        // Compute side is independent of graphics side.
+        assert!(s.constants(true, 0, 0, &[10, 21, 30]));
+        assert!(!s.constants(true, 0, 0, &[10, 21, 30]));
+
+        // Vertex buffers: partial slot ranges and null clears.
+        let v0 = VertexView::default();
+        let bytes = [1u8; size_of::<VertexView>()];
+        // SAFETY: `VertexView` is plain integer fields with no invalid bit patterns.
+        let v1: VertexView = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert!(s.vertex_buffers(0, 2, Some(&[v1, v0])));
+        assert!(!s.vertex_buffers(0, 1, Some(&[v1])));
+        assert!(!s.vertex_buffers(1, 1, None));
+        assert!(s.vertex_buffers(0, 1, None));
+        assert!(!s.vertex_buffers(0, 2, None));
+
+        // Index buffer.
+        assert!(s.index_buffer(None));
+        assert!(!s.index_buffer(None));
+
+        // Viewports, scissors, blend factor, heaps.
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        assert!(!s.viewports(&[1, 2, 3, 4]));
+        assert!(s.viewports(&[1, 2, 3, 5]));
+        assert!(s.scissors(&[9, 8, 7, 6]));
+        assert!(!s.scissors(&[9, 8, 7, 6]));
+        assert!(s.blend_factor(Some([1, 2, 3, 4])));
+        assert!(!s.blend_factor(Some([1, 2, 3, 4])));
+        assert!(s.blend_factor(None));
+        assert!(!s.blend_factor(None));
+        let h1 = 0x100 as This;
+        let h2 = 0x200 as This;
+        assert!(s.heaps(&[h1, h2]));
+        assert!(!s.heaps(&[h1, h2]));
+        assert!(s.heaps(&[h2, h1]));
+
+        // Clear invalidates everything.
+        s.clear();
+        assert!(s.constants(false, 0, 0, &[10, 21, 30]));
+        assert!(s.vertex_buffers(0, 2, None));
+        assert!(s.index_buffer(None));
+        assert!(s.viewports(&[1, 2, 3, 5]));
+        assert!(s.scissors(&[9, 8, 7, 6]));
+        assert!(s.blend_factor(None));
+        assert!(s.heaps(&[h2, h1]));
     }
 }
 
