@@ -116,7 +116,7 @@ impl Book {
         let mut shader_bytes = 0usize;
         let mut prepared = Vec::with_capacity(shaders.len());
         for shader in shaders {
-            let hash = *blake3::hash(&shader.container).as_bytes();
+            let hash = shader.full_hash;
             let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
             let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _, _)| seen == hash);
             let packed = if new {
@@ -175,10 +175,33 @@ impl Book {
         self.pending.push_back(pending);
     }
 
+    /// Notes a pipeline whose graphics state has not been serialised yet.
+    /// Already-known pipelines return immediately without allocating or
+    /// serialising `GraphicsState`.
+    fn note_graphics(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+        if shaders.is_empty() || shaders.len() > usize::from(u8::MAX) || (self.loaded && self.keys.contains(&id)) {
+            return;
+        }
+        let state = graphics.map(|g| {
+            let mut bytes = Vec::with_capacity(512);
+            g.put(&mut bytes);
+            bytes
+        });
+        self.note(id, shaders, state.as_deref());
+    }
+
     /// The files were read: what waited is noted against them.
     fn read(&mut self, keys: HashSet<[u8; 16]>, shaders: HashSet<[u8; 32]>) {
-        self.keys.extend(keys);
-        self.shaders.extend(shaders);
+        if self.keys.is_empty() {
+            self.keys = keys;
+        } else {
+            self.keys.extend(keys);
+        }
+        if self.shaders.is_empty() {
+            self.shaders = shaders;
+        } else {
+            self.shaders.extend(shaders);
+        }
         self.loaded = true;
         self.pending_bytes = 0;
         for w in std::mem::take(&mut self.waiting) {
@@ -240,6 +263,50 @@ fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
     (keys, shaders)
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_16(key: &str) -> Option<[u8; 16]> {
+    let bytes = key.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[2 * at])?;
+        let lo = hex_nibble(bytes[2 * at + 1])?;
+        *b = (hi << 4) | lo;
+    }
+    Some(id)
+}
+
+fn parse_hex_16_lossy(key: &str) -> [u8; 16] {
+    if let Some(id) = parse_hex_16(key) {
+        return id;
+    }
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
+    }
+    id
+}
+
+fn hex16(id: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in id {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
 /// The title created a pipeline. The book is read on its own thread, so the
 /// first of these does not wait for the files.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
@@ -247,16 +314,8 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() {
         return;
     }
-    let mut id = [0u8; 16];
-    for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
-    }
-    let state = graphics.map(|g| {
-        let mut bytes = Vec::new();
-        g.put(&mut bytes);
-        bytes
-    });
-    book.lock().unwrap_or_else(|e| e.into_inner()).note(id, shaders, state.as_deref());
+    let id = parse_hex_16_lossy(key);
+    book.lock().unwrap_or_else(|e| e.into_inner()).note_graphics(id, shaders, graphics);
 }
 
 /// A write target whose length can be restored after a partial write.
@@ -383,12 +442,14 @@ fn flush_with(
     locked.pending = batch;
 }
 
+const READ_BUFFER_BYTES: usize = 256 << 10;
+
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
-    let mut file = std::io::BufReader::new(file);
+    let mut file = BufReader::with_capacity(READ_BUFFER_BYTES, file);
     let mut at = 0u64;
     let mut head = [0u8; 37];
     while file.read_exact(&mut head).is_ok() {
@@ -409,17 +470,39 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    walk_pipelines_until(dir, |n, bytes| {
+        f(n, bytes);
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+fn walk_pipelines_until(
+    dir: &Path,
+    f: impl FnMut(usize, &[u8]) -> std::ops::ControlFlow<()>,
+) -> io::Result<u64> {
     let file = match std::fs::File::open(dir.join(PIPELINES)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,
     };
     let len = file.metadata()?.len();
     // Snapshot the length: writers may append while warm workers scan.
-    scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
+    scan_records_until(BufReader::with_capacity(READ_BUFFER_BYTES, file.take(len)), len, f)
 }
 
-fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn scan_records(reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    scan_records_until(reader, len, |n, bytes| {
+        f(n, bytes);
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+fn scan_records_until(
+    mut reader: impl BufRead,
+    len: u64,
+    mut f: impl FnMut(usize, &[u8]) -> std::ops::ControlFlow<()>,
+) -> io::Result<u64> {
     let mut entry = Vec::new();
     let (mut at, mut n) = (0, 0);
     while len - at >= 4 {
@@ -430,17 +513,21 @@ fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u
             break; // Torn tail: never allocate from an unchecked length.
         }
         let size = size as usize;
-        if let Some(bytes) = reader.fill_buf()?.get(..size) {
-            f(n, bytes);
+        let flow = if let Some(bytes) = reader.fill_buf()?.get(..size) {
+            let flow = f(n, bytes);
             reader.consume(size);
+            flow
         } else {
             // Only a record crossing a read boundary needs scratch space.
             entry.resize(size, 0);
             reader.read_exact(&mut entry)?;
-            f(n, &entry);
-        }
+            f(n, &entry)
+        };
         at += 4 + size as u64;
         n += 1;
+        if flow.is_break() {
+            break;
+        }
     }
     Ok(at)
 }
@@ -456,7 +543,11 @@ pub fn count(dir: &Path) -> usize {
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
     if walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        if let Some(id) = e.first_chunk::<16>() {
+            all.push(hex16(id));
+        } else {
+            all.push(String::new());
+        }
     }).is_err() { all.clear() }
     all
 }
@@ -468,9 +559,9 @@ pub fn waited(dir: &Path) -> HashSet<String> {
     let mut all = HashSet::new();
     let _ = walk_pipelines(dir, |_, e| {
         if waited_entry(e) == Some(true)
-            && let Some(id) = e.get(..16)
+            && let Some(id) = e.first_chunk::<16>()
         {
-            all.insert(id.iter().map(|b| format!("{b:02x}")).collect());
+            all.insert(hex16(id));
         }
     });
     all
@@ -674,14 +765,11 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
             .map(|t| {
                 s.spawn(move || {
                     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
-                    let mut read = |hash: &[u8; 32]| {
-                        let &(stage, at, len) = places.get(hash)?;
-                        read_shader_container(&file, stage, at, len)
-                    };
+                    let mut resolver = ShaderResolver::new(&file, places);
                     (t..entries.len())
                         .step_by(threads)
                         .map(|i| {
-                            let name = parse(&entries[i], &mut read)
+                            let name = parse_with(&entries[i], |stage, hash| resolver.get(stage, hash))
                                 .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
                             (i, name)
                         })
@@ -736,61 +824,116 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     }).is_err() { return }
-    let mut read = |hash: &[u8; 32]| {
-        let &(stage, at, len) = places.get(hash)?;
-        read_shader_container(&file, stage, at, len)
-    };
+    let mut resolver = ShaderResolver::new(&file, &places);
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
+        let made = parse_with(entry, |stage, hash| resolver.get(stage, hash))
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
 
-/// The shaders and graphics states of the pipelines known in `dir` whose keys
-/// `wanted` holds (as the early list writes them), in the file's order.
-#[allow(clippy::type_complexity)]
-pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+/// Resolves known-shader hashes with a local cache and process-wide lookup so
+/// each unique shader container is read from disk, decompressed, and interned
+/// at most once across all recipes in a pass.
+struct ShaderResolver<'a> {
+    file: &'a std::fs::File,
+    places: &'a HashMap<[u8; 32], (u8, u64, u32)>,
+    local: HashMap<[u8; 32], Arc<Shader>>,
+    disk_reads: usize,
+}
+
+impl<'a> ShaderResolver<'a> {
+    fn new(file: &'a std::fs::File, places: &'a HashMap<[u8; 32], (u8, u64, u32)>) -> Self {
+        Self { file, places, local: HashMap::new(), disk_reads: 0 }
+    }
+
+    fn get(&mut self, stage: &'static str, hash: [u8; 32]) -> Option<Arc<Shader>> {
+        if let Some(shader) = self.local.get(&hash) {
+            return Some(shader.clone());
+        }
+        if let Some(shader) = super::shader_cached(&hash) {
+            self.local.insert(hash, shader.clone());
+            return Some(shader);
+        }
+        let &(stage_byte, at, len) = self.places.get(&hash)?;
+        let container = read_shader_container(self.file, stage_byte, at, len)?;
+        self.disk_reads += 1;
+        let shader = super::shader_from_owned(stage, hash, container);
+        self.local.insert(hash, shader.clone());
+        Some(shader)
+    }
+}
+
+/// Streams the shaders and graphics states of the pipelines known in `dir`
+/// whose keys `wanted` holds (as the early list writes them), in the file's
+/// order, invoking `on_recipe` as each entry is decoded so background workers
+/// can begin immediately without waiting for the entire scan.
+pub(super) fn for_each_recipe(
+    dir: &Path,
+    wanted: &HashSet<String>,
+    mut on_recipe: impl FnMut(Vec<Arc<Shader>>, Option<Box<GraphicsState>>),
+) {
+    if wanted.is_empty() {
+        return;
+    }
+    let mut wanted_ids: HashSet<[u8; 16]> = wanted.iter().filter_map(|k| parse_hex_16(k)).collect();
+    if wanted_ids.is_empty() {
+        return;
+    }
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
-    let mut entries = Vec::new();
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut resolver = ShaderResolver::new(&file, &places);
     // (A failed read leaves the entries read before it.)
-    let _ = walk_pipelines(dir, |_, bytes| {
-        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
-        if wanted.contains(&key) {
-            entries.push(bytes.to_vec());
+    let _ = walk_pipelines_until(dir, |_, bytes| {
+        let Some(id) = bytes.first_chunk::<16>() else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        if wanted_ids.remove(id) {
+            if let Some((shaders, graphics)) = parse_with(bytes, |stage, hash| resolver.get(stage, hash)) {
+                on_recipe(shaders, graphics);
+            }
+            if wanted_ids.is_empty() {
+                return std::ops::ControlFlow::Break(());
+            }
         }
+        std::ops::ControlFlow::Continue(())
     });
-    let mut read = |hash: &[u8; 32]| {
-        let &(stage, at, len) = places.get(hash)?;
-        read_shader_container(&file, stage, at, len)
-    };
-    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+}
+
+/// The shaders and graphics states of the pipelines known in `dir` whose keys
+/// `wanted` holds (as the early list writes them), in the file's order.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::type_complexity)]
+pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut out = Vec::new();
+    for_each_recipe(dir, wanted, |shaders, graphics| out.push((shaders, graphics)));
+    out
 }
 
 #[allow(clippy::type_complexity)]
-fn parse(
+fn parse_with(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    mut resolve: impl FnMut(&'static str, [u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
     rest = after;
-    let mut shaders = Vec::new();
+    let mut shaders = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let (head, after) = rest.split_first_chunk::<33>()?;
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
         let masked = head[0] & MASKED_STAGE != 0;
-        let shader = super::shader(STAGES.get(usize::from(head[0] & !MASKED_STAGE))?, &read(&hash)?);
+        let stage = *STAGES.get(usize::from(head[0] & !MASKED_STAGE))?;
+        let shader = resolve(stage, hash)?;
         shaders.push(if masked { shader.masked() } else { shader });
     }
     let (&graphics, rest) = rest.split_first()?;
@@ -914,7 +1057,9 @@ impl GraphicsState {
         }
         numbers!(g, read);
         let (&count, mut rest) = rest.split_first()?;
-        let mut elements = Vec::new();
+        let count = usize::from(count);
+        g.names = Vec::with_capacity(count);
+        let mut vals = Vec::with_capacity(count);
         for _ in 0..count {
             let (&len, after) = rest.split_first()?;
             let (name, after) = after.split_at_checked(usize::from(len))?;
@@ -924,14 +1069,14 @@ impl GraphicsState {
             for (v, b) in v.iter_mut().zip(numbers.chunks_exact(4)) {
                 *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
-            elements.push((CString::new(name).ok()?, v));
+            g.names.push(CString::new(name).ok()?);
+            vals.push(v);
         }
-        g.names = elements.iter().map(|e| e.0.clone()).collect();
         g.inputs = g
             .names
             .iter()
-            .zip(&elements)
-            .map(|(name, (_, v))| D3D12_INPUT_ELEMENT_DESC {
+            .zip(&vals)
+            .map(|(name, v)| D3D12_INPUT_ELEMENT_DESC {
                 SemanticName: PCSTR(name.as_ptr().cast()),
                 SemanticIndex: v[0],
                 Format: DXGI_FORMAT(v[1] as i32),
@@ -1458,5 +1603,56 @@ mod tests {
         let mut book = Book::new(dir.path().to_path_buf());
         book.pending_bytes = MAX_PENDING_BYTES + 128;
         assert!(!accepts_more(&book, 1));
+    }
+
+    #[test]
+    fn hex16_and_parse_hex_16_round_trip() {
+        let id = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
+        let hex = hex16(&id);
+        assert_eq!(hex, "0123456789abcdeffedcba9876543210");
+        assert_eq!(parse_hex_16(&hex), Some(id));
+        assert_eq!(parse_hex_16(&hex.to_ascii_uppercase()), Some(id));
+        assert_eq!(parse_hex_16("short"), None);
+        assert_eq!(parse_hex_16("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn note_graphics_skips_already_known_id_and_records_new_id() {
+        let dir = flush_test_dir("note-graphics-skip");
+        let s = super::super::shader("pixel", b"known note_graphics test shader");
+        let g = GraphicsState::default();
+        let mut book = Book::new(dir.clone());
+        book.loaded = true;
+        book.keys.insert([0x11; 16]);
+        book.note_graphics([0x11; 16], std::slice::from_ref(&s), Some(&g));
+        assert!(book.pending.is_empty(), "already-known pipeline must be skipped without queuing");
+        book.note_graphics([0x22; 16], std::slice::from_ref(&s), Some(&g));
+        assert_eq!(book.pending.len(), 1, "new pipeline must be queued with its graphics state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn for_each_recipe_streams_and_deduplicates_shared_shaders() {
+        let dir = flush_test_dir("stream-dedup");
+        let shared = super::super::shader("pixel", b"known stream dedup shared shader");
+        let other = super::super::shader("vertex", b"known stream dedup other shader");
+        let mut book = Book::new(dir.clone());
+        book.loaded = true;
+        book.note([0x10; 16], &[other.clone(), shared.clone()], None);
+        book.note([0x20; 16], std::slice::from_ref(&shared), None);
+        book.note([0x30; 16], std::slice::from_ref(&other), None);
+        let locked = Arc::new(Mutex::new(book));
+        flush(&locked);
+
+        let mut wanted = HashSet::new();
+        wanted.insert(hex16(&[0x10; 16]));
+        wanted.insert(hex16(&[0x20; 16]));
+        let mut streamed = Vec::new();
+        for_each_recipe(&dir, &wanted, |shaders, g| streamed.push((shaders, g)));
+        assert_eq!(streamed.len(), 2);
+        assert!(Arc::ptr_eq(&streamed[0].0[1], &streamed[1].0[0]), "shared shader must be interned once");
+        let via_vec = recipes(&dir, &wanted);
+        assert_eq!(via_vec.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

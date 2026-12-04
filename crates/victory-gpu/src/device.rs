@@ -695,6 +695,42 @@ fn dump_description(slot: usize, calls: u32, desc: *const u8) {
 /// layout are not decoded), nor compute ones by default: those calls fail
 /// as they always did, with `out` null. Answering `S_OK` without making
 /// the pipeline would hand the title whatever its stack held as an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LooseLogMode {
+    None,
+    Detailed,
+    Summary,
+}
+
+/// Logging cadence for refused loose-part `Deserialize*PipelineStateX` calls:
+/// - First call (when not opted into `loose_trace`): one detailed `WARN`.
+/// - Subsequent powers of two >= 64: lightweight count-only `DEBUG` without
+///   kernel memory reads, metadata/FSPX parsing, or multi-KB hex formatting.
+fn loose_log_mode(calls: u32, traced: bool) -> LooseLogMode {
+    if traced {
+        LooseLogMode::None
+    } else if calls == 1 {
+        LooseLogMode::Detailed
+    } else if calls >= 64 && calls.is_power_of_two() {
+        LooseLogMode::Summary
+    } else {
+        LooseLogMode::None
+    }
+}
+
+fn hex_preview(bytes: &[u8], limit: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let shown = bytes.len().min(limit);
+    let mut out = String::with_capacity(24 + shown * 2);
+    use std::fmt::Write as _;
+    let _ = write!(out, "{:#x} bytes: ", bytes.len());
+    for &v in &bytes[..shown] {
+        out.push(HEX[usize::from(v >> 4)] as char);
+        out.push(HEX[usize::from(v & 0x0f)] as char);
+    }
+    out
+}
+
 pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     this: This,
     desc: *const u8,
@@ -704,6 +740,9 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     static MAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    static DESERIALIZE_DUMP_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> =
+        std::sync::OnceLock::new();
     let compute = SLOT == 0x218;
     let calls = CALLS[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
@@ -713,12 +752,11 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         unsafe { *out = std::ptr::null() };
     }
     #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("VICTORY_DESERIALIZE_DUMP") {
-        dump_description_dir(
-            std::path::Path::new(&dir),
-            desc,
-            if compute { 1 } else { 7 },
-        );
+    if let Some(dir) = DESERIALIZE_DUMP_DIR
+        .get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_DUMP").map(std::path::PathBuf::from))
+        .as_deref()
+    {
+        dump_description_dir(dir, desc, if compute { 1 } else { 7 });
     }
     let make = SLOT == 0x218
         && *MAKE.get_or_init(|| std::env::var("VICTORY_LOOSE_PIPELINES").as_deref() == Ok("1"));
@@ -728,9 +766,21 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     let traced = pipeline::loose_trace::rejected(SLOT, desc);
     #[cfg(not(windows))]
     let traced = false;
-    let log = !traced && (calls <= 4 || calls.is_power_of_two());
-    if !make && !log {
-        return E_NOTIMPL;
+    let log_mode = loose_log_mode(calls, traced);
+    let method = if compute {
+        "DeserializeComputePipelineStateX"
+    } else {
+        "DeserializeGraphicsPipelineStateX"
+    };
+    if !make {
+        match log_mode {
+            LooseLogMode::None => return E_NOTIMPL,
+            LooseLogMode::Summary => {
+                tracing::debug!(method, calls, "loose-part pipeline deserialize refused");
+                return E_NOTIMPL;
+            }
+            LooseLogMode::Detailed => {}
+        }
     }
     // Title memory at `at`, read through the kernel: neither the
     // description nor its parts are known to be mapped.
@@ -749,19 +799,13 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         .map(|i| words.get(1 + 2 * i..3 + 2 * i).and_then(|w| read(w[0], w[1])))
         .collect();
     let part = |i: usize| parts.get(i).and_then(|p| p.as_deref());
-    let built = (SLOT == 0x218).then(|| match (part(0), part(2), part(3)) {
+    let built = make.then(|| match (part(0), part(2), part(3)) {
         (Some(packet), Some(code), Some(meta)) => {
             victory_shader::loose_compute(packet, code, meta).map_err(|e| e.to_string())
         }
         _ => Err("a part is not readable".to_owned()),
     });
-    if log {
-        let hex = |p: Option<&[u8]>| {
-            p.map(|b| {
-                let shown: String = b.iter().take(0x400).map(|v| format!("{v:02x}")).collect();
-                format!("{:#x} bytes: {shown}", b.len())
-            })
-        };
+    if log_mode == LooseLogMode::Detailed {
         let metadata: Vec<String> = (3..pairs)
             .step_by(2)
             .map(|i| {
@@ -778,10 +822,13 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             .collect();
         let stages = deserialize_parts(desc, if compute { 1 } else { 7 });
         tracing::warn!(
-            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
+            method,
             calls,
             description = format_args!("{words:x?}"),
-            parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
+            parts = format_args!(
+                "{:?}",
+                parts.iter().map(|p| p.as_deref().map(|b| hex_preview(b, 0x400))).collect::<Vec<_>>()
+            ),
             metadata = format_args!("{metadata:?}"),
             program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
             stages = format_args!("{stages}"),
@@ -1358,5 +1405,21 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn loose_pipeline_log_mode_avoids_repeated_detailed_parses() {
+        assert_eq!(loose_log_mode(1, false), LooseLogMode::Detailed);
+        assert_eq!(loose_log_mode(2, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(4, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(32, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(64, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(65, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(2048, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(16384, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(1, true), LooseLogMode::None);
+        assert_eq!(loose_log_mode(64, true), LooseLogMode::None);
+        assert_eq!(hex_preview(&[0x0a, 0xff, 0x10], 2), "0x3 bytes: 0aff");
+        assert_eq!(hex_preview(&[], 0x400), "0x0 bytes: ");
     }
 }
