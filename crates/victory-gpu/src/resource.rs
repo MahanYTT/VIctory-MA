@@ -5868,9 +5868,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     // run did, at every sweep), a rest of `VICTORY_SLOT_EVICT_BACKOFF_MS`
     // (`crate::sweeping::BackOff`).
     let bounded = !forced && crate::sweeping::slot_bounded();
-    static REST: std::sync::Mutex<Option<crate::sweeping::BackOff>> = std::sync::Mutex::new(None);
     if bounded {
-        let mut rest = REST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rest = SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = *rest {
             let [budget, used, ..] = video.unwrap_or_default();
             if !off.over(now_ms, used, budget, room(video)) {
@@ -5888,7 +5887,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     };
     let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush };
     if !forced && slot_evict_aside() {
-        let worked = slot_look_aside(job);
+        let worked = slot_look_aside(job, video, bounded);
         return (0, 0, worked);
     }
     let began = std::time::Instant::now();
@@ -5941,7 +5940,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         if may_rest && backoff_ms > 0 {
             let [budget, used, ..] = video.unwrap_or_default();
             let room = room(video);
-            *REST.lock().unwrap_or_else(|e| e.into_inner()) =
+            *SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(crate::sweeping::BackOff::new(now_ms, backoff_ms, used, room));
             tracing::info!(
                 "slot eviction: a whole pass over the textures let nothing go; it rests {backoff_ms} ms \
@@ -6089,6 +6088,10 @@ static SLOT_ASIDE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomi
 #[cfg(windows)]
 const SLOT_LOOK_PART: usize = 4096;
 
+/// Shared rest window after a full slot-eviction scan finds zero victims.
+#[cfg(windows)]
+static SLOT_EVICT_REST: std::sync::Mutex<Option<crate::sweeping::BackOff>> = std::sync::Mutex::new(None);
+
 /// A look aside is running (one at a time).
 #[cfg(windows)]
 static SLOT_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6120,7 +6123,7 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
 
 /// Begins [`slot_evict`]'s look on a thread of its own, unless one runs.
 #[cfg(windows)]
-fn slot_look_aside(job: SlotJob) -> bool {
+fn slot_look_aside(job: SlotJob, video: Option<[u64; 4]>, bounded: bool) -> bool {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
     if SLOT_HAS_READY.load(std::sync::atomic::Ordering::Acquire) || SLOT_LOOKING.swap(true, AcqRel) {
         return false;
@@ -6161,6 +6164,14 @@ fn slot_look_aside(job: SlotJob) -> bool {
             *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((job, std::collections::VecDeque::from(victims)));
             SLOT_HAS_READY.store(true, Release);
+        } else if bounded {
+            let backoff_ms = crate::sweeping::backoff_ms();
+            if backoff_ms > 0 {
+                let [_, used, ..] = video.unwrap_or_default();
+                let has_room = room(video);
+                *SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::sweeping::BackOff::new(crate::host::now_ms(), backoff_ms, used, has_room));
+            }
         }
         let n = SLOT_ASIDE[0].load(Relaxed);
         if n.is_power_of_two() || n.is_multiple_of(64) {

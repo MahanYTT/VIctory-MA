@@ -624,20 +624,24 @@ mod trim {
     pub(super) const EMERGENCY_FLOOR_BYTES: u64 = 2 * GIB;
     /// Chunk size per `VirtualUnlock` call so no single syscall holds the kernel working-set
     /// lock long enough to stall active render/title threads.
-    const CHUNK_BYTES: usize = 32 << 20;
+    const CHUNK_BYTES: usize = 64 << 20;
     /// Re-check working set / free RAM after this many bytes of unlocked virtual range.
     const CHECK_EVERY_BYTES: u64 = 256 << 20;
+    /// Maximum wall-clock duration per incremental trim phase so a pass never stalls for
+    /// 10+ seconds scanning multi-dozen-GiB virtual address spaces.
+    const MAX_PHASE_DURATION: Duration = Duration::from_millis(400);
     /// Skip small regions (< 1 MiB mapped, < 4 MiB private) that are typically hot.
     const MIN_MAPPED_REGION: usize = 1 << 20;
     const MIN_PRIVATE_REGION: usize = 4 << 20;
-    /// Brief pause between 32 MiB chunks so render/title threads never contend on the kernel
-    /// working-set lock.
-    const CHUNK_PAUSE: Duration = Duration::from_millis(2);
+    /// Minimum working set required before invoking last-resort `K32EmptyWorkingSet`, so
+    /// shared-VRAM pressure does not repeatedly crush an already-small working set to ~1 GiB.
+    const EMERGENCY_FALLBACK_MIN_WS: u64 = 4 * GIB;
     /// Normal / low-yield / size / emergency cooldowns in milliseconds.
     pub(super) const REST_NORMAL_MS: u64 = 90_000;
     pub(super) const REST_LOW_YIELD_MS: u64 = 180_000;
     pub(super) const REST_SIZE_MS: u64 = 180_000;
     pub(super) const REST_EMERGENCY_MS: u64 = 15_000;
+    pub(super) const REST_EMERGENCY_LOW_YIELD_MS: u64 = 60_000;
     /// Yield threshold below which the longer cooldown applies (1 GiB).
     const LOW_YIELD_BYTES: u64 = GIB;
 
@@ -742,7 +746,13 @@ mod trim {
             };
 
             let wait = match reason {
-                TrimReason::Short { emergency: true, .. } => REST_EMERGENCY_MS,
+                TrimReason::Short { emergency: true, .. } => {
+                    if self.last_end_ms != 0 && self.last_gave_bytes < LOW_YIELD_BYTES {
+                        REST_EMERGENCY_LOW_YIELD_MS
+                    } else {
+                        REST_EMERGENCY_MS
+                    }
+                }
                 TrimReason::Short { emergency: false, .. } => rest(self.last_gave_bytes),
                 TrimReason::Size { .. } => rest(self.last_gave_bytes).max(REST_SIZE_MS),
             };
@@ -886,7 +896,13 @@ mod trim {
     /// Incrementally unlock regions of `target_type` (`MEM_MAPPED` or `MEM_PRIVATE`) at least
     /// `min_region` bytes in `CHUNK_BYTES` pieces, yielding briefly between chunks and stopping
     /// early as soon as `trim_goal_met` returns true.
-    fn trim_regions(target_type: u32, min_region: usize, target_ws: u64, recovery_free: Option<u64>) -> bool {
+    fn trim_regions(
+        target_type: u32,
+        min_region: usize,
+        target_ws: u64,
+        recovery_free: Option<u64>,
+        deadline: std::time::Instant,
+    ) -> bool {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery, VirtualUnlock,
         };
@@ -908,13 +924,19 @@ mod trim {
                         VirtualUnlock(piece as *mut _, len);
                         piece = piece.saturating_add(len);
                         since_check = since_check.saturating_add(len as u64);
-                        std::thread::sleep(CHUNK_PAUSE);
+                        std::thread::yield_now();
                         if since_check >= CHECK_EVERY_BYTES {
                             since_check = 0;
                             if trim_goal_met(working_set(), super::physical_free(), target_ws, recovery_free) {
                                 return true;
                             }
+                            if std::time::Instant::now() >= deadline {
+                                return false;
+                            }
                         }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
                     }
                 }
                 let Some(next) = base.checked_add(size.max(0x1000)) else { break };
@@ -938,19 +960,23 @@ mod trim {
         // with zero pagefile writes.
         let mut met = trim_goal_met(ws_before, super::physical_free(), target_ws, recovery_free);
         if !met {
-            met = trim_regions(MEM_MAPPED, MIN_MAPPED_REGION, target_ws, recovery_free);
+            let deadline = std::time::Instant::now() + MAX_PHASE_DURATION;
+            met = trim_regions(MEM_MAPPED, MIN_MAPPED_REGION, target_ws, recovery_free, deadline);
         }
         // Phase 2: large private regions if still above target / still short of RAM.
         if !met {
-            let _ = trim_regions(MEM_PRIVATE, MIN_PRIVATE_REGION, target_ws, recovery_free);
+            let deadline = std::time::Instant::now() + MAX_PHASE_DURATION;
+            let _ = trim_regions(MEM_PRIVATE, MIN_PRIVATE_REGION, target_ws, recovery_free, deadline);
         }
 
-        // Phase 3: last-resort emergency fallback only when critically short of RAM (< line / 3)
-        // and incremental trimming still could not recover `line / 2` free.
+        // Phase 3: last-resort emergency fallback only when critically short of RAM (< line / 3),
+        // incremental trimming could not recover `line / 2` free, and the working set is still
+        // large enough (> 4 GiB) that emptying it meaningfully frees RAM rather than thrashing.
         let mut used_fallback = false;
         let mut fallback_ok = true;
         if let TrimReason::Short { line, emergency: true } = job.reason
             && super::physical_free() < line / 2
+            && working_set() > EMERGENCY_FALLBACK_MIN_WS.max(job.min_ws)
         {
             used_fallback = true;
             // SAFETY: our own process; emergency fallback to prevent imminent OOM.

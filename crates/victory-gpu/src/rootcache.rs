@@ -236,6 +236,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn cache() -> Cache {
         let mut c = Cache::default();
@@ -327,8 +328,8 @@ mod tests {
         // clear() flushes local counters into the globals and zeroes them so Drop cannot double-count.
         assert_eq!(c.issued[Kind::Cbv as usize], 0);
         assert_eq!(c.skipped[Kind::Cbv as usize], 0);
-        assert!(ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed) >= before_i + 1);
-        assert!(SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed) >= before_s + 1);
+        assert!(ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed) > before_i);
+        assert!(SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed) > before_s);
         // A second flush or Drop with zeroed local counters is a no-op on c.
         c.flush_stats();
         assert_eq!(c.issued.iter().sum::<u64>(), 0);
