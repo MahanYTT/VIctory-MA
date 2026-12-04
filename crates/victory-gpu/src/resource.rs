@@ -1571,12 +1571,11 @@ pub(crate) extern "system" fn copyable_footprints(
 }
 
 /// Device method: the footprint of resources placed one after another.
-/// Returns a 16-byte value through the hidden sret parameter (`rdx`, after
-/// `this` in `rcx`) and returns that pointer in `rax`. Invalid input gives
-/// the documented size `u64::MAX`.
+/// Returns a 16-byte value, through a hidden first argument. Invalid input
+/// gives the documented size `u64::MAX`.
 pub(crate) extern "system" fn allocation_info(
-    _: This,
     out: *mut AllocationInfo,
+    _: This,
     _visible: u32,
     count: u32,
     descs: *const ResourceDesc,
@@ -1652,8 +1651,8 @@ pub(crate) struct AllocationInfo1 {
 /// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
 /// descriptions, also telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
-    _: This,
     out: *mut AllocationInfo,
+    _: This,
     _visible: u32,
     count: u32,
     descs: *const ResourceDesc1,
@@ -8233,15 +8232,14 @@ extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) -> *mut Res
     }
     out
 }
-/// Device method `GetCustomHeapProperties`, returning its struct through the
-/// hidden sret parameter (`rdx`, after `this` in `rcx`) and returning that
-/// pointer in `rax`: what a standard heap type is as a custom heap.
+/// Device method `GetCustomHeapProperties`, returning its struct through a
+/// hidden first argument: what a standard heap type is as a custom heap.
 /// Memory is unified and cache-coherent (as the architecture query says),
 /// so every type is in pool L0, default heaps are not CPU-visible and the
 /// others are write-back.
 pub(crate) extern "system" fn custom_heap_properties(
-    _: This,
     out: *mut HeapProperties,
+    _: This,
     nodes: u32,
     kind: u32,
 ) -> *mut HeapProperties {
@@ -9025,11 +9023,11 @@ mod tests {
     fn device_setup_heap_properties_and_resources_at_addresses() {
         let device = crate::device::device();
         // GetCustomHeapProperties (0xd0): the struct comes back through the
-        // hidden sret parameter (`rdx`, after `this`), which is also returned.
+        // hidden first argument, which is also returned.
         type Custom =
-            extern "system" fn(This, *mut HeapProperties, u32, u32) -> *mut HeapProperties;
+            extern "system" fn(*mut HeapProperties, This, u32, u32) -> *mut HeapProperties;
         let mut p = PROPERTIES;
-        let back = slot::<Custom>(device, 0xd0)(device, &mut p, 1, 2);
+        let back = slot::<Custom>(device, 0xd0)(&mut p, device, 1, 2);
         assert_eq!(back, &raw mut p);
         assert_eq!(
             (
@@ -9042,10 +9040,10 @@ mod tests {
             (4, 3, 1, 1, 1),
             "upload: custom, write-back, L0"
         );
-        let back = slot::<Custom>(device, 0xd0)(device, &mut p, 1, 1);
+        let back = slot::<Custom>(device, 0xd0)(&mut p, device, 1, 1);
         assert_eq!(back, &raw mut p);
         assert_eq!(p.cpu_pages, 1, "default: not CPU-visible");
-        assert!(slot::<Custom>(device, 0xd0)(device, std::ptr::null_mut(), 1, 1).is_null());
+        assert!(slot::<Custom>(device, 0xd0)(std::ptr::null_mut(), device, 1, 1).is_null());
 
         // 0x428: a buffer over memory the title owns, as the title asks.
         type At = extern "system" fn(
@@ -9163,7 +9161,7 @@ mod tests {
         };
         let descs = [buffer(100), texture(256, 256, 28, 0)];
         assert_eq!(
-            allocation_info(std::ptr::null(), &mut info, 0, 2, descs.as_ptr()),
+            allocation_info(&mut info, std::ptr::null(), 0, 2, descs.as_ptr()),
             &raw mut info
         );
         assert_eq!(
@@ -9174,12 +9172,12 @@ mod tests {
             }
         );
         assert_eq!(
-            allocation_info(std::ptr::null(), &mut info, 0, 1, &texture(1, 1, 999, 1)),
+            allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1)),
             &raw mut info
         );
         assert_eq!(info.size, u64::MAX);
         assert!(
-            allocation_info(std::ptr::null(), std::ptr::null_mut(), 0, 2, descs.as_ptr()).is_null()
+            allocation_info(std::ptr::null_mut(), std::ptr::null(), 0, 2, descs.as_ptr()).is_null()
         );
     }
 
@@ -9228,7 +9226,7 @@ mod tests {
         };
         let (mut want, mut got) = (no_info, no_info);
         assert_eq!(
-            allocation_info(std::ptr::null(), &mut want, 0, 2, plain.as_ptr()),
+            allocation_info(&mut want, std::ptr::null(), 0, 2, plain.as_ptr()),
             &raw mut want
         );
         let mut each = [AllocationInfo1 {
@@ -9237,13 +9235,13 @@ mod tests {
             size: 0,
         }; 2];
         assert_eq!(
-            allocation_info2(std::ptr::null(), &mut got, 0, 2, descs.as_ptr(), each.as_mut_ptr()),
+            allocation_info2(&mut got, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr()),
             &raw mut got
         );
         assert!(
             allocation_info2(
-                std::ptr::null(),
                 std::ptr::null_mut(),
+                std::ptr::null(),
                 0,
                 2,
                 descs.as_ptr(),
@@ -11714,15 +11712,15 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn allocation_info_preserves_sub_64k_alignments() {
         type GetInfo = extern "system" fn(
-            This,
             *mut AllocationInfo,
+            This,
             u32,
             u32,
             *const ResourceDesc,
         ) -> *mut AllocationInfo;
         type GetInfo2 = extern "system" fn(
-            This,
             *mut AllocationInfo,
+            This,
             u32,
             u32,
             *const ResourceDesc1,
@@ -11762,15 +11760,15 @@ float4 lit() : SV_Target { return 1.0; }
         let bc7_fp = footprint(&bc7_4k).unwrap();
         assert_eq!(bc7_fp.alignment, 0x1000);
         let mut out = invalid;
-        let ret = get_info(device, &mut out, 0, 1, &bc7_4k);
+        let ret = get_info(&mut out, device, 0, 1, &bc7_4k);
         assert_eq!(ret, &raw mut out);
         assert_eq!(out, bc7_fp);
         let mut each1 = [invalid_each; 1];
         let mut out2 = invalid;
         let bc7_desc1 = [wrap1(bc7_4k)];
         let ret2 = get_info2(
-            device,
             &mut out2,
+            device,
             0,
             1,
             bc7_desc1.as_ptr(),
@@ -11793,12 +11791,12 @@ float4 lit() : SV_Target { return 1.0; }
         };
         let linear_fp = footprint(&linear_256b).unwrap();
         assert_eq!(linear_fp.alignment, 256);
-        get_info(device, &mut out, 0, 1, &linear_256b);
+        get_info(&mut out, device, 0, 1, &linear_256b);
         assert_eq!(out, linear_fp);
         let linear_desc1 = [wrap1(linear_256b)];
         get_info2(
-            device,
             &mut out2,
+            device,
             0,
             1,
             linear_desc1.as_ptr(),
@@ -11818,8 +11816,8 @@ float4 lit() : SV_Target { return 1.0; }
         let sub_pair = [wrap1(linear_256b), wrap1(bc7_4k)];
         let mut each2 = [invalid_each; 2];
         get_info2(
-            device,
             &mut out2,
+            device,
             0,
             2,
             sub_pair.as_ptr(),
@@ -11833,7 +11831,7 @@ float4 lit() : SV_Target { return 1.0; }
 
         let mixed3 = [wrap1(bc7_4k), wrap1(buffer(100)), wrap1(linear_256b)];
         let mut each3 = [invalid_each; 3];
-        get_info2(device, &mut out2, 0, 3, mixed3.as_ptr(), each3.as_mut_ptr());
+        get_info2(&mut out2, device, 0, 3, mixed3.as_ptr(), each3.as_mut_ptr());
         let buf_off = bc7_fp.size.next_multiple_of(KIB_64);
         let lin_off = buf_off + KIB_64;
         assert_eq!(
