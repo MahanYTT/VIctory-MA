@@ -446,9 +446,81 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
-/// The thread's work: rounds asked for, rounds done.
+/// Tracks requested, started, and completed rounds of [`sync_heaps`] so
+/// queued requests arriving before a round begins coalesce into one
+/// write-watch scan while guaranteeing every returned round begins strictly
+/// after the call.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SyncRounds {
+    asked: u64,
+    started: u64,
+    done: u64,
+}
+
+#[cfg(any(windows, test))]
+impl SyncRounds {
+    fn is_uninitialized(&self) -> bool {
+        self.asked == 0 && self.done == 0
+    }
+
+    /// Returns a round guaranteed to begin strictly after this call, and
+    /// whether a new round had to be queued (so the worker should be woken).
+    fn request_after_now(&mut self) -> (u64, bool) {
+        if self.asked > self.started {
+            (self.asked, false)
+        } else {
+            let (round, ask) = crate::heap_marks::round_after(self.asked, self.started);
+            self.asked = round;
+            (round, ask)
+        }
+    }
+
+    /// Returns the first round guaranteed to begin strictly after this call,
+    /// without queueing it yet.
+    fn mark_after_now(&self) -> u64 {
+        if self.asked > self.started {
+            self.asked
+        } else {
+            self.asked + 1
+        }
+    }
+
+    /// Ensures round `mark` will run. Returns `(already_done, should_notify)`.
+    fn ensure_at_least(&mut self, mark: u64) -> (bool, bool) {
+        if self.done >= mark {
+            return (true, false);
+        }
+        let ask = self.asked < mark;
+        if ask {
+            self.asked = mark;
+        }
+        (false, ask)
+    }
+
+    /// Claims all queued rounds up to `asked` for the next [`sync_heaps`] run.
+    fn begin_worker_round(&mut self) -> Option<u64> {
+        if self.asked > self.done {
+            let target = self.asked;
+            self.started = self.started.max(target);
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Marks all rounds up to `target` complete once [`sync_heaps`] returns.
+    fn finish_worker_round(&mut self, target: u64) {
+        self.done = self.done.max(target);
+    }
+}
+
+/// The thread's work: rounds asked for, started, and done.
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+static SYNC_ROUNDS: (std::sync::Mutex<SyncRounds>, std::sync::Condvar) = (
+    std::sync::Mutex::new(SyncRounds { asked: 0, started: 0, done: 0 }),
+    std::sync::Condvar::new(),
+);
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -470,10 +542,14 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
-            struct Over;
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    SYNC_ROUNDS
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_worker_round(self.0);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -481,28 +557,31 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             let mut last = std::time::Instant::now();
             loop {
                 let mut r = rounds();
-                let mut asked = r.0 != r.1;
-                while !asked {
+                let mut target = r.begin_worker_round();
+                while target.is_none() {
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
                         r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
-                        asked = r.0 != r.1;
+                        target = r.begin_worker_round();
                         continue;
                     };
                     let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
                     r = back;
-                    asked = r.0 != r.1;
-                    if over.timed_out() {
+                    target = r.begin_worker_round();
+                    if target.is_some() || over.timed_out() {
                         break;
                     }
                 }
                 drop(r);
                 priority.keep();
-                let _over = asked.then(|| {
+                let _over = target.map(|t| {
                     last = std::time::Instant::now();
-                    Over
+                    Over(t)
                 });
-                let _round =
-                    crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                let _round = crate::timeline::span(if target.is_some() {
+                    "the heaps' records, for a submission"
+                } else {
+                    "the heaps' records, early"
+                });
                 let _ = std::panic::catch_unwind(sync_heaps);
             }
         });
@@ -513,10 +592,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         return SyncedHeaps(None);
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    rounds.0 += 1;
-    let mine = rounds.0;
+    let (mine, ask) = rounds.request_after_now();
     drop(rounds);
-    SYNC_ROUNDS.1.notify_all();
+    if ask {
+        SYNC_ROUNDS.1.notify_all();
+    }
     SyncedHeaps(Some(mine))
 }
 
@@ -531,12 +611,11 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     }
     // (The thread is started by the first `begin_sync_heaps`.)
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    if rounds.1 == 0 && rounds.0 == 0 {
+    if rounds.is_uninitialized() {
         drop(rounds);
         return begin_sync_heaps();
     }
-    let asked = rounds.0 < mark;
-    rounds.0 = rounds.0.max(mark);
+    let (already_done, asked) = rounds.ensure_at_least(mark);
     drop(rounds);
     use crate::heap_marks::{EARLY_ROUNDS, LATE_ROUNDS, STATS};
     if asked {
@@ -545,7 +624,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     } else {
         STATS[EARLY_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    SyncedHeaps(Some(mark))
+    SyncedHeaps((!already_done).then_some(mark))
 }
 
 /// The number of a round of the heaps' records that begins after this call,
@@ -558,12 +637,11 @@ pub(crate) fn round_after_now() -> u64 {
         return 0;
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    if rounds.1 == 0 && rounds.0 == 0 {
+    if rounds.is_uninitialized() {
         return 0;
     }
-    let (round, ask) = crate::heap_marks::round_after(rounds.0, rounds.1);
+    let (round, ask) = rounds.request_after_now();
     if ask {
-        rounds.0 = round;
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
         crate::heap_marks::STATS[crate::heap_marks::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -579,10 +657,10 @@ pub(crate) fn round_mark() -> u64 {
         return 0;
     }
     let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    if rounds.1 == 0 && rounds.0 == 0 {
+    if rounds.is_uninitialized() {
         return 0;
     }
-    rounds.0 + 1
+    rounds.mark_after_now()
 }
 
 /// Whether `[at, at + len)` touches the title memory of a placed
@@ -604,7 +682,7 @@ impl Drop for SyncedHeaps {
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
+        while rounds.done < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
@@ -688,21 +766,23 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            let mut batch = host::QueueFlusher::new(host);
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    batch.mirror(index, start + u64::from(index) * step, false);
+        if !before.is_empty() {
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                let mut batch = host::QueueFlusher::new(host);
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        batch.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
-            }
-        });
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+            });
+            let of_tables = of_tables.into_inner();
+            tabled += of_tables;
+            mirrored += before.len() as u64 - of_tables;
+            kinds[4] += before.len() as u64 - of_tables;
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         // Ranges of the heap to look at.
@@ -723,13 +803,16 @@ pub(crate) fn sync_heaps() {
                     parts.push((from, (from + n as usize * step as usize).min(mirror_end as usize)));
                 }
             }
-        } else {
+        } else if mirrored_count > 0 {
             let began = std::time::Instant::now();
             let watch_end = mirror_watch_end(start as usize, mirror_end as usize, end as usize);
             let taken = written.take(start as usize, watch_end);
             spent[0] += since(began);
             // Whole records, each in one part only (foxhound #504).
             parts = sync_record_parts(taken, start as usize, step, mirrored_count);
+        }
+        if parts.is_empty() {
+            continue;
         }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
@@ -877,14 +960,16 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
-        let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            let mut batch = host::QueueFlusher::new(host);
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                batch.mirror(index, start + u64::from(index) * step, false);
-            }
-        });
-        spent[2] += since(began);
+        if !make.is_empty() {
+            let began = std::time::Instant::now();
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let mut batch = host::QueueFlusher::new(host);
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    batch.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
+            spent[2] += since(began);
+        }
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
@@ -4581,5 +4666,112 @@ mod copy_bounds_tests {
             src_sizes.as_ptr(),
             0,
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_rounds_tests {
+    use super::SyncRounds;
+
+    #[test]
+    fn sync_rounds_coalesces_queued_requests_into_one_worker_round() {
+        let mut r = SyncRounds::default();
+        assert!(r.is_uninitialized());
+
+        // First request queues round 1 and wakes worker.
+        assert_eq!(r.request_after_now(), (1, true));
+        assert!(!r.is_uninitialized());
+
+        // Second request before worker starts round 1 coalesces onto round 1.
+        assert_eq!(r.request_after_now(), (1, false));
+        assert_eq!(r.mark_after_now(), 1);
+
+        // Worker starts round 1; started advances to 1 before sync_heaps runs.
+        assert_eq!(r.begin_worker_round(), Some(1));
+        assert_eq!(r.begin_worker_round(), Some(1)); // idempotent until done advances
+
+        // Requests arriving while round 1 is running queue round 2 and coalesce onto it.
+        assert_eq!(r.request_after_now(), (2, true));
+        assert_eq!(r.request_after_now(), (2, false));
+        assert_eq!(r.request_after_now(), (2, false));
+        assert_eq!(r.mark_after_now(), 2);
+
+        // Round 1 finishes; worker claims round 2 in one shot.
+        r.finish_worker_round(1);
+        assert_eq!(r.done, 1);
+        assert_eq!(r.begin_worker_round(), Some(2));
+        r.finish_worker_round(2);
+        assert_eq!(r.done, 2);
+        assert_eq!(r.begin_worker_round(), None);
+    }
+
+    #[test]
+    fn sync_rounds_ensure_at_least_short_circuits_completed_marks() {
+        let mut r = SyncRounds::default();
+        assert_eq!(r.request_after_now(), (1, true));
+        assert_eq!(r.begin_worker_round(), Some(1));
+        assert_eq!(r.ensure_at_least(1), (false, false));
+
+        r.finish_worker_round(1);
+        // Already completed: caller skips waiting on drop.
+        assert_eq!(r.ensure_at_least(1), (true, false));
+
+        // Unasked future mark (e.g. from round_mark): queues and wakes worker.
+        let future = r.mark_after_now();
+        assert_eq!(future, 2);
+        assert_eq!(r.ensure_at_least(future), (false, true));
+        assert_eq!(r.begin_worker_round(), Some(2));
+        r.finish_worker_round(2);
+        assert_eq!(r.ensure_at_least(future), (true, false));
+    }
+
+    #[test]
+    fn sync_rounds_preserves_after_now_invariant_under_interleaving() {
+        let mut r = SyncRounds::default();
+        let mut running: Option<u64> = None;
+        let mut began: Vec<(u64, u64)> = Vec::new();
+        let mut given: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+
+        for step in 1..5000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 4 {
+                0 => {
+                    let (round, _) = r.request_after_now();
+                    given.push((step, round));
+                }
+                1 => {
+                    let mark = r.mark_after_now();
+                    let (already_done, _) = r.ensure_at_least(mark);
+                    assert!(!already_done, "fresh mark {mark} cannot already be done");
+                    given.push((step, mark));
+                }
+                2 => {
+                    if running.is_none()
+                        && let Some(target) = r.begin_worker_round()
+                    {
+                        running = Some(target);
+                        began.push((target, step));
+                    }
+                }
+                _ => {
+                    if let Some(target) = running.take() {
+                        r.finish_worker_round(target);
+                    }
+                }
+            }
+        }
+
+        // Every given round must only be satisfied by a worker run that began strictly after the call.
+        for (call_step, needed) in given {
+            if let Some(&(_, start_step)) = began.iter().find(|&&(target, _)| target >= needed) {
+                assert!(
+                    start_step > call_step,
+                    "round {needed} satisfied by worker run that started at {start_step} <= call {call_step}"
+                );
+            }
+        }
     }
 }
