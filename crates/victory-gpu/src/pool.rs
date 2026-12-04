@@ -17,7 +17,7 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -410,29 +410,63 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// Indexed both by `start` (for coalescing in [`Ranges::give`]) and by
+/// `(size, start)` (for O(log H) tightest-fit search and O(1) largest-hole checks).
+struct Ranges {
+    by_start: BTreeMap<u64, u64>,
+    by_size: BTreeSet<(u64, u64)>,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges {
+            by_start: BTreeMap::from([(0, size)]),
+            by_size: BTreeSet::from([(size, 0)]),
+        }
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn insert(&mut self, start: u64, size: u64) {
+        self.by_start.insert(start, size);
+        self.by_size.insert((size, start));
+    }
+
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let size = self.by_start.remove(&start)?;
+        self.by_size.remove(&(size, start));
+        Some(size)
+    }
+
+    /// Size of the largest free range in this block (`0` if full).
+    fn largest(&self) -> u64 {
+        self.by_size.last().map_or(0, |&(size, _)| size)
+    }
+
     /// Finds the tightest `(start, size, aligned_at)` for `len` bytes at a
-    /// multiple of `align` (lowest start on a tie; exact fit returns immediately).
+    /// multiple of `align` (lowest start on a tie).
     fn find(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if self.largest() < len {
+            return None;
+        }
         let mut best: Option<(u64, u64, u64, u64)> = None;
-        for (&start, &size) in &self.0 {
+        for &(size, start) in self.by_size.range((len, 0)..) {
+            if let Some((best_left, ..)) = best
+                && size.saturating_sub(len) >= best_left.saturating_add(align)
+            {
+                break;
+            }
             let at = start.next_multiple_of(align);
-            if at + len > start + size {
+            let end = start.saturating_add(size);
+            if at.saturating_add(len) > end {
                 continue;
             }
-            let leftover = start + size - at - len;
-            if leftover == 0 {
-                return Some((start, size, at));
-            }
-            if best.is_none_or(|(left, ..)| leftover < left) {
+            let leftover = end - at - len;
+            if best.is_none_or(|(left, best_start, ..)| {
+                leftover < left || (leftover == left && start < best_start)
+            }) {
                 best = Some((leftover, start, size, at));
+                if leftover == 0 && align <= 1 {
+                    break;
+                }
             }
         }
         best.map(|(_, start, size, at)| (start, size, at))
@@ -450,57 +484,53 @@ impl Ranges {
     /// The free range that holds `len` bytes at a multiple of `align` with
     /// the least left over: where it begins, and what it leaves.
     fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64)> {
-        let mut best: Option<(u64, u64)> = None;
-        for (&start, &size) in &self.0 {
+        if self.largest() < len {
+            return None;
+        }
+        for &(size, start) in self.by_size.range((len, 0)..) {
             let at = start.next_multiple_of(align);
-            if at + len <= start + size {
-                let left = size - len;
-                if best.is_none_or(|(_, b)| left < b) {
-                    best = Some((start, left));
-                    if left == 0 {
-                        break;
-                    }
-                }
+            if at.saturating_add(len) <= start.saturating_add(size) {
+                return Some((start, size - len));
             }
         }
-        best
+        None
     }
 
     /// `len` bytes at a multiple of `align` from the free range that begins
     /// at `start`: where they are; `None` if they do not fit there.
     fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
-        let size = *self.0.get(&start)?;
+        let size = *self.by_start.get(&start)?;
         let at = start.next_multiple_of(align);
-        (at + len <= start + size).then(|| self.split(start, size, at, len))
+        (at.saturating_add(len) <= start.saturating_add(size)).then(|| self.split(start, size, at, len))
     }
 
     /// Takes `len` bytes at `at` out of the free range `start`, `size`.
     fn split(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
-        self.0.remove(&start);
+        self.remove(start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.insert(at + len, start + size - at - len);
         }
         at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        if let Some((&before, &size)) = self.by_start.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.remove(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.remove(start + len) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.by_start.get(&0) == Some(&size)
     }
 }
 
@@ -642,9 +672,12 @@ impl<B: Clone> Pool<B> {
     /// same, the fuller block. The block and the place, cut; `None`: no
     /// ripe block has room.
     fn best_fit(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        if self.free_bytes < len {
+            return None;
+        }
         let mut best: Option<(bool, u64, std::cmp::Reverse<u64>, usize, u64)> = None;
         for (i, block) in self.blocks.iter().enumerate() {
-            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
+            let Some(block) = block.as_ref().filter(|b| ripe.is(b) && b.free.largest() >= len) else { continue };
             let Some((start, left)) = block.free.tightest(len, align) else { continue };
             let key = (block.held * 4 < block.size, left, std::cmp::Reverse(block.held), i, start);
             if best.is_none_or(|b| key < b) {
@@ -728,6 +761,9 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         *retired = self.rested(now);
+        if self.free_bytes < len {
+            return Some(None);
+        }
         let found = if self.best_fits() {
             self.best_fit(len, align, ripe)
         } else {
@@ -736,6 +772,9 @@ impl<B: Clone> Pool<B> {
             let mut best_unripe: Option<(usize, u64, (u64, u64, u64))> = None;
             for (i, slot) in self.blocks.iter().enumerate() {
                 let Some(block) = slot.as_ref() else { continue };
+                if block.free.largest() < len {
+                    continue;
+                }
                 if ripe.is(block) {
                     if best_ripe.is_none_or(|(_, best_held, _)| fullest && block.held > best_held)
                         && let Some(place) = block.free.find(len, align)
@@ -753,10 +792,10 @@ impl<B: Clone> Pool<B> {
                     best_unripe = Some((i, block.made, place));
                 }
             }
-            best_ripe.or(best_unripe).map(|(i, _, (start, size, at))| {
-                let block = self.blocks[i].as_mut().expect("block present");
+            best_ripe.or(best_unripe).and_then(|(i, _, (start, size, at))| {
+                let block = self.blocks.get_mut(i)?.as_mut()?;
                 let offset = block.free.take_found(start, size, at, len);
-                (i, offset)
+                Some((i, offset))
             })
         };
         if found.is_some() {
@@ -882,7 +921,7 @@ impl<B: Clone> Pool<B> {
             let empty = block.free.whole(block.size);
             c.empty += u64::from(empty);
             let mut free = 0;
-            for &len in block.free.0.values() {
+            for &len in block.free.by_start.values() {
                 free += len;
                 c.ranges += 1;
                 c.largest = c.largest.max(len);
@@ -1376,7 +1415,7 @@ pub(crate) fn parked_room() -> u64 {
 
 /// Widest free range a parked texture of `bytes` can take without a new block.
 fn parked_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().map(|b| b.free.largest()).max().unwrap_or(0);
     let small = (small_apart() && small_placement()).then(|| widest(&lock(&PARKED_SMALL)));
     widest_for(bytes, widest(&lock(&PARKED)), small)
 }
@@ -1682,17 +1721,16 @@ fn take_from_with_growth<B: Clone + 'static>(
             drop(p);
             // Return the memory before asking the driver for a new block.
             drop(std::mem::take(&mut retired));
-            let made = make();
-            let mark = ripe().started;
-            p = lock(pool);
-            let (memory, size) = match made {
+            let (memory, size) = match make() {
                 BlockGrowth::Deferred => return None,
                 BlockGrowth::Attempted(Some(memory)) => memory,
                 BlockGrowth::Attempted(None) => {
-                    p.failed_growth(now());
+                    lock(pool).failed_growth(now());
                     return None;
                 }
             };
+            let mark = ripe().started;
+            p = lock(pool);
             p.add_and_cut(memory, size, mark, len, align)?
         }
     };
@@ -1759,7 +1797,7 @@ pub(crate) fn texture_growth_restricted() -> bool {
 
 /// Returns the widest free range in the large and optional small card texture pools.
 pub(crate) fn texture_widest_pools() -> (u64, Option<u64>) {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().map(|b| b.free.largest()).max().unwrap_or(0);
     let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
     (widest(&lock(&TEXTURES)), small)
 }
@@ -2630,6 +2668,10 @@ pub(crate) unsafe fn texture(
         None
     } else {
         take_from_with_growth(card, len, align, Ripe::now, || {
+            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) {
+                PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
+                return BlockGrowth::Deferred;
+            }
             let growth = crate::resource::FirstUploadBudget::lock_growth();
             if growth.is_some()
                 && !crate::resource::first_upload_growth_fits(crate::host::host().and_then(|h| h.video_memory()), BLOCK)
@@ -4174,7 +4216,7 @@ mod tests {
         for (i, block) in pool.blocks.iter().enumerate() {
             let Some(block) = block else { continue };
             let mut at = 0;
-            for (&start, &len) in &block.free.0 {
+            for (&start, &len) in &block.free.by_start {
                 if start > at {
                     taken.push((i, at, start));
                 }
@@ -4504,5 +4546,76 @@ mod tests {
         let unripe = Ripe { started: 10, finished: 5, ahead: 1 };
         let (u_idx, _) = unripe_pool.cut(512, 1, 0, unripe, &mut retired).unwrap().unwrap();
         assert_eq!(u_idx, 1);
+    }
+
+    #[test]
+    fn ranges_by_size_tracks_largest_and_matches_tightest_alignment_tiebreak() {
+        let mut r = Ranges::new(1024);
+        assert_eq!(r.largest(), 1024);
+        // Allocate the whole block, then free separated holes so they do not coalesce.
+        assert_eq!(r.take(1024, 64), Some(0));
+        assert_eq!(r.largest(), 0);
+        r.give(512, 128);
+        r.give(0, 128);
+        r.give(768, 256);
+        assert_eq!(r.largest(), 256);
+        // Lowest start wins on a tie for both tightest() and take().
+        assert_eq!(r.tightest(128, 64), Some((0, 0)));
+        assert_eq!(r.take(128, 64), Some(0));
+        assert_eq!(r.take_in(512, 128, 64), Some(512));
+        // Coalescing everything back restores the full block.
+        r.give(0, 512);
+        r.give(512, 256);
+        assert!(r.whole(1024));
+        assert_eq!(r.largest(), 1024);
+    }
+
+    #[test]
+    fn ranges_find_handles_unaligned_larger_hole_with_smaller_leftover() {
+        let mut r = Ranges::new(1024);
+        assert_eq!(r.take(1024, 1), Some(0));
+        // 64..320 (256 bytes, aligned to 64) and 400..640 (240 bytes, next_multiple_of(64) = 448 -> 192 usable).
+        r.give(64, 256);
+        r.give(400, 240);
+        // Request 192 bytes aligned to 64:
+        // - 400..640 (size 240): aligned at 448, end 640, leftover 0.
+        // - 64..320 (size 256): aligned at 64, end 320, leftover 64.
+        assert_eq!(r.find(192, 64), Some((400, 240, 448)));
+        assert_eq!(r.take(192, 64), Some(448));
+        // Remaining fragments: 400..448 (48 bytes) and 64..320 (256 bytes).
+        assert_eq!(r.largest(), 256);
+    }
+
+    #[test]
+    fn cut_fast_rejects_full_pool_and_skips_blocks_without_fitting_hole() {
+        let mut pool = Pool::<()>::new(8);
+        let mut full = Ranges::new(BLOCK);
+        assert_eq!(full.take(BLOCK, 1), Some(0));
+        assert_eq!(full.largest(), 0);
+        pool.blocks = vec![Some(Block {
+            memory: (),
+            free: full,
+            size: BLOCK,
+            used_to: BLOCK,
+            made: 0,
+            since: 0,
+            held: BLOCK,
+        })];
+        pool.free_bytes = 0;
+        let mut retired = Vec::new();
+        assert_eq!(pool.cut(64 << 10, 64 << 10, 0, Ripe::ALL, &mut retired), Some(None));
+    }
+
+    #[test]
+    fn deferred_growth_returns_none_without_starting_growth_backoff() {
+        static TEST_POOL: Mutex<Pool<u32>> = Mutex::new(Pool::new(2));
+        let mut calls = 0usize;
+        let res = take_from_with_growth(&TEST_POOL, 64 << 10, 64 << 10, || Ripe::ALL, || {
+            calls += 1;
+            BlockGrowth::Deferred
+        });
+        assert!(res.is_none());
+        assert_eq!(calls, 1);
+        assert!(lock(&TEST_POOL).may_grow(now()), "deferred growth must not trigger retry backoff");
     }
 }
