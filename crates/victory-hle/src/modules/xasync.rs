@@ -811,6 +811,21 @@ pub fn XTaskQueueTerminate(
         let _running = lock(&queue.running);
         queue.terminated.store(true, Ordering::Release);
     }
+    #[cfg(windows)]
+    {
+        let target = Arc::as_ptr(&queue) as usize;
+        let tokens: Vec<u64> = lock(&WAITERS)
+            .iter()
+            .filter_map(|(&id, &(_, raw))| {
+                // SAFETY: `raw` is owned by `WAITERS` while we hold its lock.
+                let w = unsafe { &*(raw as *const Waiter) };
+                (Arc::as_ptr(&w.queue) as usize == target).then_some(id)
+            })
+            .collect();
+        for id in tokens {
+            XTaskQueueUnregisterWaiter(handle, id);
+        }
+    }
     let mut pending = Vec::new();
     for port in &queue.ports {
         pending.extend(take_tasks(&mut lock(&port.tasks), &queue));
@@ -1467,11 +1482,13 @@ pub fn XAsyncGetResult(
     let Some(hr) = call.run(OP_GET_RESULT, block, buffer_size, buffer) else {
         return E_ILLEGAL_METHOD_CALL;
     };
-    if !used.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { used.write(size) };
+    if hr >= 0 {
+        if !used.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { used.write(size) };
+        }
+        release_call(&call, block);
     }
-    release_call(&call, block);
     hr
 }
 

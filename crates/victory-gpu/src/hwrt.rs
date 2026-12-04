@@ -4116,27 +4116,111 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
-        let mut is_blas = false;
-        {
-            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&src).cloned() {
-                is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
-                map.insert(dest, existing);
+        match mode {
+            // CLONE (0) / COMPACT (1): zero-overhead Arc alias in `as_map`.
+            // `alloc_or_reuse_as` checks `Arc::strong_count` so a later
+            // build/update at `src` allocates a fresh buffer without mutating `dest`.
+            0 | 1 => {
+                let mut is_blas = false;
+                {
+                    let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = map.get(&src).cloned() {
+                        is_blas = existing.kind == AsKind::Blas;
+                        map.insert(dest, existing);
+                        STATS[4].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if is_blas {
+                    self.as_map_version.fetch_add(1, Ordering::Release);
+                    self.lru
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .copied(dest, src, crate::frame::current());
+                }
+            }
+            // SERIALIZE (3): emit host `CopyRaytracingAccelerationStructure` into shadow destination.
+            3 => {
+                let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+                    return;
+                };
+                let src_as = {
+                    let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                    map.get(&src).cloned()
+                };
+                let Some(src_as) = src_as else {
+                    return;
+                };
+                let Some(dst_sh) = crate::shadow::find(dest, 256) else {
+                    return;
+                };
+                list.keep(&src_as.buffer);
+                list.keep(&dst_sh.buffer);
+                // SAFETY: open `list4`; source AS and destination shadow buffer are kept alive on `list`.
+                unsafe {
+                    list4.CopyRaytracingAccelerationStructure(
+                        dst_sh.gpu(dest),
+                        src_as.gpu_va,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE,
+                    );
+                }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
-        }
-        if is_blas {
-            self.as_map_version.fetch_add(1, Ordering::Release);
-        }
-        if is_blas {
-            self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
+            // DESERIALIZE (4): allocate/reuse host AS buffer and deserialize from shadow source.
+            4 => {
+                let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+                    return;
+                };
+                let Some(src_sh) = crate::shadow::find(src, 256) else {
+                    return;
+                };
+                // D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER:
+                // offset 24 holds `DeserializedSizeInBytes` (u64).
+                let mut hdr_size = 0u64;
+                if title_readable(src.saturating_add(24), 8) {
+                    // SAFETY: checked readable via `title_readable`.
+                    hdr_size = unsafe { (src.saturating_add(24) as *const u64).read_unaligned() };
+                }
+                let need_size = hdr_size.clamp(65536, 256 << 20);
+                let Some(dest_as) = self.alloc_or_reuse_as(
+                    dest,
+                    AsKind::Blas,
+                    need_size,
+                    false,
+                    0,
+                    0,
+                    Vec::new(),
+                    0,
+                    false,
+                ) else {
+                    return;
+                };
+                list.keep(&src_sh.buffer);
+                list.keep(&dest_as.buffer);
+                // SAFETY: open `list4`; source shadow buffer and dest AS buffer are kept alive on `list`.
+                unsafe {
+                    list4.CopyRaytracingAccelerationStructure(
+                        dest_as.gpu_va,
+                        src_sh.gpu(src),
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE,
+                    );
+                }
+                {
+                    let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                    map.insert(dest, dest_as);
+                }
+                self.as_map_version.fetch_add(1, Ordering::Release);
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            other => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(mode = other, "hwrt::execute_copy: unsupported copy mode");
+                });
+            }
         }
     }
 }
@@ -4398,7 +4482,7 @@ pub fn rehydrate_batched2(
     list: This,
     num_descs: u32,
     descs: *const XboxBuildDesc,
-    _src_vas: *const u64,
+    src_vas: *const u64,
 ) -> HRESULT {
     if list.is_null() || (num_descs > 0 && descs.is_null()) {
         return E_INVALIDARG;
@@ -4410,22 +4494,77 @@ pub fn rehydrate_batched2(
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
+        let source_va = if src_vas.is_null() {
+            d.source_va
+        } else {
+            // SAFETY: title passed `num_descs` source VAs when `src_vas` is non-null.
+            let va = unsafe { src_vas.add(i).read_unaligned() };
+            if va != 0 { va } else { d.source_va }
+        };
+        let is_tlas = d.inputs.kind == 0;
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
         let geometries = unsafe { read_geometries(&d.inputs) };
+        let flags = if d.inputs.flags != 0 {
+            d.inputs.flags
+        } else {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32
+        };
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
-            source_va: 0,
-            is_tlas: false,
+            source_va,
+            is_tlas,
             is_rehydrate: true,
-            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+            flags,
             num_descs: d.inputs.num_descs,
-            instance_descs_va: 0,
+            instance_descs_va: if is_tlas { d.inputs.descs } else { 0 },
             geometries,
             postbuild: Vec::new(),
         });
     }
     STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
+    S_OK
+}
+
+/// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX(device, desc)`:
+/// CPU-side rehydration has no command list, so queue the BLAS build into the
+/// manager's deferred backlog to run before the next TLAS references it.
+pub fn rehydrate_cpu(desc: *const XboxBuildDesc) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null descriptor pointer from the title.
+    let d = unsafe { desc.read_unaligned() };
+    if d.dest_va == 0 {
+        return S_OK;
+    }
+    let is_tlas = d.inputs.kind == 0;
+    // SAFETY: rehydration descriptor holds valid geometry descriptors when BLAS.
+    let geometries = unsafe { read_geometries(&d.inputs) };
+    let flags = if d.inputs.flags != 0 {
+        d.inputs.flags
+    } else {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32
+    };
+    let build = OwnedBuild {
+        dest_va: d.dest_va,
+        source_va: d.source_va,
+        is_tlas,
+        is_rehydrate: true,
+        flags,
+        num_descs: d.inputs.num_descs,
+        instance_descs_va: if is_tlas { d.inputs.descs } else { 0 },
+        geometries,
+        postbuild: Vec::new(),
+    };
+    if let Some(mgr) = manager()
+        && !is_tlas
+    {
+        let bytes = input_bytes(&build);
+        let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.waiting.push(d.dest_va, build, BlasJob::Rehydrate, bytes);
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
     S_OK
 }
 
@@ -4480,7 +4619,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         }
         HwRtOp::Copy { dest, src, mode } => {
             mgr.copy_waiting(list, &mut bound, dest, src);
-            mgr.execute_copy(dest, src, mode);
+            mgr.execute_copy(list, dest, src, mode);
         }
     }
     bound

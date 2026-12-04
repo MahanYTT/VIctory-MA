@@ -202,8 +202,8 @@ fn split_args(args: &str) -> Vec<String> {
 /// (12), speech synthesis (13), store (14), system (15), task queues (16),
 /// users (18), error reports (19), game events (20). Not threads (17) or
 /// game streaming (21).
-const AVAILABLE: [u32; 20] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
+const AVAILABLE: [u32; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ];
 
 extern "system" fn is_feature_available(_: This, feature: u32) -> bool {
@@ -253,13 +253,21 @@ extern "system" fn write_event(
     S_OK
 }
 
+extern "system" fn launch_restart_on_crash(
+    _: This,
+    _args: *const c_char,
+    _reserved: u32,
+) -> HRESULT {
+    super::xasync::E_NOTIMPL
+}
+
 static TITLE_VTABLE: Methods<14> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     title_id as *const (),        // 0x18
-    launch_new_game as *const (), // 0x20
-    missing::<5> as *const (), // 0x28 XLaunchRestartOnCrash
+    launch_new_game as *const (),        // 0x20
+    launch_restart_on_crash as *const (), // 0x28 XLaunchRestartOnCrash
 ]);
 
 static FEATURES_VTABLE: Methods<12> = with_spare([

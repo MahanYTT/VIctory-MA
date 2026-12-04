@@ -200,6 +200,8 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        crate::pool::release_spares_under_pressure();
+        crate::tiles::reclaim_spare_heaps();
     }
 }
 
@@ -360,6 +362,15 @@ fn watch_while_idle() {
                     continue;
                 }
                 if let Some(status) = memory_status() {
+                    let was = pressured();
+                    let pressure = next_pressure(was, status.ullAvailPhys, available_commit(&status));
+                    if pressure != was {
+                        PRESSURED.store(pressure, Ordering::Relaxed);
+                    }
+                    if pressure || critical_commit() {
+                        crate::pool::release_spares_under_pressure();
+                        crate::tiles::reclaim_spare_heaps();
+                    }
                     trim::look(status.ullAvailPhys, status.ullTotalPhys);
                 }
             }
@@ -407,6 +418,8 @@ pub(crate) fn refresh() {
                 card_shared_in_use_mib = shared >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
+            crate::pool::release_spares_under_pressure();
+            crate::tiles::reclaim_spare_heaps();
         } else {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
@@ -952,6 +965,10 @@ mod trim {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         let began = std::time::Instant::now();
+        // Release idle GPU/PC spare blocks first so committed 64 MiB D3D12 heaps
+        // return to Windows before incremental/emergency working-set trimming runs.
+        crate::pool::release_spares_under_pressure();
+        crate::tiles::reclaim_spare_heaps();
         let ws_before = working_set();
         let target_ws = target_working_set(ws_before, job.min_ws, job.reason);
         let recovery_free = recovery_free_target(job.reason);
@@ -1736,7 +1753,7 @@ mod tests {
             gate.evaluate(1_000, 900 * MIB, 10 * GIB, 0, 0, short, None, false),
             Some(TrimReason::Short { line: 3240 * MIB, emergency: true })
         );
-        gate.record_complete(2_000, 200 * MIB, true);
+        gate.record_complete(2_000, GIB, true);
 
         // Blocked during the 15s emergency cooldown, allowed once it elapses.
         assert_eq!(gate.evaluate(2_000 + REST_EMERGENCY_MS - 1, 900 * MIB, 10 * GIB, 0, 0, short, None, false), None);

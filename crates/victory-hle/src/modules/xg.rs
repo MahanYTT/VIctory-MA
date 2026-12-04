@@ -59,6 +59,8 @@ const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 /// `XG_SWIZZLE_MODE_INVALID`.
 const NO_MODE: u32 = 0xffff_ffff;
+/// `XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT`.
+const SUGGEST_OPTIMIZE_MEMORY: u32 = 1;
 
 fn dimension(kind: u32) -> Option<Dimension> {
     match kind {
@@ -81,6 +83,35 @@ fn dimension(kind: u32) -> Option<Dimension> {
 /// shortcut: the flags (optimize for performance, the default, or for
 /// memory footprint) are not looked at: what the driver picks for a small
 /// footprint is not documented.
+fn choose_swizzle(
+    dim: Dimension,
+    layout: u32,
+    flags: u32,
+    samples: u32,
+    suggest_flags: u32,
+) -> Option<Swizzle> {
+    let samples = samples.max(1);
+    if !matches!(samples, 1 | 2 | 4 | 8) || (samples > 1 && dim != Dimension::Tex2d) {
+        return None;
+    }
+    if layout == 0 && samples > 1 && flags & texture::ALLOW_DEPTH_STENCIL == 0 {
+        return Some(Swizzle::SW_64KB_R_X);
+    }
+    if layout == 0
+        && suggest_flags & SUGGEST_OPTIMIZE_MEMORY != 0
+        && dim == Dimension::Tex2d
+        && samples == 1
+        && flags
+            & (texture::ALLOW_RENDER_TARGET
+                | texture::ALLOW_DEPTH_STENCIL
+                | texture::ALLOW_UNORDERED_ACCESS)
+            == 0
+    {
+        return Some(Swizzle::SW_256B_S);
+    }
+    layout_swizzle(dim, layout, flags)
+}
+
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
     flags: u32,
@@ -91,6 +122,9 @@ pub extern "system" fn XGSuggestSwizzleMode(
     let (Some(desc), Some(out)) = (unsafe { (desc.as_ref(), out.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if flags & !SUGGEST_OPTIMIZE_MEMORY != 0 {
+        return E_INVALIDARG;
+    }
     let Some(dim) = dimension(desc.dimension) else {
         return E_INVALIDARG;
     };
@@ -98,10 +132,7 @@ pub extern "system" fn XGSuggestSwizzleMode(
         l @ (texture::LAYOUT_64KB_UNDEFINED | texture::LAYOUT_64KB_STANDARD) => l,
         _ => 0,
     };
-    if flags != 0 {
-        tracing::debug!(flags, "swizzle mode suggestion flags not looked at");
-    }
-    match layout_swizzle(dim, layout, desc.flags) {
+    match choose_swizzle(dim, layout, desc.flags, desc.samples, flags) {
         Some(mode) => {
             *out = SWIZZLED | mode.0;
             tracing::debug!(
@@ -119,8 +150,8 @@ pub extern "system" fn XGSuggestSwizzleMode(
             S_OK
         }
         None => {
-            tracing::warn!(?desc, "no 64 KiB tiled mode for this description");
-            E_NOTIMPL
+            tracing::warn!(?desc, "no swizzle mode for this description");
+            E_INVALIDARG
         }
     }
 }
@@ -148,20 +179,30 @@ pub extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
     out: *mut This,
 ) -> HRESULT {
+    XGCreateTextureComputerWithPitch(desc, 0, out)
+}
+
+pub extern "system" fn XGCreateTextureComputerWithPitch(
+    desc: *const ResourceDesc,
+    pitch: u32,
+    out: *mut This,
+) -> HRESULT {
     // SAFETY: the title passes a description and room for a pointer.
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
     let tiled = desc.layout == texture::LAYOUT_64KB_UNDEFINED;
-    create(desc, tiled, out)
+    create(desc, tiled, pitch, out)
 }
 
 /// A computer for `desc`, through `out` (non-null).
-fn create(desc: ResourceDesc, tiled: bool, out: *mut This) -> HRESULT {
+fn create(desc: ResourceDesc, tiled: bool, pitch_override: u32, out: *mut This) -> HRESULT {
     let _lock = Exclusive::hold();
     initialize();
-    let Some(texture) = texture(&desc).or_else(|| unknown_format(&desc)) else {
-        tracing::warn!(?desc, "no texture layout");
+    let Some(texture) =
+        texture(&desc, pitch_override).or_else(|| unknown_format(&desc, pitch_override))
+    else {
+        tracing::warn!(?desc, pitch_override, "no texture layout");
         return E_INVALIDARG;
     };
     tracing::debug!(
@@ -197,36 +238,48 @@ const FORMAT_R8_UNORM: u32 = 61;
 /// a 1x1 1D texture of `DXGI_FORMAT_UNKNOWN` (mode 10, flags 0x300000), it called through a
 /// stack slot's 3 or 0x1e000 and the process ended at the start on some PCs (read of 0x53 at
 /// the image's +0x344283, the call after its `XGCreateTextureComputer`).
-fn unknown_format(desc: &ResourceDesc) -> Option<Texture> {
+fn unknown_format(desc: &ResourceDesc, pitch_override: u32) -> Option<Texture> {
     if desc.format != FORMAT_UNKNOWN {
         return None;
     }
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(?desc, "texture computer for a description without a format: one byte per element"));
-    texture(&ResourceDesc { format: FORMAT_R8_UNORM, ..*desc })
+    texture(&ResourceDesc { format: FORMAT_R8_UNORM, ..*desc }, pitch_override)
 }
 
-fn texture(desc: &ResourceDesc) -> Option<Texture> {
+fn pipe_config() -> texture::PipeConfig {
+    match HARDWARE_VERSION.load(Ordering::Relaxed) {
+        4 => texture::PipeConfig::Pipes8Packers4,
+        0..=3 | 5 | 6 => texture::PipeConfig::Pipes32Packers8,
+        _ => crate::console::current().pipes(),
+    }
+}
+
+fn texture(desc: &ResourceDesc, pitch_override: u32) -> Option<Texture> {
     let dimension = dimension(desc.dimension)?;
-    let swizzle = layout_swizzle(dimension, desc.layout, desc.flags)?;
+    let swizzle = choose_swizzle(dimension, desc.layout, desc.flags, desc.samples, 0)?;
     if !mode_allowed(desc, dimension, swizzle) {
         return None;
     }
-    let mut texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    let mut texture = Texture::new_with_pitch(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        pitch_override,
+    )
     .ok()?;
     // Offsets are from the texture's start, which the title places on a
     // block boundary.
+    let pipes = pipe_config();
     for plane in &mut texture.planes {
-        plane.layout.configure_xor(crate::console::current().pipes());
+        plane.layout.configure_xor(pipes);
     }
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -236,14 +289,24 @@ const MIPS: usize = 15;
 
 /// The swizzle modes GFX10 refuses for a description: a 2D depth or
 /// stencil surface only takes the Z-order mode, the Z-order mode takes
-/// neither elements wider than 64 bits nor block-compressed formats, and
-/// there is no 4 KiB render mode.
+/// neither elements wider than 64 bits nor block-compressed formats,
+/// multisampled textures only take 64 KiB Z/S/R modes, and there is no
+/// 4 KiB render mode.
 fn mode_allowed(desc: &ResourceDesc, dimension: Dimension, swizzle: Swizzle) -> bool {
     let depth = desc.flags & texture::ALLOW_DEPTH_STENCIL != 0 && dimension == Dimension::Tex2d;
     let wide =
         victory_formats::texture::format(desc.format).is_some_and(|f| f.bytes > 8 || f.block != 1);
     let z = swizzle == Swizzle::SW_64KB_Z_X;
-    swizzle != Swizzle::SW_4KB_R_X && (!depth || z) && !(z && wide)
+    let msaa_ok = desc.samples.max(1) == 1
+        || matches!(
+            swizzle,
+            Swizzle::SW_64KB_Z_X
+                | Swizzle::SW_64KB_S
+                | Swizzle::SW_64KB_S_T
+                | Swizzle::SW_64KB_S_X
+                | Swizzle::SW_64KB_R_X
+        );
+    swizzle != Swizzle::SW_4KB_R_X && (!depth || z) && !(z && wide) && msaa_ok
 }
 
 /// One mip in the layout the title reads (offsets 0x00, 0x08, 0x10 and
@@ -333,10 +396,10 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
+            out.tail_position = t.x | (t.y << 11);
             if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
+                out.offset = l.offset(i as u32, 0, 0, 0).unwrap_or(u64::from(t.offset));
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
             } else {
                 out.offset = u64::from(t.offset);
                 out.slice_size = slice;
@@ -377,10 +440,7 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
     out.mips = c.mips;
     out.planes = c.texture.planes.len() as u32;
     out.dimension = c.desc.dimension;
-    // The library calls a depth plane "depth" only beside stencil or
-    // without mips.
-    let depth =
-        c.desc.flags & texture::ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
+    let depth = c.desc.flags & texture::ALLOW_DEPTH_STENCIL != 0;
     for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
         let l = &p.layout;
         plane.usage = match (p.stencil, depth) {
@@ -558,13 +618,16 @@ extern "system" fn tiling(
     if l.alignment != TILE {
         return E_FAIL;
     }
-    if l.thick {
-        return E_NOTIMPL;
-    }
     let standard = l.first_tail_mip;
     let tail = standard < c.mips;
     let tail_tiles = match standard {
-        0 => l.slice_size / TILE,
+        0 => {
+            if l.thick {
+                l.size / TILE
+            } else {
+                l.slice_size / TILE
+            }
+        }
         s if s < c.mips => l.mips[s as usize - 1].offset / TILE,
         _ => 0,
     };
@@ -587,7 +650,13 @@ extern "system" fn tiling(
             *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
         }
         if let Some(n) = count.as_mut() {
-            let slices = if tail { l.slices.min(2) } else { l.slices };
+            let slices = if l.thick {
+                1
+            } else if tail {
+                l.slices.min(2)
+            } else {
+                l.slices
+            };
             let wanted = (standard * slices).saturating_sub(first).min(*n);
             if wanted > 0 && out.is_null() {
                 return E_INVALIDARG;
@@ -595,7 +664,7 @@ extern "system" fn tiling(
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
                 let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
+                let entry = if !l.thick && tail && slice > 0 {
                     SubresourceTiling {
                         width: 0,
                         height: 0,
@@ -606,8 +675,16 @@ extern "system" fn tiling(
                     SubresourceTiling {
                         width: m.pitch / l.block[0],
                         height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        depth: if l.thick {
+                            (m.depth_pitch / l.block[2]) as u16
+                        } else {
+                            1
+                        },
+                        start: if l.thick {
+                            (m.offset / TILE) as u32
+                        } else {
+                            ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32
+                        },
                     }
                 };
                 out.add(i as usize).write(entry);
@@ -619,9 +696,8 @@ extern "system" fn tiling(
 }
 
 /// Slot 0x30 `(plane, mip, x, y, z or slice, sample, bit position)`: an
-/// element's byte offset from the texture's start. The title reads
-/// texels of a 128x4 `4KB_S` texture on the CPU through it (title+0x5151c90);
-/// an error returned as an offset made it read wild memory. 0 if outside.
+/// element's byte offset from the texture's start. Returns `u64::MAX` if
+/// `plane`, `sample`, `mip`, or `(x, y, z)` is out of range.
 extern "system" fn element_offset(
     this: This,
     plane: u32,
@@ -629,22 +705,27 @@ extern "system" fn element_offset(
     x: u64,
     y: u32,
     z: u32,
-    _sample: u32,
+    sample: u32,
     bit: *mut u32,
 ) -> u64 {
     if !bit.is_null() {
         // SAFETY: the caller passes room for the bit position or null.
         unsafe { bit.write(0) };
     }
-    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
-        return 0;
+    let c = computer(this);
+    if sample >= c.desc.samples.max(1) {
+        tracing::warn!(sample, samples = c.desc.samples.max(1), "sample outside its texture");
+        return u64::MAX;
+    }
+    let Some(p) = c.texture.planes.get(plane as usize) else {
+        return u64::MAX;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
         Err(e) => {
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
-            0
+            u64::MAX
         }
     }
 }
@@ -805,7 +886,8 @@ pub extern "system" fn XGTerminateLibrary() -> HRESULT {
 /// `XG_HARDWARE_VERSION_XBOX_SCARLETT_LOCKHART`, the first of the Series
 /// versions; the ones below it are Xbox One GPUs.
 const SCARLETT: u32 = 4;
-static HARDWARE_VERSION: AtomicU32 = AtomicU32::new(SCARLETT);
+const HW_UNSET: u32 = u32::MAX;
+static HARDWARE_VERSION: AtomicU32 = AtomicU32::new(HW_UNSET);
 
 /// `XGSetHardwareVersion(version)`: kept, with the implicit initialization.
 /// Layouts are always the Series GPU's (RDNA 2): an Xbox One version is
@@ -906,8 +988,7 @@ const BIND_DEPTH_STENCIL: u32 = 0x40;
 const BIND_UNORDERED_ACCESS: u32 = 0x80;
 /// `XG_RESOURCE_MISC_TILED`.
 const MISC_TILED: u32 = 0x0800_0000;
-/// `XG12_RESOURCE_MISC_ALLOW_UNORDERED_ACCESS`.
-const ALLOW_UNORDERED_ACCESS: u32 = 4;
+
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1056,7 +1137,7 @@ impl Classic {
             flags |= texture::ALLOW_DEPTH_STENCIL;
         }
         if self.bind & BIND_UNORDERED_ACCESS != 0 {
-            flags |= ALLOW_UNORDERED_ACCESS;
+            flags |= texture::ALLOW_UNORDERED_ACCESS;
         }
         Some((
             ResourceDesc {
@@ -1087,8 +1168,19 @@ fn create_classic(desc: Option<Classic>, out: *mut This) -> HRESULT {
         tracing::warn!(swizzle = desc.swizzle, "XG description without a usable swizzle mode");
         return E_INVALIDARG;
     };
-    let hr = create(resource, tiled, out);
-    if hr != S_OK || desc.pitch == 0 {
+    let pitch_override = if desc.pitch != 0 && desc.swizzle == Swizzle::LINEAR.0 {
+        let Some(f) = texture::format(desc.format) else {
+            return E_INVALIDARG;
+        };
+        if desc.pitch % f.block != 0 {
+            return E_INVALIDARG;
+        }
+        (desc.pitch / f.block).saturating_mul(f.bytes)
+    } else {
+        0
+    };
+    let hr = create(resource, tiled, pitch_override, out);
+    if hr != S_OK || desc.pitch == 0 || pitch_override != 0 {
         return hr;
     }
     // SAFETY: made just now through the caller's pointer.
@@ -1162,7 +1254,7 @@ pub extern "system" fn XGComputeOptimalSwizzleMode(
     _width: u32,
     _height: u32,
     _depth_or_array: u32,
-    _samples: u32,
+    samples: u32,
     bind: u32,
     misc: u32,
 ) -> u32 {
@@ -1176,8 +1268,11 @@ pub extern "system" fn XGComputeOptimalSwizzleMode(
     if bind & BIND_DEPTH_STENCIL != 0 {
         flags |= texture::ALLOW_DEPTH_STENCIL;
     }
+    if bind & BIND_UNORDERED_ACCESS != 0 {
+        flags |= texture::ALLOW_UNORDERED_ACCESS;
+    }
     let layout = if misc & MISC_TILED != 0 { texture::LAYOUT_64KB_UNDEFINED } else { 0 };
-    layout_swizzle(dim, layout, flags).map_or(NO_MODE, |s| s.0)
+    choose_swizzle(dim, layout, flags, samples, 0).map_or(NO_MODE, |s| s.0)
 }
 
 /// `XG_BUFFER_DESC` (D3D11's buffer description).
@@ -1234,7 +1329,7 @@ pub extern "system" fn XGComputeBufferLayout(desc: *const BufferDesc, out: *mut 
 /// The depth formats (XG's numbers are DXGI's): with stencil, 32- and
 /// 24-bit (typed and typeless), 32-bit float and 16-bit.
 fn is_depth_format(format: u32) -> bool {
-    matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55)
+    matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55 | 118 | 119)
 }
 
 /// `XGComputeOptimalDepthStencilSwizzleMode(format, width, height, depth or
@@ -1264,11 +1359,17 @@ pub extern "system" fn XGComputeOptimalDepthStencilSwizzleMode(
 }
 
 /// `XGValidateDepthStencilSwizzleMode(format, samples, mode)`: S_OK for a
-/// depth format in the depth mode the layouts here have (`SW_64KB_Z_X`),
-/// at 1, 2, 4 or 8 samples; E_INVALIDARG otherwise.
+/// depth format in `SW_64KB_Z_X` at 1, 2, 4 or 8 samples; E_INVALIDARG for
+/// invalid format, sample count, or unknown swizzle mode; E_FAIL for a valid
+/// swizzle mode that is not depth-stencil compatible.
 pub extern "system" fn XGValidateDepthStencilSwizzleMode(format: u32, samples: u32, mode: u32) -> HRESULT {
-    let ok = is_depth_format(format) && matches!(samples, 1 | 2 | 4 | 8) && mode == Swizzle::SW_64KB_Z_X.0;
-    if ok { S_OK } else { E_INVALIDARG }
+    if !is_depth_format(format)
+        || !matches!(samples, 1 | 2 | 4 | 8)
+        || Swizzle(mode).block_log2().is_none()
+    {
+        return E_INVALIDARG;
+    }
+    if mode == Swizzle::SW_64KB_Z_X.0 { S_OK } else { E_FAIL }
 }
 
 /// `XGValidateDescriptor(dwords, descriptor, flags)`: a descriptor of the
@@ -1329,6 +1430,7 @@ pub extern "system" fn XGComputeTileShape(
             block,
             samples,
             swizzle: Swizzle::SW_64KB_S,
+            pitch_override: 0,
         });
         match layout {
             Ok(l) => l.block,
@@ -1390,6 +1492,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xg_xs.dll"],
         exports: vec![
             hle_export!(XGCreateTextureComputer),
+            hle_export!(XGCreateTextureComputerWithPitch),
             hle_export!(XGSuggestSwizzleMode),
             hle_export!(XGCreateTexture1DComputer),
             hle_export!(XGCreateTexture2DComputer),
@@ -1416,6 +1519,8 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static HW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn the_computer_table_has_room_after_its_last_method() {
@@ -1451,10 +1556,13 @@ mod tests {
         XGComputeOptimalDepthStencilSwizzleMode(40, 1920, 1080, 1, 1, 1, 0, 1, &mut mode);
         assert_eq!(mode, Swizzle::SW_64KB_Z_X.0);
         XGComputeOptimalDepthStencilSwizzleMode(40, 1920, 1080, 1, 1, 1, 1, 1, &mut mode);
-        assert_eq!(mode, NO_MODE, "no tiled depth mode");
+        assert_eq!(mode, Swizzle::SW_64KB_Z_X.0, "tiled depth uses 64KB_Z_X");
         assert_eq!(XGValidateDepthStencilSwizzleMode(45, 4, Swizzle::SW_64KB_Z_X.0), S_OK);
+        assert_eq!(XGValidateDepthStencilSwizzleMode(118, 1, Swizzle::SW_64KB_Z_X.0), S_OK);
+        assert_eq!(XGValidateDepthStencilSwizzleMode(119, 2, Swizzle::SW_64KB_Z_X.0), S_OK);
         assert_eq!(XGValidateDepthStencilSwizzleMode(28, 1, Swizzle::SW_64KB_Z_X.0), E_INVALIDARG, "a colour format");
-        assert_eq!(XGValidateDepthStencilSwizzleMode(40, 1, Swizzle::SW_4KB_S.0), E_INVALIDARG, "not a depth mode");
+        assert_eq!(XGValidateDepthStencilSwizzleMode(40, 1, Swizzle::SW_4KB_S.0), E_FAIL, "not a depth mode");
+        assert_eq!(XGValidateDepthStencilSwizzleMode(40, 1, NO_MODE), E_INVALIDARG, "unknown swizzle mode");
         assert_eq!(XGValidateDepthStencilSwizzleMode(40, 3, Swizzle::SW_64KB_Z_X.0), E_INVALIDARG);
         let words = [0u32; 8];
         assert_eq!(XGValidateDescriptor(8, words.as_ptr(), 0), S_OK);
@@ -1529,7 +1637,10 @@ mod tests {
         let mut bit = 7;
         assert_eq!(offset(c, 0, 0, 3, 1, 0, 0, &mut bit), (128 + 3) * 8);
         assert_eq!(bit, 0);
-        assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
+        assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), u64::MAX);
+        assert_eq!(offset(c, 1, 0, 0, 0, 0, 0, std::ptr::null_mut()), u64::MAX);
+        assert_eq!(offset(c, 0, 1, 0, 0, 0, 0, std::ptr::null_mut()), u64::MAX);
+        assert_eq!(offset(c, 0, 0, 0, 0, 0, 1, std::ptr::null_mut()), u64::MAX);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
@@ -1537,6 +1648,8 @@ mod tests {
     /// first rows of a 256x256 R32 `SW_64KB_R_X` texture on Series X.
     #[test]
     fn xor_modes_have_element_offsets() {
+        let _guard = HW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        HARDWARE_VERSION.store(HW_UNSET, Ordering::Relaxed);
         type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
         let c = create(&desc(256, 256, 1, 41, 0x11b));
         let offset: Offset = slot(c, 6);
@@ -1663,9 +1776,14 @@ mod tests {
         d.flags = texture::ALLOW_RENDER_TARGET;
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
         assert_eq!(out, 0x109, "tiled render targets too");
-        // No 64 KiB mode without XOR for depth: refused, not guessed.
+        // 64KB_UNDEFINED with 2D depth maps to SW_64KB_Z_X; 64KB_STANDARD depth is rejected with E_INVALIDARG.
         d.flags = texture::ALLOW_DEPTH_STENCIL;
-        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_NOTIMPL);
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED | Swizzle::SW_64KB_Z_X.0);
+        let c = create(&d);
+        release(c);
+        d.layout = texture::LAYOUT_64KB_STANDARD;
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_INVALIDARG);
         let mut c = std::ptr::null_mut();
         assert_eq!(XGCreateTextureComputer(&d, &mut c), E_INVALIDARG);
         // A layout field holding a mode is ignored.
@@ -1731,7 +1849,11 @@ mod tests {
         let own = c_pitch(c);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
         let padded = Texture2dDesc { pitch: own + 64, ..linear };
-        assert_eq!(XGCreateTexture2DComputer(&padded, &mut c), E_NOTIMPL);
+        assert_eq!(XGCreateTexture2DComputer(&padded, &mut c), S_OK);
+        assert_eq!(c_pitch(c), own + 64);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        let tiled_padded = Texture2dDesc { pitch: own + 512, ..d2 };
+        assert_eq!(XGCreateTexture2DComputer(&tiled_padded, &mut c), E_NOTIMPL);
         assert!(c.is_null());
         assert_eq!(XGCreateTexture2DComputer(&Texture2dDesc { pitch: own, ..linear }, &mut c), S_OK);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
@@ -1779,6 +1901,7 @@ mod tests {
     /// suggestion.
     #[test]
     fn library_state_and_lock() {
+        let _guard = HW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         XGTerminateLibrary();
         assert_eq!(XGInitializeLibrary(), S_OK);
         assert_eq!(XGInitializeLibrary(), S_FALSE);
@@ -1807,7 +1930,18 @@ mod tests {
         assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 8, 0), 5);
         assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 0x20, 0), 27);
         assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 8, MISC_TILED), 9);
-        assert_eq!(XGComputeOptimalSwizzleMode(3, 40, 64, 64, 1, 1, 0x40, MISC_TILED), NO_MODE);
+        assert_eq!(
+            XGComputeOptimalSwizzleMode(3, 40, 64, 64, 1, 1, 0x40, MISC_TILED),
+            Swizzle::SW_64KB_Z_X.0
+        );
+        assert_eq!(
+            XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, BIND_UNORDERED_ACCESS, 0),
+            Swizzle::SW_64KB_R_X.0
+        );
+        assert_eq!(
+            XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 4, 0, 0),
+            Swizzle::SW_64KB_R_X.0
+        );
         assert_eq!(XGComputeOptimalSwizzleMode(1, 28, 64, 1, 1, 1, 0, 0), NO_MODE);
     }
 
@@ -1957,6 +2091,162 @@ mod tests {
         // (No format is no longer refused: `unknown_format`.)
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
-        assert_eq!(module().exports.len(), 20);
+        assert_eq!(module().exports.len(), 21);
+    }
+
+    #[test]
+    fn uav_msaa_and_suggest_flags_swizzle_selection() {
+        let mut out = 0;
+        let mut uav = desc(256, 256, 1, 28, 0);
+        uav.flags = texture::ALLOW_UNORDERED_ACCESS;
+        assert_eq!(XGSuggestSwizzleMode(&uav, 0, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED | Swizzle::SW_64KB_R_X.0);
+
+        let mut msaa = desc(256, 256, 1, 28, 0);
+        msaa.samples = 4;
+        assert_eq!(XGSuggestSwizzleMode(&msaa, 0, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED | Swizzle::SW_64KB_R_X.0);
+
+        // Memory-footprint suggestion flag picks 256B_S for regular 2D sampled textures;
+        // unknown flag bits return E_INVALIDARG.
+        let regular = desc(64, 64, 1, 28, 0);
+        assert_eq!(XGSuggestSwizzleMode(&regular, SUGGEST_OPTIMIZE_MEMORY, &mut out), S_OK);
+        assert_eq!(out, SWIZZLED | Swizzle::SW_256B_S.0);
+        assert_eq!(XGSuggestSwizzleMode(&regular, 0x2, &mut out), E_INVALIDARG);
+
+        // Non-MSAA swizzle modes are rejected when samples > 1.
+        let mut c = std::ptr::null_mut();
+        for bad_layout in [0x100, 0x101, 0x105, 0x106, 0x10a, 0x112, 0x115, 0x116, 0x11a] {
+            let mut d = desc(64, 64, 1, 28, bad_layout);
+            d.samples = 4;
+            assert_eq!(
+                XGCreateTextureComputer(&d, &mut c),
+                E_INVALIDARG,
+                "samples=4 should reject layout {bad_layout:#x}"
+            );
+        }
+        for good_layout in [0x109, 0x111, 0x118, 0x119, 0x11b] {
+            let mut d = desc(64, 64, 1, 28, good_layout);
+            d.samples = 4;
+            let c = create(&d);
+            slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        }
+    }
+
+    #[test]
+    fn tail_position_2d_and_thick_3d_mip_offset_and_tiling() {
+        // 2D texture with tail mips populates tail_position.
+        let c2d = create(&desc(256, 256, 0, 28, 0x109));
+        // SAFETY: plain data, filled by GetResourceLayout.
+        let mut l2d: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get_layout: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c2d, 2);
+        assert_eq!(get_layout(c2d, &mut *l2d), S_OK);
+        let p2d = &l2d.plane[0];
+        assert!(p2d.tail_mips > 0);
+        let first_tail = p2d.standard_mips as usize;
+        assert!(
+            p2d.mips[first_tail..l2d.mips as usize]
+                .iter()
+                .any(|m| m.in_tail == 1 && m.tail_position != 0),
+            "2D tail mips must populate tail_position"
+        );
+        slot::<extern "system" fn(This) -> u32>(c2d, 1)(c2d);
+
+        // Thick 3D texture: MipOut::offset matches GetMipLevelOffsetBytes for all mips
+        // and GetResourceTiling succeeds.
+        let mut d3 = desc(64, 64, 0, 28, 0x109);
+        d3.dimension = TEXTURE_3D;
+        d3.depth_or_array = 32;
+        let c3d = create(&d3);
+        // SAFETY: plain data, filled by GetResourceLayout.
+        let mut l3d: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get_layout3: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c3d, 2);
+        assert_eq!(get_layout3(c3d, &mut *l3d), S_OK);
+        let mip_off: extern "system" fn(This, u32, u32) -> u64 = slot(c3d, 5);
+        for m in 0..l3d.mips {
+            assert_eq!(
+                l3d.plane[0].mips[m as usize].offset,
+                mip_off(c3d, 0, m),
+                "thick 3D mip {m} offset must match GetMipLevelOffsetBytes"
+            );
+        }
+
+        type Tiling = extern "system" fn(
+            This,
+            *mut u32,
+            *mut PackedMips,
+            *mut [u32; 3],
+            *mut u32,
+            u32,
+            *mut SubresourceTiling,
+        ) -> HRESULT;
+        let tiling_fn: Tiling = slot(c3d, 10);
+        let (mut tiles, mut shape, mut n) = (0, [0; 3], 8);
+        let mut packed = PackedMips { standard: 0, packed: 0, tiles: 0, start: 0 };
+        let mut subs: Vec<SubresourceTiling> = (0..8)
+            .map(|_| SubresourceTiling { width: 0, height: 0, depth: 0, start: 0 })
+            .collect();
+        assert_eq!(
+            tiling_fn(c3d, &mut tiles, &mut packed, &mut shape, &mut n, 0, subs.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(shape, [32, 32, 16]);
+        assert!(tiles >= 1);
+        assert_eq!(packed.standard as u32, l3d.plane[0].standard_mips);
+        assert_eq!(packed.packed as u32, l3d.plane[0].tail_mips);
+        assert_eq!(n, packed.standard as u32);
+        assert_eq!((subs[0].width, subs[0].height, subs[0].depth), (2, 2, 2));
+        slot::<extern "system" fn(This) -> u32>(c3d, 1)(c3d);
+    }
+
+    #[test]
+    fn hardware_version_selects_pipe_config() {
+        let _guard = HW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let d = desc(256, 256, 1, 41, 0x11b);
+
+        XGSetHardwareVersion(4);
+        let c_s = create(&d);
+        let off_s = slot::<Offset>(c_s, 6)(c_s, 0, 0, 128, 0, 0, 0, std::ptr::null_mut());
+        slot::<extern "system" fn(This) -> u32>(c_s, 1)(c_s);
+
+        XGSetHardwareVersion(5);
+        let c_x = create(&d);
+        let off_x = slot::<Offset>(c_x, 6)(c_x, 0, 0, 128, 0, 0, 0, std::ptr::null_mut());
+        slot::<extern "system" fn(This) -> u32>(c_x, 1)(c_x);
+
+        assert_ne!(off_s, off_x, "Lockhart (4) and Anaconda (5) must use distinct pipe configs");
+        assert_eq!(off_x, 65536 + 0x8100);
+        HARDWARE_VERSION.store(HW_UNSET, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn custom_pitch_export_and_depth_usage_with_mips() {
+        let linear = desc(100, 16, 1, 28, 0x100);
+        let mut c = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputerWithPitch(&linear, 1024, &mut c), S_OK);
+        // SAFETY: plain data, filled by GetResourceLayout.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get_layout: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get_layout(c, &mut *l), S_OK);
+        assert_eq!(l.plane[0].mips[0].pitch_bytes, 1024);
+        assert_eq!(l.size, 1024 * 16);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+
+        // Invalid custom pitch is rejected.
+        assert_eq!(XGCreateTextureComputerWithPitch(&linear, 300, &mut c), E_INVALIDARG);
+
+        // Plane 0 is USAGE_DEPTH (7) whenever ALLOW_DEPTH_STENCIL != 0, even with mips > 1.
+        let mut depth = desc(128, 128, 4, 40, 0x118);
+        depth.flags = texture::ALLOW_DEPTH_STENCIL;
+        let cd = create(&depth);
+        // SAFETY: plain data, filled by GetResourceLayout.
+        let mut ld: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get_layout_d: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(cd, 2);
+        assert_eq!(get_layout_d(cd, &mut *ld), S_OK);
+        assert_eq!(ld.planes, 1);
+        assert_eq!(ld.mips, 4);
+        assert_eq!(ld.plane[0].usage, 7);
+        slot::<extern "system" fn(This) -> u32>(cd, 1)(cd);
     }
 }

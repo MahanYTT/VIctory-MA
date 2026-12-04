@@ -95,6 +95,11 @@ const ARENA: u64 = 64 << 20;
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
 const MOST: usize = 3 << 14;
+/// High-water mark (93.75% of [`MOST`]) where bounded LRU eviction begins
+/// reclaiming non-pinned arena pages before hitting the hard ceiling.
+const EVICT_HIGH_WATER: usize = (MOST * 15) / 16;
+/// Maximum number of non-pinned arena pages evicted in one bounded pass.
+const EVICT_BATCH: usize = 256;
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -895,12 +900,15 @@ impl Memory {
             }
             return false;
         }
+        self.reclaim_retired();
+        if self.pages.len() >= EVICT_HIGH_WATER {
+            self.evict_lru_bounded(EVICT_BATCH);
+        }
         if self.pages.len() >= MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
-        self.reclaim_retired();
         if let Some((copy, at)) = self.free.pop() {
             self.hold(page, at, copy);
             return true;
@@ -1017,12 +1025,66 @@ impl Memory {
         self.retiring.push_back((retired_at, held.copy, held.at));
         let entry = self.entry(page);
         // SAFETY: an 8-byte entry of the directory, under the mutex.
-        unsafe {
-            entry.write_volatile(0);
-            entry.add(1).write_volatile(0);
-        }
-        crate::watch::owner_wrote(entry as usize, 8);
+        unsafe { clear_directory_entry(entry) };
         self.sync_page_counts();
+    }
+
+    /// Evicts up to `max_evict` (capped at [`EVICT_BATCH`]) least-recently-used
+    /// non-pinned arena pages, retiring them and reclaiming any completed slots.
+    fn evict_lru_bounded(&mut self, max_evict: usize) -> usize {
+        let victims = select_lru_eviction_candidates(&self.pages, self.frame, max_evict);
+        let evicted = victims.len();
+        for page in victims {
+            self.release(page);
+        }
+        if evicted > 0 {
+            self.reclaim_retired();
+        }
+        evicted
+    }
+
+    /// Immediately invalidates directory entries, arena pages, and packed
+    /// structures overlapping `[at, at + len)` on free or remap rather than
+    /// waiting for the [`SWEEP`]-frame background walk.
+    fn invalidate_range(&mut self, at: usize, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let start = at as u64;
+        let end = start.saturating_add(len as u64);
+        let first_page = start / PAGE;
+        let end_page = end.div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+        if first_page >= end_page {
+            return 0;
+        }
+        let overlapping_packed: Vec<u64> = self
+            .packed
+            .iter()
+            .filter_map(|(&addr, p)| {
+                (addr < end && addr.saturating_add(p.len) > start).then_some(addr)
+            })
+            .collect();
+        for addr in overlapping_packed {
+            self.gone(addr);
+        }
+        let mut invalidated = 0usize;
+        for page in first_page..end_page {
+            self.refused.remove(&page);
+            if self.pages.contains_key(&page) {
+                self.release(page);
+                invalidated += 1;
+            } else {
+                let entry = self.entry(page);
+                // SAFETY: an 8-byte entry of the directory, under the mutex.
+                if unsafe { entry.read() } != 0 {
+                    // SAFETY: an 8-byte entry of the directory, under the mutex.
+                    unsafe { clear_directory_entry(entry) };
+                    invalidated += 1;
+                }
+            }
+        }
+        self.reclaim_retired();
+        invalidated
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -1717,6 +1779,63 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     crate::watch::owner_wrote(entry as usize, 8);
 }
 
+/// Zeroes an 8-byte directory entry (copy number first, then offset) and marks
+/// it dirty for the write watch.
+///
+/// # Safety
+/// `entry` must point to a valid, 4-byte-aligned 8-byte directory entry.
+unsafe fn clear_directory_entry(entry: *mut u32) {
+    // SAFETY: caller guarantees `entry` is a valid 8-byte directory entry.
+    unsafe {
+        entry.write_volatile(0);
+        entry.add(1).write_volatile(0);
+    }
+    crate::watch::owner_wrote(entry as usize, 8);
+}
+
+/// Effective last-use frame of an arena page (`looked == u64::MAX` means the
+/// page has not been swept/brought since `born`).
+fn page_recency(held: &Held) -> u64 {
+    if held.looked == u64::MAX {
+        held.born
+    } else {
+        held.looked.max(held.born)
+    }
+}
+
+/// Whether an arena page is non-pinned and eligible for bounded LRU eviction.
+fn is_evictable_page(held: &Held, frame: u64) -> bool {
+    held.owners == 0
+        && !held.theirs
+        && held.born.saturating_add(YOUNG) < frame
+        && (held.looked == u64::MAX || held.looked.saturating_add(YOUNG) < frame)
+}
+
+/// Selects up to `max_evict.min(EVICT_BATCH)` oldest non-pinned arena pages
+/// for bounded LRU eviction.
+fn select_lru_eviction_candidates(
+    pages: &HashMap<u64, Held>,
+    frame: u64,
+    max_evict: usize,
+) -> Vec<u64> {
+    let limit = max_evict.min(EVICT_BATCH);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(u64, u64, u64)> = pages
+        .iter()
+        .filter_map(|(&page, held)| {
+            is_evictable_page(held, frame).then_some((page_recency(held), held.born, page))
+        })
+        .collect();
+    if candidates.len() > limit {
+        candidates.select_nth_unstable(limit);
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable();
+    candidates.into_iter().map(|(_, _, page)| page).collect()
+}
+
 /// The bytes of a packed structure whose first two dwords these are: the
 /// version (6) with the marks of a bottom level and of one that is packed,
 /// and its size unpacked in 64-byte nodes.
@@ -1933,6 +2052,9 @@ pub(crate) fn ready(
     if builds && crate::host::place::by_address_sources() && asks_size(written, constants, threads) {
         size_page(written[0]);
     }
+    if m.pages.len() >= EVICT_HIGH_WATER {
+        m.evict_lru_bounded(EVICT_BATCH);
+    }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     FAST.note_use(builds);
     let held = |m: &Memory| m.pages.len() as u64;
@@ -2063,6 +2185,14 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+/// Immediately invalidates by-address directory entries and arena pages
+/// overlapping `[at, at + len)` when title memory is freed or remapped.
+#[allow(dead_code)]
+pub(crate) fn invalidate_range(at: usize, len: usize) -> usize {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().map_or(0, |m| m.invalidate_range(at, len))
 }
 
 /// Drops the per-heap slot record when its host view heap is released.
@@ -2709,6 +2839,54 @@ mod tests {
         let mut aba_reheld = base_held();
         aba_reheld.generation = 13;
         assert!(!sweep_page_valid(&aba_reheld, &snap, 20));
+    }
+
+
+    #[test]
+    fn bounded_lru_eviction_picks_oldest_non_pinned_pages_and_respects_bound() {
+        let mut pages = HashMap::new();
+        let make = |born, looked, owners, theirs| Held {
+            at: 0x1000_0000,
+            copy: 0,
+            taken: 1,
+            looked,
+            born,
+            owners,
+            theirs,
+            generation: 1,
+        };
+        let frame = 100;
+        // Pinned: packed owner, theirs flag, young born, young looked.
+        pages.insert(1, make(10, 20, 1, false));
+        pages.insert(2, make(10, 20, 0, true));
+        pages.insert(3, make(97, u64::MAX, 0, false));
+        pages.insert(4, make(10, 96, 0, false));
+        // Evictable with distinct recencies: page 10 (recency 15), page 11 (recency 30), page 12 (recency 50).
+        pages.insert(12, make(5, 50, 0, false));
+        pages.insert(10, make(15, u64::MAX, 0, false));
+        pages.insert(11, make(10, 30, 0, false));
+
+        // Bound of 2 selects strictly the 2 oldest non-pinned pages in LRU order.
+        let victims = select_lru_eviction_candidates(&pages, frame, 2);
+        assert_eq!(victims, vec![10, 11]);
+
+        // Unbounded request still skips all pinned pages and respects EVICT_BATCH.
+        let all_victims = select_lru_eviction_candidates(&pages, frame, EVICT_BATCH + 64);
+        assert_eq!(all_victims, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn clear_directory_entry_zeroes_entry_immediately() {
+        let mut dir = [0u32; 8];
+        // Populate page 1 and page 2 entries with non-zero copy index and offset.
+        dir[2] = 5;
+        dir[3] = 0x1_0000;
+        dir[4] = 6;
+        dir[5] = 0x2_0000;
+        // SAFETY: `dir` has 8 u32s; index 2..4 is a valid 8-byte aligned directory entry.
+        unsafe { clear_directory_entry(dir.as_mut_ptr().add(2)) };
+        assert_eq!((dir[2], dir[3]), (0, 0));
+        assert_eq!((dir[4], dir[5]), (6, 0x2_0000));
     }
 
     #[test]

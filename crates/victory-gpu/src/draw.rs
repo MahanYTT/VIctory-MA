@@ -648,6 +648,9 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// Split per-plane states `(depth_state, stencil_state, stencil_subresource)`
+    /// when a two-plane depth-stencil DSV marks only one plane read-only.
+    depth_split: Option<(u32, u32, u32)>,
     /// Whether `targets` have already been transitioned to `RENDER_TARGET`
     /// since the last `set_targets`, `synced`, or `reset`.
     targets_synced: bool,
@@ -2297,6 +2300,7 @@ impl State {
         self.targets.clear();
         self.depth = 0;
         self.depth_state = 0;
+        self.depth_split = None;
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.topology = 0;
@@ -2346,6 +2350,7 @@ impl State {
         self.targets.clear();
         self.depth = 0;
         self.depth_state = 0;
+        self.depth_split = None;
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.topology = 0;
@@ -2583,11 +2588,13 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_split = None;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             let desc = record.depth_desc(texture);
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, desc.as_ref());
+            self.depth_split = depth_split_planes(texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -3066,19 +3073,34 @@ impl State {
             // if this draw's shaders read the same texture (the write state
             // put it out of the state those views need, and a move to it
             // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+            if let Some((d_state, s_state, stencil_sub)) = self.depth_split {
                 let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
+                let d_eff = if d_state == DEPTH_READ && read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
                 } else {
-                    DEPTH_READ
+                    d_state
+                };
+                let key = d_eff | (s_state << 16);
+                if key != self.last_depth_state {
+                    crate::list::ensure_subresource_state(list, self.depth as This, 0, d_eff);
+                    crate::list::ensure_subresource_state(list, self.depth as This, stencil_sub, s_state);
+                    self.last_depth_state = key;
                 }
             } else {
-                DEPTH_WRITE
-            };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
+                let state = if self.depth_state == DEPTH_READ {
+                    let (tested, read) = TESTED_DEPTH.get();
+                    if read && tested == self.depth {
+                        DEPTH_READ | SHADER_RESOURCE
+                    } else {
+                        DEPTH_READ
+                    }
+                } else {
+                    DEPTH_WRITE
+                };
+                if state != self.last_depth_state {
+                    crate::list::ensure_state(list, self.depth as This, state);
+                    self.last_depth_state = state;
+                }
             }
         }
         true
@@ -7946,6 +7968,39 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     } else {
         DEPTH_WRITE
     }
+}
+
+/// For a two-plane depth-stencil texture whose DSV marks only one plane
+/// read-only (e.g. `READ_ONLY_DEPTH` with writable stencil, or vice versa),
+/// returns `Some((depth_state, stencil_state, stencil_plane_subresource))` so
+/// each plane transitions independently without clobbering its sibling.
+fn depth_split_planes(
+    texture: &ID3D12Resource,
+    desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+) -> Option<(u32, u32, u32)> {
+    const ONE_PLANE: [i32; 2] = [55, 40];
+    let desc = desc?;
+    // SAFETY: live D3D12 texture resource.
+    let res_desc = unsafe { texture.GetDesc() };
+    let format = if desc.Format.0 == 0 {
+        res_desc.Format.0
+    } else {
+        desc.Format.0
+    };
+    if ONE_PLANE.contains(&format) {
+        return None;
+    }
+    let ro_depth = (desc.Flags.0 & D3D12_DSV_FLAG_READ_ONLY_DEPTH.0) != 0;
+    let ro_stencil = (desc.Flags.0 & D3D12_DSV_FLAG_READ_ONLY_STENCIL.0) != 0;
+    if ro_depth == ro_stencil {
+        return None;
+    }
+    let mips = u32::from(res_desc.MipLevels.max(1));
+    let slices = u32::from(res_desc.DepthOrArraySize.max(1));
+    let stencil_sub = mips.saturating_mul(slices);
+    let d_state = if ro_depth { DEPTH_READ } else { DEPTH_WRITE };
+    let s_state = if ro_stencil { DEPTH_READ } else { DEPTH_WRITE };
+    Some((d_state, s_state, stencil_sub))
 }
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's

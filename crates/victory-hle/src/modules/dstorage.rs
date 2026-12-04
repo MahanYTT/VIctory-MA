@@ -22,7 +22,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::NonNull;
@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use victory_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
-use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
+use super::xgameruntime::{E_POINTER, Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
 /// `IDStorageFactoryX2`, the factory interface the title asks for.
@@ -65,12 +65,34 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)`: a closed file handle.
+const E_HANDLE: HRESULT = 0x8007_0006_u32 as i32;
+
+static CURRENT_OPEN_FILES: AtomicU32 = AtomicU32::new(0);
+static MAX_OPEN_FILES: AtomicU32 = AtomicU32::new(0);
+static CUMULATIVE_OPEN_FILES: AtomicU32 = AtomicU32::new(0);
+static STORAGE_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+fn record_file_opened() {
+    let current = CURRENT_OPEN_FILES.fetch_add(1, Ordering::Relaxed) + 1;
+    MAX_OPEN_FILES.fetch_max(current, Ordering::Relaxed);
+    CUMULATIVE_OPEN_FILES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_file_closed() {
+    let _ = CURRENT_OPEN_FILES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
 
 type Out = *mut *mut c_void;
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if [FACTORY, FACTORY_X, FACTORY_X1].contains(&iid) => {
@@ -95,26 +117,49 @@ fn no_interface(out: Out) -> HRESULT {
     E_NOINTERFACE
 }
 
-/// The factory's `QueryInterface`: itself for `IUnknown` and the factory's
-/// id. (The ids of the factory's older levels are not public.)
+trait InterfaceIds {
+    fn supports_iid(&self, iid: &Guid) -> bool;
+}
+
+/// The factory's `QueryInterface`: itself for `IUnknown` and all supported
+/// factory interface versions (`IDStorageFactoryX`, `X1`, `X2`).
 extern "system" fn query_factory(this: Factory, iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY || iid == IUNKNOWN => put(out, this.cast_mut().cast()),
+        Some(&iid) if [IUNKNOWN, FACTORY, FACTORY_X, FACTORY_X1].contains(&iid) => {
+            put(out, this.cast_mut().cast())
+        }
         _ => no_interface(out),
     }
 }
 
 /// `QueryInterface` of our other objects: itself, with a reference, for
-/// `IUnknown`. (Their interface ids are not public.)
-extern "system" fn query_instance<T>(this: *const Instance<T>, iid: *const Guid, out: Out) -> HRESULT {
-    // SAFETY: as above.
-    match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == IUNKNOWN => {
-            add_ref_instance(this);
-            put(out, this.cast_mut().cast())
+/// `IUnknown` and any supported interface id on `T`.
+extern "system" fn query_instance<T: InterfaceIds>(
+    this: *const Instance<T>,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes a GUID (null tolerated).
+    let supported = match unsafe { iid.as_ref() } {
+        Some(&iid) => {
+            // SAFETY: `this` is a live COM instance passed by the caller.
+            let state = &unsafe { &*this }.state;
+            iid == IUNKNOWN || state.supports_iid(&iid)
         }
-        _ => no_interface(out),
+        None => false,
+    };
+    if supported {
+        add_ref_instance(this);
+        put(out, this.cast_mut().cast())
+    } else {
+        no_interface(out)
     }
 }
 
@@ -203,7 +248,22 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, instance: 0, name: kept.clone(), path };
+    // SAFETY: the title passes a GUID (null tolerated).
+    let requested_iid = unsafe { iid.as_ref().copied() };
+    record_file_opened();
+    let file = File {
+        files,
+        instance: 0,
+        name: kept.clone(),
+        path,
+        iid: requested_iid,
+        close_state: Mutex::new(FileCloseState {
+            closed: false,
+            in_flight: 0,
+            counted_open: true,
+        }),
+        close_done: Condvar::new(),
+    };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     // SAFETY: just created by `Instance::create` and not yet shared.
     unsafe { (*file.cast::<Instance<File>>()).state.instance = file as usize };
@@ -233,9 +293,15 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    // SAFETY: the title passes a GUID (null tolerated).
+    let requested_iid = unsafe { iid.as_ref().copied() };
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray {
+            entries,
+            written,
+            iid: requested_iid,
+        },
     );
     put(out, array)
 }
@@ -297,8 +363,27 @@ extern "system" fn create_queue(
     new_queue(desc, iid, out)
 }
 
-fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
-    let name = text(desc.name);
+fn new_queue(mut desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if desc.source_type > 1
+        || !(-1..=2).contains(&desc.priority)
+        || desc.options & !AUTO_SUBMIT_DISABLED != 0
+        || desc.capacity == 0
+    {
+        return E_INVALIDARG;
+    }
+    let owned_name = if desc.name.is_null() {
+        None
+    } else {
+        // SAFETY: a NUL-terminated name from the title.
+        Some(unsafe { CStr::from_ptr(desc.name) }.to_owned())
+    };
+    desc.name = std::ptr::null();
+    let name = owned_name
+        .as_ref()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
     tracing::info!(
         source = desc.source_type,
@@ -322,12 +407,21 @@ fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
     let mut lane = Lane::new(desc.priority, desc.capacity);
     lane.error_event = error_event;
     lane.auto_submit = auto_submit;
+    let priority_idx = lane.priority_idx;
     lanes.lanes.insert(id, lane);
+    let ps = &mut lanes.priority_stats[priority_idx];
+    ps.current_queue_count = ps.current_queue_count.saturating_add(1);
+    ps.max_queue_count = ps.max_queue_count.max(ps.current_queue_count);
+    ps.cumulative_queue_count = ps.cumulative_queue_count.saturating_add(1);
     drop(lanes);
+    // SAFETY: the title passes a GUID (null tolerated).
+    let requested_iid = unsafe { iid.as_ref().copied() };
     let queue = Queue {
         id,
         desc,
+        name: owned_name,
         error_event,
+        iid: requested_iid,
     };
     put(
         out,
@@ -345,14 +439,92 @@ extern "system" fn set_debug_flags(_: Factory, flags: u32) {
     tracing::debug!(flags = format_args!("{flags:#x}"), "dstorage: debug flags (not applied)");
 }
 
-/// `DSTORAGE_STATS`: 0x100 bytes of counters, all zero here.
-// shortcut: no counters are kept; count opened files and requests if a
-// title shows them.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DStoragePriorityStats {
+    current_queue_count: u32,
+    max_queue_count: u32,
+    cumulative_queue_count: u32,
+    total_status_count: u32,
+    total_fence_count: u32,
+    pending_request_count: u32,
+    total_request_count: u32,
+    _pad: u32,
+    total_request_source_byte_count: u64,
+    total_request_destination_byte_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DStorageStats {
+    low_priority_stats: DStoragePriorityStats,
+    normal_priority_stats: DStoragePriorityStats,
+    high_priority_stats: DStoragePriorityStats,
+    realtime_priority_stats: DStoragePriorityStats,
+    current_open_virtual_disk_count: u8,
+    max_open_virtual_disk_count: u8,
+    cumulative_open_virtual_disk_count: u32,
+    pending_storage_request_count: u32,
+    total_storage_request_count: u32,
+    storage_retries: u32,
+    storage_errors: u32,
+    pending_decompression_request_count: u32,
+    total_decompression_request_count: u32,
+    decompression_errors: u32,
+    staging_buffer_stall_count: u32,
+    current_open_file_count: u32,
+    max_open_file_count: u32,
+    cumulative_open_file_count: u32,
+    current_title_memory_usage_bytes: u32,
+    max_title_memory_usage_bytes: u32,
+    error_count: u32,
+}
+
+/// `DSTORAGE_STATS`: 0x100 bytes of live scheduler and file counters.
 extern "system" fn get_stats(_: Factory, out: *mut [u8; 0x100]) {
-    if !out.is_null() {
-        // SAFETY: the title passes room for the structure.
-        unsafe { out.write([0; 0x100]) };
+    if out.is_null() {
+        return;
     }
+    let mut stats = DStorageStats {
+        storage_retries: STORAGE_RETRIES.load(Ordering::Relaxed),
+        current_open_file_count: CURRENT_OPEN_FILES.load(Ordering::Relaxed),
+        max_open_file_count: MAX_OPEN_FILES.load(Ordering::Relaxed),
+        cumulative_open_file_count: CUMULATIVE_OPEN_FILES.load(Ordering::Relaxed),
+        ..DStorageStats::default()
+    };
+    if let Some(scheduler) = scheduler() {
+        let lanes = scheduler.lock();
+        let mut by_prio = lanes.priority_stats;
+        for ps in &mut by_prio {
+            ps.pending_request_count = 0;
+        }
+        for lane in lanes.lanes.values() {
+            let unsubmitted_reads = lane
+                .unsubmitted
+                .iter()
+                .filter(|c| matches!(c, Command::Read(_)))
+                .count();
+            let pending = unsubmitted_reads + lane.reads.len() + lane.running.len();
+            let ps = &mut by_prio[lane.priority_idx];
+            ps.pending_request_count = ps
+                .pending_request_count
+                .saturating_add(u32::try_from(pending).unwrap_or(u32::MAX));
+        }
+        stats.low_priority_stats = by_prio[0];
+        stats.normal_priority_stats = by_prio[1];
+        stats.high_priority_stats = by_prio[2];
+        stats.realtime_priority_stats = by_prio[3];
+        stats.pending_storage_request_count = lanes.pending_storage_requests;
+        stats.total_storage_request_count = lanes.total_storage_requests;
+        stats.storage_errors = lanes.storage_errors;
+        stats.pending_decompression_request_count = lanes.pending_decompression_requests;
+        stats.total_decompression_request_count = lanes.total_decompression_requests;
+        stats.decompression_errors = lanes.decompression_errors;
+        stats.staging_buffer_stall_count = lanes.total_staging_stalls;
+        stats.error_count = lanes.total_errors;
+    }
+    // SAFETY: the title passes room for the 0x100-byte `DSTORAGE_STATS` structure.
+    unsafe { out.cast::<DStorageStats>().write_unaligned(stats) };
 }
 
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
@@ -417,6 +589,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+struct FileCloseState {
+    closed: bool,
+    in_flight: usize,
+    counted_open: bool,
+}
+
 struct File {
     files: Files,
     /// Address of the enclosing `Instance<File>`, removed from `WALLS_FILES` on drop.
@@ -426,10 +604,51 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// Interface GUID requested when this file was opened, for `QueryInterface`.
+    iid: Option<Guid>,
+    /// Tracks explicit `Close()` and active file reads so `Close()` waits for
+    /// in-flight reads to finish and rejects subsequent reads.
+    close_state: Mutex<FileCloseState>,
+    close_done: Condvar,
+}
+
+impl InterfaceIds for File {
+    fn supports_iid(&self, iid: &Guid) -> bool {
+        self.iid.is_some_and(|id| id == *iid)
+    }
+}
+
+struct FileReadGuard<'a>(&'a File);
+
+impl<'a> FileReadGuard<'a> {
+    fn enter(file: &'a File) -> Result<Self, HRESULT> {
+        let mut state = file.close_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(E_HANDLE);
+        }
+        state.in_flight += 1;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileReadGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.close_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.closed && state.in_flight == 0 {
+            self.0.close_done.notify_all();
+        }
+    }
 }
 
 impl Drop for File {
     fn drop(&mut self) {
+        let mut state = self.close_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.counted_open {
+            state.counted_open = false;
+            record_file_closed();
+        }
+        drop(state);
         if self.instance != 0 {
             WALLS_FILES
                 .lock()
@@ -728,11 +947,27 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 
 type FileRef = *const Instance<File>;
 
-/// `IDStorageFileX::Close`: the file may not be used in requests after it.
-/// Reads already running hold it, so the handles close with the last
-/// reference instead.
-extern "system" fn close_file(_: FileRef) {
-    tracing::debug!("dstorage: file closed by the title (handles kept until released)");
+/// `IDStorageFileX::Close`: marks the file closed so subsequent reads fail,
+/// and waits for any in-flight reads on this file to finish.
+extern "system" fn close_file(this: FileRef) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: a file we created and the title still holds.
+    let file = &unsafe { &*this }.state;
+    let mut state = file.close_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.closed = true;
+    if state.counted_open {
+        state.counted_open = false;
+        record_file_closed();
+    }
+    while state.in_flight > 0 {
+        state = file
+            .close_done
+            .wait(state)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    tracing::debug!(path = file.name, "dstorage: file closed by the title");
 }
 
 /// `IDStorageFileX::GetHandle`: a new handle to the file (read access,
@@ -741,8 +976,15 @@ extern "system" fn file_handle(this: FileRef) -> HANDLE {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
     // SAFETY: a file we created and the title still holds.
-    let first = unsafe { &*this }.state.files.first.as_raw_handle();
+    let file = &unsafe { &*this }.state;
+    if file.close_state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+        return std::ptr::null_mut();
+    }
+    let first = file.files.first.as_raw_handle();
     let mut out: HANDLE = std::ptr::null_mut();
     // SAFETY: our own handle, duplicated within our process.
     let ok = unsafe {
@@ -779,6 +1021,13 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    iid: Option<Guid>,
+}
+
+impl InterfaceIds for StatusArray {
+    fn supports_iid(&self, iid: &Guid) -> bool {
+        self.iid.is_some_and(|id| id == *iid)
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -872,7 +1121,15 @@ static STATUS_VTABLE: Methods<8> = Methods([
 struct Queue {
     id: u64,
     desc: QueueDesc,
+    name: Option<CString>,
     error_event: usize,
+    iid: Option<Guid>,
+}
+
+impl InterfaceIds for Queue {
+    fn supports_iid(&self, iid: &Guid) -> bool {
+        self.iid.is_some_and(|id| id == *iid)
+    }
 }
 
 impl Drop for Queue {
@@ -925,9 +1182,8 @@ impl ErrorRecord {
         record
     }
 
-    /// The record of a failed request, read while it has not completed:
-    /// its name and file are still the title's to read.
-    fn of(request: &Request, hresult: HRESULT) -> ErrorRecord {
+    /// The record of a failed request, read while its `HeldFile` is still alive.
+    fn of(request: &Request, hresult: HRESULT, file_held: bool) -> ErrorRecord {
         let mut record = ErrorRecord {
             hresult,
             command_type: COMMAND_REQUEST,
@@ -940,8 +1196,8 @@ impl ErrorRecord {
         };
         if request.options & MEMORY_SOURCE != 0 {
             record.source = request.source;
-        } else if !request.source.is_null() {
-            // SAFETY: a file object we created; the title keeps it open.
+        } else if file_held && !request.source.is_null() {
+            // SAFETY: `HeldFile` still holds a live reference to this `Instance<File>`.
             let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
             let path = &file.path;
             let n = path.len().min(record.filename.len() - 1);
@@ -1002,11 +1258,22 @@ struct Lanes {
     since: Option<std::time::Instant>,
     /// For [`stuck`]: when each running read started.
     running_since: HashMap<(u64, u64), stuck::Started>,
+    /// Live counters reported by `IDStorageFactoryX1::GetStats`.
+    priority_stats: [DStoragePriorityStats; 4],
+    pending_storage_requests: u32,
+    total_storage_requests: u32,
+    storage_errors: u32,
+    pending_decompression_requests: u32,
+    total_decompression_requests: u32,
+    decompression_errors: u32,
+    total_staging_stalls: u32,
+    total_errors: u32,
 }
 
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
+    priority_idx: usize,
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
@@ -1042,6 +1309,7 @@ struct Job {
     note: Note,
     file: HeldFile,
     staging: u64,
+    source_mismatch: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -1069,6 +1337,15 @@ fn scheduler() -> Option<&'static Scheduler> {
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
+            priority_stats: [DStoragePriorityStats::default(); 4],
+            pending_storage_requests: 0,
+            total_storage_requests: 0,
+            storage_errors: 0,
+            pending_decompression_requests: 0,
+            total_decompression_requests: 0,
+            decompression_errors: 0,
+            total_staging_stalls: 0,
+            total_errors: 0,
         }),
         work: Condvar::new(),
         finished: Condvar::new(),
@@ -1445,31 +1722,45 @@ fn work(scheduler: &'static Scheduler) {
         // With `staging_next`, the staging goes back once the source is
         // read; the rest of the request still runs on this worker.
         let (staging, mut released) = (job.staging, false);
-        let result = execute(&job.request, || {
-            if staging > 0 && staging_next() {
-                let mut lanes = scheduler.lock();
-                lanes.staged -= staging;
-                if std::mem::take(&mut lanes.starved) {
-                    scheduler.work.notify_all();
+        let result = if job.source_mismatch {
+            Err(E_INVALIDARG)
+        } else {
+            execute(&job.request, || {
+                if staging > 0 && staging_next() {
+                    let mut lanes = scheduler.lock();
+                    lanes.staged -= staging;
+                    if std::mem::take(&mut lanes.starved) {
+                        scheduler.work.notify_all();
+                    }
+                    released = true;
                 }
-                released = true;
-            }
-        });
+            })
+        };
         if released {
             job.staging = 0;
         }
         reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
+        if !job.source_mismatch {
+            walls_request(&job.request, &result, started);
+            stream_log::request(&job, started, &result);
+        }
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Build `ErrorRecord` while `job.file` still holds its reference so
+        // `ErrorRecord::of` never dereferences a freed `Instance<File>`.
+        let error = result.err().map(|hr| {
+            (
+                hr,
+                Box::new(ErrorRecord::of(&job.request, hr, job.file.0.is_some())),
+            )
+        });
         // Release the file reference before signaling completion and outside
         // the scheduler lock.
         drop(HeldFile(job.file.0.take()));
         lanes = scheduler.lock();
         lanes.count(&job, started);
-        lanes.finish(job, result);
+        lanes.finish_with_error(job, error);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -1555,15 +1846,28 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (_, read) = lane.reads.front()?;
-        let staging = staging_bytes(&read.request);
+        let staging = if read.source_mismatch {
+            0
+        } else {
+            staging_bytes(&read.request)
+        };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
+            self.total_staging_stalls = self.total_staging_stalls.saturating_add(1);
             return None;
         }
-        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        let (
+            seq,
+            Read {
+                request,
+                note,
+                file,
+                source_mismatch,
+            },
+        ) = lane.reads.pop_front()?;
         lane.running.insert(seq);
-        if stuck::on() {
+        if stuck::on() && !source_mismatch {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
         self.staged += staging;
@@ -1579,6 +1883,7 @@ impl Lanes {
             note,
             file,
             staging,
+            source_mismatch,
         })
     }
 
@@ -1600,7 +1905,18 @@ impl Lanes {
             .map(|(_, id)| id)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish(&mut self, job: Job, result: Result<(), HRESULT>) {
+        let error = result.err().map(|hr| {
+            (
+                hr,
+                Box::new(ErrorRecord::of(&job.request, hr, job.file.0.is_some())),
+            )
+        });
+        self.finish_with_error(job, error);
+    }
+
+    fn finish_with_error(&mut self, job: Job, error: Option<(HRESULT, Box<ErrorRecord>)>) {
         let Job {
             lane: id,
             seq,
@@ -1609,14 +1925,28 @@ impl Lanes {
             staging,
             ..
         } = job;
-        let error = result
-            .err()
-            .map(|hr| (hr, Box::new(ErrorRecord::of(&request, hr))));
-        // Release the file before publishing completion, signalling the error
-        // event, or waking close.
+        // Release any remaining file reference before publishing completion,
+        // signalling the error event, or waking close.
         drop(file);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
+        let is_storage = request.options & MEMORY_SOURCE == 0;
+        let is_decompression = request.options & (ZLIB | BCPACK) != 0;
+        if is_storage {
+            self.pending_storage_requests = self.pending_storage_requests.saturating_sub(1);
+        }
+        if is_decompression {
+            self.pending_decompression_requests =
+                self.pending_decompression_requests.saturating_sub(1);
+        }
+        if let Some((hr, _)) = &error {
+            self.total_errors = self.total_errors.saturating_add(1);
+            if is_decompression && *hr == INVALID_DATA {
+                self.decompression_errors = self.decompression_errors.saturating_add(1);
+            } else if is_storage {
+                self.storage_errors = self.storage_errors.saturating_add(1);
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&id) {
             lane.running.remove(&seq);
             if let Some((hr, record)) = error {
@@ -1645,24 +1975,82 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
+        if lane.closed {
+            return;
+        }
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let priority_idx = lane.priority_idx;
+        let commands = std::mem::take(&mut lane.unsubmitted);
+        for command in commands {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
-                    read.note.submitted(&read.request, early);
-                    lane.reads.push_back((seq, read));
+                    let is_storage = read.request.options & MEMORY_SOURCE == 0;
+                    let is_decompression = read.request.options & (ZLIB | BCPACK) != 0;
+                    let src_bytes = u64::from(read.request.source_size);
+                    let dst_bytes = u64::from(read.request.destination_size);
+                    if !read.source_mismatch {
+                        read.note.submitted(&read.request, early);
+                    }
+                    self.lanes
+                        .get_mut(&id)
+                        .expect("lane exists")
+                        .reads
+                        .push_back((seq, read));
+                    let ps = &mut self.priority_stats[priority_idx];
+                    ps.total_request_count = ps.total_request_count.saturating_add(1);
+                    ps.total_request_source_byte_count =
+                        ps.total_request_source_byte_count.saturating_add(src_bytes);
+                    ps.total_request_destination_byte_count = ps
+                        .total_request_destination_byte_count
+                        .saturating_add(dst_bytes);
+                    if is_storage {
+                        self.pending_storage_requests =
+                            self.pending_storage_requests.saturating_add(1);
+                        self.total_storage_requests =
+                            self.total_storage_requests.saturating_add(1);
+                    }
+                    if is_decompression {
+                        self.pending_decompression_requests =
+                            self.pending_decompression_requests.saturating_add(1);
+                        self.total_decompression_requests =
+                            self.total_decompression_requests.saturating_add(1);
+                    }
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, Mark::Status(status))),
-                Command::Signal(signal) => lane.statuses.push_back((seq, Mark::Signal(signal))),
-                Command::Event(event) => lane.statuses.push_back((seq, Mark::Event(event))),
+                Command::Status(status) => {
+                    self.lanes
+                        .get_mut(&id)
+                        .expect("lane exists")
+                        .statuses
+                        .push_back((seq, Mark::Status(status)));
+                    let ps = &mut self.priority_stats[priority_idx];
+                    ps.total_status_count = ps.total_status_count.saturating_add(1);
+                }
+                Command::Signal(signal) => {
+                    self.lanes
+                        .get_mut(&id)
+                        .expect("lane exists")
+                        .statuses
+                        .push_back((seq, Mark::Signal(signal)));
+                    let ps = &mut self.priority_stats[priority_idx];
+                    ps.total_fence_count = ps.total_fence_count.saturating_add(1);
+                }
+                Command::Event(event) => {
+                    self.lanes
+                        .get_mut(&id)
+                        .expect("lane exists")
+                        .statuses
+                        .push_back((seq, Mark::Event(event)));
+                }
             }
         }
-        lane.flush();
+        if let Some(lane) = self.lanes.get_mut(&id) {
+            lane.flush();
+        }
     }
 }
 
@@ -1670,6 +2058,7 @@ impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
             class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            priority_idx: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1719,10 +2108,12 @@ impl Lane {
             let status = match mark {
                 Mark::Status(status) => status,
                 Mark::Signal(signal) => {
+                    self.failures = self.failures.split_off(&seq);
                     signal_later(signal);
                     continue;
                 }
                 Mark::Event(event) => {
+                    self.failures = self.failures.split_off(&seq);
                     // SAFETY: an event handle the title passed and keeps open.
                     unsafe { SetEvent(event as HANDLE) };
                     continue;
@@ -1759,8 +2150,8 @@ fn staging_bytes(request: &Request) -> u64 {
     }
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// Ends a queue: unsubmitted commands are discarded, while already-submitted
+/// reads, running jobs, and status/signal/event marks drain to completion.
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -1770,22 +2161,33 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    // Drop queued commands (releasing files and status arrays) outside the scheduler lock.
-    let dropped = (
-        std::mem::take(&mut lane.unsubmitted),
-        std::mem::take(&mut lane.reads),
-        std::mem::take(&mut lane.statuses),
-    );
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+    // Drop unsubmitted commands outside the scheduler lock, keeping submitted
+    // reads/running/statuses so they drain cleanly.
+    let dropped_unsubmitted = std::mem::take(&mut lane.unsubmitted);
+    lane.flush();
+    let has_reads = !lane.reads.is_empty();
+    if has_reads {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    drop(dropped_unsubmitted);
+
+    let mut lanes = scheduler.lock();
+    while lanes
+        .lanes
+        .get(&id)
+        .is_some_and(|l| !l.reads.is_empty() || !l.running.is_empty() || !l.statuses.is_empty())
+    {
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    lanes.lanes.remove(&id);
+    if let Some(removed) = lanes.lanes.remove(&id) {
+        let ps = &mut lanes.priority_stats[removed.priority_idx];
+        ps.current_queue_count = ps.current_queue_count.saturating_sub(1);
+    }
     scheduler.finished.notify_all();
-    drop(lanes);
-    drop(dropped);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1816,10 +2218,18 @@ struct Request {
 const ZLIB: u64 = 1;
 /// Bits 1-4: decode BCPack data of this BC format number (0: none).
 const BCPACK: u64 = 0xf << 1;
+/// Bits 5-20: post-decompression shuffle transform (`DSTORAGE_SWIZZLE_MODE`).
+const SWIZZLE_SHIFT: u32 = 5;
+const SWIZZLE_MASK: u64 = 0xffff << SWIZZLE_SHIFT;
+const SWIZZLE_NONE: u16 = 0;
+const SWIZZLE_4K_4K_8K: u16 = 1;
+const SWIZZLE_4K_4K_24K: u16 = 2;
+const SWIZZLE_4K_12K_4K_4K_8K: u16 = 3;
+const SWIZZLE_4K_12K_4K_12K: u16 = 4;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+/// Bit 23: source is an array of 64 KiB physical page numbers (`SourceIsPhysicalPages`).
+const PAGE_SOURCE: u64 = 1 << 23;
 
 const PAGE: usize = 64 * 1024;
 
@@ -1940,6 +2350,7 @@ struct Read {
     request: Request,
     note: Note,
     file: HeldFile,
+    source_mismatch: bool,
 }
 
 impl Read {
@@ -1949,6 +2360,7 @@ impl Read {
             request,
             note,
             file,
+            source_mismatch: false,
         }
     }
 }
@@ -2172,12 +2584,29 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    if this.is_null() {
+        return;
+    }
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read::new(request, note)));
+    // SAFETY: a queue we created and the title still holds.
+    let queue_source_type = unsafe { &*this }.state.desc.source_type;
+    let request_source_type = u64::from(request.options & MEMORY_SOURCE != 0);
+    let source_mismatch = request_source_type != queue_source_type;
+    let read = if source_mismatch {
+        Read {
+            request,
+            note: Note::default(),
+            file: HeldFile(None),
+            source_mismatch: true,
+        }
+    } else {
+        let note = Note::enqueued(&request);
+        Read::new(request, note)
+    };
+    queue(this, Command::Read(read));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2206,6 +2635,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// page 0, or, worse, of the pages the addresses had shown before: their
 /// data went into whatever those pages belonged to by then, and the pages it
 /// was for stayed as they were.
+#[allow(dead_code)]
 fn half_submits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
@@ -2252,8 +2682,8 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    let auto = half_submits() || lane.auto_submit;
-    if auto && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    // Respect `AutoSubmitDisabled` even when `VICTORY_DSTORAGE_HALF=1`.
+    if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
@@ -2302,16 +2732,64 @@ extern "system" fn enqueue_set_event(this: QueueRef, event: HANDLE) {
     queue(this, Command::Event(event as usize));
 }
 
-/// `CancelRequestsWithTag`.
-// shortcut: nothing is cancelled; the requests run and complete as usual,
-// which the console allows for requests already started. Drop the matching
-// unstarted reads (failing them with E_ABORT) if a title waits on a cancel.
-extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
-    tracing::warn!(
-        mask = format_args!("{mask:#x}"),
-        value = format_args!("{value:#x}"),
-        "dstorage: cancel by tag (the requests run to completion)"
-    );
+/// `CancelRequestsWithTag`: removes matching unstarted reads from both
+/// `unsubmitted` and `reads` without recording failures, drops their
+/// `HeldFile`s outside the scheduler lock, flushes newly unblocked marks,
+/// and wakes waiting callers.
+extern "system" fn cancel_with_tag(this: QueueRef, mask: u64, value: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut removed_reads: Vec<Read> = Vec::new();
+    let mut lanes = scheduler.lock();
+    if let Some(lane) = lanes.lanes.get_mut(&id) {
+        let mut kept_unsubmitted = Vec::with_capacity(lane.unsubmitted.len());
+        for command in std::mem::take(&mut lane.unsubmitted) {
+            match command {
+                Command::Read(read) if (read.request.tag & mask) == value => {
+                    removed_reads.push(read);
+                }
+                other => kept_unsubmitted.push(other),
+            }
+        }
+        lane.unsubmitted = kept_unsubmitted;
+
+        let mut cancelled_storage = 0u32;
+        let mut cancelled_decompression = 0u32;
+        let mut kept_reads = VecDeque::with_capacity(lane.reads.len());
+        for (seq, read) in std::mem::take(&mut lane.reads) {
+            if (read.request.tag & mask) == value {
+                if read.request.options & MEMORY_SOURCE == 0 {
+                    cancelled_storage = cancelled_storage.saturating_add(1);
+                }
+                if read.request.options & (ZLIB | BCPACK) != 0 {
+                    cancelled_decompression = cancelled_decompression.saturating_add(1);
+                }
+                removed_reads.push(read);
+            } else {
+                kept_reads.push_back((seq, read));
+            }
+        }
+        lane.reads = kept_reads;
+        lane.flush();
+        lanes.pending_storage_requests = lanes
+            .pending_storage_requests
+            .saturating_sub(cancelled_storage);
+        lanes.pending_decompression_requests = lanes
+            .pending_decompression_requests
+            .saturating_sub(cancelled_decompression);
+        if !removed_reads.is_empty() {
+            scheduler.finished.notify_all();
+        }
+    }
+    drop(lanes);
+    // Drop `HeldFile` references outside the scheduler lock.
+    drop(removed_reads);
 }
 
 /// `GetErrorEvent`: the queue's event, set when one of its requests fails
@@ -2319,8 +2797,35 @@ extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
 /// ours stays set until the record is retrieved, so a title that waits on
 /// it and then retrieves, or polls it, sees each failure once.
 extern "system" fn error_event(this: QueueRef) -> HANDLE {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
     // SAFETY: a queue we created and the title still holds.
-    unsafe { &*this }.state.error_event as HANDLE
+    let event = unsafe { &*this }.state.error_event as HANDLE;
+    if event.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own event handle, duplicated within our process so caller
+    // `CloseHandle` does not close or corrupt the internal event handle.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            event,
+            GetCurrentProcess(),
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: GetErrorEvent failed");
+        return std::ptr::null_mut();
+    }
+    out
 }
 
 /// `RetrieveErrorRecord`: the failures since the last call, how many and
@@ -2367,14 +2872,19 @@ fn queue_info(this: QueueRef) -> (QueueDesc, u16, u16) {
         && let Some(lane) = scheduler.lock().lanes.get(&queue.id)
     {
         empty = lane.capacity.max(2).saturating_sub(lane.entries() + 1);
-        until = if lane.auto_submit || half_submits() {
+        until = if lane.auto_submit {
             (lane.capacity / 2).max(1).saturating_sub(lane.unsubmitted.len())
         } else {
             empty + 1
         };
     }
     let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    (queue.desc, clamp(empty), clamp(until))
+    let mut desc = queue.desc;
+    desc.name = queue
+        .name
+        .as_ref()
+        .map_or(std::ptr::null(), |s| s.as_ptr());
+    (desc, clamp(empty), clamp(until))
 }
 
 /// `Query`: `DSTORAGE_QUEUE_INFO` (a `DSTORAGE_QUEUE_DESC`, then the two
@@ -2429,8 +2939,17 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         );
         hr
     };
-    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
+    if options & !(ZLIB | BCPACK | SWIZZLE_MASK | PAGE_DESTINATION | MEMORY_SOURCE | PAGE_SOURCE)
+        != 0
+    {
         return Err(fail(E_NOTIMPL, "unsupported options"));
+    }
+    if options & PAGE_SOURCE != 0 && options & MEMORY_SOURCE == 0 {
+        return Err(fail(E_INVALIDARG, "physical page source requires memory source"));
+    }
+    let swizzle = ((options & SWIZZLE_MASK) >> SWIZZLE_SHIFT) as u16;
+    if swizzle > SWIZZLE_4K_12K_4K_12K {
+        return Err(fail(E_NOTIMPL, "unsupported swizzle mode"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
@@ -2442,13 +2961,25 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        if swizzle != SWIZZLE_NONE && !size.is_multiple_of(swizzle_tile_size(swizzle)) {
+            return Err(fail(E_INVALIDARG, "unaligned swizzle size"));
+        }
+        return into_destination(request, size, |out| {
+            read_into(request, out)?;
+            if swizzle != SWIZZLE_NONE {
+                unswizzle_in_place(swizzle, &mut out[..size])?;
+            }
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
+    }
+    if swizzle != SWIZZLE_NONE && !size.is_multiple_of(swizzle_tile_size(swizzle)) {
+        return Err(fail(E_INVALIDARG, "unaligned swizzle size"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
-    // The console's order: zlib first, then BCPack.
+    // The console's order: zlib first, then BCPack, then post-decompression swizzle.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::reused(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
@@ -2457,11 +2988,18 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let written = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if swizzle != SWIZZLE_NONE {
+            unswizzle_in_place(swizzle, &mut out[..written])
+                .map_err(|hr| fail(hr, "swizzle"))?;
+        }
+        Ok(written)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2469,6 +3007,51 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         size,
         "dstorage: request done"
     );
+    Ok(())
+}
+
+fn swizzle_tile_size(mode: u16) -> usize {
+    match mode {
+        SWIZZLE_4K_4K_8K => 16 * 1024,
+        SWIZZLE_4K_4K_24K | SWIZZLE_4K_12K_4K_4K_8K | SWIZZLE_4K_12K_4K_12K => 32 * 1024,
+        _ => 1,
+    }
+}
+
+/// Applies the post-decompression DirectStorage shuffle transform in place over
+/// fixed 16 KiB or 32 KiB tiles, re-interleaving planar BCn fields into blocks.
+fn unswizzle_in_place(mode: u16, data: &mut [u8]) -> Result<(), HRESULT> {
+    let (tile, blocks, block_size, fields): (usize, usize, usize, &[usize]) = match mode {
+        SWIZZLE_NONE => return Ok(()),
+        SWIZZLE_4K_4K_8K => (16 * 1024, 2048, 8, &[2, 2, 4]),
+        SWIZZLE_4K_4K_24K => (32 * 1024, 4096, 8, &[1, 1, 6]),
+        SWIZZLE_4K_12K_4K_4K_8K => (32 * 1024, 2048, 16, &[2, 6, 2, 2, 4]),
+        SWIZZLE_4K_12K_4K_12K => (32 * 1024, 2048, 16, &[2, 6, 2, 6]),
+        _ => return Err(E_NOTIMPL),
+    };
+    if !data.len().is_multiple_of(tile) {
+        return Err(E_INVALIDARG);
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut tmp = Scratch::reused(tile);
+    for chunk in data.chunks_exact_mut(tile) {
+        tmp.copy_from_slice(chunk);
+        let mut plane_offset = 0usize;
+        let mut field_offset = 0usize;
+        for &width in fields {
+            let plane_len = blocks * width;
+            let plane = &tmp[plane_offset..plane_offset + plane_len];
+            for b in 0..blocks {
+                let dst = b * block_size + field_offset;
+                let src = b * width;
+                chunk[dst..dst + width].copy_from_slice(&plane[src..src + width]);
+            }
+            plane_offset += plane_len;
+            field_offset += width;
+        }
+    }
     Ok(())
 }
 
@@ -2561,9 +3144,61 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
+/// Reads `out.len()` bytes from a 64 KiB physical page list starting at `offset`
+/// bytes into the first page.
+fn read_physical_pages(list: *const usize, offset: usize, out: &mut [u8]) -> Result<(), HRESULT> {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let len = out.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let pages = page_list(list, offset, len);
+    if !super::xmem::pages_known(&pages, offset, len) {
+        return Err(E_INVALIDARG);
+    }
+    if let Some(mut window) = super::xmem::page_window(&pages, offset, len)
+        && let Some(own) = window.as_own_mut()
+    {
+        out.copy_from_slice(own);
+        return Ok(());
+    }
+    let reserve_size = pages.len().checked_mul(PAGE).ok_or(E_INVALIDARG)?;
+    let mapped = super::xmem::XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        reserve_size,
+        0x2000 | 0x2040_0000, // MEM_RESERVE | MEM_64K_PAGES | MEM_PHYSICAL
+        0,
+        0x04, // PAGE_READWRITE
+    );
+    if mapped.is_null() {
+        return Err(E_OUTOFMEMORY);
+    }
+    let res = super::xmem::XMemMapPhysicalPages(mapped, pages.len(), pages.as_ptr());
+    if res.is_null() {
+        // SAFETY: `mapped` was reserved by `XMemVirtualAlloc` above and not mapped.
+        unsafe { VirtualFree(mapped, 0, MEM_RELEASE) };
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: `XMemMapPhysicalPages` mapped `pages.len() * PAGE` bytes at `mapped`;
+    // `offset + len <= pages.len() * PAGE` by `page_list`'s page count.
+    unsafe {
+        std::ptr::copy_nonoverlapping(mapped.cast::<u8>().add(offset), out.as_mut_ptr(), len);
+    }
+    super::xmem::XMemMapPhysicalPages(mapped, pages.len(), std::ptr::null());
+    // SAFETY: `mapped` was reserved by `XMemVirtualAlloc` and unmapped above.
+    unsafe { VirtualFree(mapped, 0, MEM_RELEASE) };
+    Ok(())
+}
+
 fn read_source(request: &Request) -> Result<Held, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
+        if request.options & PAGE_SOURCE != 0 {
+            let mut bytes = Scratch::reused(size);
+            let offset = (request.offset & 0xffff) as usize;
+            read_physical_pages(request.source.cast(), offset, &mut bytes.bytes)?;
+            return Ok(Held::Scratch(bytes));
+        }
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
@@ -2810,12 +3445,18 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     }
     if request.options & MEMORY_SOURCE != 0 {
         let bytes = out.slice();
+        if request.options & PAGE_SOURCE != 0 {
+            let offset = (request.offset & 0xffff) as usize;
+            return read_physical_pages(request.source.cast(), offset, bytes);
+        }
         // SAFETY: the title's source holds `bytes.len()` bytes until completion.
         bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), bytes.len()) });
         return Ok(());
     }
     // SAFETY: the queued request holds a reference to this file object.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let _in_flight = FileReadGuard::enter(file)?;
+    let files = &file.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let len = out.slice().len();
@@ -2845,6 +3486,7 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         tracing::warn!(%error, offset = request.offset, size = len, done, tries,
             "dstorage: a read of the file failed");
         if tries == READ_RETRIES { break Err(from_win32(&error)); }
+        STORAGE_RETRIES.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
         victory_gpu::kernel_will_write(out.slice().as_ptr() as usize + done, len - done);
@@ -4060,6 +4702,15 @@ mod tests {
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
+            priority_stats: [DStoragePriorityStats::default(); 4],
+            pending_storage_requests: 0,
+            total_storage_requests: 0,
+            storage_errors: 0,
+            pending_decompression_requests: 0,
+            total_decompression_requests: 0,
+            decompression_errors: 0,
+            total_staging_stalls: 0,
+            total_errors: 0,
         }
     }
 
@@ -4722,6 +5373,239 @@ mod tests {
         assert!(read_into(&r, &mut out).is_err());
         void(file, 2);
     }
+
+    #[test]
+    fn failed_request_after_title_releases_file_records_path_without_uaf() {
+        let (dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 32];
+        // Offset past EOF so the request fails after the title drops its own file reference.
+        let r = request(0, out.as_mut_ptr().cast(), 32, file, 1024, 32);
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        // Release the title's reference before submitting; only `HeldFile` keeps `File` alive.
+        void(file, 0x10);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), END_OF_FILE);
+        let (count, record) = retrieve(queue);
+        assert_eq!(count, 1);
+        assert_eq!(record.hresult, END_OF_FILE);
+        let len = record.filename.iter().position(|&c| c == 0).unwrap();
+        let path = String::from_utf16(&record.filename[..len]).unwrap();
+        assert_eq!(std::path::Path::new(&path), dir.path().join("data.bin"));
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn get_error_event_returns_duplicated_handle_safe_to_close() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let (_dir, file) = file_with(&pattern(16));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let first_handle = error_event(queue);
+        assert!(!first_handle.is_null());
+        // Closing the returned handle must not invalidate the queue's internal event.
+        // SAFETY: `GetErrorEvent` returned a duplicated handle owned by the caller.
+        assert_ne!(unsafe { CloseHandle(first_handle) }, 0);
+
+        let second_handle = error_event(queue);
+        assert!(!second_handle.is_null());
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 100, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), END_OF_FILE);
+        assert!(signaled(second_handle));
+        // SAFETY: caller owns the duplicated handle.
+        assert_ne!(unsafe { CloseHandle(second_handle) }, 0);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn enqueue_signal_and_event_prune_prior_error_window() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, MEMORY_SOURCE, 16);
+        // Enqueue an event mark between the failing read and the later status entry.
+        // SAFETY: plain unnamed manual-reset event.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!ev.is_null());
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Event(ev as usize));
+        read(&mut l, 0, MEMORY_SOURCE, 16);
+        let array = status_array(1) as Array;
+        // SAFETY: `status_array(1)` created a valid array with entry 0.
+        unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
+        add_ref_instance(array);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            enqueued: 0,
+        }));
+        l.submit(0, false);
+
+        let first = l.start().unwrap();
+        let second = l.start().unwrap();
+        l.finish(first, Err(INVALID_DATA));
+        assert!(signaled(ev));
+        l.finish(second, Ok(()));
+        // The failure before `Mark::Event` must not bleed into the later status entry.
+        assert_eq!(result(array.cast(), 0), S_OK);
+        // SAFETY: event created above.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(ev) };
+        release(array);
+    }
+
+    #[test]
+    fn cancel_requests_with_tag_drops_unstarted_without_errors() {
+        let data = pattern(128);
+        let (_dir, file) = file_with(&data);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut cancelled_out = [0xAAu8; 32];
+        let mut kept_out = [0u8; 32];
+
+        let mut r1 = request(0, cancelled_out.as_mut_ptr().cast(), 32, file, 0, 32);
+        r1.tag = 0x1001;
+        let mut r2 = request(0, kept_out.as_mut_ptr().cast(), 32, file, 32, 32);
+        r2.tag = 0x2001;
+
+        enqueue(queue, &r1);
+        enqueue(queue, &r2);
+        enqueue_status(queue, array, 0);
+
+        let cancel: extern "system" fn(*mut c_void, u64, u64) = call(queue, 0x38);
+        cancel(queue, 0xF000, 0x1000);
+        void(queue, 0x30);
+
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(cancelled_out, [0xAAu8; 32], "cancelled read did not run");
+        assert_eq!(kept_out, data[32..64], "non-matching read ran");
+        let (count, _) = retrieve(queue);
+        assert_eq!(count, 0, "cancellation records no failure");
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn swizzle_modes_round_trip_all_four_formats() {
+        fn shuffle_tile(mode: u16, interleaved: &[u8]) -> Vec<u8> {
+            let (blocks, block_size, fields): (usize, usize, &[usize]) = match mode {
+                SWIZZLE_4K_4K_8K => (2048, 8, &[2, 2, 4]),
+                SWIZZLE_4K_4K_24K => (4096, 8, &[1, 1, 6]),
+                SWIZZLE_4K_12K_4K_4K_8K => (2048, 16, &[2, 6, 2, 2, 4]),
+                SWIZZLE_4K_12K_4K_12K => (2048, 16, &[2, 6, 2, 6]),
+                _ => unreachable!(),
+            };
+            let mut out = vec![0u8; interleaved.len()];
+            let mut plane_offset = 0usize;
+            let mut field_offset = 0usize;
+            for &width in fields {
+                for b in 0..blocks {
+                    let src = b * block_size + field_offset;
+                    let dst = plane_offset + b * width;
+                    out[dst..dst + width].copy_from_slice(&interleaved[src..src + width]);
+                }
+                plane_offset += blocks * width;
+                field_offset += width;
+            }
+            out
+        }
+
+        for mode in [
+            SWIZZLE_4K_4K_8K,
+            SWIZZLE_4K_4K_24K,
+            SWIZZLE_4K_12K_4K_4K_8K,
+            SWIZZLE_4K_12K_4K_12K,
+        ] {
+            let tile = swizzle_tile_size(mode);
+            // Two consecutive tiles to verify multi-tile handling.
+            let expected = pattern(tile * 2);
+            let mut shuffled = Vec::with_capacity(tile * 2);
+            shuffled.extend_from_slice(&shuffle_tile(mode, &expected[..tile]));
+            shuffled.extend_from_slice(&shuffle_tile(mode, &expected[tile..]));
+            let mut buf = shuffled;
+            assert_eq!(unswizzle_in_place(mode, &mut buf), Ok(()));
+            assert_eq!(buf, expected, "mode {mode} round-trip failed");
+        }
+        // Unaligned length is rejected.
+        let mut short = [0u8; 1024];
+        assert_eq!(unswizzle_in_place(SWIZZLE_4K_4K_8K, &mut short), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn query_interface_supports_factory_levels_and_object_iids() {
+        type Query = extern "system" fn(*mut c_void, *const Guid, Out) -> HRESULT;
+        let f = factory();
+        for iid in [IUNKNOWN, FACTORY, FACTORY_X, FACTORY_X1] {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(call::<Query>(f, 0)(f, &iid, &mut out), S_OK);
+            assert_eq!(out, f);
+        }
+        assert_eq!(call::<Query>(f, 0)(f, &FACTORY, std::ptr::null_mut()), E_POINTER);
+
+        let file_iid = Guid::new(0x1111_2222, 0x3333, 0x4444, [5; 8]);
+        let status_iid = Guid::new(0x2222_3333, 0x4444, 0x5555, [6; 8]);
+        let queue_iid = Guid::new(0x3333_4444, 0x5555, 0x6666, [7; 8]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qi.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let open_fn: extern "system" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
+            call(f, 0x20);
+        let mut file = std::ptr::null_mut();
+        assert_eq!(open_fn(f, wide.as_ptr(), &file_iid, &mut file), S_OK);
+
+        let create_status: extern "system" fn(*mut c_void, u32, *const c_char, *const Guid, Out) -> HRESULT =
+            call(f, 0x28);
+        let mut array = std::ptr::null_mut();
+        assert_eq!(create_status(f, 1, c"s".as_ptr(), &status_iid, &mut array), S_OK);
+
+        let create_q: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(f, 0x50);
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"q".as_ptr(),
+            options: AUTO_SUBMIT_DISABLED,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create_q(f, &desc, &queue_iid, &mut queue), S_OK);
+
+        for (obj, iid) in [(file, file_iid), (array, status_iid), (queue, queue_iid)] {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(call::<Query>(obj, 0)(obj, &iid, &mut out), S_OK);
+            assert_eq!(out, obj);
+            assert_eq!(call::<Query>(obj, 0)(obj, &iid, std::ptr::null_mut()), E_POINTER);
+            void(obj, 0x10); // release QI ref
+        }
+        void(queue, 0x40);
+        void(queue, 0x10);
+        void(array, 0x10);
+        void(file, 0x10);
+    }
+
+    #[test]
+    fn queue_close_drains_submitted_and_file_close_rejects_reads() {
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut out = [0u8; 32];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 32, file, 0, 32));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30); // submit
+        void(queue, 0x40); // close must drain submitted work
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(out, data[..32]);
+
+        // Closing the file rejects subsequent reads.
+        void(file, 0x18); // IDStorageFileX::Close
+        let q2 = new_queue(0);
+        let mut out2 = [0u8; 16];
+        enqueue(q2, &request(0, out2.as_mut_ptr().cast(), 16, file, 0, 16));
+        enqueue_status(q2, array, 1);
+        void(q2, 0x30);
+        assert_eq!(wait(array, 1), E_HANDLE);
+        void(q2, 0x40);
+    }
 }
 
 /// Sizes and offsets as the console lays them out.
@@ -4743,6 +5627,24 @@ mod abi {
             failure_count: 0, hresult: 8, command_type: 12, options: 16, destination: 24,
             destination_size: 32, filename: 36, file_offset: 560, source: 568,
             source_size: 576, tag: 584, name: 592,
+        });
+        assert_layout!(DStoragePriorityStats, 48, {
+            current_queue_count: 0, max_queue_count: 4, cumulative_queue_count: 8,
+            total_status_count: 12, total_fence_count: 16, pending_request_count: 20,
+            total_request_count: 24, total_request_source_byte_count: 32,
+            total_request_destination_byte_count: 40,
+        });
+        assert_layout!(DStorageStats, 256, {
+            low_priority_stats: 0, normal_priority_stats: 48, high_priority_stats: 96,
+            realtime_priority_stats: 144, current_open_virtual_disk_count: 192,
+            max_open_virtual_disk_count: 193, cumulative_open_virtual_disk_count: 196,
+            pending_storage_request_count: 200, total_storage_request_count: 204,
+            storage_retries: 208, storage_errors: 212, pending_decompression_request_count: 216,
+            total_decompression_request_count: 220, decompression_errors: 224,
+            staging_buffer_stall_count: 228, current_open_file_count: 232,
+            max_open_file_count: 236, cumulative_open_file_count: 240,
+            current_title_memory_usage_bytes: 244, max_title_memory_usage_bytes: 248,
+            error_count: 252,
         });
     }
 }

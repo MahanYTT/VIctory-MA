@@ -11203,7 +11203,7 @@ impl Host {
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
-            crate::watch::guard_ahead(&guarded_refreshes(runs));
+            crate::watch::guard_ahead(&batch.guarded_ranges());
             split.part(0);
             next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -14034,7 +14034,7 @@ impl HostList {
                 }
                 batch.flush_copy();
                 batch.fill();
-                batch.title_written();
+                batch.title_written_for_copy();
                 batch.copy = Some((dst, src, len));
                 if !join_copies() {
                     batch.flush_copy();
@@ -14296,22 +14296,6 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// made it again after flights were waited for or settled; and those that
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// The ranges `(start, end)` the steps of `runs` refresh of copies of view memory,
-/// which [`crate::watch::guard_ahead`] guards in one go.
-fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, at, len) = step
-                && shadow.guarded_copy()
-            {
-                out.push((*at, *at + *len));
-            }
-        }
-    }
-    out
-}
 
 pub(crate) fn submission_timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -14628,7 +14612,7 @@ struct Batch {
     /// Spans proven clean (`nothing_new_with == true`) since the last title
     /// write under the active kept write-watch snapshot, so repeated refreshes
     /// skip both epoch checks and `refreshes` queueing.
-    clean: ByCopy<(usize, usize)>,
+    clean: upcheck::CleanSpanCache,
     /// `ahead_snap` holds a live kept snapshot (`watch::light() && !new_batch()
     /// && watch::is_kept()`), enabling early no-op filtering in [`Batch::add`].
     kept_snap: bool,
@@ -15167,8 +15151,13 @@ impl Batch {
     }
 
     fn begin_kept_snap(&mut self) {
-        if crate::watch::light() && !crate::shadow::new_batch() && crate::watch::is_kept() {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        let kept = crate::watch::is_kept();
+        if crate::watch::light() && !crate::shadow::new_batch() && (kept || crate::watch::once()) {
+            if kept {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            } else {
+                self.ahead_snap.clear();
+            }
             self.kept_snap = true;
             if self.refreshes.is_empty() {
                 self.all_filtered = true;
@@ -15244,6 +15233,10 @@ impl Batch {
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
+    fn guarded_ranges(&self) -> Vec<(usize, usize)> {
+        self.spans.iter().filter(|s| s.0.guarded_copy()).map(|s| (s.1, s.2)).collect()
+    }
+
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
@@ -15255,15 +15248,12 @@ impl Batch {
             return;
         }
         if self.kept_snap {
-            if self.clean.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+            if self.clean.contains(key, address, end) {
                 self.noop_skipped += 1;
                 return;
             }
             if shadow.nothing_new_with(&self.ahead_snap, address, len) {
-                self.clean
-                    .entry(key)
-                    .and_modify(|existing| *existing = merge_clean_span(*existing, address, end))
-                    .or_insert((address, end));
+                self.clean.record(key, address, end);
                 self.noop_skipped += 1;
                 return;
             }
@@ -15286,7 +15276,7 @@ impl Batch {
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        self.clean.remove(&key);
+        self.clean.remove(key);
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -15304,7 +15294,8 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let prefiltered = self.all_filtered && self.kept_snap && crate::watch::is_kept();
+        if prefiltered || !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -15350,6 +15341,14 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.clean.clear();
+        self.textures.clear();
+    }
+
+    /// Like [`Batch::title_written`] for `Step::Copy`, deferring clean-span
+    /// invalidation to [`Batch::flush_copy`] so only touched pages are evicted.
+    fn title_written_for_copy(&mut self) {
+        self.flush();
+        self.ahead.clear();
         self.textures.clear();
     }
 
@@ -15584,6 +15583,12 @@ impl Batch {
         let started = std::time::Instant::now();
         if !due.is_empty() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            if crate::watch::light() && !crate::shadow::new_batch() && crate::watch::is_kept() {
+                self.kept_snap = true;
+                if self.refreshes.is_empty() {
+                    self.all_filtered = true;
+                }
+            }
             let ahead_snap = &self.ahead_snap;
             due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
         }
@@ -15641,7 +15646,11 @@ impl Batch {
         if crate::heap_twin::contains(dst as u64, len as u64) {
             crate::heap_twin::wrote_through(dst, len);
         }
-        crate::watch::wrote(dst, len);
+        if crate::watch::wrote_aliased(dst, len) {
+            self.clean.clear();
+        } else {
+            self.clean.invalidate_range(dst, len);
+        }
         if send::own() {
             crate::shadow::send_copied(dst, len);
         }

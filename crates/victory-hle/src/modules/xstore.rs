@@ -278,9 +278,9 @@ extern "system" fn addon_license_count(_: This, block: *mut AsyncBlock, out: *mu
         hr => hr,
     }
 }
-extern "system" fn addon_licenses(_: This, block: *mut AsyncBlock, count: u32, _out: *mut c_void) -> HRESULT {
+extern "system" fn addon_licenses(_: This, block: *mut AsyncBlock, count: u32, out: *mut c_void) -> HRESULT {
     match xasync::XAsyncGetStatus(block, false) {
-        S_OK if count == 0 => S_OK,
+        S_OK if count == 0 || !out.is_null() => S_OK,
         S_OK => E_INVALIDARG,
         hr => hr,
     }

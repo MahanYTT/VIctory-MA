@@ -83,9 +83,19 @@ const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
 const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
 const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
 const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_COHERENT: u32 = 0x0002_0000;
+const PAGE_GRAPHICS_NOCACHE: u32 = 0x0004_0000;
 const PAGE_GRAPHICS_RO_MASK: u32 =
     PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
 const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+const PAGE_GRAPHICS_ALL_MASK: u32 = PAGE_GRAPHICS_NOACCESS
+    | PAGE_GRAPHICS_READONLY
+    | PAGE_GRAPHICS_READWRITE
+    | PAGE_GRAPHICS_EXECUTE
+    | PAGE_GRAPHICS_EXECUTE_READ
+    | PAGE_GRAPHICS_EXECUTE_READWRITE
+    | PAGE_GRAPHICS_COHERENT
+    | PAGE_GRAPHICS_NOCACHE;
 
 const HOST_PAGE: usize = 4096;
 
@@ -137,8 +147,333 @@ fn note_gpu_protection(at: usize, size: usize, asked: u32) {
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// `XMEM_MAPPABLE`: reservation accepts physical page mappings (`XMemMapPhysicalPages`).
+#[allow(dead_code)]
+const XMEM_MAPPABLE: u64 = 0x20;
 /// `XMEM_2MB_ALIGN`: a 2 MiB-aligned address, whatever the page size.
 const ALIGN_2M: u64 = 0x40;
+/// `XMEM_2MB_CLUSTERS`: allocate physical pages as 2 MiB-aligned contiguous runs of 32 × 64 KiB pages.
+const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
+/// Number of 64 KiB pages in a 2 MiB cluster.
+const CLUSTER_PAGES: usize = (2 * MIB) / PAGE;
+/// Number of 4 KiB frames in a 2 MiB cluster (512 = 0x200).
+const CLUSTER_FRAMES: usize = CLUSTER_PAGES * FRAMES;
+
+/// Live title-allocated committed bytes in the GPU-optimal bandwidth class.
+static GPU_OPTIMAL_USED: AtomicUsize = AtomicUsize::new(0);
+/// Live title-allocated committed bytes in the standard bandwidth class.
+static STANDARD_USED: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether `flags` selects the GPU-optimal (graphics) bandwidth class.
+fn is_gpu_optimal_flags(flags: u64) -> bool {
+    flags & GRAPHICS == GRAPHICS
+}
+
+/// Adjusts the live title-allocated byte counter for the chosen bandwidth class.
+fn track_title_bytes(gpu_optimal: bool, add: usize, sub: usize) {
+    let counter = if gpu_optimal { &GPU_OPTIMAL_USED } else { &STANDARD_USED };
+    if add > 0 {
+        counter.fetch_add(add, Ordering::Relaxed);
+    }
+    if sub > 0 {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(sub))
+        });
+    }
+}
+
+fn apply_bandwidth_delta(gpu_opt_delta: isize, std_delta: isize) {
+    if gpu_opt_delta > 0 {
+        track_title_bytes(true, gpu_opt_delta as usize, 0);
+    } else if gpu_opt_delta < 0 {
+        track_title_bytes(true, 0, gpu_opt_delta.unsigned_abs());
+    }
+    if std_delta > 0 {
+        track_title_bytes(false, std_delta as usize, 0);
+    } else if std_delta < 0 {
+        track_title_bytes(false, 0, std_delta.unsigned_abs());
+    }
+}
+
+/// Per-region metadata recorded for `XMemVirtualAlloc`, `VirtualProtect`, and
+/// `VirtualFree` so `XMemVirtualQuery` returns exact console flags, protection,
+/// page-size state bits, and 4CC tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegionMeta {
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    tag: u32,
+    committed: bool,
+}
+
+static REGIONS: LazyLock<RwLock<BTreeMap<usize, RegionMeta>>> =
+    LazyLock::new(Default::default);
+
+/// Removes `[start, end)` from `map`, splitting any partially overlapping
+/// entries so intervals remain non-overlapping. Returns `(removed_gpu_opt,
+/// removed_std, inherited)` where `inherited` is the metadata of the first
+/// overlapping entry (used when committing a sub-range of an existing
+/// reservation).
+fn region_map_carve(
+    map: &mut BTreeMap<usize, RegionMeta>,
+    start: usize,
+    end: usize,
+) -> (usize, usize, Option<RegionMeta>) {
+    let mut removed_gpu_opt = 0usize;
+    let mut removed_std = 0usize;
+    let mut inherited = None;
+    let first = map
+        .range(..=start)
+        .next_back()
+        .filter(|&(&k, m)| k.saturating_add(m.size) > start)
+        .map(|(&k, _)| k);
+    let mut keys: Vec<usize> = first.into_iter().collect();
+    let next_start = start.saturating_add(1);
+    if next_start < end {
+        keys.extend(map.range(next_start..end).map(|(&k, _)| k));
+    }
+    for key in keys {
+        let Some(meta) = map.remove(&key) else { continue };
+        let key_end = key.saturating_add(meta.size);
+        let ov_start = key.max(start);
+        let ov_end = key_end.min(end);
+        let ov_len = ov_end.saturating_sub(ov_start);
+        if inherited.is_none() && ov_len > 0 {
+            inherited = Some(meta);
+        }
+        if meta.committed && ov_len > 0 {
+            if is_gpu_optimal_flags(meta.flags) {
+                removed_gpu_opt = removed_gpu_opt.saturating_add(ov_len);
+            } else {
+                removed_std = removed_std.saturating_add(ov_len);
+            }
+        }
+        if key < start {
+            map.insert(key, RegionMeta { size: start - key, ..meta });
+        }
+        if key_end > end {
+            map.insert(end, RegionMeta { size: key_end - end, ..meta });
+        }
+    }
+    (removed_gpu_opt, removed_std, inherited)
+}
+
+fn region_map_record_alloc(
+    map: &mut BTreeMap<usize, RegionMeta>,
+    base: usize,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> (isize, isize) {
+    let Some((start, aligned_size)) = page_aligned_range(base, size) else {
+        return (0, 0);
+    };
+    let end = start.saturating_add(aligned_size);
+    let (removed_gpu_opt, removed_std, inherited) = region_map_carve(map, start, end);
+    let is_commit_only = kind & MEM_RESERVE == 0 && kind & MEM_COMMIT != 0;
+    let committed = kind & MEM_COMMIT != 0;
+    let meta = if is_commit_only && let Some(prev) = inherited {
+        let effective_flags = if flags & 0xffff_ffff != 0 {
+            flags & 0xffff_ffff
+        } else {
+            prev.flags
+        };
+        let effective_tag = if (flags >> 32) != 0 {
+            (flags >> 32) as u32
+        } else {
+            prev.tag
+        };
+        let page_bits = if kind & PAGES_64K != 0 {
+            kind & PAGES_64K
+        } else {
+            prev.kind & PAGES_64K
+        };
+        RegionMeta {
+            size: aligned_size,
+            kind: (kind & !PAGES_64K) | page_bits,
+            flags: effective_flags,
+            protect,
+            tag: effective_tag,
+            committed: true,
+        }
+    } else {
+        RegionMeta {
+            size: aligned_size,
+            kind,
+            flags: flags & 0xffff_ffff,
+            protect,
+            tag: (flags >> 32) as u32,
+            committed,
+        }
+    };
+    let (added_gpu_opt, added_std) = if meta.committed {
+        if is_gpu_optimal_flags(meta.flags) {
+            (aligned_size, 0)
+        } else {
+            (0, aligned_size)
+        }
+    } else {
+        (0, 0)
+    };
+    map.insert(start, meta);
+    (
+        added_gpu_opt as isize - removed_gpu_opt as isize,
+        added_std as isize - removed_std as isize,
+    )
+}
+
+fn region_map_update_protect(
+    map: &mut BTreeMap<usize, RegionMeta>,
+    base: usize,
+    size: usize,
+    protect: u32,
+) {
+    let Some((start, aligned_size)) = page_aligned_range(base, size) else {
+        return;
+    };
+    let end = start.saturating_add(aligned_size);
+    let first = map
+        .range(..=start)
+        .next_back()
+        .filter(|&(&k, m)| k.saturating_add(m.size) > start)
+        .map(|(&k, _)| k);
+    let mut keys: Vec<usize> = first.into_iter().collect();
+    let next_start = start.saturating_add(1);
+    if next_start < end {
+        keys.extend(map.range(next_start..end).map(|(&k, _)| k));
+    }
+    for key in keys {
+        let Some(meta) = map.remove(&key) else { continue };
+        let key_end = key.saturating_add(meta.size);
+        let ov_start = key.max(start);
+        let ov_end = key_end.min(end);
+        if key < ov_start {
+            map.insert(key, RegionMeta { size: ov_start - key, ..meta });
+        }
+        if ov_start < ov_end {
+            let new_protect = if protect & HOST_PROTECTION != 0 {
+                protect
+            } else {
+                (meta.protect & HOST_PROTECTION) | (protect & PAGE_GRAPHICS_ALL_MASK)
+            };
+            map.insert(
+                ov_start,
+                RegionMeta {
+                    size: ov_end - ov_start,
+                    protect: new_protect,
+                    ..meta
+                },
+            );
+        }
+        if key_end > ov_end {
+            map.insert(ov_end, RegionMeta { size: key_end - ov_end, ..meta });
+        }
+    }
+}
+
+fn region_map_free(
+    map: &mut BTreeMap<usize, RegionMeta>,
+    base: usize,
+    size: usize,
+    kind: u32,
+) -> (isize, isize) {
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    let Some((start, aligned_size)) = page_aligned_range(base, size) else {
+        return (0, 0);
+    };
+    let end = start.saturating_add(aligned_size);
+    if kind & MEM_RELEASE != 0 {
+        let (removed_gpu_opt, removed_std, _) = region_map_carve(map, start, end);
+        return (-(removed_gpu_opt as isize), -(removed_std as isize));
+    }
+    if kind & MEM_DECOMMIT != 0 {
+        let mut removed_gpu_opt = 0usize;
+        let mut removed_std = 0usize;
+        let first = map
+            .range(..=start)
+            .next_back()
+            .filter(|&(&k, m)| k.saturating_add(m.size) > start)
+            .map(|(&k, _)| k);
+        let mut keys: Vec<usize> = first.into_iter().collect();
+        let next_start = start.saturating_add(1);
+        if next_start < end {
+            keys.extend(map.range(next_start..end).map(|(&k, _)| k));
+        }
+        for key in keys {
+            let Some(meta) = map.remove(&key) else { continue };
+            let key_end = key.saturating_add(meta.size);
+            let ov_start = key.max(start);
+            let ov_end = key_end.min(end);
+            if key < ov_start {
+                map.insert(key, RegionMeta { size: ov_start - key, ..meta });
+            }
+            if ov_start < ov_end {
+                let ov_len = ov_end - ov_start;
+                if meta.committed {
+                    if is_gpu_optimal_flags(meta.flags) {
+                        removed_gpu_opt = removed_gpu_opt.saturating_add(ov_len);
+                    } else {
+                        removed_std = removed_std.saturating_add(ov_len);
+                    }
+                }
+                map.insert(
+                    ov_start,
+                    RegionMeta {
+                        size: ov_len,
+                        kind: meta.kind & !MEM_COMMIT,
+                        committed: false,
+                        ..meta
+                    },
+                );
+            }
+            if key_end > ov_end {
+                map.insert(ov_end, RegionMeta { size: key_end - ov_end, ..meta });
+            }
+        }
+        return (-(removed_gpu_opt as isize), -(removed_std as isize));
+    }
+    (0, 0)
+}
+
+fn region_map_lookup(map: &BTreeMap<usize, RegionMeta>, addr: usize) -> Option<RegionMeta> {
+    map.range(..=addr)
+        .next_back()
+        .filter(|&(&start, meta)| addr < start.saturating_add(meta.size))
+        .map(|(_, &meta)| meta)
+}
+
+fn regions_record_alloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    let (gpu_d, std_d) = {
+        let mut map = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        region_map_record_alloc(&mut map, base, size, kind, flags, protect)
+    };
+    apply_bandwidth_delta(gpu_d, std_d);
+}
+
+fn regions_update_protect(base: usize, size: usize, protect: u32) {
+    let mut map = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    region_map_update_protect(&mut map, base, size, protect);
+}
+
+fn regions_free(base: usize, size: usize, kind: u32) {
+    let (gpu_d, std_d) = {
+        let mut map = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        region_map_free(&mut map, base, size, kind)
+    };
+    apply_bandwidth_delta(gpu_d, std_d);
+}
+
+fn regions_lookup(addr: usize) -> Option<RegionMeta> {
+    let map = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    region_map_lookup(&map, addr)
+}
+
+fn is_2mb_reservation(addr: usize) -> bool {
+    regions_lookup(addr).is_some_and(|m| m.kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M)
+}
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// The last address bit the GPU's by-address directory reaches
@@ -568,6 +903,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let _window = base.is_null().then(victory_gpu::title_window::allocating);
     // The title's graphics heap as private memory ([`private_heap`]; only
     // with `VICTORY_HEAP_TWIN=1` and the build's heap known).
+    let requested_kind = kind;
     if base.is_null()
         && flags & ADDRESS_32BIT != 0
         && let Some((heap_kind, heap_size)) = victory_gpu::heap_twin_wanted()
@@ -575,6 +911,7 @@ pub extern "system" fn XMemVirtualAlloc(
         && size == heap_size
         && let Some(at) = private_heap(size)
     {
+        regions_record_alloc(at, size, requested_kind | MEM_COMMIT, flags, protect);
         note_protection(protect, kind, flags, at, size);
         return at as *mut c_void;
     }
@@ -582,13 +919,17 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
         note_gpu_protection(base as usize, size, protect);
         noncoherent_no_back(protect as u64, flags, base as usize, size);
+        regions_record_alloc(base as usize, size, requested_kind, flags, protect);
         return base;
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & ALIGN_2M != 0 {
+        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M
+            || flags & ALIGN_2M != 0
+            || kind & MEM_RESERVE_PLACEHOLDER != 0
+        {
             2 * MIB
         } else {
             0
@@ -599,12 +940,12 @@ pub extern "system" fn XMemVirtualAlloc(
         0 => PAGE_NOACCESS,
         p => p,
     };
-    // A reservation of 64 KiB pages takes physical pages later
-    // (`XMemMapPhysicalPages`); on the host only a placeholder can.
-    // shortcut: committing part of such a reservation later would fail
-    // (the title's 23 calls never do); replace that part of the
-    // placeholder then.
-    let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    // Only mappable 64 KiB / 2 MiB reservations (`XMEM_MAPPABLE`) convert to
+    // host placeholders for `XMemMapPhysicalPages`; non-mappable reservations
+    // remain ordinary reservations so partial `MEM_COMMIT` works.
+    let is_mappable_64k = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    let is_mappable_2m = kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M && kind & MEM_COMMIT == 0;
+    let placeholder = is_mappable_64k || is_mappable_2m;
     if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
         // Part of a placeholder the title split: it stays one.
         // Still record console GPU page-protection bits (e.g.
@@ -614,6 +955,7 @@ pub extern "system" fn XMemVirtualAlloc(
             note_gpu_protection(base as usize, size, asked);
             // (The 32-bit heap's parts are given their protection here.)
             noncoherent_no_back(asked as u64, flags, base as usize, size);
+            regions_record_alloc(base as usize, size, requested_kind, flags, asked);
         }
         return base;
     }
@@ -794,6 +1136,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         noncoherent_no_back(asked as u64, flags, at as usize, size);
+        regions_record_alloc(at as usize, size, requested_kind, flags, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -859,32 +1202,44 @@ pub struct BasicInformation {
     tag: [u8; 4],
 }
 
-// shortcut: every committed page reports graphics memory and no tag, since
-// all of it is GPU-reachable here (the title's BVH builder, the
-// only caller, wants graphics memory); remember the flags of
-// `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
+/// Queries host virtual memory information and overlays console metadata
+/// (`XMemFlags`, `PAGE_GRAPHICS_*`, page-size state bits, and 4CC tags) from
+/// [`REGIONS`].
 pub extern "system" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
     out: *mut BasicInformation,
 ) -> BOOL {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    if out.is_null() {
+        return 0;
+    }
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title.
     materialize_for(address as usize, 1, Touch::TitleCall);
-    // SAFETY: the title passes room for the whole structure; the host
-    // fails on a null one.
+    // SAFETY: checked non-null; the title passes room for the whole structure.
     unsafe {
         if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
         }
         let info = &mut *out;
-        info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS
+        if info.host.State == MEM_FREE {
+            info.flags = 0;
+            info.tag_code = 0;
+            info.tag = [0; 4];
+        } else if let Some(meta) = regions_lookup(address as usize) {
+            info.flags = meta.flags & !ALIGN_2M;
+            info.tag_code = meta.tag;
+            info.tag = meta.tag.to_le_bytes();
+            info.host.Protect |= meta.protect & PAGE_GRAPHICS_ALL_MASK;
+            if meta.kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+                info.host.State |= PAGES_2M;
+            }
         } else {
-            0
-        };
-        info.tag_code = 0;
-        info.tag = [0; 4];
+            info.flags = 0;
+            info.tag_code = 0;
+            info.tag = [0; 4];
+        }
     }
     1
 }
@@ -947,11 +1302,30 @@ fn watched_reservation(layout: Layout) -> *mut c_void {
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
-/// The allocation and free routines the title's exe exports as
-/// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
-/// `XMemFree` call them, for the title's own calls and its middleware's;
-/// the `…Default` exports do not.
+static RUNTIME_ALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_FREE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// `XMemSetAllocationHooks(alloc, free)`: installs runtime allocation and free
+/// hooks used by [`XMemAlloc`] and [`XMemFree`] (pass null to restore defaults).
+pub extern "system" fn XMemSetAllocationHooks(
+    alloc: Option<AllocRoutine>,
+    free: Option<FreeRoutine>,
+) {
+    RUNTIME_ALLOC_HOOK.store(alloc.map_or(0, |f| f as usize), Ordering::Release);
+    RUNTIME_FREE_HOOK.store(free.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+/// The allocation and free routines installed via [`XMemSetAllocationHooks`]
+/// or exported by the title's exe as `__XMemAllocationHooks__`: `XMemAlloc`
+/// and `XMemFree` call them; the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
+    let runtime = [
+        RUNTIME_ALLOC_HOOK.load(Ordering::Acquire),
+        RUNTIME_FREE_HOOK.load(Ordering::Acquire),
+    ];
+    if runtime[0] != 0 || runtime[1] != 0 {
+        return runtime;
+    }
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
         Some(&at) => at,
@@ -1002,6 +1376,16 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// `XALLOC_ATTRIBUTES.dwObjectType` (13 bits at 0).
+const OBJECT_TYPE_MASK: u64 = 0x1fff;
+/// `XALLOC_ATTRIBUTES.dwAllocatorId` (8 bits at 16).
+const ALLOCATOR_ID_SHIFT: u64 = 16;
+const ALLOCATOR_ID_MASK: u64 = 0xff;
+/// D3D platform allocator ID (`eXALLOCAllocatorId_D3D`).
+const ALLOCATOR_ID_D3D: u64 = 128;
+/// D3D12 `Low4GB*` object types that must allocate below 4 GiB.
+const D3D_OBJECT_TYPE_LOW4GB_A: u64 = 23;
+const D3D_OBJECT_TYPE_LOW4GB_B: u64 = 24;
 /// `XALLOC_ATTRIBUTES.MemoryType` (4 bits at 29): 0 is
 /// `XALLOC_MEMTYPE_HEAP_CACHEABLE`, every other type graphics or physical
 /// memory.
@@ -1009,6 +1393,19 @@ const MEMORY_TYPE_SHIFT: u64 = 29;
 /// `XALLOC_ATTRIBUTES.PageSize` (2 bits at 14): `XALLOC_PAGESIZE_2MB`.
 const PAGE_SIZE_SHIFT: u64 = 14;
 const PAGE_SIZE_2MB: u64 = 2;
+
+fn allocator_id(attributes: u64) -> u64 {
+    (attributes >> ALLOCATOR_ID_SHIFT) & ALLOCATOR_ID_MASK
+}
+
+fn object_type(attributes: u64) -> u64 {
+    attributes & OBJECT_TYPE_MASK
+}
+
+fn is_low_4gb_d3d_object(attributes: u64) -> bool {
+    allocator_id(attributes) == ALLOCATOR_ID_D3D
+        && matches!(object_type(attributes), D3D_OBJECT_TYPE_LOW4GB_A | D3D_OBJECT_TYPE_LOW4GB_B)
+}
 
 /// Blocks [`XMemAllocDefault`] took from [`XMemVirtualAlloc`], each a whole
 /// reservation: [`XMemFreeDefault`] releases these and gives the others
@@ -1024,7 +1421,9 @@ fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
 /// [`XMemVirtualAlloc`]: graphics and physical memory types, and 32-bit
 /// addresses; heap memory comes from the host heap.
 fn virtual_block(attributes: u64) -> bool {
-    attributes >> MEMORY_TYPE_SHIFT & 0xf != 0 || attributes & ALLOC_32BIT != 0
+    attributes >> MEMORY_TYPE_SHIFT & 0xf != 0
+        || attributes & ALLOC_32BIT != 0
+        || is_low_4gb_d3d_object(attributes)
 }
 
 /// A block of graphics (or physical, or 32-bit) memory: committed through
@@ -1047,7 +1446,7 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
         return std::ptr::null_mut();
     }
     let mut flags = GRAPHICS;
-    if attributes & ALLOC_32BIT != 0 {
+    if attributes & ALLOC_32BIT != 0 || is_low_4gb_d3d_object(attributes) {
         flags |= ADDRESS_32BIT;
     }
     if align > ALLOCATION_GRANULARITY {
@@ -1094,6 +1493,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         return block.cast();
     }
     victory_gpu::procmem::heap_block(layout.size(), true);
+    track_title_bytes(false, layout.size(), 0);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -1127,6 +1527,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         let user = address.cast::<u8>();
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
         victory_gpu::procmem::heap_block(header.layout.size(), false);
+        track_title_bytes(false, 0, header.layout.size());
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
@@ -1224,10 +1625,12 @@ struct Section {
     window: OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Whether these physical pages were allocated from the GPU-optimal bandwidth class.
+    gpu_optimal: bool,
 }
 
 impl Section {
-    fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
+    fn new(size: usize, pages: usize, dir: Option<&Path>, gpu_optimal: bool) -> io::Result<Self> {
         let backing = if let Some(dir) = dir {
             let file = page_file(dir)?;
             let mut returned = 0;
@@ -1301,6 +1704,7 @@ impl Section {
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            gpu_optimal,
         })
     }
 
@@ -1498,11 +1902,21 @@ impl Pages {
     /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
     /// last given while they fit the title's 21 bits (as before), then the
     /// lowest run of `n` freed ones. `None` if there is no such run.
+    #[allow(dead_code)]
     fn take(&mut self, n: usize) -> Option<usize> {
+        self.take_aligned(n, FRAMES)
+    }
+
+    /// Like [`Pages::take`], aligning the first returned page number to
+    /// `align_frames` (in 4 KiB frame units, e.g. [`CLUSTER_FRAMES`] for 2 MiB
+    /// clusters).
+    fn take_aligned(&mut self, n: usize, align_frames: usize) -> Option<usize> {
         let len = n.checked_mul(FRAMES)?;
-        let end = self.next_page.checked_add(len);
-        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
-            let first = self.next_page;
+        let align = align_frames.max(FRAMES);
+        let first = self.next_page.checked_next_multiple_of(align);
+        if let Some(first) = first
+            && let Some(end) = first.checked_add(len).filter(|&end| end <= PAGE_LIMIT)
+        {
             self.next_page = end;
             return Some(first);
         }
@@ -1512,20 +1926,34 @@ impl Pages {
         });
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
-        free_run(used, len)
+        free_run_aligned(used, len, align)
     }
 }
 
 /// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
 /// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
 /// (sorted).
+#[allow(dead_code)]
 fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
-    let mut start = FIRST_PAGE;
+    free_run_aligned(used, len, FRAMES)
+}
+
+/// Like [`free_run`], enforcing that `start` is a multiple of `align`.
+fn free_run_aligned(
+    used: impl IntoIterator<Item = usize>,
+    len: usize,
+    align: usize,
+) -> Option<usize> {
+    let align = align.max(FRAMES);
+    let mut start = FIRST_PAGE.checked_next_multiple_of(align)?;
     for at in used.into_iter().chain([PAGE_LIMIT]) {
         if at.checked_sub(start).is_some_and(|gap| gap >= len) {
             return Some(start);
         }
-        start = start.max(at.checked_add(FRAMES)?);
+        let next = at.checked_add(FRAMES)?;
+        if next > start {
+            start = next.checked_next_multiple_of(align)?;
+        }
     }
     None
 }
@@ -1704,11 +2132,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    let clusters = flags & XMEM_2MB_CLUSTERS != 0;
+    if clusters && !n.is_multiple_of(CLUSTER_PAGES) {
+        tracing::warn!(n, "XMemAllocatePhysicalPages: XMEM_2MB_CLUSTERS requires count % 32 == 0");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    let gpu_optimal = is_gpu_optimal_flags(flags);
     // The configured directory applies only under Wine. Native Windows
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
+    let section = match Section::new(size, n, dir, gpu_optimal) {
         Ok(section) => Arc::new(section),
         Err(error) => {
             tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
@@ -1746,8 +2182,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         victory_gpu::title_memory_section_committed(section.handle as usize);
     }
     victory_gpu::procmem::section_made(size as u64);
+    let align = if clusters { CLUSTER_FRAMES } else { FRAMES };
     let mut table = page_table_mut();
-    let Some(first) = table.take(n) else {
+    let Some(first) = table.take_aligned(n, align) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
@@ -1765,6 +2202,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    track_title_bytes(gpu_optimal, size, 0);
     if trace_sections() {
         tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
     }
@@ -1791,6 +2229,17 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    let mut freed_gpu_opt = 0usize;
+    let mut freed_std = 0usize;
+    for slice in &gone {
+        if slice.section.gpu_optimal {
+            freed_gpu_opt += PAGE;
+        } else {
+            freed_std += PAGE;
+        }
+    }
+    track_title_bytes(true, 0, freed_gpu_opt);
+    track_title_bytes(false, 0, freed_std);
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {
@@ -2511,17 +2960,53 @@ pub extern "system" fn XMemMapPhysicalPages(
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
+/// Expands 2 MiB cluster-head PFNs into 32 consecutive 64 KiB PFNs per cluster.
+/// Returns `None` if any cluster-head PFN is not 2 MiB-aligned (`CLUSTER_FRAMES`).
+fn expand_2mb_clusters(heads: &[usize]) -> Option<Vec<usize>> {
+    let total = heads.len().checked_mul(CLUSTER_PAGES)?;
+    let mut out = Vec::with_capacity(total);
+    for &head in heads {
+        if !head.is_multiple_of(CLUSTER_FRAMES) {
+            return None;
+        }
+        for k in 0..CLUSTER_PAGES {
+            out.push(head.checked_add(k * FRAMES)?);
+        }
+    }
+    Some(out)
+}
+
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    let is_2m = is_2mb_reservation(base);
+    let n_64k = if is_2m {
+        let Some(expanded_n) = n.checked_mul(CLUSTER_PAGES) else {
+            return std::ptr::null_mut();
+        };
+        expanded_n
+    } else {
+        n
+    };
     // In the private graphics heap ([`private_heap`]): its memory stays, the
     // physical pages the title gives for it stay unused.
-    if in_private_heap(base, n.saturating_mul(PAGE)) {
+    if in_private_heap(base, n_64k.saturating_mul(PAGE)) {
         return address;
     }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let raw_pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let pages = match (is_2m, raw_pages) {
+        (true, Some(heads)) => match expand_2mb_clusters(&heads) {
+            Some(expanded) => Some(expanded),
+            None => {
+                tracing::warn!("XMemMapPhysicalPages: unaligned 2 MiB cluster head, nothing changed");
+                return std::ptr::null_mut();
+            }
+        },
+        (_, raw) => raw,
+    };
+    let n = n_64k;
     // The switch is asked only of mappings into a 32-bit graphics
     // reservation ([`address_order`] reads it once, then).
     if let Some(pages) = &pages
@@ -4434,11 +4919,19 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let (title_limit, title_used) = title_memory();
+    let (title_limit, base_title_used) = title_memory();
+    let gpu_optimal_limit = victory_gpu::console::current().title_memory().0;
+    let physical_pages = page_table().pages.len() as u32;
+    let gpu_optimal_used = GPU_OPTIMAL_USED.load(Ordering::Relaxed).min(gpu_optimal_limit);
+    let standard_used = STANDARD_USED.load(Ordering::Relaxed);
+    let tracked_used = gpu_optimal_used.saturating_add(standard_used).min(title_limit);
+    let title_used = base_title_used.max(tracked_used);
     let stats = WorkingSet {
         title_limit,
         title_used,
-        gpu_optimal_limit: victory_gpu::console::current().title_memory().0,
+        physical_pages,
+        gpu_optimal_limit,
+        gpu_optimal_used,
         ..Default::default()
     };
     // What the title is told, logged at the first asking and at every
@@ -4669,6 +5162,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         // SAFETY: the title's own arguments.
         unsafe { VirtualFree(address, size, kind) }
     };
+    if ok != 0 && !is_placeholder_op && region_size > 0 {
+        regions_free(address as usize, region_size, kind);
+    }
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
@@ -4716,6 +5212,9 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     };
     // The GPU part stands whether or not the CPU's changed: the console reads
     // the bits as the memory's GPU protection.
+    if ok != 0 {
+        regions_update_protect(address as usize, size, protect);
+    }
     note_gpu_protection(address as usize, size, protect);
     ok
 }
@@ -4743,16 +5242,73 @@ pub extern "system" fn XMemPreallocateFreeSpace(_kind: u32, _large: BOOL) -> BOO
     1
 }
 
-/// `XMemCreateWin32Heap(flags, base)`: a host heap with the flags the host
-/// knows (no serialization, exceptions, executable); the XMem memory type
-/// in the others and the base address are not used.
-pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HANDLE {
+/// `XMEM_HEAP_*` creation flags for [`XMemCreateWin32Heap`].
+const XMEM_HEAP_TOOL: u64 = 0x1;
+const XMEM_HEAP_NO_SERIALIZE: u64 = 0x2;
+const XMEM_HEAP_GENERATE_EXCEPTIONS: u64 = 0x4;
+const XMEM_HEAP_CREATE_ENABLE_EXECUTE: u64 = 0x8;
+
+/// `XMemCreateWin32Heap(flags, base)`: parses `XMEM_HEAP_*` flags (returning
+/// `NULL` for tools-memory heaps on a retail console and validating
+/// `baseAddress` alignment) and creates a backing Win32 heap.
+pub extern "system" fn XMemCreateWin32Heap(flags: u64, base: *mut c_void) -> HANDLE {
     use windows_sys::Win32::System::Memory::{
         HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HeapCreate,
     };
-    let known = HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_CREATE_ENABLE_EXECUTE;
-    // SAFETY: a growable heap with flags the host accepts.
-    unsafe { HeapCreate(flags as u32 & known, 0, 0) }
+    if flags & XMEM_HEAP_TOOL != 0 {
+        return std::ptr::null_mut();
+    }
+    if !base.is_null() && !(base as usize).is_multiple_of(PAGE) {
+        return std::ptr::null_mut();
+    }
+    let mut host_flags = 0u32;
+    if flags & XMEM_HEAP_NO_SERIALIZE != 0 {
+        host_flags |= HEAP_NO_SERIALIZE;
+    }
+    if flags & XMEM_HEAP_GENERATE_EXCEPTIONS != 0 {
+        host_flags |= HEAP_GENERATE_EXCEPTIONS;
+    }
+    if flags & XMEM_HEAP_CREATE_ENABLE_EXECUTE != 0 {
+        host_flags |= HEAP_CREATE_ENABLE_EXECUTE;
+    }
+    // SAFETY: a growable heap with translated host flags.
+    unsafe { HeapCreate(host_flags, 0, 0) }
+}
+
+/// Physical memory layout reported by [`XMemGetPhysicalMemoryLayout`].
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemoryLayout {
+    pub version: u32,
+    pub reserved: u32,
+    pub title_bytes: u64,
+    pub gpu_optimal_bytes: u64,
+    pub standard_bytes: u64,
+    pub tools_bytes: u64,
+    pub tools_gpu_optimal_bytes: u64,
+}
+
+/// `XMemGetPhysicalMemoryLayout(layout)`: reports the console model's title
+/// memory split into GPU-optimal and standard pools (no tools memory on retail).
+pub extern "system" fn XMemGetPhysicalMemoryLayout(out: *mut PhysicalMemoryLayout) -> BOOL {
+    if out.is_null() {
+        return 0;
+    }
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let transferred = TRANSFERRED.load(Ordering::Relaxed);
+    let standard = standard.saturating_sub(transferred);
+    let layout = PhysicalMemoryLayout {
+        version: 1,
+        reserved: 0,
+        title_bytes: (gpu_optimal + standard) as u64,
+        gpu_optimal_bytes: gpu_optimal as u64,
+        standard_bytes: standard as u64,
+        tools_bytes: 0,
+        tools_gpu_optimal_bytes: 0,
+    };
+    // SAFETY: checked non-null; caller provides room for `PhysicalMemoryLayout`.
+    unsafe { out.write(layout) };
+    1
 }
 
 /// `XMemGetTitleHeap()`: the process heap.
@@ -4856,6 +5412,15 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
     unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
 }
 
+/// `XMemResumeWriteWatch(base, size)`: host write watch stays active
+/// continuously, so resuming a valid range succeeds immediately.
+pub extern "system" fn XMemResumeWriteWatch(base: *mut c_void, size: usize) -> u32 {
+    if base.is_null() || size == 0 {
+        return u32::MAX;
+    }
+    0
+}
+
 pub(crate) fn materialize_if_lazy(address: usize, len: usize) {
     if len > 0 && (lazy_views() || soft_views() != 0) {
         materialize_for(address, len, Touch::TitleCall);
@@ -4910,8 +5475,11 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemSetWin32HeapName),
             hle_export!(XMemGetWin32HeapName),
             hle_export!(XMemSetOption),
+            hle_export!(XMemGetPhysicalMemoryLayout),
+            hle_export!(XMemSetAllocationHooks),
             hle_export!(XMemGetWriteWatch),
             hle_export!(XMemResetWriteWatch),
+            hle_export!(XMemResumeWriteWatch),
             hle_export!(GlobalMemoryStatusEx),
         ])
         .collect(),
@@ -5083,7 +5651,8 @@ mod tests {
             let (lowest, highest) = address_range(GRAPHICS);
             assert!((lowest..highest).contains(&(p as usize)), "{p:p}");
             let info = query(p);
-            assert_eq!((info.host.State, info.host.AllocationBase), (MEM_COMMIT, p));
+            let expected_state = if page_size == 2 { MEM_COMMIT | PAGES_2M } else { MEM_COMMIT };
+            assert_eq!((info.host.State, info.host.AllocationBase), (expected_state, p));
             assert_eq!(info.flags, GRAPHICS);
             // SAFETY: 3000 bytes were allocated.
             unsafe { p.cast::<u8>().write_bytes(0xab, 3000) };
@@ -5175,8 +5744,8 @@ mod tests {
         assert_eq!(p as usize % (2 * MIB), 0);
         assert!((p as usize) < 1 << 40);
         let info = query(p);
-        assert_eq!(info.host.State, MEM_COMMIT);
-        assert_eq!(info.host.Protect, PAGE_READWRITE);
+        assert_eq!(info.host.State, MEM_COMMIT | PAGES_2M);
+        assert_eq!(info.host.Protect, PAGE_READWRITE | GPU_READ_WRITE);
         assert_eq!(info.flags & GRAPHICS, GRAPHICS);
         // Write-watched, for the GPU side's copies.
         let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
@@ -5242,7 +5811,7 @@ mod tests {
         assert_eq!(mapped, base);
         let committed = query(mapped).host;
         assert_eq!(committed.State, MEM_COMMIT);
-        assert_eq!(committed.Protect, PAGE_READWRITE);
+        assert_eq!(committed.Protect, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE);
         // SAFETY: the first page has been replaced with committed, writable memory.
         unsafe {
             mapped.cast::<u32>().write(7);
@@ -5493,7 +6062,7 @@ mod tests {
     #[test]
     fn file_backed_pages_alias_data_and_the_last_view_owns_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path()), false).unwrap());
         assert!(!section.native_gpu_importable());
         assert_eq!(files_in(dir.path()), 1);
 
@@ -5518,7 +6087,7 @@ mod tests {
     #[test]
     fn file_backed_retained_window_accepts_directstorage_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path()), false).unwrap());
         let slice = Slice {
             section: section.clone(),
             index: 0,
@@ -5544,7 +6113,7 @@ mod tests {
     #[test]
     fn file_backing_lives_until_the_final_page_token() {
         let dir = tempfile::tempdir().unwrap();
-        let section = Arc::new(Section::new(PAGE, 1, Some(dir.path())).unwrap());
+        let section = Arc::new(Section::new(PAGE, 1, Some(dir.path()), false).unwrap());
         let token = Slice {
             section: section.clone(),
             index: 0,
@@ -5560,7 +6129,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let not_a_directory = dir.path().join("regular-file");
         std::fs::write(&not_a_directory, []).unwrap();
-        assert!(Section::new(PAGE, 1, Some(&not_a_directory)).is_err());
+        assert!(Section::new(PAGE, 1, Some(&not_a_directory), false).is_err());
         assert!(not_a_directory.is_file());
     }
 
@@ -5597,7 +6166,7 @@ mod tests {
                 std::ptr::null_mut(),
                 3 * PAGE,
                 MEM_RESERVE | PAGES_64K,
-                0,
+                XMEM_MAPPABLE,
                 PAGE_READWRITE,
             )
         };
@@ -5668,8 +6237,8 @@ mod tests {
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
-        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
@@ -5726,8 +6295,8 @@ mod tests {
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
-        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE) as u64;
         assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
@@ -5762,7 +6331,7 @@ mod tests {
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         let (a, b, c, d) = (reserve(), reserve(), reserve(), reserve());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
@@ -5851,7 +6420,7 @@ mod tests {
         let mut pages = [0usize; 4];
         let mut n = 4;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE) as usize;
         let (pool, heap) = (reserve(), reserve());
         let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
         // What the host has there, not asking the runtime.
@@ -5951,7 +6520,7 @@ mod tests {
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE) as usize;
         let (a, b, c) = (reserve(), reserve(), reserve());
         assert_eq!(map_pages(a as *mut c_void, 2, pages.as_ptr(), false) as usize, a);
         // SAFETY: mapped read-write.
@@ -5985,7 +6554,7 @@ mod tests {
         let mut pages = [0usize; 4];
         let mut n = 4;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         let (a, b, c) = (reserve(), reserve(), reserve());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         // Pages 0-2 in one call and page 3 in another: still one run of
@@ -6061,7 +6630,7 @@ mod tests {
             std::ptr::null_mut(),
             2 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
@@ -6100,14 +6669,14 @@ mod tests {
             std::ptr::null_mut(),
             PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         let b = XMemVirtualAlloc(
             std::ptr::null_mut(),
             PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         // Reserved and never mapped: it shows no page at all.
@@ -6115,7 +6684,7 @@ mod tests {
             std::ptr::null_mut(),
             PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null() && !b.is_null() && !empty.is_null());
@@ -6148,7 +6717,7 @@ mod tests {
             std::ptr::null_mut(),
             PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
@@ -6175,7 +6744,7 @@ mod tests {
             std::ptr::null_mut(),
             3 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
@@ -6217,7 +6786,7 @@ mod tests {
             std::ptr::null_mut(),
             3 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
@@ -6283,7 +6852,7 @@ mod tests {
         let mut pages = [0usize; 6];
         let mut n = 6;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(!a.is_null());
         let (x, y) = (a as usize, a as usize + 3 * PAGE);
         // Two views: one call each.
@@ -6350,7 +6919,7 @@ mod tests {
                 std::ptr::null_mut(),
                 4 * PAGE,
                 MEM_RESERVE | PAGES_64K,
-                0,
+                XMEM_MAPPABLE,
                 PAGE_READWRITE,
             );
             assert!(!a.is_null());
@@ -6392,7 +6961,7 @@ mod tests {
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
         const N: usize = 200;
         let pages = allocate(N);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE) as usize;
         let at = |k: usize| (a + k * PAGE) as *mut c_void;
         let first = |k: usize| at(k).cast::<u64>();
         for round in 0..4_usize {
@@ -6461,7 +7030,7 @@ mod tests {
                 std::ptr::null_mut(),
                 n * PAGE,
                 MEM_RESERVE | PAGES_64K,
-                0,
+                XMEM_MAPPABLE,
                 PAGE_READWRITE,
             )
         };
@@ -6507,7 +7076,7 @@ mod tests {
     #[test]
     fn pages_mapped_again_hold_what_they_held() {
         let pages = allocate(3);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(!a.is_null());
         let at = |k: usize| a.wrapping_byte_add(k * PAGE);
         for round in 0..6_usize {
@@ -6548,7 +7117,7 @@ mod tests {
             std::ptr::null_mut(),
             2 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
+            XMEM_MAPPABLE,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
@@ -6592,7 +7161,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
         let pages = allocate(1024);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE) as usize;
         for mapping in [false, true] {
             let (done, waited, worst, maps) =
                 (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -6676,7 +7245,7 @@ mod tests {
     fn a_mapping_of_the_same_pages_is_left_alone() {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
         let pages = allocate(3);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(!a.is_null());
         let saved = REMAP_SAVED[0].load(Ordering::Relaxed);
         assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
@@ -6691,7 +7260,7 @@ mod tests {
         // The same page at the same address, as a scatter and as a page mapping copy.
         assert_eq!(XMemMapPhysicalPagesScatter([a].as_ptr(), 1, pages.as_ptr()), 1);
         assert_eq!(protection(a), PAGE_READONLY);
-        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
         // SAFETY: the views just mapped, a page each.
         assert!(unsafe { VirtualProtect(b, PAGE, PAGE_READONLY, &mut old) } != 0);
@@ -6769,7 +7338,7 @@ mod tests {
     fn pages_say_where_they_are_mapped() {
         let pages = allocate(3);
         let reserve = |n: usize| {
-            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, XMEM_MAPPABLE, PAGE_READWRITE);
             assert!(!at.is_null());
             at
         };
@@ -6870,6 +7439,250 @@ mod tests {
         assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
         // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+    }
+
+    #[test]
+    fn clusters_2mb_alignment_validation_and_expansion() {
+        // Unaligned count fails and writes 0 to count.
+        let mut bad_n = 31usize;
+        let mut bad_pages = [0usize; 32];
+        assert_eq!(
+            XMemAllocatePhysicalPages(XMEM_2MB_CLUSTERS, &mut bad_n, bad_pages.as_mut_ptr()),
+            0
+        );
+        assert_eq!(bad_n, 0);
+
+        // Allocate 2 clusters (64 x 64 KiB pages = 4 MiB) and verify 2 MiB-aligned contiguous runs.
+        let mut n = 2 * CLUSTER_PAGES;
+        let mut pages = vec![0usize; n];
+        assert_eq!(
+            XMemAllocatePhysicalPages(
+                GRAPHICS | XMEM_2MB_CLUSTERS,
+                &mut n,
+                pages.as_mut_ptr(),
+            ),
+            1
+        );
+        assert_eq!(n, 2 * CLUSTER_PAGES);
+        assert_eq!(pages[0] % CLUSTER_FRAMES, 0);
+        assert_eq!(pages[CLUSTER_PAGES] % CLUSTER_FRAMES, 0);
+        for i in 1..n {
+            assert_eq!(pages[i], pages[i - 1] + FRAMES);
+        }
+
+        // Pure expansion helper rejects unaligned heads and expands aligned heads to 32 slices.
+        assert!(expand_2mb_clusters(&[pages[1]]).is_none());
+        let heads = [pages[0], pages[CLUSTER_PAGES]];
+        let expanded = expand_2mb_clusters(&heads).expect("aligned cluster heads expand");
+        assert_eq!(expanded, pages);
+
+        // Map cluster-head PFNs into a MEM_2MB_PAGES | XMEM_MAPPABLE reservation.
+        let va = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | PAGES_2M,
+            GRAPHICS | XMEM_MAPPABLE,
+            PAGE_READWRITE | PAGE_GRAPHICS_READWRITE,
+        );
+        assert!(!va.is_null());
+        assert_eq!(va as usize % (2 * MIB), 0);
+        assert_eq!(XMemMapPhysicalPages(va, 2, heads.as_ptr()), va);
+        // SAFETY: 4 MiB of mapped physical clusters are readable and writable.
+        unsafe {
+            va.cast::<u32>().write(0x1234_5678);
+            va.cast::<u32>().add((2 * MIB) / 4).write(0x9abc_def0);
+            assert_eq!(va.cast::<u32>().read(), 0x1234_5678);
+            assert_eq!(va.cast::<u32>().add((2 * MIB) / 4).read(), 0x9abc_def0);
+        }
+        // Unmap both 2 MiB clusters via null pages pointer.
+        assert_eq!(XMemMapPhysicalPages(va, 2, std::ptr::null()), va);
+        assert_ne!(title_virtual_free(va, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn free_run_aligned_skips_unaligned_gaps() {
+        let used = [FIRST_PAGE];
+        let got = free_run_aligned(used, CLUSTER_FRAMES, CLUSTER_FRAMES);
+        assert_eq!(got, Some(FIRST_PAGE + CLUSTER_FRAMES));
+    }
+
+    #[test]
+    fn placeholder_enforces_2mb_alignment_and_non_mappable_64k_supports_partial_commit() {
+        let ph = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!ph.is_null());
+        assert_eq!(ph as usize % (2 * MIB), 0, "placeholder must be 2 MiB-aligned");
+        assert_ne!(title_virtual_free(ph, 0, MEM_RELEASE), 0);
+
+        // Regular MEM_RESERVE allows partial MEM_COMMIT inside the reserved window.
+        let res = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!res.is_null());
+        let committed = XMemVirtualAlloc(
+            res,
+            PAGE,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE | PAGE_GRAPHICS_READWRITE,
+        );
+        assert_eq!(committed, res);
+        // SAFETY: first 64 KiB page is committed read-write.
+        unsafe {
+            committed.cast::<u32>().write(0x55aa_55aa);
+            assert_eq!(committed.cast::<u32>().read(), 0x55aa_55aa);
+        }
+        assert_ne!(title_virtual_free(res, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn virtual_query_returns_recorded_metadata_tags_and_protect_updates() {
+        let tag_code = u32::from_le_bytes(*b"MESH");
+        let flags = GRAPHICS | ((tag_code as u64) << 32);
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * MIB,
+            MEM_RESERVE | MEM_COMMIT | PAGES_2M,
+            flags,
+            PAGE_READWRITE | PAGE_GRAPHICS_READONLY,
+        );
+        assert!(!p.is_null());
+        let info = query(p);
+        assert_eq!(info.flags, GRAPHICS);
+        assert_eq!(info.tag_code, tag_code);
+        assert_eq!(info.tag, *b"MESH");
+        assert_eq!(info.host.State, MEM_COMMIT | PAGES_2M);
+        assert_eq!(info.host.Protect, PAGE_READWRITE | PAGE_GRAPHICS_READONLY);
+
+        let mut old = 0u32;
+        assert_ne!(
+            title_virtual_protect(p, PAGE, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE, &mut old),
+            0
+        );
+        let updated = query(p);
+        assert_eq!(updated.host.Protect, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE);
+        assert_eq!(updated.tag, *b"MESH");
+
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        let freed = query(p);
+        assert_eq!(freed.flags, 0);
+        assert_eq!(freed.tag_code, 0);
+        assert_eq!(freed.tag, [0; 4]);
+    }
+
+    #[test]
+    fn region_map_tracks_bandwidth_split_and_partial_decommit() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let mut map = BTreeMap::new();
+        let tag = u32::from_le_bytes(*b"TEX0");
+        let base = 0x1_0000_0000usize;
+        // Reserve 4 pages (uncommitted): 0 bytes charged.
+        assert_eq!(
+            region_map_record_alloc(&mut map, base, 4 * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS | ((tag as u64) << 32), PAGE_NOACCESS),
+            (0, 0)
+        );
+        // Partial commit of 2 pages: +2 * PAGE GPU-optimal, preserves tag & page-size bits.
+        assert_eq!(
+            region_map_record_alloc(&mut map, base, 2 * PAGE, MEM_COMMIT, 0, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE),
+            ((2 * PAGE) as isize, 0)
+        );
+        let meta = region_map_lookup(&map, base + PAGE).unwrap();
+        assert_eq!(meta.flags, GRAPHICS);
+        assert_eq!(meta.tag, tag);
+        assert_eq!(meta.kind & PAGES_64K, PAGES_64K);
+        // Decommit 1 page: -PAGE GPU-optimal.
+        assert_eq!(
+            region_map_free(&mut map, base, PAGE, MEM_DECOMMIT),
+            (-(PAGE as isize), 0)
+        );
+        // Release all 4 pages: remaining 1 committed page subtracted.
+        assert_eq!(
+            region_map_free(&mut map, base, 4 * PAGE, MEM_RELEASE),
+            (-(PAGE as isize), 0)
+        );
+        assert!(region_map_lookup(&map, base).is_none());
+    }
+
+    #[test]
+    fn working_set_reports_physical_pages_and_gpu_optimal_usage() {
+        let mut before = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0, &mut before), 1);
+
+        let mut n = 4usize;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(GRAPHICS, &mut n, pages.as_mut_ptr()), 1);
+
+        let mut during = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0, &mut during), 1);
+        assert!(during.physical_pages >= before.physical_pages + 4);
+        assert!(during.gpu_optimal_used >= before.gpu_optimal_used + 4 * PAGE);
+
+        assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn create_win32_heap_parses_flags_and_validates_base() {
+        assert!(XMemCreateWin32Heap(XMEM_HEAP_TOOL, std::ptr::null_mut()).is_null());
+        assert!(XMemCreateWin32Heap(0, 0x1234usize as *mut c_void).is_null());
+        let h = XMemCreateWin32Heap(XMEM_HEAP_NO_SERIALIZE, std::ptr::null_mut());
+        assert!(!h.is_null());
+        // SAFETY: heap created above.
+        unsafe {
+            assert_ne!(windows_sys::Win32::System::Memory::HeapDestroy(h), 0);
+        }
+    }
+
+    #[test]
+    fn low4gb_d3d_object_types_allocate_below_4gb() {
+        for obj_type in [D3D_OBJECT_TYPE_LOW4GB_A, D3D_OBJECT_TYPE_LOW4GB_B] {
+            let attrs = (ALLOCATOR_ID_D3D << ALLOCATOR_ID_SHIFT) | obj_type;
+            assert!(is_low_4gb_d3d_object(attrs));
+            assert!(virtual_block(attrs));
+            let p = XMemAllocDefault(4096, attrs);
+            assert!(!p.is_null());
+            assert!((p as usize) < (1usize << 32), "Low4GB type {obj_type} must be < 4 GiB: {p:p}");
+            XMemFreeDefault(p, attrs);
+        }
+        // Non-D3D allocator with object type 23 does not force Low4GB.
+        let non_d3d = (1u64 << ALLOCATOR_ID_SHIFT) | D3D_OBJECT_TYPE_LOW4GB_A;
+        assert!(!is_low_4gb_d3d_object(non_d3d));
+        assert!(!virtual_block(non_d3d));
+    }
+
+    #[test]
+    fn missing_xmem_exports_are_registered_and_functional() {
+        let m = module();
+        for name in [
+            "XMemGetPhysicalMemoryLayout",
+            "XMemSetAllocationHooks",
+            "XMemResumeWriteWatch",
+        ] {
+            assert!(
+                m.exports.iter().any(|e| e.name == name),
+                "missing export {name}"
+            );
+        }
+
+        let mut layout = PhysicalMemoryLayout::default();
+        assert_eq!(XMemGetPhysicalMemoryLayout(std::ptr::null_mut()), 0);
+        assert_eq!(XMemGetPhysicalMemoryLayout(&mut layout), 1);
+        assert_eq!(layout.title_bytes, layout.gpu_optimal_bytes + layout.standard_bytes);
+        assert_eq!(layout.tools_bytes, 0);
+
+        let mut buf = [0u8; 64];
+        assert_eq!(XMemResumeWriteWatch(std::ptr::null_mut(), 64), u32::MAX);
+        assert_eq!(XMemResumeWriteWatch(buf.as_mut_ptr().cast(), 0), u32::MAX);
+        assert_eq!(XMemResumeWriteWatch(buf.as_mut_ptr().cast(), buf.len()), 0);
     }
 }
 

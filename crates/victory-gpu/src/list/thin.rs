@@ -128,12 +128,25 @@ enum RootKind {
     Constants,
 }
 
+/// Bitmask covering `len` 32-bit root constants starting at `offset` (`offset + len <= 64`).
+#[inline]
+fn const_mask(offset: usize, len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else if len == MAX_CACHED_CONSTANTS {
+        u64::MAX
+    } else {
+        ((1u64 << len) - 1) << offset
+    }
+}
+
 /// Shadow of one root-parameter table (graphics or compute) on a thin list.
 struct RootSide {
     known: u64,
     kind: [RootKind; ROOT_PARAMS],
     value: [u64; ROOT_PARAMS],
-    constants: Vec<Vec<u32>>,
+    const_known: [u64; ROOT_PARAMS],
+    constants: Option<Box<[[u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]>>,
 }
 
 impl Default for RootSide {
@@ -142,7 +155,8 @@ impl Default for RootSide {
             known: 0,
             kind: [RootKind::None; ROOT_PARAMS],
             value: [0; ROOT_PARAMS],
-            constants: Vec::new(),
+            const_known: [0; ROOT_PARAMS],
+            constants: None,
         }
     }
 }
@@ -169,13 +183,43 @@ impl RootSide {
         true
     }
 
+    /// Fast path for single-dword root constant updates (`Set*Root32BitConstant`).
+    #[inline]
+    fn set_constant(&mut self, slot: u32, offset: u32, value: u32) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        let off = offset as usize;
+        if off >= MAX_CACHED_CONSTANTS {
+            self.known &= !bit;
+            return true;
+        }
+        let cbit = 1u64 << off;
+        let was_consts = self.known & bit != 0 && self.kind[s] == RootKind::Constants;
+        let table = self.constants.get_or_insert_with(|| Box::new([[0u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]));
+        if was_consts && (self.const_known[s] & cbit != 0) && table[s][off] == value {
+            return false;
+        }
+        if !was_consts {
+            self.const_known[s] = 0;
+        }
+        table[s][off] = value;
+        self.const_known[s] |= cbit;
+        self.kind[s] = RootKind::Constants;
+        self.known |= bit;
+        true
+    }
+
     fn set_constants(&mut self, slot: u32, offset: u32, values: &[u32]) -> bool {
         let s = slot as usize;
         if s >= ROOT_PARAMS {
             return true;
         }
         let bit = 1u64 << s;
-        let Some(end) = (offset as usize).checked_add(values.len()) else {
+        let off = offset as usize;
+        let Some(end) = off.checked_add(values.len()) else {
             self.known &= !bit;
             return true;
         };
@@ -183,21 +227,18 @@ impl RootSide {
             self.known &= !bit;
             return true;
         }
-        if self.constants.is_empty() {
-            self.constants.resize_with(ROOT_PARAMS, Vec::new);
-        }
-        let buf = &mut self.constants[s];
+        let mask = const_mask(off, values.len());
         let was_consts = self.known & bit != 0 && self.kind[s] == RootKind::Constants;
-        if was_consts && buf.len() >= end && buf[offset as usize..end] == *values {
+        let table = self.constants.get_or_insert_with(|| Box::new([[0u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]));
+        let buf = &mut table[s];
+        if was_consts && (self.const_known[s] & mask == mask) && buf[off..end] == *values {
             return false;
         }
         if !was_consts {
-            buf.clear();
+            self.const_known[s] = 0;
         }
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf[offset as usize..end].copy_from_slice(values);
+        buf[off..end].copy_from_slice(values);
+        self.const_known[s] |= mask;
         self.kind[s] = RootKind::Constants;
         self.known |= bit;
         true
@@ -206,7 +247,6 @@ impl RootSide {
 
 /// Shadow of a thin list's guest-recorded state across piece splits, cleared
 /// on list reset / `ClearState` / abandon.
-#[derive(Default)]
 struct FrontState {
     pipeline: Option<u64>,
     topology: Option<u32>,
@@ -218,13 +258,41 @@ struct FrontState {
     heaps_len: u8,
     heaps: [usize; MAX_CACHED_HEAPS],
     viewports_set: bool,
-    viewports: Vec<u8>,
+    viewports_len: u16,
+    viewports: [u8; MAX_CACHED_VIEWPORT_BYTES],
     scissors_set: bool,
-    scissors: Vec<u8>,
+    scissors_len: u16,
+    scissors: [u8; MAX_CACHED_SCISSOR_BYTES],
     index: Option<IndexView>,
     vertex_known: u32,
     vertex: [VertexView; 32],
     roots: [RootSide; 2],
+}
+
+impl Default for FrontState {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            topology: None,
+            stencil_ref: None,
+            depth_bounds: None,
+            sample_mask: None,
+            blend_factor: None,
+            heaps_set: false,
+            heaps_len: 0,
+            heaps: [0; MAX_CACHED_HEAPS],
+            viewports_set: false,
+            viewports_len: 0,
+            viewports: [0; MAX_CACHED_VIEWPORT_BYTES],
+            scissors_set: false,
+            scissors_len: 0,
+            scissors: [0; MAX_CACHED_SCISSOR_BYTES],
+            index: None,
+            vertex_known: 0,
+            vertex: [VertexView::default(); 32],
+            roots: [RootSide::default(), RootSide::default()],
+        }
+    }
 }
 
 impl FrontState {
@@ -238,7 +306,9 @@ impl FrontState {
         self.heaps_set = false;
         self.heaps_len = 0;
         self.viewports_set = false;
+        self.viewports_len = 0;
         self.scissors_set = false;
+        self.scissors_len = 0;
         self.index = None;
         self.vertex_known = 0;
         self.roots[0].clear();
@@ -312,6 +382,11 @@ impl FrontState {
     }
 
     #[inline]
+    fn constant(&mut self, compute: bool, slot: u32, offset: u32, value: u32) -> bool {
+        self.roots[usize::from(compute)].set_constant(slot, offset, value)
+    }
+
+    #[inline]
     fn constants(&mut self, compute: bool, slot: u32, offset: u32, values: &[u32]) -> bool {
         self.roots[usize::from(compute)].set_constants(slot, offset, values)
     }
@@ -345,30 +420,34 @@ impl FrontState {
         true
     }
 
+    #[inline]
     fn viewports(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_CACHED_VIEWPORT_BYTES {
+        let len = bytes.len();
+        if len > MAX_CACHED_VIEWPORT_BYTES {
             self.viewports_set = false;
             return true;
         }
-        if self.viewports_set && self.viewports.as_slice() == bytes {
+        if self.viewports_set && self.viewports_len as usize == len && &self.viewports[..len] == bytes {
             return false;
         }
-        self.viewports.clear();
-        self.viewports.extend_from_slice(bytes);
+        self.viewports[..len].copy_from_slice(bytes);
+        self.viewports_len = len as u16;
         self.viewports_set = true;
         true
     }
 
+    #[inline]
     fn scissors(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_CACHED_SCISSOR_BYTES {
+        let len = bytes.len();
+        if len > MAX_CACHED_SCISSOR_BYTES {
             self.scissors_set = false;
             return true;
         }
-        if self.scissors_set && self.scissors.as_slice() == bytes {
+        if self.scissors_set && self.scissors_len as usize == len && &self.scissors[..len] == bytes {
             return false;
         }
-        self.scissors.clear();
-        self.scissors.extend_from_slice(bytes);
+        self.scissors[..len].copy_from_slice(bytes);
+        self.scissors_len = len as u16;
         self.scissors_set = true;
         true
     }
@@ -520,10 +599,10 @@ impl Front {
             plain_op::GRAPHICS_TABLE => args.get(1).is_none_or(|&h| self.state.table(false, args[0] as u32, h)),
             plain_op::COMPUTE_CONSTANT => args
                 .get(2)
-                .is_none_or(|&off| self.state.constants(true, args[0] as u32, off as u32, &[args[1] as u32])),
+                .is_none_or(|&off| self.state.constant(true, args[0] as u32, off as u32, args[1] as u32)),
             plain_op::GRAPHICS_CONSTANT => args
                 .get(2)
-                .is_none_or(|&off| self.state.constants(false, args[0] as u32, off as u32, &[args[1] as u32])),
+                .is_none_or(|&off| self.state.constant(false, args[0] as u32, off as u32, args[1] as u32)),
             plain_op::COMPUTE_VIEW => args.get(1).is_none_or(|&a| self.state.view(true, args[0] as u32, a)),
             plain_op::GRAPHICS_VIEW => args.get(1).is_none_or(|&a| self.state.view(false, args[0] as u32, a)),
             plain_op::SET_PIPELINE => args.first().is_none_or(|&p| self.state.pipeline(p)),
@@ -550,6 +629,9 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() < CHUNK + 256 {
+            self.words = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        }
         let recording = Arc::new(Recording::new(kind));
         {
             let mut live = held(&LIVE);
@@ -625,6 +707,7 @@ impl Front {
             self.repeats += 1;
             return;
         }
+        self.words.reserve(1 + args.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -639,19 +722,36 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
+        let mut payload_words = args.len();
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+            payload_words += blob.len().div_ceil(8);
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
+        let total = 1 + payload_words;
+        let at = self.words.len();
+        self.words.reserve(total);
+        // SAFETY: `reserve(total)` guarantees `capacity >= at + total`; we write
+        // every word in `at..at + total` (header, `args`, and each blob's words
+        // with trailing padding zeroed before `copy_nonoverlapping`) before
+        // updating `len` to `at + total`.
+        unsafe {
+            let base = self.words.as_mut_ptr().add(at);
+            base.write(op | (payload_words as u64) << 16);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), base.add(1), args.len());
+            let mut cursor = 1 + args.len();
+            for blob in blobs {
+                let n_bytes = blob.len();
+                if n_bytes == 0 {
+                    continue;
+                }
+                let n_words = n_bytes.div_ceil(8);
+                if n_bytes & 7 != 0 {
+                    base.add(cursor + n_words - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), base.add(cursor).cast::<u8>(), n_bytes);
+                cursor += n_words;
+            }
+            self.words.set_len(at + total);
+        }
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -798,22 +898,69 @@ impl Recording {
         }
     }
 
-    /// Translates what there is.
+    /// Translates what there is, popping subsequent chunks under the same
+    /// lock that records completion and flushing [`STATS`] once per run.
     fn run(&self) {
-        loop {
-            let (chunk, back) = {
-                let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
-                    return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+        let (mut chunk, back) = {
+            let mut inner = held(&self.inner);
+            let Some(chunk) = inner.chunks.pop_front() else {
+                inner.scheduled = false;
+                return;
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
+            }
+            (chunk, inner.back as This)
+        };
+        let (mut total_calls, mut total_us) = (0u64, 0u64);
+        loop {
+            let (calls, us, closed) = self.translate_chunk(back, &chunk);
+            total_calls += calls;
+            total_us += us;
+            let (next_chunk, finished) = {
+                let mut inner = held(&self.inner);
+                inner.kept.push(chunk);
+                inner.translated += 1;
+                if inner.waiters > 0 {
+                    self.moved.notify_all();
+                }
+                #[cfg(feature = "diagnostics")]
+                if repeat::on() {
+                    inner.us += us;
+                }
+                let finished = if closed {
+                    inner.closed = true;
+                    let kept = std::mem::take(&mut inner.kept);
+                    crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    let rec_us = std::mem::take(&mut inner.us);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let rec_us = 0u64;
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    Some((kept, rec_us))
+                } else {
+                    None
+                };
+                let next = inner.chunks.pop_front();
+                if next.is_none() {
+                    inner.scheduled = false;
+                }
+                (next, finished)
+            };
+            if let Some((kept, rec_us)) = finished {
+                self.finish_closed(kept, rec_us);
+            }
+            match next_chunk {
+                Some(next) => chunk = next,
+                None => break,
+            }
+        }
+        if total_calls != 0 {
+            STATS[0].fetch_add(total_calls, Relaxed);
+        }
+        if total_us != 0 {
+            STATS[1].fetch_add(total_us, Relaxed);
         }
     }
 
@@ -842,8 +989,9 @@ impl Recording {
         self.translated(words, closed, false);
     }
 
-    /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    /// Translates one stream chunk and returns `(calls, elapsed_us, closed)`.
+    #[inline]
+    fn translate_chunk(&self, back: This, stream: &[u64]) -> (u64, u64, bool) {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
@@ -851,7 +999,27 @@ impl Recording {
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
-        let us = began.elapsed().as_micros() as u64;
+        (calls, began.elapsed().as_micros() as u64, closed)
+    }
+
+    /// Post-lock cleanup once a recording has translated its closing chunk.
+    fn finish_closed(&self, kept: Vec<Vec<u64>>, _us: u64) {
+        #[cfg(feature = "diagnostics")]
+        if repeat::on() {
+            repeat::closed(&kept, _us);
+        }
+        give_back(kept);
+        STATS[2].fetch_add(1, Relaxed);
+        // (Not in the tests, which have no line.)
+        #[cfg(test)]
+        let _ = crate::queue::line_moved;
+        #[cfg(not(test))]
+        crate::queue::line_moved();
+    }
+
+    /// [`translate`] of a stream, counted; whether it closed the list.
+    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let (calls, us, closed) = self.translate_chunk(back, stream);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -877,20 +1045,12 @@ impl Recording {
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
             let us = std::mem::take(&mut inner.us);
+            #[cfg(not(feature = "diagnostics"))]
+            let us = 0u64;
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
-            #[cfg(feature = "diagnostics")]
-            if repeat::on() {
-                repeat::closed(&kept, us);
-            }
-            give_back(kept);
-            STATS[2].fetch_add(1, Relaxed);
-            // (Not in the tests, which have no line.)
-            #[cfg(test)]
-            let _ = crate::queue::line_moved;
-            #[cfg(not(test))]
-            crate::queue::line_moved();
+            self.finish_closed(kept, us);
         }
     }
 }
@@ -1067,6 +1227,7 @@ impl Word for f32 {
 /// Whether repeated state calls are left out of the stream: follows
 /// `VICTORY_THIN_COALESCE` when explicitly set (`0` or empty turns it off),
 /// and otherwise follows `VICTORY_STATE_CACHE` (`crate::rootcache::on()`).
+#[inline]
 fn coalesce() -> bool {
     static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
     let explicit = *EXPLICIT.get_or_init(|| {
@@ -1104,10 +1265,14 @@ macro_rules! plain {
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
                 $(plain_op::$op => {
-                    let mut words = w.iter();
-                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
-                    let _ = words;
-                    $was(list $(, $a)*);
+                    if let [$($a),*, ..] = *w {
+                        $was(list $(, Word::unword($a))*);
+                    } else {
+                        let mut words = w.iter();
+                        $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
+                        let _ = words;
+                        $was(list $(, $a)*);
+                    }
                 })*
                 _ => return false,
             }
@@ -1263,14 +1428,26 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
 
 /// A view's record as it is now (zeros for no view), so that its slot may be
 /// written again: the copy stands for the handle.
-fn record(handle: u64) -> [u64; RECORD] {
-    let mut words = [0u64; RECORD];
-    if handle != 0 {
-        // SAFETY: a descriptor slot the title passes (they are larger).
+#[inline]
+fn copy_record(dst: &mut [u64], handle: u64) {
+    debug_assert!(dst.len() >= RECORD);
+    if handle == 0 {
+        dst[..RECORD].fill(0);
+    } else {
+        if size_of::<RtvRecord>() & 7 != 0 {
+            dst[RECORD - 1] = 0;
+        }
+        // SAFETY: `dst` has at least `RECORD` `u64`s (`>= size_of::<RtvRecord>()` bytes),
+        // and `handle` points to a descriptor slot passed by the title (they are larger).
         unsafe {
-            std::ptr::copy_nonoverlapping(handle as *const u8, words.as_mut_ptr().cast(), size_of::<RtvRecord>())
+            std::ptr::copy_nonoverlapping(handle as *const u8, dst.as_mut_ptr().cast(), size_of::<RtvRecord>())
         };
     }
+}
+
+fn record(handle: u64) -> [u64; RECORD] {
+    let mut words = [0u64; RECORD];
+    copy_record(&mut words, handle);
     words
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
@@ -1511,9 +1688,9 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
             }
         };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        copy_record(&mut records[i * RECORD..(i + 1) * RECORD], handle);
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    copy_record(&mut records[count * RECORD..(count + 1) * RECORD], depth);
     let records = &records[..(count + 1) * RECORD];
     front(this).put_with(
         TARGETS,
@@ -1616,19 +1793,34 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let share = super::wait_share();
+    let mut quiet_armed = false;
     let _quiet = share.then(|| {
         super::QUIET.set(Some(0));
         Quiet
     });
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let head = stream[i];
+        let (op, len) = (head & 0xffff, (head >> 16) as usize);
         let Some((w, next)) = stream_payload(stream, i, len) else {
             break;
         };
         i = next;
         calls += 1;
-        if calls % 64 == 0 {
+        if !skip && (calls & 63) == 0 {
             skip = left();
+        }
+        // Fast path for the common case: active recording executing a plain command.
+        if !skip && op < Plain::END as u64 {
+            if share {
+                if waits(op) {
+                    quiet_armed = true;
+                } else if quiet_armed && !binds_only(op) {
+                    super::QUIET.set(Some(0));
+                    quiet_armed = false;
+                }
+            }
+            run_plain(op, list, w);
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -1641,8 +1833,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
-            if share {
+            if share && quiet_armed {
                 super::QUIET.set(Some(0));
+                quiet_armed = false;
             }
             // (A recording let go of drops it unrun.)
             if !skip {
@@ -1657,11 +1850,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             continue;
         }
-        if share && !binds_only(op) && !waits(op) {
-            super::QUIET.set(Some(0));
-        }
-        if run_plain(op, list, w) {
-            continue;
+        if share {
+            if waits(op) {
+                quiet_armed = true;
+            } else if quiet_armed && !binds_only(op) {
+                super::QUIET.set(Some(0));
+                quiet_armed = false;
+            }
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
@@ -2138,6 +2333,59 @@ mod repeat_tests {
         assert!(s.blend_factor(None));
         assert!(s.heaps(&[h2, h1]));
     }
+
+    #[test]
+    fn single_constant_and_sparse_offset_elision_preserve_semantics() {
+        let mut s = FrontState::default();
+        // Writing at a non-zero offset on a fresh slot must NOT mark lower offsets as known-zero.
+        assert!(s.constant(false, 2, 3, 42));
+        assert!(!s.constant(false, 2, 3, 42));
+        assert!(!s.constants(false, 2, 3, &[42]));
+        assert!(s.constants(false, 2, 0, &[0, 0, 0, 42]));
+        assert!(!s.constants(false, 2, 0, &[0, 0, 0, 42]));
+        assert!(!s.constant(false, 2, 0, 0));
+        assert!(s.constant(false, 2, 0, 7));
+        assert!(!s.constants(false, 2, 0, &[7, 0, 0, 42]));
+
+        // Full 64-dword constant range and out-of-range invalidation.
+        let full = [0x1234_5678u32; MAX_CACHED_CONSTANTS];
+        assert!(s.constants(true, 1, 0, &full));
+        assert!(!s.constants(true, 1, 0, &full));
+        assert!(!s.constant(true, 1, 63, 0x1234_5678));
+        assert!(s.constant(true, 1, 64, 1)); // out of range invalidates slot 1
+        assert!(s.constant(true, 1, 63, 0x1234_5678));
+
+        // Inline viewports/scissors oversize invalidation and re-caching.
+        let big_vp = vec![0xabu8; MAX_CACHED_VIEWPORT_BYTES + 1];
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        assert!(!s.viewports(&[1, 2, 3, 4]));
+        assert!(s.viewports(&big_vp));
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        let big_sc = vec![0xcdu8; MAX_CACHED_SCISSOR_BYTES + 1];
+        assert!(s.scissors(&[5, 6, 7, 8]));
+        assert!(!s.scissors(&[5, 6, 7, 8]));
+        assert!(s.scissors(&big_sc));
+        assert!(s.scissors(&[5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn put_with_zeroes_trailing_padding_bytes_and_preserves_payload() {
+        let mut f = detached_front(0);
+        f.words.clear();
+        // Pre-poison spare capacity with non-zero words to ensure trailing padding is zeroed.
+        f.words.extend_from_slice(&[u64::MAX; 16]);
+        f.words.clear();
+        let odd_blob = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let empty_blob: [u8; 0] = [];
+        let aligned_blob = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02u8];
+        f.put_with(VIEWPORTS, &[0x1234], &[&odd_blob, &empty_blob, &aligned_blob]);
+        // Header + 1 arg + 1 word (odd_blob) + 0 words (empty) + 1 word (aligned_blob) = 4 words.
+        assert_eq!(f.words.len(), 4);
+        assert_eq!(f.words[0], VIEWPORTS | (3u64 << 16));
+        assert_eq!(f.words[1], 0x1234);
+        assert_eq!(f.words[2].to_le_bytes(), [0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0]);
+        assert_eq!(f.words[3].to_le_bytes(), aligned_blob);
+    }
 }
 
 #[cfg(test)]
@@ -2282,7 +2530,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 55, 73, 99, 124, 125, 126];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

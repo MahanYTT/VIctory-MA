@@ -54,29 +54,34 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    /// Reads the figures when they are due, and gives the notice while it is shown.
+    /// Reads the figures when they are due, releases idle spare pool blocks
+    /// whenever commit is below the floor, and gives the notice once per run.
     pub(super) fn due(&mut self) -> Option<&mut Notice> {
-        if !self.said {
+        let floor = floor();
+        if floor > 0 {
             let now = Instant::now();
             if self.last.is_none_or(|t| now.duration_since(t) >= EVERY) {
                 self.last = Some(now);
-                let floor = floor();
-                if floor == 0 {
-                    self.said = true;
-                } else if let Some(m) = crate::residency::memory_status() {
+                if let Some(m) = crate::residency::memory_status() {
                     let free_commit = crate::residency::available_commit(&m);
                     if low(free_commit, floor) {
-                        self.said = true;
-                        tracing::warn!(
-                            free_commit_mb = free_commit >> 20,
-                            free_physical_mb = m.ullAvailPhys >> 20,
-                            floor_mb = floor >> 20,
-                            "Windows is almost out of commit: allocations may fail and the process end; make the page file larger (VICTORY_LOW_COMMIT_MB; 0 off)"
-                        );
-                        self.notice = Some(Notice::of(&LINES));
+                        crate::pool::release_spares_under_pressure();
+                        crate::tiles::reclaim_spare_heaps();
+                        if !self.said {
+                            self.said = true;
+                            tracing::warn!(
+                                free_commit_mb = free_commit >> 20,
+                                free_physical_mb = m.ullAvailPhys >> 20,
+                                floor_mb = floor >> 20,
+                                "Windows is almost out of commit: allocations may fail and the process end; make the page file larger (VICTORY_LOW_COMMIT_MB; 0 off)"
+                            );
+                            self.notice = Some(Notice::of(&LINES));
+                        }
                     }
                 }
             }
+        } else {
+            self.said = true;
         }
         self.notice.as_mut().filter(|n| n.showing())
     }

@@ -3284,9 +3284,27 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
     }
 }
 
+/// Reads a console sampler description: 23 `u32` words on older runtimes
+/// (zero-filling words 23..27) and 27 `u32` words when `newer` is true.
+fn read_sampler_x(desc: *const u32, newer: bool) -> Option<[u32; 27]> {
+    if desc.is_null() {
+        return None;
+    }
+    let mut out = [0u32; 27];
+    if newer {
+        // SAFETY: `desc` is non-null; newer runtimes pass 27 `u32` words.
+        out = unsafe { desc.cast::<[u32; 27]>().read_unaligned() };
+    } else {
+        // SAFETY: `desc` is non-null; older runtimes pass 23 `u32` words.
+        let short = unsafe { desc.cast::<[u32; 23]>().read_unaligned() };
+        out[..23].copy_from_slice(&short);
+    }
+    Some(out)
+}
+
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
-    if let Some(desc) = words(desc) {
+    if let Some(desc) = read_sampler_x(desc.cast::<u32>(), crate::device::newer()) {
         record(handle, View::ConsoleSampler(desc));
     }
 }
@@ -3495,8 +3513,10 @@ pub(crate) extern "system" fn create_heap(
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let Some(size) = increment(desc.kind).map(|i| u64::from(i) * u64::from(desc.count.max(1)))
-    else {
+    let Some(step) = increment(desc.kind) else {
+        return E_INVALIDARG;
+    };
+    let Some(size) = u64::from(step).checked_mul(u64::from(desc.count.max(1))) else {
         return E_INVALIDARG;
     };
     #[cfg(windows)]
@@ -3515,11 +3535,10 @@ pub(crate) extern "system" fn create_heap(
     // SAFETY: read only as a hint: a title that passes the plain
     // description has its own stack or data after it.
     let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
-    // shortcut: a placement is recognised by its size matching the count,
-    // since the plain and extended descriptions share the slot and the
-    // interface version; find the flag that tells them apart if a title
-    // trips over this.
-    let placed = placement.address != 0 && placement.size == size;
+    // Accept `placement.size >= size` once validated (aligned to descriptor
+    // stride, bounded, and non-overflowing) so padded/page-aligned placements
+    // work while random trailing stack bytes after a plain HeapDesc are ignored.
+    let placed = valid_placement(placement, size, step);
     tracing::debug!(?desc, placed, "descriptor heap");
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
@@ -3579,11 +3598,22 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
-extern "system" fn desc(this: This, out: *mut HeapDesc) {
+fn valid_placement(placement: Placement, size: u64, step: u32) -> bool {
+    const MAX_PLACEMENT_SIZE: u64 = 1 << 28;
+    let step = u64::from(step);
+    placement.address != 0
+        && placement.size >= size
+        && placement.size <= MAX_PLACEMENT_SIZE.max(size)
+        && placement.size.is_multiple_of(step)
+        && placement.address.checked_add(placement.size).is_some()
+}
+
+extern "system" fn desc(this: This, out: *mut HeapDesc) -> *mut HeapDesc {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(heap(this).desc) };
     }
+    out
 }
 /// The same address for the CPU and the GPU start.
 extern "system" fn start(this: This) -> u64 {
@@ -4325,9 +4355,63 @@ mod tests {
         );
         assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x50)(h), address);
-        // A size that does not match the count is not a placement.
+        // GetDesc (0x40) writes the description and returns the out pointer in rax.
+        type GetDesc = extern "system" fn(This, *mut HeapDesc) -> *mut HeapDesc;
+        let mut out_desc = std::mem::MaybeUninit::<HeapDesc>::uninit();
+        let ret = slot::<GetDesc>(h, 0x40)(h, out_desc.as_mut_ptr());
+        assert_eq!(ret, out_desc.as_mut_ptr());
+        assert!(slot::<GetDesc>(h, 0x40)(h, std::ptr::null_mut()).is_null());
+        // SAFETY: written above.
+        assert_eq!(unsafe { out_desc.assume_init() }.count, 64);
+
+        // A validated padded placement (`placement.size >= size`) is accepted.
+        let mut padded_memory = vec![0u8; 4096];
+        let padded_address = padded_memory.as_mut_ptr() as u64;
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address: padded_address,
+                    size: 4096
+                },
+                &mut h
+            ),
+            S_OK
+        );
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), padded_address);
+
+        // A size smaller than required or unaligned/out-of-bounds is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address,
+                    size: 64 * 32 + 7
+                },
+                &mut h
+            ),
+            S_OK
+        );
+        assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn sampler_x_reads_23_words_on_older_and_27_on_newer() {
+        let mut words = [0u32; 27];
+        for (i, slot) in words.iter_mut().enumerate() {
+            *slot = (i as u32) + 1;
+        }
+        let older = read_sampler_x(words.as_ptr(), false).expect("older sampler");
+        assert_eq!(&older[..23], &words[..23]);
+        assert_eq!(&older[23..], &[0, 0, 0, 0]);
+
+        let newer = read_sampler_x(words.as_ptr(), true).expect("newer sampler");
+        assert_eq!(newer, words);
+
+        assert!(read_sampler_x(std::ptr::null(), false).is_none());
+        assert!(read_sampler_x(std::ptr::null(), true).is_none());
     }
 
     #[cfg(windows)]

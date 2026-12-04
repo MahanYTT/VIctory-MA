@@ -777,12 +777,15 @@ fn narrow_ptr(host: &Option<Vec<u8>>, title: *const c_char) -> *const c_char {
 /// A volume root on a virtual drive (`G:\`) as the root of the host volume
 /// its folder is on (`C:\`); calls that want a root refuse a folder.
 fn host_volume_root(path: &mut Option<Vec<u16>>) {
-    if let Some(host) = path
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(host) = path {
+        let tail = host.strip_prefix(&VERBATIM).unwrap_or(&host[..]);
+        if let [letter, colon, sep, ..] = tail[..]
+            && colon == u16::from(b':')
+            && SEPARATORS.contains(&sep)
+        {
+            *host = vec![letter, colon, sep, 0];
+        }
     }
 }
 
@@ -1294,7 +1297,7 @@ fn bounced_read(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_NOACCESS, GetLastError, SetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NOACCESS, GetLastError, SetLastError};
     if buffer.is_null() {
         // SAFETY: plain thread-local error setter.
         unsafe { SetLastError(ERROR_NOACCESS) };
@@ -1341,7 +1344,7 @@ fn bounced_read(
         if ok == 0 {
             // SAFETY: plain call.
             let error = unsafe { GetLastError() };
-            if total > 0 {
+            if total > 0 && error == ERROR_HANDLE_EOF {
                 break;
             }
             // SAFETY: plain call.
@@ -2137,5 +2140,21 @@ mod tests {
         assert_eq!(ok, 0);
         // SAFETY: plain Win32 query.
         assert_eq!(unsafe { windows_sys::Win32::Foundation::GetLastError() }, windows_sys::Win32::Foundation::ERROR_NOACCESS);
+    }
+
+    #[test]
+    fn host_volume_root_strips_verbatim_prefix() {
+        let mut verbatim = Some(w(r"\\?\D:\Games\Title\data.bin"));
+        host_volume_root(&mut verbatim);
+        assert_eq!(verbatim, Some(w(r"D:\")));
+
+        let mut plain = Some(w(r"C:\Users\test\file.txt"));
+        host_volume_root(&mut plain);
+        assert_eq!(plain, Some(w(r"C:\")));
+
+        let mut unc = Some(w(r"\\?\UNC\server\share\file.bin"));
+        let expected_unc = unc.clone();
+        host_volume_root(&mut unc);
+        assert_eq!(unc, expected_unc);
     }
 }

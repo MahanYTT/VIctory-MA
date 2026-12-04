@@ -186,7 +186,7 @@ mod tests {
         );
         // Console-only DLLs never pass through.
         assert_eq!(
-            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
+            r.classify("xmem.dll", &name("XMemUnimplementedConsoleOnly")),
             None
         );
     }

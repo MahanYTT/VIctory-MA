@@ -42,16 +42,27 @@
 //! executions could have joined the one before them, and what kept the
 //! others apart.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
 #[inline]
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
+    // 0 = uninitialised, 1 = off, 2 = on.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let enabled = std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1");
+        ON.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+        enabled
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// An indirect execution as the joining weighs it.
@@ -106,6 +117,9 @@ pub(crate) struct Run {
     pub(crate) epoch: u64,
     /// The last execution's binding left the epoch where it found it.
     pub(crate) settled: bool,
+    /// Precomputed byte offset where the next record in this run must lie
+    /// (`at + records * step`), avoiding a multiply on every [`verdict`] check.
+    next_at: u64,
 }
 
 impl Run {
@@ -125,6 +139,7 @@ impl Run {
             rebinds: call.rebinds,
             epoch,
             settled: epoch == call.epoch,
+            next_at: call.at.wrapping_add(u64::from(call.step)),
         }
     }
 
@@ -134,6 +149,7 @@ impl Run {
     #[inline]
     pub(crate) fn join(&mut self, call: &Call, epoch: u64) {
         self.records += 1;
+        self.next_at = self.next_at.wrapping_add(u64::from(self.step));
         self.calls = call.calls;
         self.rebinds = call.rebinds;
         self.settled = epoch == call.epoch;
@@ -142,8 +158,9 @@ impl Run {
 
     /// Where the next record of the run would be.
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn next(&self) -> u64 {
-        self.at + u64::from(self.records) * u64::from(self.step)
+        self.next_at
     }
 }
 
@@ -187,11 +204,11 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
     };
     if call.calls != run.calls {
         Verdict::Between
-    } else if !call.single || !run.single {
+    } else if !(call.single & run.single) {
         Verdict::Counted
-    } else if call.alone || run.alone {
+    } else if call.alone | run.alone {
         Verdict::Alone
-    } else if call.kind != run.kind || call.pipeline != run.pipeline {
+    } else if (call.kind != run.kind) | (call.pipeline != run.pipeline) {
         Verdict::Differs
     } else if call.clamped {
         Verdict::Clamped
@@ -199,9 +216,9 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
         Verdict::Rebound
     } else if call.rebinds[0] != run.rebinds[0] {
         Verdict::Constants
-    } else if !run.settled || call.epoch != run.epoch {
+    } else if (!run.settled) | (call.epoch != run.epoch) {
         Verdict::Unsettled
-    } else if call.buffer != run.buffer || call.step != run.step || call.at != run.next() {
+    } else if (call.buffer != run.buffer) | (call.step != run.step) | (call.at != run.next_at) {
         Verdict::Apart
     } else {
         Verdict::Joins
@@ -218,6 +235,7 @@ pub(crate) struct Held {
 
 impl Held {
     /// Records the execution of `run`.
+    #[inline]
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
@@ -231,31 +249,31 @@ impl Held {
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const JOINED: usize = 11;
 /// Per-thread batch size before flushing into [`COUNTS`], cutting cross-core
-/// atomic RMWs by 64x across multi-threaded command list recording.
-const FLUSH_THRESHOLD: u32 = 64;
+/// atomic RMWs by 256x across multi-threaded command list recording.
+const FLUSH_THRESHOLD: u32 = 256;
 
 struct LocalCounts {
-    counts: [u64; 12],
-    pending: u32,
+    counts: [Cell<u64>; 12],
+    pending: Cell<u32>,
 }
 
 impl LocalCounts {
     const fn new() -> Self {
-        Self { counts: [0; 12], pending: 0 }
+        Self { counts: [const { Cell::new(0) }; 12], pending: Cell::new(0) }
     }
 
     #[cold]
-    fn flush(&mut self) {
-        if self.pending == 0 {
+    fn flush(&self) {
+        if self.pending.get() == 0 {
             return;
         }
-        for (i, c) in self.counts.iter_mut().enumerate() {
-            if *c != 0 {
-                COUNTS[i].fetch_add(*c, Ordering::Relaxed);
-                *c = 0;
+        for (i, slot) in self.counts.iter().enumerate() {
+            let c = slot.replace(0);
+            if c != 0 {
+                COUNTS[i].fetch_add(c, Ordering::Relaxed);
             }
         }
-        self.pending = 0;
+        self.pending.set(0);
     }
 }
 
@@ -266,16 +284,12 @@ impl Drop for LocalCounts {
 }
 
 thread_local! {
-    static LOCAL_COUNTS: RefCell<LocalCounts> = const { RefCell::new(LocalCounts::new()) };
+    static LOCAL_COUNTS: LocalCounts = const { LocalCounts::new() };
 }
 
 /// Flushes the calling thread's buffered counts into [`COUNTS`].
 fn flush_local() {
-    let _ = LOCAL_COUNTS.try_with(|cell| {
-        if let Ok(mut local) = cell.try_borrow_mut() {
-            local.flush();
-        }
-    });
+    let _ = LOCAL_COUNTS.try_with(LocalCounts::flush);
 }
 
 /// An execution ran with `verdict`; `joined` if it was recorded with the
@@ -283,21 +297,22 @@ fn flush_local() {
 #[inline]
 pub(crate) fn count(verdict: Verdict, joined: bool) {
     let buffered = LOCAL_COUNTS
-        .try_with(|cell| {
-            let Ok(mut local) = cell.try_borrow_mut() else {
-                return false;
-            };
-            local.counts[verdict as usize] += 1;
+        .try_with(|local| {
+            let slot = &local.counts[verdict as usize];
+            slot.set(slot.get() + 1);
             if joined {
-                local.counts[JOINED] += 1;
+                let j = &local.counts[JOINED];
+                j.set(j.get() + 1);
             }
-            local.pending += 1;
-            if local.pending >= FLUSH_THRESHOLD {
+            let pending = local.pending.get() + 1;
+            if pending >= FLUSH_THRESHOLD {
+                local.pending.set(pending);
                 local.flush();
+            } else {
+                local.pending.set(pending);
             }
-            true
         })
-        .unwrap_or(false);
+        .is_ok();
     if !buffered {
         COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
         if joined {
@@ -484,5 +499,75 @@ mod tests {
         assert!(after_rebound >= before_rebound + total_rebound);
         assert!(after_joins >= before_joins + total_joined);
         assert!(after_joined >= before_joined + total_joined);
+    }
+
+    #[test]
+    fn precomputed_next_at_matches_formula_across_long_run() {
+        let first = call(10, 0);
+        let mut run = Run::of(&first, first.epoch);
+        for slot in 1..128u64 {
+            assert_eq!(run.next(), run.at + u64::from(run.records) * u64::from(run.step));
+            let next = call(10, slot);
+            assert_eq!(verdict(Some(&run), &next), Verdict::Joins);
+            run.join(&next, next.epoch);
+        }
+        assert_eq!(run.records, 128);
+        assert_eq!(run.next(), 64 + 128 * 32);
+    }
+
+    #[test]
+    fn verdict_precedence_matches_strict_order_across_all_reasons() {
+        let base = call(3, 0);
+        let settled = Run::of(&base, 7);
+        let unsettled = Run::of(&base, 8);
+        let counted_run = Run::of(&Call { single: false, ..base }, 7);
+        let alone_run = Run::of(&Call { alone: true, ..base }, 7);
+
+        // Counted beats Alone, Differs, Clamped, Rebound, Constants, Unsettled, Apart.
+        let all_bad = Call {
+            calls: 3,
+            single: false,
+            alone: true,
+            kind: DRAW,
+            pipeline: 0x9999,
+            clamped: true,
+            rebinds: [9, 9],
+            epoch: 99,
+            buffer: 0x999,
+            at: 9999,
+            step: 99,
+        };
+        assert_eq!(verdict(Some(&settled), &all_bad), Verdict::Counted);
+        assert_eq!(verdict(Some(&counted_run), &Call { single: true, ..all_bad }), Verdict::Counted);
+
+        // Alone beats Differs..Apart.
+        let alone_bad = Call { single: true, ..all_bad };
+        assert_eq!(verdict(Some(&settled), &alone_bad), Verdict::Alone);
+        assert_eq!(verdict(Some(&alone_run), &Call { alone: false, ..alone_bad }), Verdict::Alone);
+
+        // Differs beats Clamped..Apart.
+        let differs_bad = Call { alone: false, ..alone_bad };
+        assert_eq!(verdict(Some(&settled), &differs_bad), Verdict::Differs);
+
+        // Clamped beats Rebound..Apart.
+        let clamped_bad = Call { kind: base.kind, pipeline: base.pipeline, ..differs_bad };
+        assert_eq!(verdict(Some(&settled), &clamped_bad), Verdict::Clamped);
+
+        // Rebound beats Constants..Apart.
+        let rebound_bad = Call { clamped: false, ..clamped_bad };
+        assert_eq!(verdict(Some(&settled), &rebound_bad), Verdict::Rebound);
+
+        // Constants beats Unsettled and Apart.
+        let const_bad = Call { rebinds: [9, base.rebinds[1]], ..rebound_bad };
+        assert_eq!(verdict(Some(&settled), &const_bad), Verdict::Constants);
+
+        // Unsettled beats Apart.
+        let unsettled_bad = Call { rebinds: base.rebinds, ..const_bad };
+        assert_eq!(verdict(Some(&settled), &unsettled_bad), Verdict::Unsettled);
+        assert_eq!(verdict(Some(&unsettled), &Call { epoch: 8, ..unsettled_bad }), Verdict::Unsettled);
+
+        // Apart when everything else matches.
+        let apart_bad = Call { epoch: base.epoch, ..unsettled_bad };
+        assert_eq!(verdict(Some(&settled), &apart_bad), Verdict::Apart);
     }
 }

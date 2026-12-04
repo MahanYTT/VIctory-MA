@@ -41,6 +41,8 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    /// Optional LUT resource pointer stored by `SetHDRToneMapperX` (0 when unset).
+    hdr_tone_mapper: AtomicU64,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
@@ -721,6 +723,7 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        hdr_tone_mapper: AtomicU64::new(0),
         #[cfg(windows)]
         held: Default::default(),
     });
@@ -1731,6 +1734,10 @@ fn apply_page_ranges(
     let mut ok = true;
     let mut at = destination;
     for r in ranges {
+        if r.kind == 3 {
+            // SKIP_RANGE: leave destination cursor unchanged.
+            continue;
+        }
         let len = u64::from(r.count) * PAGE;
         let Some(next_at) = at.checked_add(len) else {
             return false;
@@ -1748,7 +1755,6 @@ fn apply_page_ranges(
                 _ => false,
             },
             2 => map(at, 0, len),
-            3 => true,
             _ => false,
         };
         at = next_at;
@@ -1764,6 +1770,10 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
     let mut at = destination;
     for r in ranges {
+        if r.kind == 3 {
+            // SKIP_RANGE: leave destination cursor unchanged.
+            continue;
+        }
         let len = u64::from(r.count) * PAGE;
         if r.kind <= 2 && len > 0 {
             match out.last_mut() {
@@ -1916,17 +1926,48 @@ extern "system" fn copy_page_mappings(
     S_OK
 }
 
-extern "system" fn desc(this: This, out: *mut QueueDesc) {
+extern "system" fn desc(this: This, out: *mut QueueDesc) -> *mut QueueDesc {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };
     }
+    out
+}
+
+/// `SetHDRToneMapperX(lut_resource, flags)`: records the optional HDR tone
+/// mapper LUT resource on this queue (`null` clears it) and returns `S_OK`.
+extern "system" fn set_hdr_tone_mapper_x(this: This, lut_resource: This, _flags: u32) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let lut = lut_resource as u64;
+    queue(this).hdr_tone_mapper.store(lut, Ordering::Release);
+    if lut != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::debug!(
+                lut = format_args!("{lut:#x}"),
+                "SetHDRToneMapperX: stored optional LUT resource"
+            );
+        });
+    }
+    S_OK
+}
+
+/// The LUT resource pointer currently stored by `SetHDRToneMapperX` on `this`
+/// (`0` if unset or `this` is null).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hdr_tone_mapper(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    queue(this).hdr_tone_mapper.load(Ordering::Acquire)
 }
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 18] = [
+const METHODS: [(usize, *const ()); 19] = [
     (17, clock_calibration as *const ()), // 0x88 (newer 0x98)
     (21, suspend_x as *const ()),         // 0xa8 (newer 0xb8)
     (22, resume_x as *const ()),          // 0xb0 (newer 0xc0)
@@ -1943,6 +1984,7 @@ const METHODS: [(usize, *const ()); 18] = [
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
+    (31, set_hdr_tone_mapper_x as *const ()), // 0xf8 (newer 0x108)
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
 ];
@@ -2048,6 +2090,7 @@ mod tests {
             (0xe0, desc as *const (), "GetDesc"),
             (0xf8, copy_page_mappings as *const (), "CopyPageMappingsBatchX"),
             (0x100, present as *const (), "PresentX"),
+            (0x108, set_hdr_tone_mapper_x as *const (), "SetHDRToneMapperX"),
             (0x110, signal2_x as *const (), "Signal2X"),
             (0x118, execute_x as *const (), "ExecuteCommandLists2X"),
             (0x128, wait_x as *const (), "WaitX"),
@@ -2374,13 +2417,62 @@ mod tests {
             PageRange { kind: 3, start: 0, count: 500 },
             PageRange { kind: 2, start: 0, count: 4 },
         ];
+        // SKIP_RANGE (kind == 3) does not advance the destination cursor.
+        assert_eq!(remapped_spans(base, &ranges), vec![(base, 9 * PAGE)]);
+    }
+
+    #[test]
+    fn apply_page_ranges_skip_range_does_not_advance_destination() {
+        let base = 0x6_0000_0000;
+        let pool = 0x1_0000_0000;
+        let ranges = [
+            PageRange { kind: 3, start: 0, count: 100 },
+            PageRange { kind: 0, start: 2, count: 2 },
+            PageRange { kind: 3, start: 0, count: 50 },
+            PageRange { kind: 2, start: 0, count: 1 },
+        ];
+        let mut mapped = Vec::new();
+        assert!(apply_page_ranges(base, &ranges, pool, 16, &mut |to, from, len| {
+            mapped.push((to, from, len));
+            true
+        }));
         assert_eq!(
-            remapped_spans(base, &ranges),
+            mapped,
             vec![
-                (base + 1024 * PAGE, 5 * PAGE),
-                (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
+                (base, pool + 2 * PAGE, 2 * PAGE),
+                (base + 2 * PAGE, 0, PAGE),
             ]
         );
+    }
+
+    #[test]
+    fn get_desc_returns_out_pointer_in_sret() {
+        let expected = QueueDesc { kind: 2, priority: 100, flags: 1, nodes: 1 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &expected, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut out = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let ret = desc(q, &mut out);
+        assert_eq!(ret, &raw mut out);
+        assert_eq!(out.kind, expected.kind);
+        assert_eq!(out.priority, expected.priority);
+        assert_eq!(out.flags, expected.flags);
+        assert_eq!(out.nodes, expected.nodes);
+        release(q);
+    }
+
+    #[test]
+    fn set_hdr_tone_mapper_x_stores_and_clears_lut() {
+        let expected = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &expected, &QUEUE_IIDS[0], &mut q), S_OK);
+        assert_eq!(set_hdr_tone_mapper_x(std::ptr::null(), std::ptr::null(), 0), E_INVALIDARG);
+        assert_eq!(hdr_tone_mapper(q), 0);
+        let fake_lut = 0x1234_5678usize as This;
+        assert_eq!(set_hdr_tone_mapper_x(q, fake_lut, 0), S_OK);
+        assert_eq!(hdr_tone_mapper(q), fake_lut as u64);
+        assert_eq!(set_hdr_tone_mapper_x(q, std::ptr::null(), 0), S_OK);
+        assert_eq!(hdr_tone_mapper(q), 0);
+        release(q);
     }
 
     #[test]

@@ -1571,11 +1571,12 @@ pub(crate) extern "system" fn copyable_footprints(
 }
 
 /// Device method: the footprint of resources placed one after another.
-/// Returns a 16-byte value, through a hidden first argument. Invalid input
-/// gives the documented size `u64::MAX`.
+/// Returns a 16-byte value through the hidden sret parameter (`rdx`, after
+/// `this` in `rcx`) and returns that pointer in `rax`. Invalid input gives
+/// the documented size `u64::MAX`.
 pub(crate) extern "system" fn allocation_info(
-    out: *mut AllocationInfo,
     _: This,
+    out: *mut AllocationInfo,
     _visible: u32,
     count: u32,
     descs: *const ResourceDesc,
@@ -1586,8 +1587,11 @@ pub(crate) extern "system" fn allocation_info(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    let info = place(descs.iter(), |_, _| ());
+    if !out.is_null() {
+        // SAFETY: checked non-null; the caller passes room for the value.
+        unsafe { out.write(info) };
+    }
     out
 }
 
@@ -1648,8 +1652,8 @@ pub(crate) struct AllocationInfo1 {
 /// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
 /// descriptions, also telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
-    out: *mut AllocationInfo,
     _: This,
+    out: *mut AllocationInfo,
     _visible: u32,
     count: u32,
     descs: *const ResourceDesc1,
@@ -1668,8 +1672,10 @@ pub(crate) extern "system" fn allocation_info2(
             unsafe { each.add(i).write(info) };
         }
     });
-    // SAFETY: the caller passes room for the value.
-    unsafe { out.write(total) };
+    if !out.is_null() {
+        // SAFETY: checked non-null; the caller passes room for the value.
+        unsafe { out.write(total) };
+    }
     out
 }
 
@@ -1892,11 +1898,12 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
 extern "system" fn heap_release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
-extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
+extern "system" fn heap_desc(this: This, out: *mut HeapDesc) -> *mut HeapDesc {
     if !out.is_null() {
-        // SAFETY: `this` is a heap; the title passes room for a description.
+        // SAFETY: `this` is a heap; checked non-null; the title passes room for a description.
         unsafe { out.write((*this.cast::<Heap>()).desc) };
     }
+    out
 }
 
 /// A resource's memory: its own, or a range of a heap it holds a reference
@@ -8219,20 +8226,22 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     S_OK
 }
 extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
-extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
+extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) -> *mut ResourceDesc {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(resource(this).desc) };
     }
+    out
 }
-/// Device method `GetCustomHeapProperties`, returning its struct through a
-/// hidden first argument: what a standard heap type is as a custom heap.
+/// Device method `GetCustomHeapProperties`, returning its struct through the
+/// hidden sret parameter (`rdx`, after `this` in `rcx`) and returning that
+/// pointer in `rax`: what a standard heap type is as a custom heap.
 /// Memory is unified and cache-coherent (as the architecture query says),
 /// so every type is in pool L0, default heaps are not CPU-visible and the
 /// others are write-back.
 pub(crate) extern "system" fn custom_heap_properties(
-    out: *mut HeapProperties,
     _: This,
+    out: *mut HeapProperties,
     nodes: u32,
     kind: u32,
 ) -> *mut HeapProperties {
@@ -8253,9 +8262,9 @@ pub(crate) extern "system" fn custom_heap_properties(
         creation_nodes: nodes,
         visible_nodes: nodes,
     };
-    // SAFETY: the title passes room for the result (null is tolerated).
-    if let Some(out) = unsafe { out.as_mut() } {
-        *out = properties;
+    if !out.is_null() {
+        // SAFETY: checked non-null; the title passes room for the result.
+        unsafe { out.write(properties) };
     }
     out
 }
@@ -8983,7 +8992,18 @@ mod tests {
         let memory = unsafe { &(*heap.cast::<Heap>()).memory };
         assert_eq!(memory.ptr.as_ptr() as u64 % KIB_64, 0);
         let mut back = std::mem::MaybeUninit::<HeapDesc>::uninit();
-        slot::<extern "system" fn(This, *mut HeapDesc)>(heap, 0x40)(heap, back.as_mut_ptr());
+        let ret = slot::<extern "system" fn(This, *mut HeapDesc) -> *mut HeapDesc>(heap, 0x40)(
+            heap,
+            back.as_mut_ptr(),
+        );
+        assert_eq!(ret, back.as_mut_ptr());
+        assert!(
+            slot::<extern "system" fn(This, *mut HeapDesc) -> *mut HeapDesc>(heap, 0x40)(
+                heap,
+                std::ptr::null_mut(),
+            )
+            .is_null()
+        );
         // SAFETY: written above.
         assert_eq!(unsafe { back.assume_init() }.size, 1 << 20);
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
@@ -9005,11 +9025,11 @@ mod tests {
     fn device_setup_heap_properties_and_resources_at_addresses() {
         let device = crate::device::device();
         // GetCustomHeapProperties (0xd0): the struct comes back through the
-        // hidden first argument, which is also returned.
+        // hidden sret parameter (`rdx`, after `this`), which is also returned.
         type Custom =
-            extern "system" fn(*mut HeapProperties, This, u32, u32) -> *mut HeapProperties;
+            extern "system" fn(This, *mut HeapProperties, u32, u32) -> *mut HeapProperties;
         let mut p = PROPERTIES;
-        let back = slot::<Custom>(device, 0xd0)(&mut p, device, 1, 2);
+        let back = slot::<Custom>(device, 0xd0)(device, &mut p, 1, 2);
         assert_eq!(back, &raw mut p);
         assert_eq!(
             (
@@ -9022,8 +9042,10 @@ mod tests {
             (4, 3, 1, 1, 1),
             "upload: custom, write-back, L0"
         );
-        slot::<Custom>(device, 0xd0)(&mut p, device, 1, 1);
+        let back = slot::<Custom>(device, 0xd0)(device, &mut p, 1, 1);
+        assert_eq!(back, &raw mut p);
         assert_eq!(p.cpu_pages, 1, "default: not CPU-visible");
+        assert!(slot::<Custom>(device, 0xd0)(device, std::ptr::null_mut(), 1, 1).is_null());
 
         // 0x428: a buffer over memory the title owns, as the title asks.
         type At = extern "system" fn(
@@ -9053,6 +9075,13 @@ mod tests {
             ),
             0
         );
+        let mut rdesc = std::mem::MaybeUninit::<ResourceDesc>::uninit();
+        type GetResDesc = extern "system" fn(This, *mut ResourceDesc) -> *mut ResourceDesc;
+        let rdesc_ret = slot::<GetResDesc>(r, 0x50)(r, rdesc.as_mut_ptr());
+        assert_eq!(rdesc_ret, rdesc.as_mut_ptr());
+        assert!(slot::<GetResDesc>(r, 0x50)(r, std::ptr::null_mut()).is_null());
+        // SAFETY: written above.
+        assert_eq!(unsafe { rdesc.assume_init() }.width, 0x1_0000);
         assert_eq!(slot::<Address>(r, 0x58)(r), address);
         assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         // The title's memory is still there after the release.
@@ -9061,6 +9090,24 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+
+        // 0x160: legacy-barrier CreatePlacedResourceX shares the address-backed constructor.
+        let create_legacy = slot::<At>(device, 0x160);
+        let mut r_legacy = std::ptr::null();
+        assert_eq!(
+            create_legacy(
+                device,
+                address,
+                &desc,
+                0,
+                null,
+                &RESOURCE_IIDS[0],
+                &mut r_legacy
+            ),
+            0
+        );
+        assert_eq!(slot::<Address>(r_legacy, 0x58)(r_legacy), address);
+        assert_eq!(slot::<Release>(r_legacy, 0x10)(r_legacy), 0);
     }
 
     #[test]
@@ -9115,7 +9162,10 @@ mod tests {
             alignment: 0,
         };
         let descs = [buffer(100), texture(256, 256, 28, 0)];
-        allocation_info(&mut info, std::ptr::null(), 0, 2, descs.as_ptr());
+        assert_eq!(
+            allocation_info(std::ptr::null(), &mut info, 0, 2, descs.as_ptr()),
+            &raw mut info
+        );
         assert_eq!(
             info,
             AllocationInfo {
@@ -9123,8 +9173,14 @@ mod tests {
                 alignment: KIB_64
             }
         );
-        allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
+        assert_eq!(
+            allocation_info(std::ptr::null(), &mut info, 0, 1, &texture(1, 1, 999, 1)),
+            &raw mut info
+        );
         assert_eq!(info.size, u64::MAX);
+        assert!(
+            allocation_info(std::ptr::null(), std::ptr::null_mut(), 0, 2, descs.as_ptr()).is_null()
+        );
     }
 
     /// The newer description has the host's C layout: the mip region right
@@ -9171,13 +9227,30 @@ mod tests {
             alignment: 0,
         };
         let (mut want, mut got) = (no_info, no_info);
-        allocation_info(&mut want, std::ptr::null(), 0, 2, plain.as_ptr());
+        assert_eq!(
+            allocation_info(std::ptr::null(), &mut want, 0, 2, plain.as_ptr()),
+            &raw mut want
+        );
         let mut each = [AllocationInfo1 {
             offset: 0,
             alignment: 0,
             size: 0,
         }; 2];
-        allocation_info2(&mut got, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!(
+            allocation_info2(std::ptr::null(), &mut got, 0, 2, descs.as_ptr(), each.as_mut_ptr()),
+            &raw mut got
+        );
+        assert!(
+            allocation_info2(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                2,
+                descs.as_ptr(),
+                each.as_mut_ptr()
+            )
+            .is_null()
+        );
         assert_eq!(got, want);
         assert_eq!(each[0].offset, 0);
         assert_eq!(each[1].offset, KIB_64);
@@ -11641,15 +11714,15 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn allocation_info_preserves_sub_64k_alignments() {
         type GetInfo = extern "system" fn(
-            *mut AllocationInfo,
             This,
+            *mut AllocationInfo,
             u32,
             u32,
             *const ResourceDesc,
         ) -> *mut AllocationInfo;
         type GetInfo2 = extern "system" fn(
-            *mut AllocationInfo,
             This,
+            *mut AllocationInfo,
             u32,
             u32,
             *const ResourceDesc1,
@@ -11689,15 +11762,15 @@ float4 lit() : SV_Target { return 1.0; }
         let bc7_fp = footprint(&bc7_4k).unwrap();
         assert_eq!(bc7_fp.alignment, 0x1000);
         let mut out = invalid;
-        let ret = get_info(&mut out, device, 0, 1, &bc7_4k);
+        let ret = get_info(device, &mut out, 0, 1, &bc7_4k);
         assert_eq!(ret, &raw mut out);
         assert_eq!(out, bc7_fp);
         let mut each1 = [invalid_each; 1];
         let mut out2 = invalid;
         let bc7_desc1 = [wrap1(bc7_4k)];
         let ret2 = get_info2(
-            &mut out2,
             device,
+            &mut out2,
             0,
             1,
             bc7_desc1.as_ptr(),
@@ -11720,12 +11793,12 @@ float4 lit() : SV_Target { return 1.0; }
         };
         let linear_fp = footprint(&linear_256b).unwrap();
         assert_eq!(linear_fp.alignment, 256);
-        get_info(&mut out, device, 0, 1, &linear_256b);
+        get_info(device, &mut out, 0, 1, &linear_256b);
         assert_eq!(out, linear_fp);
         let linear_desc1 = [wrap1(linear_256b)];
         get_info2(
-            &mut out2,
             device,
+            &mut out2,
             0,
             1,
             linear_desc1.as_ptr(),
@@ -11745,8 +11818,8 @@ float4 lit() : SV_Target { return 1.0; }
         let sub_pair = [wrap1(linear_256b), wrap1(bc7_4k)];
         let mut each2 = [invalid_each; 2];
         get_info2(
-            &mut out2,
             device,
+            &mut out2,
             0,
             2,
             sub_pair.as_ptr(),
@@ -11760,7 +11833,7 @@ float4 lit() : SV_Target { return 1.0; }
 
         let mixed3 = [wrap1(bc7_4k), wrap1(buffer(100)), wrap1(linear_256b)];
         let mut each3 = [invalid_each; 3];
-        get_info2(&mut out2, device, 0, 3, mixed3.as_ptr(), each3.as_mut_ptr());
+        get_info2(device, &mut out2, 0, 3, mixed3.as_ptr(), each3.as_mut_ptr());
         let buf_off = bc7_fp.size.next_multiple_of(KIB_64);
         let lin_off = buf_off + KIB_64;
         assert_eq!(

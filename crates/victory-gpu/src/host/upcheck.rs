@@ -28,6 +28,95 @@ use windows::Win32::Foundation::CloseHandle;
 use super::*;
 use crate::shadow::Shadow;
 
+/// Per-submission cache of buffer spans proven clean (`nothing_new_with == true`)
+/// under the active write-watch snapshot, with a 1-entry MRU fast path for
+/// consecutive refreshes of the same copy and a `[min, max)` bounding box for
+/// O(1) range-targeted invalidation when a CPU `Step::Copy` writes title memory.
+pub(super) struct CleanSpanCache {
+    last: (usize, usize, usize),
+    spans: ByCopy<(usize, usize)>,
+    min_addr: usize,
+    max_addr: usize,
+}
+
+impl Default for CleanSpanCache {
+    fn default() -> Self {
+        Self { last: (0, 0, 0), spans: ByCopy::default(), min_addr: usize::MAX, max_addr: 0 }
+    }
+}
+
+impl CleanSpanCache {
+    #[inline]
+    pub(super) fn contains(&mut self, key: usize, address: usize, end: usize) -> bool {
+        if self.last.0 == key && key != 0 && self.last.1 <= address && end <= self.last.2 {
+            return true;
+        }
+        if let Some(&(from, to)) = self.spans.get(&key)
+            && from <= address
+            && end <= to
+        {
+            self.last = (key, from, to);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn record(&mut self, key: usize, address: usize, end: usize) {
+        let merged = match self.spans.get_mut(&key) {
+            Some(existing) => {
+                *existing = merge_clean_span(*existing, address, end);
+                *existing
+            }
+            None => {
+                self.spans.insert(key, (address, end));
+                (address, end)
+            }
+        };
+        self.last = (key, merged.0, merged.1);
+        self.min_addr = self.min_addr.min(merged.0);
+        self.max_addr = self.max_addr.max(merged.1);
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, key: usize) {
+        if self.last.0 == key {
+            self.last = (0, 0, 0);
+        }
+        self.spans.remove(&key);
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.last = (0, 0, 0);
+        self.spans.clear();
+        self.min_addr = usize::MAX;
+        self.max_addr = 0;
+    }
+
+    /// Invalidates only cached clean spans overlapping the 64 KiB pages
+    /// touched by `[dst, dst + len)`. O(1) when disjoint from `[min_addr, max_addr)`.
+    pub(super) fn invalidate_range(&mut self, dst: usize, len: usize) {
+        if len == 0 || (self.last.0 == 0 && self.spans.is_empty()) {
+            return;
+        }
+        let page = crate::watch::PAGE;
+        let page_start = dst & !(page - 1);
+        let page_end = dst.saturating_add(len).div_ceil(page).saturating_mul(page);
+        if self.last.0 != 0 && self.last.1 < page_end && page_start < self.last.2 {
+            self.last = (0, 0, 0);
+        }
+        if self.spans.is_empty() || page_end <= self.min_addr || page_start >= self.max_addr {
+            return;
+        }
+        self.spans.retain(|_, &mut (from, to)| to <= page_start || from >= page_end);
+        if self.spans.is_empty() {
+            self.min_addr = usize::MAX;
+            self.max_addr = 0;
+        }
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
@@ -699,6 +788,40 @@ mod tests {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&u64::MAX).expect("noted");
         let [t] = &noted[..] else { panic!("one piece") };
         assert_eq!((t.at, &t.was[..], &t.new[..]), (8, &was[3..11], &new[3..11]));
+    }
+
+    #[test]
+    fn clean_span_cache_short_circuits_and_invalidates_only_touched_pages() {
+        let page = crate::watch::PAGE;
+        let mut cache = CleanSpanCache::default();
+        let k1 = 0x1000usize;
+        let k2 = 0x2000usize;
+        // Record two copies on distinct 64 KiB pages.
+        cache.record(k1, 2 * page + 128, 2 * page + 512);
+        cache.record(k2, 10 * page, 10 * page + 1024);
+
+        // Consecutive hit on k2 uses the MRU slot; k1 hits via map and promotes to MRU.
+        assert!(cache.contains(k2, 10 * page + 64, 10 * page + 256));
+        assert!(cache.contains(k1, 2 * page + 128, 2 * page + 256));
+        assert!(!cache.contains(k1, 2 * page, 2 * page + 512));
+
+        // Adjacent/overlapping record merges cleanly.
+        cache.record(k1, 2 * page + 512, 2 * page + 1024);
+        assert!(cache.contains(k1, 2 * page + 128, 2 * page + 1024));
+
+        // Write outside bounding box is O(1) no-op and preserves both entries.
+        cache.invalidate_range(20 * page, 64);
+        assert!(cache.contains(k1, 2 * page + 128, 2 * page + 1024));
+        assert!(cache.contains(k2, 10 * page, 10 * page + 1024));
+
+        // Write touching k1's 64 KiB page invalidates k1 but preserves k2.
+        cache.invalidate_range(2 * page + 4096, 32);
+        assert!(!cache.contains(k1, 2 * page + 128, 2 * page + 256));
+        assert!(cache.contains(k2, 10 * page, 10 * page + 1024));
+
+        // Explicit remove clears MRU and map entry.
+        cache.remove(k2);
+        assert!(!cache.contains(k2, 10 * page, 10 * page + 1024));
     }
 
     #[test]

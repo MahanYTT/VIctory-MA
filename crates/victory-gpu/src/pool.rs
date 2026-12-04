@@ -29,9 +29,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
 const GROWTH_BACKOFF_MS: u64 = 500;
-/// Blocks with nothing in them that are kept.
+/// Blocks with nothing in them that are kept when the card is tight.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// Default empty texture blocks kept per pool while the card has room (256 MiB).
+const SPARE_DEFAULT: usize = 4;
+/// Maximum empty texture blocks configurable via `VICTORY_SPARE_BLOCKS` (4 GiB).
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
@@ -50,18 +52,20 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let critical = crate::residency::critical_commit();
+    let limit = if critical || pressure {
+        0
+    } else if host_low {
+        SPARE.min(1)
+    } else {
+        spares(memory, crate::host::keep_freed())
+    };
     let texture_limit = texture_spares_for(
         memory,
         limit,
         spare_scale().then(ahead),
         crate::streamline::framegen_vram_paused(),
     );
-    SPARES.store(texture_limit, Ordering::Relaxed);
-    let critical = crate::residency::critical_commit();
-    let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
-    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
-    BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     // `VICTORY_POOL_TRIM`: no empty texture block is kept while the card is
     // over its target; the textures waiting for room get its bytes. So too
     // with `VICTORY_TEXTURE_QUALITY` below full: the blocks its smaller
@@ -72,9 +76,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // they empty.
     let park_trim = park_on() && card_over(memory, park_card_target());
     let texture_limit = if texture_trim && card_over_target(memory) || park_trim { 0 } else { texture_limit };
-    if texture_trim || park_trim {
-        SPARES.store(texture_limit, Ordering::Relaxed);
-    }
+    SPARES.store(texture_limit, Ordering::Relaxed);
+    let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
+    BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -117,17 +122,47 @@ fn quality_trim() -> bool {
     false
 }
 
-fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
+fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> usize {
     let retired = match pool.try_lock() {
         Ok(mut pool) => pool.reclaim(tick, limit, true),
         Err(_) => {
             // Passed by when busy: counted on the sweep's thread's line.
-            return;
+            return 0;
         }
     };
+    let count = retired.len();
     // D3D12 Release may enter the driver for milliseconds. The allocator
     // lock has gone, so other threads can allocate/return pieces meanwhile.
     drop(retired);
+    count
+}
+
+/// Immediately lowers all spare-block budgets to zero and releases idle empty
+/// blocks across texture, parked, staging, and CPU-buffer pools outside their
+/// locks. Safe to call from memory-pressure, low-commit, and OOM paths because
+/// every pool acquisition uses `try_lock`.
+pub(crate) fn release_spares_under_pressure() -> usize {
+    SPARES.store(0, Ordering::Relaxed);
+    PARK_SPARES.store(0, Ordering::Relaxed);
+    STAGING_SPARES.store(0, Ordering::Relaxed);
+    BUFFER_SPARES.store(0, Ordering::Relaxed);
+    let tick = now();
+    let mut freed = 0;
+    for textures in [&TEXTURES, &SMALL, &PARKED, &PARKED_SMALL] {
+        freed += reclaim_outside_lock(textures, tick, 0);
+    }
+    freed += reclaim_outside_lock(&STAGING, tick, 0);
+    for buffers in [&UPLOADS, &SHARED] {
+        freed += reclaim_outside_lock(buffers, tick, 0);
+    }
+    if freed > 0 {
+        tracing::info!(
+            blocks = freed,
+            mib = (freed as u64 * BLOCK) >> 20,
+            "released idle spare pool blocks under commit/memory pressure"
+        );
+    }
+    freed
 }
 
 // Pools that only grew give memory back (`VICTORY_POOL_TRIM=1`; off by default).
@@ -308,18 +343,19 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
-/// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
-/// empty blocks of textures kept while the card has room. They are the
-/// card's memory, which the system counts against the PC's commit: 64 of
-/// them are 4 GiB.
+/// Pure parser for `VICTORY_SPARE_BLOCKS`: defaults to [`SPARE_DEFAULT`]
+/// (4 blocks = 256 MiB per pool) and clamps explicit values to `0..=SPARE_KEPT`.
+fn spare_kept_of(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(SPARE_DEFAULT, |n| n.min(SPARE_KEPT))
+}
+
+/// [`SPARE_DEFAULT`], or `VICTORY_SPARE_BLOCKS` (from `0` to [`SPARE_KEPT`]):
+/// the empty blocks of textures kept while the card has room. They are the
+/// card's memory, which the system counts against the PC's commit.
 fn spare_kept() -> usize {
     static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| {
-        std::env::var("VICTORY_SPARE_BLOCKS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, SPARE_KEPT))
-    })
+    *KEPT.get_or_init(|| spare_kept_of(std::env::var("VICTORY_SPARE_BLOCKS").ok().as_deref()))
 }
 
 /// How many empty blocks of textures are kept now, for the log.
@@ -1299,10 +1335,23 @@ pub(crate) fn default_park_shared_keep_free(shared_budget: u64) -> u64 {
         .min(shared_budget / 2)
 }
 
+/// Maximum empty parked blocks configurable via `VICTORY_PARK_SPARE_BLOCKS`.
+const PARK_SPARE_MAX: usize = 4;
+
+fn park_spare_cap_of(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(PARK_SPARE, |n| n.min(PARK_SPARE_MAX))
+}
+
+fn park_spare_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| park_spare_cap_of(std::env::var("VICTORY_PARK_SPARE_BLOCKS").ok().as_deref()))
+}
+
 /// Empty parked blocks kept per parked pool (`0` under host or shared-GPU
-/// pressure, else [`PARK_SPARE`]).
+/// pressure, else `park_spare_cap()`, default [`PARK_SPARE`]).
 fn park_spares(pressure: bool, host_low: bool, critical: bool, shared_room: bool) -> usize {
-    if critical || pressure || host_low || !shared_room { 0 } else { PARK_SPARE }
+    if critical || pressure || host_low || !shared_room { 0 } else { park_spare_cap() }
 }
 
 /// Bytes new parked blocks may take given DXGI `memory`, current parked-block
@@ -1444,10 +1493,10 @@ static PARK_SPARES: AtomicUsize = AtomicUsize::new(PARK_SPARE);
 /// Blocks of parked textures made ahead at most ([`Ripe`]).
 const PARK_AHEAD: usize = 1;
 
-static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE_MAX, &PARK_SPARES));
 /// The parked textures placed at multiples of 4 KiB, apart as on the card
 /// ([`small_apart`]).
-static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE_MAX, &PARK_SPARES));
 
 /// The parked pool for a texture of `alignment`.
 fn parked_pool_for(alignment: u64, apart: bool) -> &'static Mutex<Pool<ID3D12Heap>> {
@@ -1990,7 +2039,14 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        let tick = now();
+        let retired = {
+            let mut p = lock(&STAGING);
+            p.give(self.0, tick);
+            let budget = p.budget.load(Ordering::Relaxed);
+            p.reclaim(tick, budget, false)
+        };
+        drop(retired);
     }
 }
 
@@ -2142,7 +2198,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 PARK[PARK_GONE].fetch_add(1, Ordering::Relaxed);
                 PARK[PARK_GONE_BYTES].fetch_add(gone.piece.len, Ordering::Relaxed);
             }
-            lock(gone.to).give(gone.piece, now());
+            let tick = now();
+            let retired = {
+                let mut p = lock(gone.to);
+                p.give(gone.piece, tick);
+                let budget = p.budget.load(Ordering::Relaxed);
+                p.reclaim(tick, budget, false)
+            };
+            drop(retired);
         }
         left
     }
@@ -3615,7 +3678,7 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_DEFAULT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
@@ -3634,7 +3697,7 @@ mod tests {
             (256, SPARE_KEPT, SPARE_KEPT),
         ] {
             let budget = gib << 30;
-            for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+            for (percent, legacy) in [(84, SPARE_DEFAULT), (85, SPARE), (86, SPARE)] {
                 let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
                 let limit = spares(memory, true);
                 for (ripe_ahead, expected) in [
@@ -3671,7 +3734,7 @@ mod tests {
                 pool.add(i, BLOCK, 0);
             }
             pool.reclaim(0, limit, true);
-            assert_eq!(pool.blocks(), most);
+            assert_eq!(pool.blocks(), most.min(limit));
             // The per-allocation rested() path passes the shared limit to reclaim.
             pool.reclaim(0, scaled, false);
             assert_eq!(pool.blocks(), expected);
@@ -3867,7 +3930,8 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        static TEST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE, &TEST_SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -4617,5 +4681,72 @@ mod tests {
         assert!(res.is_none());
         assert_eq!(calls, 1);
         assert!(lock(&TEST_POOL).may_grow(now()), "deferred growth must not trigger retry backoff");
+    }
+
+    #[test]
+    fn spare_block_caps_parse_env_and_default_to_bounded_small_values() {
+        assert_eq!(spare_kept_of(None), SPARE_DEFAULT);
+        assert_eq!(spare_kept_of(Some("bad")), SPARE_DEFAULT);
+        assert_eq!(spare_kept_of(Some("0")), 0);
+        assert_eq!(spare_kept_of(Some(" 6 ")), 6);
+        assert_eq!(spare_kept_of(Some("999")), SPARE_KEPT);
+
+        assert_eq!(park_spare_cap_of(None), PARK_SPARE);
+        assert_eq!(park_spare_cap_of(Some("bad")), PARK_SPARE);
+        assert_eq!(park_spare_cap_of(Some("0")), 0);
+        assert_eq!(park_spare_cap_of(Some("2")), 2);
+        assert_eq!(park_spare_cap_of(Some("99")), PARK_SPARE_MAX);
+    }
+
+    #[test]
+    fn spare_blocks_evict_above_cap_and_drop_to_zero_under_pressure() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(SPARE_DEFAULT);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE_KEPT, &BUDGET);
+        for i in 0..10u32 {
+            pool.add(i, BLOCK, 0);
+        }
+        assert_eq!(pool.blocks(), 10);
+        // Reclaim enforces the bounded default cap (SPARE_DEFAULT = 4), releasing 6 blocks.
+        let retired = pool.reclaim(0, SPARE_DEFAULT, true);
+        assert_eq!(retired.len(), 10 - SPARE_DEFAULT);
+        assert_eq!(pool.blocks(), SPARE_DEFAULT);
+        assert_eq!(pool.free_bytes, SPARE_DEFAULT as u64 * BLOCK);
+
+        // Under commit/memory pressure, budget drops to 0 and all remaining idle spares are evicted.
+        BUDGET.store(0, Ordering::Relaxed);
+        let retired_pressure = pool.reclaim(0, 0, false);
+        assert_eq!(retired_pressure.len(), SPARE_DEFAULT);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.free_bytes, 0);
+    }
+
+    #[test]
+    fn returning_rested_pieces_evicts_excess_empty_blocks_immediately() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(1);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE_KEPT, &BUDGET);
+        let mut next_id = 0u32;
+        let mut pieces = Vec::new();
+        for _ in 0..4 {
+            let (p, ..) = pool.take(BLOCK / 2, 1, 0, || {
+                next_id += 1;
+                Some(next_id)
+            }).unwrap();
+            pieces.push(p);
+        }
+        // 4 half-block pieces span 2 full blocks.
+        assert_eq!(pool.blocks(), 2);
+        // Return all pieces at t=0 (rest expires at t=REST).
+        for p in pieces {
+            pool.give(p, 0);
+        }
+        // At t=REST, reclaiming with budget=1 frees 1 empty block and keeps 1 spare.
+        let retired = pool.reclaim(REST, BUDGET.load(Ordering::Relaxed), false);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(pool.blocks(), 1);
+        // Lowering budget to 0 under pressure frees the final idle block immediately.
+        BUDGET.store(0, Ordering::Relaxed);
+        let retired_all = pool.reclaim(REST, BUDGET.load(Ordering::Relaxed), false);
+        assert_eq!(retired_all.len(), 1);
+        assert_eq!(pool.blocks(), 0);
     }
 }

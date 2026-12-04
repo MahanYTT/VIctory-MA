@@ -159,7 +159,14 @@ static ROUTINES: Notifications = Notifications::new();
 static CONSTRAINED: Notifications = Notifications::new();
 
 /// How long the console lets suspend routines run before it ends the title.
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+fn suspend_deadline() -> Duration {
+    std::env::var("VICTORY_SUSPEND_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| (250..=30_000).contains(&ms))
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(2))
+}
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -1125,7 +1132,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("title suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        std::thread::sleep(suspend_deadline());
         late("title did not finish suspending in time");
     });
 }

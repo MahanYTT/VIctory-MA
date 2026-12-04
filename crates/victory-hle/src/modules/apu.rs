@@ -387,30 +387,41 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        if (input.is_null() && input_length > 0) || output.is_null() {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+        let bytes = if input_length == 0 {
+            &[]
+        } else {
+            // SAFETY: `input` is non-null (checked above) and points to `input_length`
+            // bytes of the title's input in its connection memory.
+            unsafe { std::slice::from_raw_parts(input, input_length as usize) }
+        };
         let frames: Vec<f32> = match &mut self.decoder {
             Some(decoder) => {
-                let mut pcm = vec![0f32; MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
-                    result.error = BAD_PACKET;
-                    return;
-                };
-                let first = (command.first_frame as usize).min(decoded);
-                let count = (decoded - first).min(command.frame_count as usize);
-                pcm[first * channels..(first + count) * channels].to_vec()
+                if bytes.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut pcm = vec![0f32; MAX_FRAMES * channels];
+                    let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
+                        result.error = BAD_PACKET;
+                        return;
+                    };
+                    let first = (command.first_frame as usize).min(decoded);
+                    let count = (decoded - first).min(command.frame_count as usize);
+                    pcm[first * channels..(first + count) * channels].to_vec()
+                }
             }
             None => {
                 let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                let count = samples.len() / channels;
+                let total = samples.len() / channels;
+                let first = (command.first_frame as usize).min(total);
+                let count = (total - first).min(command.frame_count as usize);
                 if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
+                    (first..first + count).flat_map(|i| [samples[i], samples[total + i]]).collect()
                 } else {
-                    samples[..count * channels].to_vec()
+                    samples[first * channels..(first + count) * channels].to_vec()
                 }
             }
         };
@@ -1060,6 +1071,93 @@ mod tests {
                 energy > 0.01,
                 "expected decoded tone (deinterleaved={deinterleaved}), energy={energy}"
             );
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    #[test]
+    fn empty_input_flush_allows_null_input_and_skips_empty_opus_decode() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        let (handle, base) = connect(DECODE_CONVERT_OPUS, 480, 0);
+        let start = activate(0, 1, 1.0);
+        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let feed = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 300,
+            input_length: n as u32,
+            input: base,
+            output_length: 480 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        let r1 = run(handle, (&raw const feed).cast());
+        assert_eq!((r1.error, r1.frames), (S_OK, 0));
+
+        // Null input with `input_length == 0` and `FLUSH` drains converter without calling Opus decode on `&[]`.
+        let mut drain = feed;
+        drain.id.options = FLUSH;
+        drain.input = std::ptr::null();
+        drain.input_length = 0;
+        let r2 = run(handle, (&raw const drain).cast());
+        assert_eq!({ r2.error }, S_OK);
+        assert_eq!({ r2.frames }, 299);
+
+        // Null input with non-zero length still fails with E_INVALIDARG.
+        let mut bad = drain;
+        bad.input_length = 16;
+        assert_eq!({ run(handle, (&raw const bad).cast()).error }, E_INVALIDARG);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn convert_pcm_applies_first_frame_and_frame_count() {
+        for deinterleaved in [false, true] {
+            let options = if deinterleaved { DEINTERLEAVED_INPUT } else { 0 };
+            let (handle, base) = connect(CONVERT_PCM, 256, options);
+            let start = activate(0, 2, 1.0);
+            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+
+            let total = 20usize;
+            let samples: Vec<f32> = if deinterleaved {
+                (0..total).map(|i| i as f32).chain((0..total).map(|i| -(i as f32))).collect()
+            } else {
+                (0..total).flat_map(|i| [i as f32, -(i as f32)]).collect()
+            };
+            // SAFETY: inside connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), base, samples.len() * 4) };
+            let mut cmd = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 5,
+                frame_count: 6,
+                input_length: (samples.len() * 4) as u32,
+                input: base,
+                output_length: 256 * 2 * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            cmd.id.options = FLUSH;
+            let res = run(handle, (&raw const cmd).cast());
+            assert_eq!({ res.error }, S_OK);
+            // 6 input frames yield 5 converted frames (linear interpolation needs i+1).
+            assert_eq!({ res.frames }, 5);
+            // SAFETY: output written above.
+            let out = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 10) };
+            for i in 0..5 {
+                let expected = (5 + i) as f32;
+                assert_eq!((out[2 * i], out[2 * i + 1]), (expected, -expected));
+            }
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }

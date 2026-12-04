@@ -128,8 +128,8 @@ extern "system" fn handle_track(_: This, _callback: *const (), _context: *mut c_
 
 /// `XSystemIsHandleValid`: runtime handles are not tracked, so every one is
 /// taken as valid.
-extern "system" fn is_handle_valid(_: This, _handle: *const c_void) -> bool {
-    true
+extern "system" fn is_handle_valid(_: This, handle: *const c_void) -> bool {
+    !handle.is_null()
 }
 
 /// `XSystemAllowFullDownloadBandwidth`: downloads are the host's.
