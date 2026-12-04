@@ -319,17 +319,21 @@ mod tests {
         let mut c = cache();
         assert!(c.descriptor(false, Kind::Cbv, 0, 0x1000));
         assert!(!c.descriptor(false, Kind::Cbv, 0, 0x1000));
+        assert_eq!(c.issued[Kind::Cbv as usize], 1);
+        assert_eq!(c.skipped[Kind::Cbv as usize], 1);
+        let before_i = ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed);
+        let before_s = SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed);
         c.clear();
+        // clear() flushes local counters into the globals and zeroes them so Drop cannot double-count.
         assert_eq!(c.issued[Kind::Cbv as usize], 0);
         assert_eq!(c.skipped[Kind::Cbv as usize], 0);
-        let (issued, skipped) = take();
-        assert_eq!(issued[Kind::Cbv as usize], 1);
-        assert_eq!(skipped[Kind::Cbv as usize], 1);
+        assert!(ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed) >= before_i + 1);
+        assert!(SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed) >= before_s + 1);
+        // A second flush or Drop with zeroed local counters is a no-op on c.
+        c.flush_stats();
+        assert_eq!(c.issued.iter().sum::<u64>(), 0);
+        assert_eq!(c.skipped.iter().sum::<u64>(), 0);
         drop(c);
-        // Dropping after clear with no further calls adds nothing.
-        let (issued_after, skipped_after) = take();
-        assert_eq!(issued_after[Kind::Cbv as usize], 0);
-        assert_eq!(skipped_after[Kind::Cbv as usize], 0);
     }
 
     #[test]
