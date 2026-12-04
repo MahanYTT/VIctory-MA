@@ -1419,13 +1419,18 @@ extern "system" fn present(
         } else {
             None
         };
+        let thin = crate::list::thin::wanted();
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                let state = if thin {
+                    u32::MAX
+                } else {
+                    let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                    crate::resource::host_transition(resource, state);
+                    state
+                };
                 (resource as usize, copy, state)
             })
         };
