@@ -29,6 +29,17 @@ pub(crate) const SOURCES: usize = 4;
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
+/// Jobs stored inline in [`Table`] before spilling to an open-addressing
+/// overflow table. Most batches hold only a handful of unique jobs, avoiding
+/// per-batch heap allocation and SipHash overhead.
+const INLINE_CAP: usize = 16;
+/// Open-addressing hash table size for batches exceeding [`INLINE_CAP`] jobs
+/// (power of two >= 2 * [`JOBS`], keeping load factor <= 0.5).
+const HASH_SLOTS: usize = 512;
+const HASH_MASK: usize = HASH_SLOTS - 1;
+/// Sentinel key for saturated inline jobs (valid packed keys use only bits 0..40).
+const SATURATED_KEY: u64 = u64::MAX;
+
 pub(crate) const SOURCE: &str = r#"
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
@@ -57,6 +68,12 @@ uint load(uint source, uint at) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+    // Group-uniform early-out: threadgroups completely past `count` skip LDS
+    // writes and both group barriers.
+    uint first = id.x - gi;
+    if (first >= count) {
+        return;
+    }
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -110,57 +127,69 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
+    if (active && kind > 2 && asked > 0) {
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+    uint n = min(64u, count - first);
+    if (gi == 0) {
+        bool any_cost = false;
+        for (uint c_idx = 0; c_idx < n; c_idx++) {
+            if (costs[c_idx] > 0) {
+                any_cost = true;
+                break;
+            }
+        }
+        if (!any_cost) {
+            for (uint k = 0; k < n; k++) {
+                fits[k] = 1;
+            }
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
                 }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
             }
-            fits[k] = fit;
-        }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+            // Diagnostics: the records that run empty for want of budget, and
+            // the largest cost there was (small ones are not told).
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0 && all_asked > 0) {
+    if (gi == 0 && all_asked > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
@@ -182,18 +211,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 "#;
 
 /// The words of a record of `kind` (PC argument numbering).
+#[inline]
 pub(crate) fn words(kind: u32) -> Option<u32> {
     super::min_stride(kind).map(|bytes| bytes / 4)
 }
 
 /// A job's first word.
+#[inline]
 pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
 }
 
+/// Packs `(source, offset, kind)` into a 40-bit key (`source < 4`, `kind <= 10`).
+#[inline]
+const fn pack_key(source: u32, offset: u32, kind: u32) -> u64 {
+    ((offset as u64) << 8) | ((kind as u64) << 4) | (source as u64)
+}
+
+/// Maps a packed job key to an initial slot in `[0, HASH_SLOTS)`.
+#[inline]
+const fn hash_slot(key: u64) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize) & HASH_MASK
+}
+
+/// Heap-allocated lookup storage used only when a batch exceeds [`INLINE_CAP`] jobs.
+struct Overflow {
+    keys: [u64; JOBS as usize],
+    times: [u8; JOBS as usize],
+    /// Open-addressing index: `0` = empty, `idx + 1` = job index `idx`.
+    slots: [u16; HASH_SLOTS],
+}
+
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where.
-#[derive(Default)]
 pub(crate) struct Table {
     /// The table in upload memory ([`TABLE`] bytes).
     at: usize,
@@ -202,10 +252,28 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Number of jobs currently recorded in the table (`0..=JOBS`).
+    len: u16,
+    /// Inline packed keys for the first [`INLINE_CAP`] jobs.
+    inline_keys: [u64; INLINE_CAP],
+    /// Inline execution counts (`1..=TIMES`) for the first [`INLINE_CAP`] jobs.
+    inline_times: [u8; INLINE_CAP],
+    /// Open-addressing overflow table allocated only past [`INLINE_CAP`] jobs.
+    overflow: Option<Box<Overflow>>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            base: 0,
+            sources: [0; SOURCES],
+            len: 0,
+            inline_keys: [SATURATED_KEY; INLINE_CAP],
+            inline_times: [0; INLINE_CAP],
+            overflow: None,
+        }
+    }
 }
 
 impl Table {
@@ -221,6 +289,46 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// Writes a newly allocated job entry and publishes the updated job count.
+    ///
+    /// # Safety
+    /// `table` points to [`TABLE`] bytes of 4-byte aligned upload memory and `i < JOBS`.
+    #[inline]
+    unsafe fn write_new_job(table: *mut u32, i: u32, word0: u32, offset: u32, dst_at: u32) {
+        // SAFETY: `i < JOBS`, so `4 + 4 * i .. 4 + 4 * i + 4` is within `TABLE`
+        // and `[u32; 4]` has 4-byte alignment matching `u32`.
+        unsafe {
+            table
+                .add(4 + 4 * i as usize)
+                .cast::<[u32; 4]>()
+                .write_volatile([word0, offset, dst_at, 0]);
+            table.write_volatile(i + 1);
+        }
+    }
+
+    /// Promotes inline storage to the open-addressing overflow table once [`INLINE_CAP`] is full.
+    #[cold]
+    fn spill_to_overflow(&mut self) -> &mut Overflow {
+        let mut ov = Box::new(Overflow {
+            keys: [SATURATED_KEY; JOBS as usize],
+            times: [0; JOBS as usize],
+            slots: [0; HASH_SLOTS],
+        });
+        ov.keys[..INLINE_CAP].copy_from_slice(&self.inline_keys);
+        ov.times[..INLINE_CAP].copy_from_slice(&self.inline_times);
+        for idx in 0..INLINE_CAP {
+            let k = self.inline_keys[idx];
+            if k != SATURATED_KEY {
+                let mut s = hash_slot(k);
+                while ov.slots[s] != 0 {
+                    s = (s + 1) & HASH_MASK;
+                }
+                ov.slots[s] = (idx + 1) as u16;
+            }
+        }
+        self.overflow.insert(ov)
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -228,45 +336,105 @@ impl Table {
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
-        offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let w = words(kind)?;
+        offset.checked_add(w * 4)?;
+        let key = pack_key(source, offset, kind);
         let table = self.at as *mut u32;
-        let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
-            // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+        let base = self.base;
+        let place = |i: u32| u64::from(base + i * SLOT);
+
+        if self.overflow.is_none() {
+            let len = usize::from(self.len);
+            for idx in 0..len {
+                if self.inline_keys[idx] == key {
+                    let next = u32::from(self.inline_times[idx]) + 1;
+                    self.inline_times[idx] = next as u8;
+                    if next == TIMES {
+                        self.inline_keys[idx] = SATURATED_KEY;
+                    }
+                    // SAFETY: the job's own word of the table ([`Table::new`]).
+                    unsafe { table.add(4 + 4 * idx).write_volatile(job(source, kind, next)) };
+                    return Some(place(idx as u32));
+                }
+            }
+            if len < INLINE_CAP {
+                let i = len as u32;
+                self.inline_keys[len] = key;
+                self.inline_times[len] = 1;
+                self.len = (len + 1) as u16;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe { Self::write_new_job(table, i, job(source, kind, 1), offset, self.base + i * SLOT) };
+                return Some(place(i));
+            }
+            self.spill_to_overflow();
         }
-        let i = self.times.len() as u32;
-        if i == JOBS {
-            return None;
+
+        let ov = self.overflow.as_mut()?;
+        let mut s = hash_slot(key);
+        loop {
+            let entry = ov.slots[s];
+            if entry == 0 {
+                let i = u32::from(self.len);
+                if i == JOBS {
+                    return None;
+                }
+                self.len = (i + 1) as u16;
+                ov.keys[i as usize] = key;
+                ov.times[i as usize] = 1;
+                ov.slots[s] = (i + 1) as u16;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe { Self::write_new_job(table, i, job(source, kind, 1), offset, self.base + i * SLOT) };
+                return Some(place(i));
+            }
+            let idx = usize::from(entry - 1);
+            if ov.keys[idx] == key {
+                let cur = u32::from(ov.times[idx]);
+                if cur < TIMES {
+                    let next = cur + 1;
+                    ov.times[idx] = next as u8;
+                    // SAFETY: the job's own word of the table ([`Table::new`]).
+                    unsafe { table.add(4 + 4 * idx).write_volatile(job(source, kind, next)) };
+                    return Some(place(idx as u32));
+                }
+                let i = u32::from(self.len);
+                if i == JOBS {
+                    return None;
+                }
+                self.len = (i + 1) as u16;
+                ov.keys[i as usize] = key;
+                ov.times[i as usize] = 1;
+                ov.slots[s] = (i + 1) as u16;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe { Self::write_new_job(table, i, job(source, kind, 1), offset, self.base + i * SLOT) };
+                return Some(place(i));
+            }
+            s = (s + 1) & HASH_MASK;
         }
-        self.times.push(1);
-        self.known.insert(key, i);
-        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
-        unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
-            table.write_volatile(i + 1);
-        }
-        Some(place(i))
     }
 }
 
 /// Title ranges shaders were declared to write since a pass was recorded
 /// (`VICTORY_INDIRECT_BATCH=3`): a record in none of them is as the pass
 /// read it. Past [`WriteLog::MOST`] ranges every record counts as written.
-#[derive(Default)]
 pub(crate) struct WriteLog {
-    /// Start and end of each range.
+    /// Sorted, disjoint `[start, end)` ranges.
     ranges: Vec<(u64, u64)>,
+    /// Minimum recorded start address (`u64::MAX` when empty) for O(1) rejection.
+    min_addr: u64,
+    /// Maximum recorded end address (`0` when empty) for O(1) rejection.
+    max_end: u64,
     full: bool,
+}
+
+impl Default for WriteLog {
+    fn default() -> Self {
+        Self {
+            ranges: Vec::new(),
+            min_addr: u64::MAX,
+            max_end: 0,
+            full: false,
+        }
+    }
 }
 
 impl WriteLog {
@@ -278,29 +446,75 @@ impl WriteLog {
         if self.full || end == address {
             return;
         }
-        // The same views are declared by dispatch after dispatch.
-        if let Some(last) = self.ranges.last_mut()
-            && address <= last.1
-            && last.0 <= end
+        if self.ranges.is_empty() {
+            self.ranges.push((address, end));
+            self.min_addr = address;
+            self.max_end = end;
+            return;
+        }
+        // Fast path: repeated or monotonically advancing views at the tail.
+        if let Some(last) = self.ranges.last_mut() {
+            if address >= last.0 && address <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                    self.max_end = end;
+                }
+                return;
+            }
+            if address > last.1 {
+                if self.ranges.len() == Self::MOST {
+                    self.ranges.clear();
+                    self.full = true;
+                    return;
+                }
+                self.ranges.push((address, end));
+                self.max_end = end;
+                return;
+            }
+        }
+        // General path: binary search and coalesce any overlapping/adjacent intervals.
+        let idx = self.ranges.partition_point(|&(_, b)| b < address);
+        if let Some(&(a, b)) = self.ranges.get(idx)
+            && a <= address
+            && end <= b
         {
-            *last = (last.0.min(address), last.1.max(end));
             return;
         }
-        if self.ranges.iter().any(|&(a, b)| a <= address && end <= b) {
-            return;
+        let mut merge_end = idx;
+        while merge_end < self.ranges.len() && self.ranges[merge_end].0 <= end {
+            merge_end += 1;
         }
-        if self.ranges.len() == Self::MOST {
-            self.ranges = Vec::new();
-            self.full = true;
-            return;
+        if merge_end > idx {
+            let new_a = address.min(self.ranges[idx].0);
+            let new_b = end.max(self.ranges[merge_end - 1].1);
+            self.ranges[idx] = (new_a, new_b);
+            if merge_end > idx + 1 {
+                self.ranges.drain(idx + 1..merge_end);
+            }
+        } else {
+            if self.ranges.len() == Self::MOST {
+                self.ranges.clear();
+                self.full = true;
+                return;
+            }
+            self.ranges.insert(idx, (address, end));
         }
-        self.ranges.push((address, end));
+        self.min_addr = self.min_addr.min(address);
+        self.max_end = self.max_end.max(end);
     }
 
     /// Whether shaders may have written any of `len` bytes from `address` on.
+    #[inline]
     pub(crate) fn touches(&self, address: u64, len: u64) -> bool {
+        if self.full {
+            return true;
+        }
         let end = address.saturating_add(len);
-        self.full || self.ranges.iter().any(|&(a, b)| address < b && a < end)
+        if self.ranges.is_empty() || end <= self.min_addr || address >= self.max_end {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|&(_, b)| b <= address);
+        self.ranges.get(idx).is_some_and(|&(a, b)| address < b && a < end)
     }
 }
 
@@ -336,7 +550,9 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        crate::barstat::rb(l, &first[..first_len]);
+        if first_len > 0 {
+            crate::barstat::rb(l, &first[..first_len]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -355,7 +571,7 @@ pub(super) fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::WriteLog;
+    use super::*;
 
     #[test]
     fn write_log() {
@@ -377,6 +593,25 @@ mod tests {
     }
 
     #[test]
+    fn write_log_coalesces_out_of_order_and_bridging_ranges() {
+        let mut log = WriteLog::default();
+        log.note(0x5000, 0x100);
+        log.note(0x1000, 0x100);
+        log.note(0x3000, 0x100);
+        assert_eq!(log.ranges, [(0x1000, 0x1100), (0x3000, 0x3100), (0x5000, 0x5100)]);
+        // Bridge all three disjoint ranges into one.
+        log.note(0x1100, 0x3f00);
+        assert_eq!(log.ranges, [(0x1000, 0x5100)]);
+        assert!(log.touches(0x2500, 16));
+        assert!(!log.touches(0x0ff0, 16));
+        assert!(!log.touches(0x5100, 16));
+        // Zero-length probe strictly inside vs at boundaries.
+        assert!(log.touches(0x2000, 0));
+        assert!(!log.touches(0x1000, 0));
+        assert!(!log.touches(0x5100, 0));
+    }
+
+    #[test]
     fn write_log_full() {
         let mut log = WriteLog::default();
         for i in 0..WriteLog::MOST as u64 {
@@ -386,5 +621,64 @@ mod tests {
         log.note(u64::MAX - 0x100, 0x10);
         assert!(log.full);
         assert!(log.touches(0x80, 16));
+    }
+
+    #[test]
+    fn table_stays_inline_up_to_cap_and_spills_cleanly() {
+        let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4];
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `t`.
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, [11, 22, 0, 0]) };
+        for i in 0..INLINE_CAP as u64 {
+            assert_eq!(t.place(11, i * 16, 0), Some(i * u64::from(SLOT)));
+        }
+        assert!(t.overflow.is_none(), "must remain inline at INLINE_CAP");
+        // Reusing an inline entry does not spill.
+        assert_eq!(t.place(11, 3 * 16, 0), Some(3 * u64::from(SLOT)));
+        assert!(t.overflow.is_none());
+        // Saturating an inline entry before spilling still works after spilling.
+        for _ in 1..TIMES {
+            assert_eq!(t.place(11, 0, 0), Some(0));
+        }
+        assert!(t.overflow.is_none());
+        // 17th unique job triggers spill to overflow.
+        let spill_idx = INLINE_CAP as u64;
+        assert_eq!(t.place(22, 0, 10), Some(spill_idx * u64::from(SLOT)));
+        assert!(t.overflow.is_some());
+        // Saturated inline job (11, 0, 0) allocates a fresh slot after spill.
+        assert_eq!(t.place(11, 0, 0), Some((spill_idx + 1) * u64::from(SLOT)));
+        // Subsequent call reuses the fresh slot.
+        assert_eq!(t.place(11, 0, 0), Some((spill_idx + 1) * u64::from(SLOT)));
+        // Existing non-saturated inline entry is still found in overflow.
+        assert_eq!(t.place(11, 3 * 16, 0), Some(3 * u64::from(SLOT)));
+        assert_eq!(memory[0], INLINE_CAP as u32 + 2);
+        // Verify job word for slot 3 has times == 3.
+        assert_eq!(memory[4 + 4 * 3], job(0, 0, 3));
+        // Verify fresh slot for (11, 0, 0) has times == 2.
+        assert_eq!(memory[4 + 4 * (INLINE_CAP + 1)], job(0, 0, 2));
+    }
+
+    #[test]
+    fn table_overflow_saturation_replaces_slot_in_place() {
+        let mut memory = vec![0u32; TABLE as usize / 4];
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `t`.
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 256, [5, 0, 0, 0]) };
+        // Fill past INLINE_CAP to enter overflow mode.
+        for i in 0..=INLINE_CAP as u64 {
+            assert_eq!(t.place(5, i * 16, 2), Some(256 + i * u64::from(SLOT)));
+        }
+        assert!(t.overflow.is_some());
+        // Saturate an overflow entry multiple times in a row.
+        let key_off = (INLINE_CAP as u64) * 16;
+        let first_slot = 256 + (INLINE_CAP as u64) * u64::from(SLOT);
+        for _ in 1..TIMES {
+            assert_eq!(t.place(5, key_off, 2), Some(first_slot));
+        }
+        let second_slot = 256 + (INLINE_CAP as u64 + 1) * u64::from(SLOT);
+        for _ in 0..TIMES {
+            assert_eq!(t.place(5, key_off, 2), Some(second_slot));
+        }
+        let third_slot = 256 + (INLINE_CAP as u64 + 2) * u64::from(SLOT);
+        assert_eq!(t.place(5, key_off, 2), Some(third_slot));
+        assert_eq!(memory[0], INLINE_CAP as u32 + 3);
     }
 }

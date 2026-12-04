@@ -42,11 +42,13 @@
 //! executions could have joined the one before them, and what kept the
 //! others apart.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
+#[inline]
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
@@ -108,6 +110,7 @@ pub(crate) struct Run {
 
 impl Run {
     /// A run of `call` alone, which left the list's epoch at `epoch`.
+    #[inline]
     pub(crate) fn of(call: &Call, epoch: u64) -> Run {
         Run {
             kind: call.kind,
@@ -128,6 +131,7 @@ impl Run {
     /// `call` (which [`Verdict::Joins`] it) is the run's last execution
     /// now; its binding left the epoch at `epoch` (its call's own when it
     /// was not bound again).
+    #[inline]
     pub(crate) fn join(&mut self, call: &Call, epoch: u64) {
         self.records += 1;
         self.calls = call.calls;
@@ -137,6 +141,7 @@ impl Run {
     }
 
     /// Where the next record of the run would be.
+    #[inline]
     pub(crate) fn next(&self) -> u64 {
         self.at + u64::from(self.records) * u64::from(self.step)
     }
@@ -175,6 +180,7 @@ pub(crate) enum Verdict {
 
 /// The rules (the module's): whether `call` joins `run`, the list's run
 /// when the call came.
+#[inline]
 pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
     let Some(run) = run else {
         return Verdict::First;
@@ -224,18 +230,85 @@ impl Held {
 /// Of indirect executions run, by [`Verdict`], then those joined.
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const JOINED: usize = 11;
+/// Per-thread batch size before flushing into [`COUNTS`], cutting cross-core
+/// atomic RMWs by 64x across multi-threaded command list recording.
+const FLUSH_THRESHOLD: u32 = 64;
+
+struct LocalCounts {
+    counts: [u64; 12],
+    pending: u32,
+}
+
+impl LocalCounts {
+    const fn new() -> Self {
+        Self { counts: [0; 12], pending: 0 }
+    }
+
+    #[cold]
+    fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        for (i, c) in self.counts.iter_mut().enumerate() {
+            if *c != 0 {
+                COUNTS[i].fetch_add(*c, Ordering::Relaxed);
+                *c = 0;
+            }
+        }
+        self.pending = 0;
+    }
+}
+
+impl Drop for LocalCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL_COUNTS: RefCell<LocalCounts> = const { RefCell::new(LocalCounts::new()) };
+}
+
+/// Flushes the calling thread's buffered counts into [`COUNTS`].
+fn flush_local() {
+    let _ = LOCAL_COUNTS.try_with(|cell| {
+        if let Ok(mut local) = cell.try_borrow_mut() {
+            local.flush();
+        }
+    });
+}
 
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
+#[inline]
 pub(crate) fn count(verdict: Verdict, joined: bool) {
-    COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
-    if joined {
-        COUNTS[JOINED].fetch_add(1, Ordering::Relaxed);
+    let buffered = LOCAL_COUNTS
+        .try_with(|cell| {
+            let Ok(mut local) = cell.try_borrow_mut() else {
+                return false;
+            };
+            local.counts[verdict as usize] += 1;
+            if joined {
+                local.counts[JOINED] += 1;
+            }
+            local.pending += 1;
+            if local.pending >= FLUSH_THRESHOLD {
+                local.flush();
+            }
+            true
+        })
+        .unwrap_or(false);
+    if !buffered {
+        COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
+        if joined {
+            COUNTS[JOINED].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
+    flush_local();
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
@@ -384,5 +457,32 @@ mod tests {
         let run = Run::of(&call(3, 0), 8);
         let other = Call { kind: DRAW, clamped: true, single: false, epoch: 9, buffer: 0x200, ..call(4, 5) };
         assert_eq!(verdict(Some(&run), &other), Verdict::Between);
+    }
+
+    #[test]
+    fn buffered_counts_flush_on_threshold_and_thread_exit() {
+        let before_rebound = COUNTS[Verdict::Rebound as usize].load(Ordering::Relaxed);
+        let before_joins = COUNTS[Verdict::Joins as usize].load(Ordering::Relaxed);
+        let before_joined = COUNTS[JOINED].load(Ordering::Relaxed);
+        // Spawn a worker thread that records more than FLUSH_THRESHOLD counts
+        // (triggering an automatic mid-stream flush) plus a remainder flushed on exit.
+        let total_rebound = u64::from(FLUSH_THRESHOLD) + 7;
+        let total_joined = 5u64;
+        std::thread::spawn(move || {
+            for _ in 0..total_rebound {
+                count(Verdict::Rebound, false);
+            }
+            for _ in 0..total_joined {
+                count(Verdict::Joins, true);
+            }
+        })
+        .join()
+        .expect("worker thread must not panic");
+        let after_rebound = COUNTS[Verdict::Rebound as usize].load(Ordering::Relaxed);
+        let after_joins = COUNTS[Verdict::Joins as usize].load(Ordering::Relaxed);
+        let after_joined = COUNTS[JOINED].load(Ordering::Relaxed);
+        assert!(after_rebound >= before_rebound + total_rebound);
+        assert!(after_joins >= before_joins + total_joined);
+        assert!(after_joined >= before_joined + total_joined);
     }
 }
