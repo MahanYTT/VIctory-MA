@@ -875,16 +875,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         p.mark_demanded();
+        start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) && !crate::residency::pressured() {
-                // Made here synchronously without enqueuing a duplicate entry in `QUEUE.requested`.
+                // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
                 compute_spent(frame, began.elapsed());
             } else {
-                start(p, REQUESTED);
                 let frame = crate::frame::current();
                 wait(p, frame);
                 if p.graphics.is_some() && p.made.get().is_none() {
@@ -894,8 +894,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     dropped(p, frame);
                 }
             }
-        } else {
-            start(p, REQUESTED);
         }
     }
     report_failed_use(p);
@@ -1772,7 +1770,7 @@ impl Queue {
             let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
             list.remove(at)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = std::iter::from_fn(|| self.screen.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         let mut unasked = false;
         let mut slow = false;
         let mut early_compute = false;
@@ -1780,6 +1778,7 @@ impl Queue {
             p = unclaimed(&mut self.screen_early);
         }
         if p.is_none() && !screens_only {
+            self.requested.retain(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
             if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
                 p = compute_ahead(&mut self.requested, super::library::slow_ms);
             }
