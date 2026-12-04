@@ -32,16 +32,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 pub(crate) const PART: usize = 8192;
 
 /// A walk reads the clock every this many entries: a look at an entry is
-/// tens of nanoseconds, the clock 25.
-pub(crate) const CLOCK_EVERY: usize = 64;
+/// tens of nanoseconds, the clock 25. Checking every 32 entries halves
+/// time-budget overshoot when a visit locks per-texture state.
+pub(crate) const CLOCK_EVERY: usize = 32;
 
 /// How long a copy found still held (by a slot, a list) is passed over by
-/// the bounded sweep before it is looked at again.
-pub(crate) const HELD_MS: u64 = 5_000;
+/// the bounded sweep before it is looked at again. Matches the default
+/// slot-eviction backoff so bindless-pinned textures are not re-sorted and
+/// re-locked every 5 seconds.
+pub(crate) const HELD_MS: u64 = 30_000;
 
 /// What the slot eviction's use of the card must have risen by (percent of
 /// the budget) to end its rest early.
-pub(crate) const RISE_PERCENT: u64 = 2;
+pub(crate) const RISE_PERCENT: u64 = 5;
 
 /// Where a [`walk`] stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,9 @@ pub(crate) fn evict_window_drain<T>(
     let mut result = Evicted::default();
     let mut tried = 0usize;
     while result.bytes < need {
+        if candidates.is_empty() {
+            break;
+        }
         if tried > 0 && out_of_time() {
             result.timed_out = true;
             break;
@@ -213,7 +219,9 @@ impl BackOff {
     /// at 93 % of the budget that was every sweep, and every pass let
     /// nothing go.)
     pub(crate) fn over(&self, now_ms: u64, used: u64, budget: u64, room: bool) -> bool {
-        now_ms >= self.until_ms || used >= self.used.saturating_add(budget / 100 * RISE_PERCENT) || (self.room && !room)
+        let rise = (budget / 100).saturating_mul(RISE_PERCENT);
+        let rose = rise > 0 && used >= self.used.saturating_add(rise);
+        now_ms >= self.until_ms || rose || (self.room && !room)
     }
 }
 
@@ -393,7 +401,7 @@ mod tests {
     #[test]
     fn a_walk_never_stops_for_time_before_its_first_entry() {
         let w = walk([7usize, 8], usize::MAX, || true, |_| false);
-        // Two entries: the clock is first asked at the 64th.
+        // Two entries: the clock is first asked at CLOCK_EVERY.
         assert_eq!(w, Walked { looked: 2, resume: 0, wrapped: true, timed_out: false });
     }
 
@@ -545,5 +553,28 @@ mod tests {
         assert!(text.contains("2 sweeps, the longest 3.6 ms, 6.0 ms in all, 1 with a walk stopped"), "{text}");
         assert!(text.contains("textures 2x longest 3.1 all 5.0, 1 stopped at the budget"), "{text}");
         assert!(!text.contains("slot eviction"), "{text}");
+    }
+
+    #[test]
+    fn evict_window_drain_does_not_report_timeout_when_queue_is_exhausted() {
+        let mut queue = std::collections::VecDeque::from([10]);
+        let mut attempts = Vec::new();
+        let res = evict_window_drain(&mut queue, 64, || true, |at| {
+            attempts.push(at);
+            None
+        });
+        assert_eq!(attempts, [10]);
+        assert_eq!(res, Evicted { copies: 0, bytes: 0, timed_out: false });
+        assert!(queue.is_empty());
+        assert!(EvictionPass::new().rest_after(true, res.copies, res.timed_out));
+    }
+
+    #[test]
+    fn backoff_does_not_end_early_when_budget_is_zero_or_small() {
+        let b = BackOff::new(1_000, 30_000, 10 << 30, false);
+        assert!(!b.over(2_000, 10 << 30, 0, false));
+        assert!(!b.over(2_000, 12 << 30, 0, false));
+        assert!(!b.over(2_000, 10 << 30, 99, false));
+        assert!(b.over(31_000, 10 << 30, 0, false));
     }
 }
