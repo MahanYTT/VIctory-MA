@@ -1015,8 +1015,13 @@ impl Memory {
         let Some(held) = self.pages.remove(&page) else { return };
         let retired_at = crate::host::submissions().0 + crate::queue::queued();
         self.retiring.push_back((retired_at, held.copy, held.at));
-        // SAFETY: an entry of the directory, under the mutex.
-        unsafe { self.entry(page).write_volatile(0) };
+        let entry = self.entry(page);
+        // SAFETY: an 8-byte entry of the directory, under the mutex.
+        unsafe {
+            entry.write_volatile(0);
+            entry.add(1).write_volatile(0);
+        }
+        crate::watch::owner_wrote(entry as usize, 8);
         self.sync_page_counts();
     }
 
@@ -1029,7 +1034,6 @@ impl Memory {
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release(page);
-                crate::watch::owner_wrote(self.entry(page) as usize, 8);
             }
         }
         self.reclaim_retired();

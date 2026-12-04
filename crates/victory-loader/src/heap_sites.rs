@@ -1469,33 +1469,45 @@ pub unsafe fn apply(
             FlushInstructionCache(GetCurrentProcess(), slow_at as *const _, code_bytes);
         }
     }
-    let mut restored: Vec<(usize, usize, u32)> = Vec::with_capacity(sites.len());
+    const PAGE_MASK: usize = !(4096 - 1);
+    let mut page_old: std::collections::BTreeMap<usize, u32> = std::collections::BTreeMap::new();
     for (site, (hooked, _, _)) in sites.iter().zip(&made) {
         let (at, len) = (base + hooked.span, site.span_len());
-        let mut old = 0;
-        // SAFETY: make every span writable first so no partial patching occurs on failure.
-        if unsafe { VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-            for (prev_at, prev_len, prev_old) in restored.into_iter().rev() {
-                let mut unused = 0;
-                // SAFETY: restoring previously changed page protection on the title's image.
-                unsafe { VirtualProtect(prev_at as *const _, prev_len, prev_old, &mut unused) };
+        let start = at & PAGE_MASK;
+        let end = (at + len - 1) & PAGE_MASK;
+        for page in (start..=end).step_by(4096) {
+            if page_old.contains_key(&page) {
+                continue;
             }
-            return Err(format!(
-                "{}: Windows would not make the title's code writable",
-                site.name
-            ));
+            let mut old = 0;
+            // SAFETY: deduplicated per 4 KiB page so same-page spans do not restore read-only early.
+            if unsafe { VirtualProtect(page as *const _, 4096, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+                for (prev_page, prev_old) in page_old.into_iter().rev() {
+                    let mut unused = 0;
+                    // SAFETY: restoring previously changed page protection on the title's image.
+                    unsafe { VirtualProtect(prev_page as *const _, 4096, prev_old, &mut unused) };
+                }
+                return Err(format!(
+                    "{}: Windows would not make the title's code writable",
+                    site.name
+                ));
+            }
+            page_old.insert(page, old);
         }
-        restored.push((at, len, old));
     }
-    for ((at, len, old), (_, _, jump)) in restored.into_iter().zip(&made) {
-        let mut unused = 0;
-        // SAFETY: all spans were made writable above and nothing of the title runs yet.
+    for (site, (hooked, _, jump)) in sites.iter().zip(&made) {
+        let (at, len) = (base + hooked.span, site.span_len());
+        // SAFETY: all pages covering every span are writable and nothing of the title runs yet.
         unsafe {
             std::ptr::write_bytes(at as *mut u8, 0x90, len);
             std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-            VirtualProtect(at as *const _, len, old, &mut unused);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
+    }
+    for (page, old) in page_old {
+        let mut unused = 0;
+        // SAFETY: restoring each modified 4 KiB page once after all writes complete.
+        unsafe { VirtualProtect(page as *const _, 4096, old, &mut unused) };
     }
     // Stubs and mirror stay mapped for the life of the title image.
     alloc.leak();
@@ -1686,31 +1698,42 @@ pub unsafe fn apply_pools(
     let mut call_bytes = vec![0xe8];
     call_bytes.extend(rel.to_le_bytes());
     patches.push((call_at, call_bytes, PAGE_EXECUTE_READWRITE));
-    let mut restored: Vec<(usize, usize, u32)> = Vec::with_capacity(patches.len());
+    const PAGE_MASK: usize = !(4096 - 1);
+    let mut page_old: std::collections::BTreeMap<usize, u32> = std::collections::BTreeMap::new();
     for (at, bytes, protect) in &patches {
-        let mut old = 0;
-        // SAFETY: make every target writable upfront so a failure leaves the image untouched.
-        if unsafe { VirtualProtect(*at as *const _, bytes.len(), *protect, &mut old) } == 0 {
-            for (prev_at, prev_len, prev_old) in restored.into_iter().rev() {
-                let mut unused = 0;
-                // SAFETY: restoring previously changed page protection on the title's image.
-                unsafe { VirtualProtect(prev_at as *const _, prev_len, prev_old, &mut unused) };
+        let start = *at & PAGE_MASK;
+        let end = (*at + bytes.len() - 1) & PAGE_MASK;
+        for page in (start..=end).step_by(4096) {
+            if page_old.contains_key(&page) {
+                continue;
             }
-            return Err(format!(
-                "Windows would not make title+{:#x} writable",
-                at - base
-            ));
+            let mut old = 0;
+            // SAFETY: deduplicated per 4 KiB page so adjacent switch-table writes stay writable.
+            if unsafe { VirtualProtect(page as *const _, 4096, *protect, &mut old) } == 0 {
+                for (prev_page, prev_old) in page_old.into_iter().rev() {
+                    let mut unused = 0;
+                    // SAFETY: restoring previously changed page protection on the title's image.
+                    unsafe { VirtualProtect(prev_page as *const _, 4096, prev_old, &mut unused) };
+                }
+                return Err(format!(
+                    "Windows would not make title+{:#x} writable",
+                    at - base
+                ));
+            }
+            page_old.insert(page, old);
         }
-        restored.push((*at, bytes.len(), old));
     }
-    for ((at, bytes, _), (_, _, old)) in patches.iter().zip(restored) {
-        let mut unused = 0;
-        // SAFETY: all spans were made writable above and nothing of the title runs yet.
+    for (at, bytes, _) in &patches {
+        // SAFETY: all pages covering every patch are writable and nothing of the title runs yet.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), *at as *mut u8, bytes.len());
-            VirtualProtect(*at as *const _, bytes.len(), old, &mut unused);
             FlushInstructionCache(GetCurrentProcess(), *at as *const _, bytes.len());
         }
+    }
+    for (page, old) in page_old {
+        let mut unused = 0;
+        // SAFETY: restoring each modified 4 KiB page once after all writes complete.
+        unsafe { VirtualProtect(page as *const _, 4096, old, &mut unused) };
     }
     // Stubs and mirror stay mapped for the life of the title image.
     alloc.leak();

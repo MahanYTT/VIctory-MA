@@ -1,8 +1,9 @@
-# The preload's progress window: the title's splash screen with the step the preload is at, how far it is, and
-# about how long is left. play-nvidia.ps1 dot-sources this and passes it every line `victory preload` prints;
-# the window runs on a thread of its own, so it stays responsive while the preload is quiet. Skip (or Esc) ends
-# the preload (what it did is kept) and lets the game start; the window closes when the game's window opens.
-# Nothing here is needed for a start: if the window cannot open, the preload goes on in the console alone.
+# The preload's progress window: the title's splash screen with the step the preload is at, how far it is,
+# live throughput, elapsed time, and smoothed ETA. play-foxhound.ps1 dot-sources this and passes it every line
+# `victory preload` prints; the window runs on a thread of its own, so it stays responsive while the preload is
+# quiet. Skip (or Esc) ends the preload (what it did is kept) and lets the game start; the window closes when
+# the game's window opens. Nothing here is needed for a start: if the window cannot open, the preload goes on
+# in the console alone.
 #
 #   . .\scripts\preload-window.ps1
 #   $w = Start-PreloadWindow -Splash (Get-SplashImage $Exe '') -StateFile <file>
@@ -78,22 +79,26 @@ public static class VictoryPreloadNative {
         [void][VictoryPreloadNative]::SetProcessDPIAware()
         [Windows.Forms.Application]::EnableVisualStyles()
 
-        $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)        # the splash's own dark purple
-        $pink = [Drawing.Color]::FromArgb(255, 255, 77, 148)
-        $orange = [Drawing.Color]::FromArgb(255, 255, 168, 64)
-        $white = [Drawing.Color]::FromArgb(255, 255, 255, 255)
-        $soft = [Drawing.Color]::FromArgb(205, 255, 255, 255)
-        $dim = [Drawing.Color]::FromArgb(115, 255, 255, 255)
+        # Modern dark palette matching apps/victory/src/preload_ui.rs
+        $bgCanvas = [Drawing.Color]::FromArgb(255, 14, 17, 23)        # #0E1117
+        $bgElevated = [Drawing.Color]::FromArgb(230, 22, 27, 34)      # #161B22
+        $border = [Drawing.Color]::FromArgb(255, 38, 44, 54)          # #262C36
+        $accent = [Drawing.Color]::FromArgb(255, 59, 130, 246)        # #3B82F6
+        $accentBright = [Drawing.Color]::FromArgb(255, 96, 165, 250)  # #60A5FA
+        $doneGreen = [Drawing.Color]::FromArgb(255, 16, 185, 129)     # #10B981
+        $white = [Drawing.Color]::FromArgb(255, 240, 246, 252)        # #F0F6FC
+        $soft = [Drawing.Color]::FromArgb(255, 139, 148, 158)         # #8B949E
+        $dim = [Drawing.Color]::FromArgb(255, 110, 118, 129)          # #6E7681
 
         # 16:9, 1120 wide at 100 % scale, never more than 62 % of the screen's width. $u: one layout pixel.
         $g0 = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $dpi = $g0.DpiX / 96; $g0.Dispose()
         $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
         $W = [int][Math]::Min(1120 * $dpi, $wa.Width * 0.62); $H = [int]($W * 9 / 16); $u = $W / 1120
 
-        # The splash, cover-fitted, with the dark band the text sits on, drawn once.
+        # The splash, cover-fitted, with the dark #0E1117 band the text sits on, drawn once.
         $back = New-Object Drawing.Bitmap($W, $H, [Drawing.Imaging.PixelFormat]::Format32bppPArgb)
         $g = [Drawing.Graphics]::FromImage($back)
-        $g.Clear($ink)
+        $g.Clear($bgCanvas)
         $g.InterpolationMode = 'HighQualityBicubic'; $g.PixelOffsetMode = 'HighQuality'
         if ($sync.Splash) {
             try {
@@ -104,21 +109,26 @@ public static class VictoryPreloadNative {
                 $img.Dispose()
             } catch { }
         }
-        $top = [int]($H * 0.58)
-        $shade = New-Object Drawing.Drawing2D.LinearGradientBrush((New-Object Drawing.Rectangle(0, ($top - 1), $W, ($H - $top + 2))), $ink, $ink, [single]90)
+        $top = [int]($H * 0.54)
+        $shade = New-Object Drawing.Drawing2D.LinearGradientBrush((New-Object Drawing.Rectangle(0, ($top - 1), $W, ($H - $top + 2))), $bgCanvas, $bgCanvas, [single]90)
         $blend = New-Object Drawing.Drawing2D.ColorBlend(3)
-        $blend.Colors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, $ink), [Drawing.Color]::FromArgb(222, $ink), [Drawing.Color]::FromArgb(246, $ink))
+        $blend.Colors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, $bgCanvas), [Drawing.Color]::FromArgb(228, $bgCanvas), [Drawing.Color]::FromArgb(250, $bgCanvas))
         $blend.Positions = [single[]]@(0, 0.42, 1)
         $shade.InterpolationColors = $blend
         $g.FillRectangle($shade, 0, $top, $W, $H - $top)
-        $shade.Dispose(); $g.Dispose()
+        $shade.Dispose()
+        # Subtle electric-blue accent line across the top edge.
+        $topBrush = New-Object Drawing.SolidBrush($accent)
+        $g.FillRectangle($topBrush, 0, 0, $W, [int][Math]::Max(2, 3 * $u))
+        $topBrush.Dispose()
+        $g.Dispose()
 
         $px = [Drawing.GraphicsUnit]::Pixel; $regular = [Drawing.FontStyle]::Regular
         $fEyebrow = New-Object Drawing.Font('Segoe UI Semibold', [single](12.5 * $u), $regular, $px)
-        $fTitle = New-Object Drawing.Font('Segoe UI Semibold', [single](30 * $u), $regular, $px)
-        $fPercent = New-Object Drawing.Font('Segoe UI Light', [single](30 * $u), $regular, $px)
-        $fStats = New-Object Drawing.Font('Segoe UI', [single](15 * $u), $regular, $px)
-        $fSkip = New-Object Drawing.Font('Segoe UI Semibold', [single](15 * $u), $regular, $px)
+        $fTitle = New-Object Drawing.Font('Segoe UI Semibold', [single](29 * $u), $regular, $px)
+        $fPercent = New-Object Drawing.Font('Consolas', [single](27 * $u), [Drawing.FontStyle]::Bold, $px)
+        $fStats = New-Object Drawing.Font('Consolas', [single](13.5 * $u), $regular, $px)
+        $fSkip = New-Object Drawing.Font('Segoe UI Semibold', [single](14.5 * $u), $regular, $px)
         $fDetail = New-Object Drawing.Font('Consolas', [single](11.5 * $u), $regular, $px)
         $sfL = [Drawing.StringFormat]::GenericTypographic.Clone()
         $sfL.FormatFlags = [Drawing.StringFormatFlags]::NoWrap -bor [Drawing.StringFormatFlags]::LineLimit
@@ -126,12 +136,12 @@ public static class VictoryPreloadNative {
         $sfR = $sfL.Clone(); $sfR.Alignment = [Drawing.StringAlignment]::Far
 
         # Layout, from the bottom up.
-        $pad = 40 * $u; $wide = $W - 2 * $pad; $barH = 6 * $u
+        $pad = 40 * $u; $wide = $W - 2 * $pad; $barH = 8 * $u
         $yDetail = $H - $pad - 14 * $u
         $yStats = $yDetail - 34 * $u
-        $yBar = $yStats - 20 * $u
+        $yBar = $yStats - 22 * $u
         $yTitle = $yBar - 50 * $u
-        $yEyebrow = $yTitle - 20 * $u
+        $yEyebrow = $yTitle - 22 * $u
 
         $view = @{ Shown = 0.0; SkipRect = $null; Hover = $false; WaitFrom = $null; NextCheck = [DateTime]::MinValue; Fading = $false }
         $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -151,12 +161,16 @@ public static class VictoryPreloadNative {
             $p.AddArc($x, $y, $h, $h, 90, 180); $p.AddArc($x + $w - $h, $y, $h, $h, 270, 180); $p.CloseFigure()
             $p
         }
-        function Format-Clock([double]$s) { '{0}:{1:00}' -f [int][Math]::Floor($s / 60), [int][Math]::Floor($s % 60) }
-        function Format-Left([double]$s) {
-            if ($s -lt 45) { 'less than a minute left' }
-            elseif ($s -lt 90) { 'about a minute left' }
-            elseif ($s -lt 5400) { 'about {0} min left' -f [int][Math]::Round($s / 60) }
-            else { 'about {0:N1} h left' -f ($s / 3600) }
+        function Format-Clock([double]$s) {
+            $tot = [int][Math]::Floor([Math]::Max(0.0, $s))
+            $hrs = [int][Math]::Floor($tot / 3600)
+            $mins = [int][Math]::Floor(($tot % 3600) / 60)
+            $rem = $tot % 60
+            if ($hrs -gt 0) { '{0}:{1:00}:{2:00}' -f $hrs, $mins, $rem } else { '{0:00}:{1:00}' -f $mins, $rem }
+        }
+        function Format-Eta([double]$s) { '~{0} remaining' -f (Format-Clock ([Math]::Ceiling($s))) }
+        function Format-Rate([double]$r, [string]$unit) {
+            if ($r -ge 100.0) { '{0:N0} {1}/s' -f $r, $unit } else { '{0:N1} {1}/s' -f $r, $unit }
         }
         # How far the step is, 0 to 1, or -1 when it cannot be told.
         function Get-Fraction {
@@ -171,7 +185,7 @@ public static class VictoryPreloadNative {
         $form.StartPosition = 'CenterScreen'
         $form.ClientSize = New-Object Drawing.Size($W, $H)
         $form.Text = 'VIctory-MA: preloading shaders'
-        $form.BackColor = $ink
+        $form.BackColor = $bgCanvas
         $form.KeyPreview = $true
         $form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($form, $true, $null)
         if ($sync.Icon) {
@@ -209,18 +223,39 @@ public static class VictoryPreloadNative {
 
                 if ($phase -eq 'preload') {
                     $eyebrow = 'PRELOADING SHADERS'
-                    $title = switch ($step) { 1 { "Translating the game's shaders" } 2 { 'Building the pipelines from earlier runs' } default { 'Storing the pipelines for loading' } }
+                    $title = switch ($step) {
+                        1 { 'Translating Shaders' }
+                        2 { 'Building Pipelines' }
+                        default { 'Building GPU Pipeline Library' }
+                    }
                     $done = [int]$sync.Done; $total = [int]$sync.Total
+                    $unit = if ($step -eq 1) { if ($sync.FileMode) { 'files' } else { 'shaders' } } else { 'pipelines' }
                     $parts = @()
                     $parts += switch ($step) {
-                        1 { if ($total -gt 0) { '{0:N0} of about {1:N0} shaders' -f $done, $total } else { '{0:N0} shaders translated' -f $done } }
-                        2 { if ($sync.Counted -and $total -eq 0) { 'none new to build' } elseif ($total -gt 0) { '{0:N0} of {1:N0} pipelines' -f $done, $total } else { 'counting the pipelines' } }
-                        default { if ($total -gt 0) { '{0:N0} of {1:N0} pipelines stored' -f $done, $total } else { 'counting the pipelines' } }
+                        1 {
+                            if ($sync.FileMode -and $total -gt 0) { '{0:N0} / {1:N0} files' -f $done, $total }
+                            elseif ($total -gt 0) { '{0:N0} / {1:N0} shaders' -f $done, $total }
+                            else { '{0:N0} shaders' -f $done }
+                        }
+                        2 {
+                            if ($sync.Counted -and $total -eq 0) { 'none new to build' }
+                            elseif ($total -gt 0) { '{0:N0} / {1:N0} pipelines' -f $done, $total }
+                            else { 'counting pipelines' }
+                        }
+                        default {
+                            if ($total -gt 0) { '{0:N0} / {1:N0} pipelines' -f $done, $total }
+                            else { 'counting pipelines' }
+                        }
                     }
                     if ($step -eq 2 -and [int]$sync.Failed -gt 0) { $parts += '{0:N0} failed' -f [int]$sync.Failed }
                     $inStep = ($now - $sync.StepBegan).TotalSeconds
-                    if ($fraction -ge 0.01 -and $fraction -lt 1 -and $inStep -ge 8) { $parts += (Format-Left ($inStep * (1 - $fraction) / $fraction)) + ' in this step' }
+                    $rate = [double]$sync.RateEma
+                    if ($rate -le 0 -and $inStep -ge 1.0 -and $done -gt 0) { $rate = [double]$done / $inStep }
+                    if ($rate -gt 0) { $parts += Format-Rate $rate $unit }
                     $parts += (Format-Clock ($now - $sync.Began).TotalSeconds) + ' elapsed'
+                    if ($total -gt $done -and $done -gt 0 -and $inStep -ge 4.0 -and $rate -gt 0) {
+                        $parts += Format-Eta (($total - $done) / $rate)
+                    }
                     # (Characters past ASCII by their codes: Windows PowerShell reads a .ps1 without a BOM as ANSI.)
                     $stats = $parts -join "   $([char]0x00B7)   "
                     $detail = [string]$sync.Last
@@ -232,32 +267,35 @@ public static class VictoryPreloadNative {
                     $detail = "This window closes when the game's window opens."
                 }
 
-                # Eyebrow, and the three steps on its right: done ones pink, this one white, the rest dim.
-                Write-Text $g $eyebrow $fEyebrow $pink $pad $yEyebrow ($wide / 2) $sfL
+                # Eyebrow, and the three steps on its right: done emerald, active primary, pending muted.
+                Write-Text $g $eyebrow $fEyebrow $accentBright $pad $yEyebrow ($wide / 2) $sfL
                 $cx = $W - $pad
-                $names = 'SHADERS', 'PIPELINES', 'LIBRARY'
+                $names = '1 SHADERS', '2 PIPELINES', '3 LIBRARY'
                 for ($i = 2; $i -ge 0; $i--) {
                     $size = $g.MeasureString($names[$i], $fEyebrow, [Drawing.PointF]::Empty, $sfL)
                     $cx -= $size.Width
-                    $color = if ($phase -ne 'preload' -or $i + 1 -lt $step) { $pink } elseif ($i + 1 -eq $step) { $white } else { $dim }
+                    $color = if ($phase -ne 'preload' -or $i + 1 -lt $step) { $doneGreen } elseif ($i + 1 -eq $step) { $white } else { $dim }
                     Write-Text $g $names[$i] $fEyebrow $color $cx $yEyebrow ($size.Width + 4 * $u) $sfL
                     $cx -= 22 * $u
                 }
 
-                # Title, and the step's percentage on its right.
+                # Title, and the step's percentage (XX.X%) on its right.
                 $percentW = 0
                 if ($fraction -ge 0) {
-                    $percent = '{0}%' -f [int][Math]::Floor(100 * $view.Shown)
-                    $percentW = $g.MeasureString('100%', $fPercent, [Drawing.PointF]::Empty, $sfL).Width
-                    Write-Text $g $percent $fPercent $white ($W - $pad - $percentW) $yTitle $percentW $sfR
+                    $percent = '{0:0.0}%' -f (100.0 * $view.Shown)
+                    $percentW = $g.MeasureString('100.0%', $fPercent, [Drawing.PointF]::Empty, $sfL).Width
+                    Write-Text $g $percent $fPercent $accentBright ($W - $pad - $percentW) $yTitle $percentW $sfR
                 }
                 Write-Text $g $title $fTitle $white $pad $yTitle ($wide - $percentW - 20 * $u) $sfL
 
-                # The bar: the step's part, or a sweep when that cannot be told.
+                # The bar: elevated #161B22 track with #262C36 border and #3B82F6 -> #60A5FA active fill.
                 $track = Get-Pill $pad $yBar $wide $barH
-                $trackBrush = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(48, 255, 255, 255))
-                $g.FillPath($trackBrush, $track); $trackBrush.Dispose()
-                $fill = New-Object Drawing.Drawing2D.LinearGradientBrush((New-Object Drawing.RectangleF(($pad - 1), $yBar, ($wide + 2), $barH)), $pink, $orange, [single]0)
+                $trackBrush = New-Object Drawing.SolidBrush($bgElevated)
+                $trackPen = New-Object Drawing.Pen($border, [single](1 * $u))
+                $g.FillPath($trackBrush, $track)
+                $g.DrawPath($trackPen, $track)
+                $trackBrush.Dispose(); $trackPen.Dispose()
+                $fill = New-Object Drawing.Drawing2D.LinearGradientBrush((New-Object Drawing.RectangleF(($pad - 1), $yBar, ($wide + 2), $barH)), $accent, $accentBright, [single]0)
                 if ($fraction -ge 0) {
                     if ($view.Shown -gt 0.002) { $g.FillPath($fill, (Get-Pill $pad $yBar ($wide * $view.Shown) $barH)) }
                 } else {
@@ -275,7 +313,7 @@ public static class VictoryPreloadNative {
                     $label = "Skip and start the game  $([char]0x203A)"
                     $skipW = $g.MeasureString($label, $fSkip, [Drawing.PointF]::Empty, $sfL).Width + 4 * $u
                     $view.SkipRect = New-Object Drawing.RectangleF(($W - $pad - $skipW - 8 * $u), ($yStats - 6 * $u), ($skipW + 16 * $u), (32 * $u))
-                    $color = if ($view.Hover) { $orange } else { $pink }
+                    $color = if ($view.Hover) { $white } else { $accentBright }
                     Write-Text $g $label $fSkip $color ($W - $pad - $skipW) $yStats $skipW $sfR
                 }
                 Write-Text $g $stats $fStats $soft $pad $yStats ($wide - $skipW - 24 * $u) $sfL
@@ -351,6 +389,7 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
         $sync = [hashtable]::Synchronized(@{
                 Splash = $Splash; Icon = $Icon; StateFile = $StateFile; HostPid = $PID
                 Began = $now; StepBegan = $now; Phase = 'preload'; Step = 1; Done = 0; Total = 0; Counted = $false
+                FileMode = $false; RateEma = 0.0; LastSampleTime = $null; LastSampleDone = 0
                 Failed = 0; Last = ''; Note = ''; Ok = $false; Skipped = $false; Close = $false; Error = ''
             })
         if ($StateFile -and (Test-Path -LiteralPath $StateFile) -and (Get-Content -LiteralPath $StateFile -Raw) -match 'shaders=(\d+)') {
@@ -374,29 +413,73 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
 # `into_library` print them).
 function Update-PreloadWindow($sync, [string]$Line) {
     if (-not $sync) { return }
-    $t = $Line.Trim()
+    # Colour codes (ESC [ ... m) left out: the log's coloured lines showed them raw (#166).
+    $t = ($Line -replace '\x1b\[[0-9;]*[A-Za-z]', '').Trim()
     if (-not $t) { return }
+    $now = [DateTime]::UtcNow
+    $sampleRate = {
+        param([int]$done)
+        if ($done -le 0) { return }
+        if ($null -eq $sync.LastSampleTime) {
+            $sync.LastSampleTime = $now
+            $sync.LastSampleDone = $done
+            return
+        }
+        $prevDone = [int]$sync.LastSampleDone
+        if ($done -gt $prevDone) {
+            $dt = ($now - $sync.LastSampleTime).TotalSeconds
+            if ($dt -ge 0.25) {
+                $inst = ($done - $prevDone) / $dt
+                $ema = [double]$sync.RateEma
+                $sync.RateEma = if ($ema -gt 0.0) { 0.35 * $inst + 0.65 * $ema } else { $inst }
+                $sync.LastSampleTime = $now
+                $sync.LastSampleDone = $done
+            }
+        }
+    }
     $step = {
         param([int]$n, [int]$total)
-        $sync.Step = $n; $sync.Done = 0; $sync.Total = $total; $sync.Counted = $true; $sync.StepBegan = [DateTime]::UtcNow
+        $sync.Step = $n; $sync.Done = 0; $sync.Total = $total; $sync.Counted = $true; $sync.FileMode = $false
+        $sync.StepBegan = $now; $sync.RateEma = 0.0; $sync.LastSampleTime = $null; $sync.LastSampleDone = 0
     }
     switch -regex ($t) {
+        '^(\d+) shaders in the cache, file (\d+) of (\d+)' {
+            $file = [int]$Matches[2]; $files = [int]$Matches[3]
+            if (-not $sync.FileMode) {
+                $sync.Step = 1; $sync.FileMode = $true; $sync.StepBegan = $now
+                $sync.RateEma = 0.0; $sync.LastSampleTime = $null; $sync.LastSampleDone = 0
+            }
+            $sync.Done = $file; $sync.Total = $files; $sync.Counted = $true
+            & $sampleRate $file
+            break
+        }
         '^(\d+) shaders in the cache, (\d+) do not translate' {
-            $n = [int]$Matches[1]; $sync.Done = $n; $sync.Total = $n
+            $n = [int]$Matches[1]
+            if (-not $sync.FileMode) { $sync.Done = $n; $sync.Total = $n }
+            elseif ($sync.Total -gt 0) { $sync.Done = $sync.Total }
             if ($sync.StateFile) { try { Set-Content -LiteralPath $sync.StateFile -Value "shaders=$n" -Encoding ascii } catch { } }
             break
         }
         '^(\d+) shaders in the cache, \d+ s$' {
             $n = [int]$Matches[1]; $sync.Done = $n
             if ($n -gt [int]$sync.Total) { $sync.Total = 0 }   # more than last time: no telling how many more
+            & $sampleRate $n
             break
         }
         '^\d+ pipelines known, .*; (\d+) to make' { & $step 2 ([int]$Matches[1]); break }
-        '^(\d+) of (\d+), \d+ s$' { $sync.Done = [int]$Matches[1]; $sync.Total = [int]$Matches[2]; break }
+        '^(\d+) of (\d+), \d+ s$' {
+            $d = [int]$Matches[1]; $sync.Done = $d; $sync.Total = [int]$Matches[2]
+            & $sampleRate $d
+            break
+        }
         '^(\d+) made in \d+ s' { if ($sync.Step -eq 2) { $sync.Done = $sync.Total }; break }
         '^pipeline \d+ .*: ' { $sync.Failed = [int]$sync.Failed + 1; break }
-        '^into the pipeline library: (\d+) pipelines' { & $step 3 ([int]$Matches[1]); break }
-        '^(\d+) of (\d+) in the library, ' { $sync.Done = [int]$Matches[1]; $sync.Total = [int]$Matches[2]; break }
+        '^(?:host pipeline library: making|into the pipeline library:) (\d+) pipelines' { & $step 3 ([int]$Matches[1]); break }
+        '^(\d+) of (\d+) in the library, ' {
+            $d = [int]$Matches[1]; $sync.Done = $d; $sync.Total = [int]$Matches[2]
+            & $sampleRate $d
+            break
+        }
         '^(\d+) of (\d+) in the pipeline library in' { $sync.Done = $sync.Total; break }
     }
     # The log's time and level are left out.

@@ -211,13 +211,16 @@ pub fn upscale(up: &Upscale) -> bool {
     if !crate::resource::is_resource(colour) || !crate::resource::is_resource(output) {
         return false;
     }
+    let (Some(colour_held), Some(output_held)) =
+        (crate::resource::Held::pin(colour), crate::resource::Held::pin(output))
+    else {
+        return false;
+    };
     let (render, size) = (up.camera.render, up.camera.output);
-    // Addresses, to go to the thread the list is recorded on.
-    let (colour_at, output_at) = (colour as usize, output as usize);
     crate::list::external(
         up.list,
         Box::new(move |host_list| {
-            let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
+            let (colour, output) = (colour_held.get(), output_held.get());
             let Some(host) = crate::host::host() else { return false };
             const SHADER_READ: u32 = 0x40; // non-pixel shader resource
             const UNORDERED: u32 = 0x8;

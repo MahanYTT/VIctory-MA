@@ -4763,8 +4763,13 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+            let idle = made.as_ref().is_some_and(|(host, twin)| {
+                let twin_free = twin.as_ref().is_none_or(|t| {
+                    std::sync::Arc::strong_count(&t.colour) == 1
+                        && crate::host::references(&t.colour.texture) == 1
+                });
+                twin_free
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -4811,14 +4816,18 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                 None
             }
         };
-        if let Some((host, _)) = gone {
+        if let Some((host, twin)) = gone {
             r.host.gone.store(true, Relaxed);
+            let freed_bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
             if host.filled {
                 KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
+                KINDS[3].fetch_add(freed_bytes, Relaxed);
             }
             went += 1;
-            bytes += host.bytes;
+            bytes += freed_bytes;
+            if let Some(twin) = twin {
+                crate::host::retire(twin);
+            }
             if first.is_none() {
                 first = Some(at);
             }
@@ -5348,14 +5357,18 @@ fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collect
         r.host.used.store(0, Relaxed);
         let gone = made.take();
         drop(made);
-        if let Some((host, _)) = gone {
+        if let Some((host, twin)) = gone {
             r.host.gone.store(true, Relaxed);
+            let freed_bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
             if host.filled {
                 KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
+                KINDS[3].fetch_add(freed_bytes, Relaxed);
             }
             went += 1;
-            bytes += host.bytes;
+            bytes += freed_bytes;
+            if let Some(twin) = twin {
+                crate::host::retire(twin);
+            }
             crate::host::retire(host);
         }
     }
@@ -6274,9 +6287,15 @@ fn slot_apply_drain(
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
-                        crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
+                    let idle = !changed && made.as_ref().is_some_and(|(host, twin)| {
+                        let twin_free = twin.as_ref().is_none_or(|t| {
+                            std::sync::Arc::strong_count(&t.colour) == 1
+                                && crate::host::references(&t.colour.texture) == 1
+                        });
+                        twin_free
+                            && crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
                             && windows::core::Interface::as_raw(&host.texture) as usize == raw
                     });
                     if idle {
@@ -6297,8 +6316,8 @@ fn slot_apply_drain(
             }
         };
         match outcome {
-            Some(Some((host, _))) => {
-                let bytes = host.bytes;
+            Some(Some((host, twin))) => {
+                let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 if host.filled {
                     KINDS[2].fetch_add(1, Relaxed);
                     KINDS[3].fetch_add(bytes, Relaxed);
@@ -6307,6 +6326,9 @@ fn slot_apply_drain(
                 SLOT_EVICT[1].fetch_add(bytes, Relaxed);
                 SLOT_ASIDE[3].fetch_add(u64::from(again), Relaxed);
                 crate::host::retire(host);
+                if let Some(twin) = twin {
+                    crate::host::retire(twin);
+                }
                 Some(bytes)
             }
             Some(None) => {
@@ -8087,6 +8109,10 @@ pub(crate) fn texture_at_with(address: u64, desc: &[u32; 14], create: bool) -> O
     if made != S_OK {
         return None;
     }
+    resource(out)
+        .host
+        .placed
+        .store(true, std::sync::atomic::Ordering::Release);
     map.insert((address, *desc), out as usize);
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -8110,10 +8136,6 @@ pub(crate) fn texture_at_with(address: u64, desc: &[u32; 14], create: bool) -> O
     }
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(out)
 }
 

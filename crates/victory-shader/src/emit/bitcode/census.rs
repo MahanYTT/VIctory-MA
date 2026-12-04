@@ -70,6 +70,7 @@ thread_local! {
 /// Tests only: runs `f` with this thread counting the modules it writes
 /// (see [`take`]), as `VICTORY_SHADER_CENSUS` does for the whole process.
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
     let old = COUNTING.replace(true);
     let r = f();
@@ -120,6 +121,7 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
 /// The integer `mode` arguments of every live `dx.op.barrier` call in the module whose
 /// bitcode `dxil` holds, in reachable block order.
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn barrier_modes(dxil: &[u8]) -> Option<Vec<u32>> {
     let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
     BARRIERS.with(|l| {

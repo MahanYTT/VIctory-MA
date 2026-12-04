@@ -531,12 +531,30 @@ try {
     }
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
-    $env:VFG_BIN = $victory; $env:VFG_EXE = $Exe
-    $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
-    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
-    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $repo
+    $quoteArg = { param([string]$a) '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $victory
+    $psi.Arguments = ('run {0} --console {1} --execute' -f (& $quoteArg $Exe), (& $quoteArg $console))
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
+    $psi.WorkingDirectory = $repo
     $p = [Diagnostics.Process]::Start($psi)
-    while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $writer.WriteLine($line); $line }
+    $outTask = $p.StandardOutput.ReadLineAsync()
+    $errTask = $p.StandardError.ReadLineAsync()
+    while ($null -ne $outTask -or $null -ne $errTask) {
+        $pending = @($outTask, $errTask | Where-Object { $null -ne $_ })
+        [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pending)
+        if ($null -ne $outTask -and $outTask.IsCompleted) {
+            $line = $outTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { $outTask = $null } else { $writer.WriteLine($line); $line; $outTask = $p.StandardOutput.ReadLineAsync() }
+        }
+        if ($null -ne $errTask -and $errTask.IsCompleted) {
+            $line = $errTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { $errTask = $null } else { $writer.WriteLine($line); $line; $errTask = $p.StandardError.ReadLineAsync() }
+        }
+    }
     $p.WaitForExit()
     $global:LASTEXITCODE = $p.ExitCode
 }

@@ -1954,15 +1954,95 @@ enum Window {
 }
 
 impl PageWindow {
-    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+    /// Returns a mutable slice when this window owns a private `View`, or
+    /// `None` for a process-wide shared `Section::window()` mapping so callers
+    /// never construct an aliasing `&mut [u8]` over shared memory.
+    pub(crate) fn as_own_mut(&mut self) -> Option<&mut [u8]> {
         let (within, len) = (self.within, self.len);
         match &mut self.view {
-            // SAFETY: committed bytes of the section's view, ours alone as
-            // far as the runtime goes (other views alias them, as the
-            // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
-            Window::Own(view) => &mut view.bytes()[within..within + len],
+            Window::Kept(..) => None,
+            Window::Own(view) => Some(&mut view.bytes()[within..within + len]),
         }
+    }
+
+    /// Copies `src` into `[offset, offset + src.len())` of the window using a
+    /// raw pointer for shared `Window::Kept` mappings.
+    pub(crate) fn write_at(&mut self, offset: usize, src: &[u8]) {
+        assert!(
+            offset.checked_add(src.len()).is_some_and(|end| end <= self.len),
+            "PageWindow::write_at out of bounds: offset={offset}, src={}, len={}",
+            src.len(),
+            self.len,
+        );
+        if src.is_empty() {
+            return;
+        }
+        let within = self.within;
+        match &mut self.view {
+            Window::Kept(at, _) => {
+                // SAFETY: `offset + src.len() <= self.len` was checked above, and the
+                // `Arc<Section>` in `Window::Kept` keeps `[at + within, at + within + len)`
+                // mapped and committed while `self` lives. Writing via a raw pointer
+                // avoids creating a conflicting `&mut [u8]` over the shared section view.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), (*at + within + offset) as *mut u8, src.len());
+                }
+            }
+            Window::Own(view) => {
+                view.bytes()[within + offset..within + offset + src.len()].copy_from_slice(src);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill(&mut self, value: u8) {
+        if self.len == 0 {
+            return;
+        }
+        let (within, len) = (self.within, self.len);
+        match &mut self.view {
+            Window::Kept(at, _) => {
+                // SAFETY: the `Arc<Section>` in `Window::Kept` keeps `[at + within, at + within + len)`
+                // mapped and committed while `self` lives; `write_bytes` writes via a raw pointer
+                // without constructing a conflicting `&mut [u8]` over the shared section view.
+                unsafe {
+                    std::ptr::write_bytes((*at + within) as *mut u8, value, len);
+                }
+            }
+            Window::Own(view) => view.bytes()[within..within + len].fill(value),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len];
+        if self.len == 0 {
+            return out;
+        }
+        let (within, len) = (self.within, self.len);
+        match &self.view {
+            Window::Kept(at, _) => {
+                // SAFETY: the `Arc<Section>` in `Window::Kept` keeps `[at + within, at + within + len)`
+                // mapped and committed while `self` lives, and `out` is a freshly allocated
+                // non-overlapping buffer of `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping((*at + within) as *const u8, out.as_mut_ptr(), len);
+                }
+            }
+            Window::Own(view) => {
+                // SAFETY: `view` owns a committed `view.len`-byte mapping with `within + len <= view.len`,
+                // and `out` is a freshly allocated non-overlapping buffer of `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(view.at.Value.cast::<u8>().add(within), out.as_mut_ptr(), len);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -4455,24 +4535,140 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Queries the total byte span of the reservation rooted at `address` via
+/// `VirtualQuery` (walking contiguous regions sharing `AllocationBase`).
+fn reservation_size(address: *mut c_void) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, VirtualQuery};
+    if address.is_null() {
+        return 0;
+    }
+    let base = address as usize;
+    let mut at = base;
+    let mut total = 0usize;
+    loop {
+        // SAFETY: plain data filled in by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid out-parameter of `size_of_val(&info)` bytes.
+        let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State == MEM_FREE || info.RegionSize == 0 {
+            break;
+        }
+        if info.AllocationBase != address {
+            if total == 0 {
+                total = info.RegionSize;
+            }
+            break;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        total = next.saturating_sub(base);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    total
+}
+
+/// Removes all `physical.holes` entries overlapping `[base, base + len)`.
+fn purge_holes(physical: &mut Physical, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    physical
+        .holes
+        .retain(|&at, &mut size| at.saturating_add(size) <= base || at >= end);
+}
+
+/// Purges all `xmem` metadata (`physical.views`, `physical.holes`, `SHOWN`,
+/// and `LAZY`) overlapping `[base, base + len)` after a `MEM_RELEASE`.
+/// Must be called while holding [`PHYSICAL`] (via [`remapping_and_views`]).
+fn purge_released_metadata(physical: &mut Physical, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let first = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| at.saturating_add(*size) > base)
+        .map(|(at, _)| *at);
+    let next_start = base.saturating_add(1);
+    let rest: Vec<usize> = if next_start < end {
+        physical.views.range(next_start..end).map(|(at, _)| *at).collect()
+    } else {
+        Vec::new()
+    };
+    for at in first.into_iter().chain(rest) {
+        if let Some((size, slice)) = physical.views.remove(&at) {
+            shown_mut().forget(at, size, &slice);
+            if unlazy(at) {
+                count(Soft::Gone, 1);
+            }
+        }
+    }
+    if maybe_lazy(base, len) {
+        let stale_lazy: Vec<usize> = {
+            let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+            lazy.range(..end)
+                .rev()
+                .take_while(|&(&at, (size, _))| at.saturating_add(*size) > base)
+                .map(|(&at, _)| at)
+                .collect()
+        };
+        for at in stale_lazy {
+            if unlazy(at) {
+                count(Soft::Gone, 1);
+            }
+        }
+    }
+    purge_holes(physical, base, len);
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let is_placeholder_op = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;
+    let is_release = kind & MEM_RELEASE != 0 && !is_placeholder_op;
+    let region_size = if kind & MEM_RELEASE != 0 && size == 0 {
+        reservation_size(address)
+    } else {
+        size
+    };
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
-    materialize_for(address as usize, size, Touch::TitleCall);
+    materialize_for(address as usize, region_size, Touch::TitleCall);
     // The title splitting or joining its graphics heap where it is private
     // memory ([`private_heap`]): nothing to split.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+    if is_placeholder_op && in_private_heap(address as usize, size) {
         return 1;
     }
     // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+    if !is_placeholder_op {
         victory_gpu::title_memory_freed(address as usize, size);
     }
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    let ok = if is_release && region_size > 0 {
+        let (_changing, mut physical) = remapping_and_views(&[(address as usize, region_size)]);
+        // SAFETY: the title's own arguments.
+        let ok = unsafe { VirtualFree(address, size, kind) };
+        if ok != 0 {
+            purge_released_metadata(&mut physical, address as usize, region_size);
+        }
+        ok
+    } else if kind & MEM_COALESCE_PLACEHOLDERS != 0 && size > 0 {
+        let (_changing, mut physical) = remapping_and_views(&[(address as usize, size)]);
+        // SAFETY: the title's own arguments.
+        let ok = unsafe { VirtualFree(address, size, kind) };
+        if ok != 0 {
+            purge_holes(&mut physical, address as usize, size);
+        }
+        ok
+    } else {
+        // SAFETY: the title's own arguments.
+        unsafe { VirtualFree(address, size, kind) }
+    };
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
@@ -4661,7 +4857,7 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
 }
 
 pub(crate) fn materialize_if_lazy(address: usize, len: usize) {
-    if lazy_views() && len > 0 {
+    if len > 0 && (lazy_views() || soft_views() != 0) {
         materialize_for(address, len, Touch::TitleCall);
     }
 }
@@ -5337,7 +5533,7 @@ mod tests {
         drop(slice);
         drop(section);
 
-        retained.bytes().copy_from_slice(b"storage!");
+        retained.write_at(0, b"storage!");
         assert_eq!(&alias.bytes()[PAGE - 4..PAGE + 4], b"storage!");
         drop(alias);
         assert_eq!(files_in(dir.path()), 1, "the retained DirectStorage window owns the section");
@@ -6423,7 +6619,7 @@ mod tests {
                             assert!(pages_known(page, 0, PAGE));
                             let mut window = page_window(page, 0, PAGE).unwrap();
                             let looked = began.elapsed();
-                            window.bytes().fill(t as u8);
+                            window.fill(t as u8);
                             let began = Instant::now();
                             pages_written(page, 0, PAGE);
                             let took = (looked + began.elapsed()).as_nanos() as u64;
@@ -6628,8 +6824,8 @@ mod tests {
     fn page_windows_cover_one_run_in_place() {
         let (a, b) = (allocate(3), allocate(1));
         let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
-        assert_eq!(window.bytes().len(), PAGE);
-        window.bytes().fill(0x5a);
+        assert_eq!(window.len(), PAGE);
+        window.fill(0x5a);
         drop(window);
         let (second, third) = (page_bytes(a[1]), page_bytes(a[2]));
         assert!(second[..3].iter().all(|&b| b == 0));

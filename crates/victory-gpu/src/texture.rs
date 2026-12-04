@@ -48,6 +48,7 @@ pub(crate) struct Staging {
     size: u64,
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    subresources: Vec<u32>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
@@ -1713,7 +1714,7 @@ impl PreludeUpload {
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: self.staging.subresources[i],
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1796,7 +1797,7 @@ fn record_upload(
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: staging.first - staging.level0 + i as u32,
+                SubresourceIndex: staging.subresources[i],
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -3338,21 +3339,60 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     } else {
         (mips - first) * u32::from(d.DepthOrArraySize)
     };
+    let host_mips = u32::from(d.MipLevels);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize)
+    };
+    let tail_mips = mips - first;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first - level0,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
+    let mut subresources = Vec::with_capacity(count as usize);
+    let mut total = 0u64;
+    if first == level0 || slices <= 1 {
+        // SAFETY: contiguous subresources from `first - level0` cover all `count` entries.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                first - level0,
+                count,
+                0,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&mut total),
+            );
+        }
+        for i in 0..count {
+            subresources.push(first - level0 + i);
+        }
+    } else {
+        // Multi-slice partial-mip tail: D3D12 indexes subresources as `mip + slice * host_mips`,
+        // so query each slice's tail separately instead of spanning into slice 1 mip 0.
+        for slice in 0..slices {
+            let base_idx = (slice * tail_mips) as usize;
+            let first_sub = (first - level0) + slice * host_mips;
+            let base_off = total.next_multiple_of(512);
+            let mut slice_bytes = 0u64;
+            // SAFETY: outputs for `tail_mips` subresources of this slice.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &d,
+                    first_sub,
+                    tail_mips,
+                    base_off,
+                    Some(footprints[base_idx..].as_mut_ptr()),
+                    Some(rows[base_idx..].as_mut_ptr()),
+                    None,
+                    Some(&mut slice_bytes),
+                );
+            }
+            for m in 0..tail_mips {
+                subresources.push(first_sub + m);
+            }
+            total = base_off.saturating_add(slice_bytes);
+        }
     }
     // On the card's way (`VICTORY_GPU_DETILE`): the dispatches, if every
     // subresource can be detiled so, and the buffer they write. Only full
@@ -3424,6 +3464,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 size: upload_bytes,
                 data,
                 footprints,
+                subresources,
                 rows,
                 layout,
                 mips,

@@ -875,16 +875,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         p.mark_demanded();
-        start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) && !crate::residency::pressured() {
-                // Made here, or waited for while a worker makes it.
+                // Made here synchronously without enqueuing a duplicate entry in `QUEUE.requested`.
                 let began = Instant::now();
                 p.make();
                 compute_spent(frame, began.elapsed());
             } else {
+                start(p, REQUESTED);
                 let frame = crate::frame::current();
                 wait(p, frame);
                 if p.graphics.is_some() && p.made.get().is_none() {
@@ -894,6 +894,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     dropped(p, frame);
                 }
             }
+        } else {
+            start(p, REQUESTED);
         }
     }
     report_failed_use(p);

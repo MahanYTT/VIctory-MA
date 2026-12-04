@@ -127,16 +127,21 @@ impl Cache {
         if path.is_file() {
             return Ok(path);
         }
-        Self::publish(&path, converter, input)?;
+        Self::publish(&path, converter, input, true)?;
         Ok(path)
     }
 
     /// Convert and atomically publish without looking for an existing entry.
     pub fn convert_and_store(&self, key: &CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<()> {
-        Self::publish(&self.path_for(key), converter, input)
+        let path = self.path_for(key);
+        let gate_path = self.canonical_root
+            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        Self::publish(&path, converter, input, false)
     }
 
-    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8], allow_existing: bool) -> Result<()> {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -150,7 +155,7 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
-        publish_staging(&tmp, path, |staging, destination| {
+        publish_staging(&tmp, path, allow_existing, |staging, destination| {
             std::fs::rename(staging, destination)
         })?;
         Ok(())
@@ -159,8 +164,10 @@ impl Cache {
     /// Removes the entries not used for `max_age`, and returns how many
     /// were kept and removed. Hits mark an entry used ([`touch`]) only since
     /// [`TOUCHED_SINCE`] was made, so nothing goes before that is `max_age`
-    /// old. An entry whose age is not known, a staging file, and one that
-    /// cannot be removed are kept.
+    /// old. Orphaned `.tmp-*` staging files older than
+    /// `max_age.max(Duration::from_secs(3600))` are also removed. An entry
+    /// whose age is not known, a fresh staging file, and one that cannot be
+    /// removed are kept.
     pub fn prune(&self, max_age: Duration) -> (u64, u64) {
         let (mut kept, mut pruned) = (0, 0);
         let since = self.root.join(TOUCHED_SINCE);
@@ -174,6 +181,10 @@ impl Cache {
             let _ = File::create_new(&since);
         }
         let ready = age(&since).is_some_and(|a| a >= max_age);
+        let staging_max_age = max_age.max(Duration::from_secs(3600));
+        // Account for touch() throttling so an actively hit entry whose mtime
+        // was within TOUCH_INTERVAL of its last hit cannot be evicted early.
+        let entry_max_age = max_age.saturating_add(TOUCH_INTERVAL);
         for dir in std::fs::read_dir(&self.root)
             .into_iter()
             .flatten()
@@ -188,7 +199,11 @@ impl Cache {
                 .flatten()
             {
                 let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
-                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                let old = if staging {
+                    age(&entry.path()).is_some_and(|a| a > staging_max_age)
+                } else {
+                    ready && age(&entry.path()).is_some_and(|a| a > entry_max_age)
+                };
                 if old && std::fs::remove_file(entry.path()).is_ok() {
                     pruned += 1;
                 } else {
@@ -205,14 +220,16 @@ impl Cache {
 /// opens it.
 const TOUCHED_SINCE: &str = "touched-since";
 
-/// Marks a hit entry used, for [`Cache::prune`]. Once a day at most.
+/// Minimum interval between `touch()` mtime refreshes on cache hits.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Marks a hit entry used, for [`Cache::prune`]. At most once per [`TOUCH_INTERVAL`].
 fn touch(path: &Path, meta: &std::fs::Metadata) {
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     if meta
         .modified()
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|a| a > DAY)
+        .is_some_and(|a| a > TOUCH_INTERVAL)
         && let Ok(file) = File::options().write(true).open(path)
     {
         let _ = file.set_modified(SystemTime::now());
@@ -222,14 +239,16 @@ fn touch(path: &Path, meta: &std::fs::Metadata) {
 fn publish_staging(
     staging: &Path,
     destination: &Path,
+    allow_existing: bool,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     if let Err(error) = rename(staging, destination) {
         let _ = std::fs::remove_file(staging);
         // Another publisher may have won the rename race (notably on Windows).
         // Return its file to the existing decode validation, but do not hide
-        // the rename error when no regular file was published.
-        if destination.is_file() {
+        // the rename error when no regular file was published or an explicit
+        // overwrite was requested.
+        if allow_existing && destination.is_file() {
             return Ok(());
         }
         return Err(error);
@@ -468,7 +487,7 @@ mod tests {
         let destination = dir.path().join("destination");
         std::fs::write(&staging, b"local output").unwrap();
 
-        publish_staging(&staging, &destination, |_, _| {
+        publish_staging(&staging, &destination, true, |_, _| {
             std::fs::write(&destination, b"other publisher output").unwrap();
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -491,7 +510,7 @@ mod tests {
         let destination = dir.path().join("destination");
         std::fs::write(&staging, b"local output").unwrap();
 
-        let error = publish_staging(&staging, &destination, |_, _| {
+        let error = publish_staging(&staging, &destination, true, |_, _| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "rename failed",
@@ -572,11 +591,13 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         let entry = cache.get_or_convert(&conv, b"old").unwrap();
-        let staging = entry.with_file_name(".tmp-1-0");
-        std::fs::write(&staging, b"").unwrap();
+        let fresh_staging = entry.with_file_name(".tmp-1-0");
+        let stale_staging = entry.with_file_name(".tmp-1-1");
+        std::fs::write(&fresh_staging, b"").unwrap();
+        std::fs::write(&stale_staging, b"").unwrap();
         let hour = Duration::from_secs(3600);
         let past = SystemTime::now() - 2 * hour;
-        for path in [&entry, &staging] {
+        for path in [&entry, &stale_staging] {
             File::options()
                 .write(true)
                 .open(path)
@@ -584,7 +605,10 @@ mod tests {
                 .set_modified(past)
                 .unwrap();
         }
-        assert_eq!(cache.prune(hour), (2, 0), "hits not marked for an hour yet");
+        // Before TOUCHED_SINCE ages out, regular entry is kept and fresh staging is kept,
+        // while the orphaned 2h-old staging file is pruned.
+        assert_eq!(cache.prune(hour), (2, 1), "orphaned staging pruned; regular entry waits for touched-since");
+        assert!(entry.exists() && fresh_staging.exists() && !stale_staging.exists());
         let since = tmp.path().join(TOUCHED_SINCE);
         File::options()
             .write(true)
@@ -593,7 +617,72 @@ mod tests {
             .set_modified(past)
             .unwrap();
         assert_eq!(cache.prune(hour), (1, 1));
-        assert!(!entry.exists() && staging.exists());
+        assert!(!entry.exists() && fresh_staging.exists());
+    }
+
+    #[test]
+    fn actively_hit_entry_survives_prune_below_24h() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let entry = cache.get_or_convert(&conv, b"active").unwrap();
+        let hour = Duration::from_secs(3600);
+        let past = SystemTime::now() - 2 * hour;
+        for path in [&entry, &tmp.path().join(TOUCHED_SINCE)] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        // Hit refreshes mtime even though 2h < 24h.
+        cache.get_or_convert(&conv, b"active").unwrap();
+        assert_eq!(cache.prune(hour), (1, 0));
+        assert!(entry.exists());
+    }
+
+    #[test]
+    fn explicit_overwrite_does_not_swallow_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"new output").unwrap();
+        std::fs::write(&destination, b"old output").unwrap();
+
+        let error = publish_staging(&staging, &destination, false, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "destination locked",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"old output");
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn convert_and_store_overwrites_under_flight_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let key = CacheKey::new(&conv, b"abc");
+        let path = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABC");
+        cache.convert_and_store(&key, &conv, b"xyz").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"XYZ");
+        let gate_path = std::fs::canonicalize(tmp.path().join("cache"))
+            .unwrap()
+            .join(path.strip_prefix(tmp.path().join("cache")).unwrap());
+        assert!(!gates().lock().unwrap().contains_key(&gate_path));
     }
 
     #[test]

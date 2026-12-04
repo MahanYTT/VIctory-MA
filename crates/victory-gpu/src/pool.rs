@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -2132,17 +2132,50 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// No device loss. The texture queue was still just over its line (5,044
 /// against 4,579). Logs victory-play-20261128-202800 and
 /// victory-play-20261128-194556.
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `VICTORY_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed.
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// What a value of `VICTORY_POOL_SMALL` asks for, in the environment and in
+/// the `VICTORY_HOT_AB` file alike: `0` off, `auto` (or nothing) by the card,
+/// anything else on.
+fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
+    match set.trim() {
+        "0" => false,
+        "" | "auto" => discrete_nvidia,
+        _ => true,
+    }
+}
+
 fn small_placement() -> bool {
     // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
-        return v != "0";
+        return small_wanted(&v, NVIDIA_CARD.load(Ordering::Relaxed));
     }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("VICTORY_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = small_wanted(set, NVIDIA_CARD.load(Ordering::Relaxed));
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (VICTORY_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -3172,6 +3205,25 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(std::slice::from_raw_parts(to_data, LEN) == pattern.as_slice(), "the card's copy differs");
+        }
+    }
+
+    /// `VICTORY_POOL_SMALL` as the environment and the `VICTORY_HOT_AB` file
+    /// both read it: only `auto` (or nothing) follows the card.
+    #[test]
+    fn pool_small_auto_follows_the_card_and_other_values_do_not() {
+        // The value, what it gives with a discrete NVIDIA card, and with another card.
+        let cases = [
+            ("0", false, false),
+            ("auto", true, false),
+            ("", true, false),
+            (" auto ", true, false),
+            ("1", true, true),
+            ("on", true, true),
+        ];
+        for (set, nvidia, other) in cases {
+            assert_eq!(small_wanted(set, true), nvidia, "{set:?} with a discrete NVIDIA card");
+            assert_eq!(small_wanted(set, false), other, "{set:?} with another card");
         }
     }
 

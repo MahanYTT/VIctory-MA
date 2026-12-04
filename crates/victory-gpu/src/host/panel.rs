@@ -93,7 +93,7 @@ enum Kind {
 
 fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
     match kind {
-        Kind::Stats => (s(226, pct).max(170), s(394, pct).max(290)),
+        Kind::Stats => (s(226, pct).max(170), s(409, pct).max(305)),
         Kind::Notice(cols, lines) => {
             let w = s((cols.max(20) * 9 + 28).min(560), pct).max(220);
             let h = s(lines.max(1) * 20 + 20, pct).max(40);
@@ -202,6 +202,37 @@ struct Pc {
     commit_left: u64,
 }
 
+/// The NVIDIA Reflex row: off, or on/boost (with the latest PCL sim-to-GPU latency when available).
+fn reflex_row(reading: crate::streamline::ReflexReading) -> StatRow {
+    use crate::streamline::{ReflexMode, ReflexReading};
+    match reading {
+        ReflexReading::Off => StatRow::Metric {
+            label: "REFLEX",
+            value: "OFF".to_owned(),
+            color: theme::MUTED,
+            bold: false,
+            small: false,
+        },
+        ReflexReading::Active { mode, latency_us } => {
+            let mode_text = match mode {
+                ReflexMode::Boost => "ON + BOOST",
+                ReflexMode::On | ReflexMode::Off => "ON",
+            };
+            let value = match latency_us {
+                Some(us) => format!("{mode_text}  {:.1} MS", us as f64 / 1e3),
+                None => mode_text.to_owned(),
+            };
+            StatRow::Metric {
+                label: "REFLEX",
+                value,
+                color: theme::MINT,
+                bold: true,
+                small: false,
+            }
+        }
+    }
+}
+
 fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<StatRow> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
@@ -247,6 +278,7 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         StatRow::Metric { label: "LONGEST", value: format!("{worst:.0} ms"), color: theme::MUTED, bold: false, small: false },
         StatRow::Metric { label: fg_lbl, value: fg_val, color: fg_col, bold: true, small: false },
         StatRow::Metric { label: dlss_lbl, value: dlss_val, color: theme::CYAN, bold: false, small: false },
+        reflex_row(crate::streamline::reflex_reading()),
         StatRow::Metric { label: "RT", value: rt_val, color: rt_col, bold: rt_bold, small: false },
         StatRow::Divider,
         StatRow::Metric { label: "DRAWS", value: format!("{:.0}", c[10]), color: theme::TEXT, bold: false, small: false },
@@ -1183,5 +1215,27 @@ mod tests {
         assert_eq!(corner(275, (726, 1100), (3840, 2160), true), (3840 - 726 - 28, 28));
         assert_eq!(corner(100, (264, 400), (268, 300), true), (0, 0));
         assert_eq!(corner(100, (264, 400), (200, 300), true), (0, 0));
+    }
+
+    #[test]
+    fn reflex_status_is_told() {
+        use crate::streamline::{ReflexMode, ReflexReading};
+        let lv = |row| match row {
+            StatRow::Metric { label, value, .. } => (label, value),
+            StatRow::Divider => unreachable!(),
+        };
+        assert_eq!(lv(reflex_row(ReflexReading::Off)), ("REFLEX", "OFF".to_owned()));
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None })),
+            ("REFLEX", "ON".to_owned())
+        );
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: Some(12_400) })),
+            ("REFLEX", "ON  12.4 MS".to_owned())
+        );
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(18_700) })),
+            ("REFLEX", "ON + BOOST  18.7 MS".to_owned())
+        );
     }
 }

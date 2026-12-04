@@ -621,6 +621,34 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
+/// The translator ([`crate::shader_cache::translator_id`]) of the build that
+/// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
+const TRANSLATOR_FILE: &str = "host-pipelines.translator";
+
+/// Whether the library in `dir` was written by another build's translator (or
+/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
+/// never asked for again, but stay in it and slow every load from it (#188: a
+/// preload of 80 minutes with an old library, 10 from none; a player's 1.6 GB
+/// library from older builds ran 29.8 fps where a new one held the 30 cap).
+/// `VICTORY_LIBRARY_KEEP_OLD=1` keeps it, as before.
+fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
+    if keep_old {
+        return false;
+    }
+    if !dir.join(LIBRARY_FILE).exists() && !dir.join(NEXT_FILE).exists() {
+        return false;
+    }
+    let ours = crate::shader_cache::translator_id();
+    let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
+    if theirs.trim() == ours.trim() {
+        return false;
+    }
+    tracing::info!(
+        path = %dir.display(),
+        "host pipeline library made by another build's translator: starting an empty one (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
+    );
+    true
+}
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
@@ -663,8 +691,11 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     Blob::read(&path)
 }
 
-fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, bool) {
+fn load_cache(root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Blob, Option<PathBuf>, bool) {
     if let Some(dir) = &scoped {
+        if made_by_another_build(dir, keep_old) {
+            return (Blob::None, scoped, false);
+        }
         match read_scoped(dir) {
             Ok(Some(blob)) => return (blob, scoped, true),
             Ok(None) => {}
@@ -675,6 +706,9 @@ fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, b
                 return (blob, None, false);
             }
         }
+    }
+    if made_by_another_build(root, keep_old) {
+        return (Blob::None, scoped, false);
     }
     // The old cache may hold a pending save. Read it without promoting it:
     // an older executable or another adapter may still use these files.
@@ -703,7 +737,8 @@ fn library() -> Option<&'static Library> {
                 if scoped.is_none() {
                     tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
                 }
-                load_cache(root, scoped)
+                let keep_old = std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+                load_cache(root, scoped, keep_old)
             });
             let library = open(&pipeline_device, blob).map(|mut library| {
                 library.cache = cache;
@@ -1182,8 +1217,21 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        // E_INVALIDARG: the name is stored already (another worker made it too).
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {}
+        // Anything else refused every store on a player's PC (saves of 0 bytes, every pipeline
+        // made again each start, 2026-12-04): said once with the code, then counted.
+        Err(e) => {
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() && n >= 1024 {
+                tracing::warn!(error = %e, code = format_args!("{:#x}", e.code().0), refused = n, "host pipeline library: the driver refused to store a pipeline; it will be made again next start");
+            }
+        }
     }
 }
 
@@ -1669,10 +1717,15 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<bool> {
     let next = dir.join(NEXT_FILE);
     // An existing pending save would take precedence over the primary file.
-    if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
-        return Ok(true);
-    }
-    std::fs::rename(tmp, next).map(|()| false)
+    let in_place = if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+        true
+    } else {
+        std::fs::rename(tmp, next).map(|()| false)?
+    };
+    // Which translator wrote it ([`made_by_another_build`]); a failure only
+    // costs the next start an empty library.
+    let _ = write_atomically(&dir.join(TRANSLATOR_FILE), crate::shader_cache::translator_id().as_bytes());
+    Ok(in_place)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1873,12 +1926,22 @@ mod tests {
         // SAFETY: a live pipeline; the name is there already, so refused.
         assert!(unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.is_err());
         let dir = tempfile::tempdir().unwrap();
-        let tmp = dir.path().join("rebuilt.bin");
+        let tmp = dir.path().join(NEXT_FILE);
         // SAFETY: a plain query.
         let size = unsafe { fresh.GetSerializedSize() };
         serialise(&fresh, &tmp, size).unwrap();
-        let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
-        assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
+        let scoped = device_adapter(&host.device).map(|adapter| adapter_dir(dir.path(), &adapter));
+        let (legacy, save_to, loaded_scoped) = load_cache(dir.path(), scoped.clone(), true);
+        assert_eq!(save_to, scoped);
+        assert!(!loaded_scoped);
+        let reopened = open(&device, legacy).expect("a library");
+        assert!(reopened.warm, "the rebuilt library was refused");
+        let (empty, save_to, loaded_scoped) = load_cache(dir.path(), scoped.clone(), false);
+        assert_eq!(save_to, scoped);
+        assert!(!loaded_scoped);
+        assert!(!open(&device, empty).expect("an empty library").warm);
+        assert_eq!(std::fs::read(&tmp).unwrap(), reopened._blob.bytes());
+        eprintln!("checked a D3D12 library of {size} bytes in the legacy root");
     }
 
     #[test]
@@ -2073,7 +2136,7 @@ mod tests {
             (&warp, &warp_path, &warp_bytes),
             (&hardware, &hardware_path, &hardware_bytes),
         ] {
-            let (blob, save_to, scoped) = load_cache(root.path(), Some(path.clone()));
+            let (blob, save_to, scoped) = load_cache(root.path(), Some(path.clone()), false);
             assert_eq!(blob.bytes(), contents.as_slice());
             assert_eq!(save_to.as_ref(), Some(path));
             assert!(scoped);
@@ -2091,27 +2154,77 @@ mod tests {
         let pending = root.path().join(NEXT_FILE);
         std::fs::write(&legacy, b"old").unwrap();
         std::fs::write(&pending, b"pending").unwrap();
+        let translator = crate::shader_cache::translator_id();
+        std::fs::write(root.path().join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
         let scoped = root.path().join("adapters/hardware");
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert_eq!(blob.bytes(), b"pending");
         assert_eq!(save_to.as_ref(), Some(&scoped));
         assert!(!found);
         assert_eq!(std::fs::read(&legacy).unwrap(), b"old");
         assert_eq!(std::fs::read(&pending).unwrap(), b"pending");
-        assert!(load_cache(root.path(), None).1.is_none());
+        assert!(load_cache(root.path(), None, false).1.is_none());
 
         std::fs::create_dir_all(scoped.join(LIBRARY_FILE)).unwrap();
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        std::fs::write(scoped.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert!(blob.bytes().is_empty());
         assert!(save_to.is_none());
         assert!(!found);
 
         std::fs::remove_dir(scoped.join(LIBRARY_FILE)).unwrap();
         std::fs::write(scoped.join(LIBRARY_FILE), b"").unwrap();
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    #[test]
+    fn an_unmarked_or_old_legacy_library_is_not_read() {
+        for file in [NEXT_FILE, LIBRARY_FILE] {
+            let root = tempfile::tempdir().unwrap();
+            let scoped = root.path().join("adapters/hardware");
+            let old = root.path().join(file);
+            std::fs::write(&old, b"old library").unwrap();
+            let marker_path = root.path().join(TRANSLATOR_FILE);
+            for marker in [None, Some("another translator")] {
+                if let Some(marker) = marker {
+                    std::fs::write(&marker_path, marker).unwrap();
+                }
+                for path in [None, Some(scoped.clone())] {
+                    let (blob, save_to, found) = load_cache(root.path(), path.clone(), false);
+                    assert!(matches!(blob, Blob::None));
+                    assert_eq!(save_to, path);
+                    assert!(!found);
+                }
+            }
+            let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), true);
+            assert_eq!(blob.bytes(), b"old library");
+            assert_eq!(save_to, Some(scoped));
+            assert!(!found);
+            drop(blob);
+            assert_eq!(std::fs::read(&old).unwrap(), b"old library");
+        }
+    }
+
+    #[test]
+    fn a_library_from_another_builds_translator_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build(dir.path(), false));
+        // A library from a build before the translator file.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        assert!(made_by_another_build(dir.path(), false));
+        // Another translator.
+        std::fs::write(dir.path().join(TRANSLATOR_FILE), b"another 1").unwrap();
+        assert!(made_by_another_build(dir.path(), false));
+        // A replacement writes ours beside it.
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(replace_library(dir.path(), &tmp).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.path().join(TRANSLATOR_FILE)).unwrap(), crate::shader_cache::translator_id());
+        assert!(!made_by_another_build(dir.path(), false));
     }
 
     #[test]

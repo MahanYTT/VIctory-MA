@@ -6,6 +6,16 @@ set "PS1=%~dp0scripts\play-gta6-framegen.ps1"
 set "PSH=powershell"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=1"
+setlocal EnableDelayedExpansion
+set "MODE_OK="
+for %%M in (1 2 3 4 5 6) do if "!MODE!"=="%%M" set "MODE_OK=1"
+if not defined MODE_OK (
+  endlocal
+  echo Invalid mode: expected 1-6.
+  pause
+  exit /b 1
+)
+endlocal
 where pwsh >nul 2>nul && set "PSH=pwsh"
 if "%PSH%"=="powershell" if exist "C:\Program Files\PowerShell\7\pwsh.exe" set "PSH=C:\Program Files\PowerShell\7\pwsh.exe"
 
@@ -15,6 +25,6 @@ if not exist "%PS1%" (
   exit /b 1
 )
 
-"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %MODE% -FaceMeshFix
+"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode "%MODE%" -FaceMeshFix
 echo.
 pause

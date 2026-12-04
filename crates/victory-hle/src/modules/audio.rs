@@ -341,9 +341,9 @@ pub extern "system" fn ApuMapVirtualAddress(ptr: *const c_void) -> u32 {
     heap_map(ptr as usize)
 }
 
-pub extern "system" fn ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool {
+pub extern "system" fn ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> i32 {
     let apu = heap_map(ptr as usize);
-    apu != 0 && (align == 0 || apu.is_multiple_of(align))
+    i32::from(apu != 0 && (align == 0 || apu.is_multiple_of(align)))
 }
 
 // SHAPE context arrays.
@@ -1169,7 +1169,7 @@ struct AcpMethods {
     connect: extern "system" fn(*mut Acp, u32, u32) -> HRESULT,
     disconnect: extern "system" fn(*mut Acp) -> HRESULT,
     submit: extern "system" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HRESULT,
-    pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
+    pop_message: extern "system" fn(*mut Acp, *mut Message) -> i32,
     message_count: extern "system" fn(*mut Acp) -> u32,
     release: extern "system" fn(*mut Acp),
     /// So that a method a newer title adds logs instead of jumping into
@@ -1297,18 +1297,18 @@ extern "system" fn submit(
     S_OK
 }
 
-extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> i32 {
     if this.is_null() {
-        return false;
+        return 0;
     }
     let Some(message) = state(this).messages.pop_front() else {
-        return false;
+        return 0;
     };
     if !out.is_null() {
         // SAFETY: the title passes room for one message.
         unsafe { out.write_unaligned(message) };
     }
-    true
+    1
 }
 
 extern "system" fn message_count(this: *mut Acp) -> u32 {
@@ -1399,7 +1399,7 @@ mod tests {
         assert!(apu != 0 && apu.is_multiple_of(128));
         let inner = ptr.cast::<u8>().wrapping_add(0x40).cast_const().cast();
         assert_eq!(ApuMapVirtualAddress(inner), apu + 0x40);
-        assert!(ApuIsVirtualAddressValid(ptr, 128));
+        assert_eq!(ApuIsVirtualAddressValid(ptr, 128), 1);
         assert_eq!(heap_unmap(apu + 4), Some(ptr.cast::<u8>().wrapping_add(4)));
         assert_eq!(
             with_heap_write(apu + 4, 4, |b| b.copy_from_slice(b"test")),
@@ -1899,9 +1899,10 @@ mod tests {
             usec: 0,
             data: [0; 16],
         };
-        assert!((m.pop_message)(acp, &mut message) && (m.pop_message)(acp, &mut message));
+        assert_eq!((m.pop_message)(acp, &mut message), 1);
+        assert_eq!((m.pop_message)(acp, &mut message), 1);
         assert_eq!((m.submit)(acp, 12, 5, u32::MAX, std::ptr::null(), 0), S_OK);
-        assert!((m.pop_message)(acp, &mut message));
+        assert_eq!((m.pop_message)(acp, &mut message), 1);
         let dropped = message.dropped;
         assert_eq!(dropped, 2);
         (m.release)(acp);
@@ -1943,14 +1944,14 @@ mod tests {
             usec: 0,
             data: [0; 16],
         };
-        assert!((m.pop_message)(acp, &mut message));
+        assert_eq!((m.pop_message)(acp, &mut message), 1);
         let (kind, dropped) = (message.kind, message.dropped);
         assert_eq!((kind, dropped), (COMMAND_COMPLETED, 0));
         assert_eq!(
             u64::from_le_bytes(message.data[4..12].try_into().unwrap()),
             1
         );
-        assert!(!(m.pop_message)(acp, &mut message));
+        assert_eq!((m.pop_message)(acp, &mut message), 0);
         assert_eq!((m.disconnect)(acp), S_OK);
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
@@ -1976,7 +1977,7 @@ mod tests {
         assert_eq!(connect(null, 16, 16), E_INVALIDARG);
         assert_eq!(disconnect(null), E_INVALIDARG);
         assert_eq!(submit(null, 0, 0, 0, std::ptr::null(), 0), E_INVALIDARG);
-        assert!(!pop_message(null, std::ptr::null_mut()));
+        assert_eq!(pop_message(null, std::ptr::null_mut()), 0);
         assert_eq!(message_count(null), 0);
         release(null);
     }

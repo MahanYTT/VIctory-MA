@@ -96,6 +96,12 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
+const REFLEX: &str = "VICTORY_REFLEX";
+const ABOUT_REFLEX_RESTART: [&str; 3] = [
+    "RESTART REQUIRED TO START REFLEX: THIS RUN STARTED WITH",
+    "IT OFF AND WITHOUT FRAME GEN. SAVE AND RESTART NOW",
+    "TURNS IT ON. AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
+];
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
@@ -108,9 +114,9 @@ const S_OUT_4K_NOTE: &str = "UNDER 10 GB OF VIDEO MEMORY 4K MAY STRUGGLE OR CRAS
 const HUD_SIDE: &str = "VICTORY_HUD_SIDE";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
-    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
+    "AT 1080P THE VALUES ARE SCENE SIZES. AT 1440P OR 4K",
+    "THE ROW SHOWS YOUR MODE AND ITS TARGET SIZE IF DLSS RUNS.",
+    "WITHOUT DLSS THE OUTPUT STAYS AT 1080P. NO DLAA HERE.",
 ];
 const REPO: &str = "GITHUB.COM/MAHANYTT/VICTORY-MA";
 const ADAPTER: &str = "VICTORY_ADAPTER";
@@ -200,6 +206,7 @@ const ITEMS: &[Item] = &[
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: REFLEX, label: "NVIDIA REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: HUD_SIDE, label: "FPS AND STATS POSITION", values: &[("left", "TOP LEFT"), ("right", "TOP RIGHT")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -285,6 +292,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
             "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
             "COOLER. NONE: AS MANY AS THE PC MAKES.",
+        ],
+        REFLEX => [
+            "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND",
+            "BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY,",
+            "RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP.",
         ],
         "VICTORY_FPS_LINE" => [
             "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
@@ -786,7 +798,9 @@ pub(super) fn finish_restart(then: Then, own_command: bool) {
 }
 
 fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+    item.live
+        || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+        || (item.var == REFLEX && crate::streamline::reflex_ready())
 }
 
 /// `VICTORY_HUD_SIDE=right` (F1, FPS AND STATS POSITION): the frame-rate line and the stats
@@ -831,6 +845,34 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
+}
+
+/// At larger Series S outputs the saved numbers select upscaling modes. Show the
+/// size the launcher targets with DLSS. A missing SDK or the PC FSR path
+/// can keep the smaller output at startup, so the preview is conditional.
+fn large_series_s_resolution(
+    scene: &str, picture: &str, dlss: &str, pc_fsr: bool, streamline_configured: bool,
+) -> Option<String> {
+    let output = match picture {
+        "1440" => [2560, 1440],
+        "4k" => [3840, 2160],
+        _ => return None,
+    };
+    let (_, mut mode) = *S_MODES.iter().find(|(size, _)| *size == scene)?;
+    if matches!(dlss, "" | "off") {
+        if !pc_fsr {
+            return Some("1280X720 (THE GAME)".to_owned());
+        }
+        mode = "quality";
+    }
+    let item = ITEMS.iter().find(|i| i.var == DLSS)?;
+    let choice = shown_value(item, mode);
+    if pc_fsr || !streamline_configured {
+        return Some(choice);
+    }
+    let target = crate::streamline::Mode::from_name(mode)?.for_series_s_output(output);
+    let [width, height] = target.render_size(output);
+    Some(format!("{choice} ({width}X{height})"))
 }
 
 fn shown_value(item: &Item, value: &str) -> String {
@@ -1019,7 +1061,13 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                if i.var == REFLEX {
+                    match crate::streamline::ReflexMode::from_env_value(&v) {
+                        crate::streamline::ReflexMode::Off => String::new(),
+                        crate::streamline::ReflexMode::On => "on".to_owned(),
+                        crate::streamline::ReflexMode::Boost => "boost".to_owned(),
+                    }
+                } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
                 } else {
                     v
@@ -1285,6 +1333,7 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
         let val_x = s(366, pct) as i32;
         let mut y = (div1_y + s(8, pct)) as i32;
 
@@ -1301,6 +1350,15 @@ impl Menu {
                 let disabled = self.disabled_reason(row);
                 let shown = if disabled.is_some() {
                     if item.var == FG_TYPE { shown_value(item, value) } else { "UNAVAILABLE".to_owned() }
+                } else if item.var == S_RES {
+                    large_series_s_resolution(
+                        value,
+                        self.value(S_OUT),
+                        self.value(DLSS),
+                        self.value(FG_TYPE) == "fsr4",
+                        streamline_configured,
+                    )
+                    .unwrap_or_else(|| shown_value(item, value))
                 } else {
                     shown_value(item, value)
                 };
@@ -1319,11 +1377,12 @@ impl Menu {
                     theme::DISABLED
                 } else {
                     match shown.as_str() {
-                        "ON" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
+                        "ON" | "ON + BOOST" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
                         "OFF" | "0% (OFF)" | "NOT SET" => theme::MUTED,
                         "DLSS" | "FSR 3" | "FSR 4" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
                         | "DLAA (NATIVE)" | "NATIVE AA" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
                         | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" => theme::CYAN,
+                        _ if item.var == S_RES => theme::CYAN,
                         _ => theme::TEXT,
                     }
                 };
@@ -1362,7 +1421,6 @@ impl Menu {
         // Per-item description + Footer
         c.fill_rect(pad_x as u32, footer_y, width.saturating_sub(pad_x as u32), footer_y + border, theme::DIVIDER);
         let mut fy = (footer_y + s(7, pct)) as i32;
-        let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
         let (about, about_col): ([&str; 3], _) = if self.at == ITEMS.len() + PRELOAD {
             (ABOUT_PRELOAD, theme::CYAN)
         } else if self.at == ITEMS.len() + CLEAR {
@@ -1392,6 +1450,15 @@ impl Menu {
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             (ABOUT_FRAMEGEN_RESTART, theme::AMBER)
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX)
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+            && !streamline_configured
+        {
+            (ABOUT_NO_DLSS, theme::AMBER)
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX && !live(i))
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+        {
+            (ABOUT_REFLEX_RESTART, theme::AMBER)
         } else if self.at == ITEMS.len() + SAVE_RESTART {
             (ABOUT_SAVE_RESTART, theme::PINK)
         } else if self.at == ITEMS.len() + SAVE_NEXT {
@@ -1489,6 +1556,9 @@ impl Menu {
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
+        if item.var == REFLEX && !live(item) && !matches!(self.values[i].as_str(), "" | "off") {
+            "RESTART REQUIRED TO ENABLE NVIDIA REFLEX".clone_into(&mut self.note);
+        }
         if item.var == S_OUT && self.values[i] == "4k" {
             S_OUT_4K_NOTE.clone_into(&mut self.note);
         }
@@ -1533,6 +1603,7 @@ impl Menu {
         }
         match var {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            REFLEX => crate::streamline::set_reflex_mode(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             HUD_SIDE => hud_right().store(value == "right", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
@@ -2175,6 +2246,29 @@ mod tests {
             picking: false,
             pending_restart: None,
             binds: None,
+        }
+    }
+
+    #[test]
+    fn series_s_resolution_row_follows_the_selected_output() {
+        let item = ITEMS.iter().find(|i| i.var == S_RES).unwrap();
+        for (picture, size, mode, pc_fsr, sdk, expected) in [
+            ("", "540", "performance", false, true, "960X540"),
+            ("1440", "720", "quality", false, true, "QUALITY (1280X720)"),
+            ("1440", "626", "balanced", false, true, "BALANCED (1280X720)"),
+            ("1440", "540", "performance", false, true, "PERFORMANCE (1280X720)"),
+            ("1440", "360", "ultraperformance", false, true, "ULTRA PERFORMANCE (853X480)"),
+            ("4k", "360", "ultraperformance", false, true, "ULTRA PERFORMANCE (1280X720)"),
+            ("4k", "720", "quality", false, true, "QUALITY (1280X720)"),
+            ("4k", "720", "off", false, true, "1280X720 (THE GAME)"),
+            ("4k", "360", "ultraperformance", false, false, "ULTRA PERFORMANCE"),
+            ("4k", "540", "performance", true, true, "PERFORMANCE"),
+            ("4k", "720", "off", true, false, "QUALITY"),
+            ("4k", "custom", "quality", false, true, "CUSTOM"),
+        ] {
+            let shown = large_series_s_resolution(size, picture, mode, pc_fsr, sdk)
+                .unwrap_or_else(|| shown_value(item, size));
+            assert_eq!(shown, expected, "{picture} / {size} / {pc_fsr} / {sdk}");
         }
     }
 

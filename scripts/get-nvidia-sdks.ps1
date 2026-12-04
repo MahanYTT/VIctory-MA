@@ -10,6 +10,7 @@ param(
     # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
     [switch]$SkipSignatureCheck
 )
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
@@ -23,7 +24,7 @@ function Get-File([string]$Url, [string]$To) {
     New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
     $part = "$To.part"
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
+        & curl.exe --proto '=https' --location --fail --silent --show-error --progress-bar --output $part $Url
         if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
     } else {
         Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
@@ -67,8 +68,10 @@ function Get-Crc32([byte[]]$Data) {
 }
 
 function Assert-NvidiaSignature([string]$Path) {
+    if ($SkipSignatureCheck) { return }
     $sig = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*CN=NVIDIA Corporation*') {
+    $who = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+    if ($sig.Status -ne 'Valid' -or $who -notlike 'CN=NVIDIA Corporation,*') {
         throw "$(Split-Path $Path -Leaf) is not validly signed by NVIDIA Corporation ($($sig.Status)); not kept"
     }
 }
@@ -149,9 +152,9 @@ function Assert-NvidiaSigned([string[]]$Names) {
     foreach ($n in $Names) {
         $f = Join-Path $bin $n
         if (-not (Test-Path $f)) { continue }
-        $sig = Get-AuthenticodeSignature -FilePath $f
+        $sig = Get-AuthenticodeSignature -LiteralPath $f
         $who = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
-        if ($sig.Status -ne 'Valid' -or $who -notmatch 'NVIDIA') {
+        if ($sig.Status -ne 'Valid' -or $who -notlike 'CN=NVIDIA Corporation,*') {
             $bad += "$n ($($sig.Status)$(if ($who) { ', ' + $who }))"
             Remove-Item $f -Force -ErrorAction SilentlyContinue
         }

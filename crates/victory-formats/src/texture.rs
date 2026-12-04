@@ -1067,7 +1067,11 @@ impl Layout {
         } else {
             slice
         };
-        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+        if first >= self.slices
+            || !self.addressable()
+            || self.xor.is_some()
+            || self.size > u64::from(u32::MAX >> 1)
+        {
             return None;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -2841,5 +2845,15 @@ mod tests {
         }
         let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    #[test]
+    fn detile_params_rejects_configured_xor_layouts() {
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            let mut xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+            xor.configure_xor(config);
+            assert!(xor.addressable());
+            assert_eq!(xor.detile_params(0, 0), None);
+        }
     }
 }

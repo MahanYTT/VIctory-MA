@@ -676,6 +676,10 @@ fn main() -> Result<()> {
             play::clear_stale_shaders(named_cache);
         }
     }
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Pads { .. }) {
+        play::pad_settings();
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -763,7 +767,6 @@ fn main() -> Result<()> {
         Command::GetMfg => play::get_mfg(),
         #[cfg(windows)]
         Command::Pads { seconds } => {
-            play::pad_settings();
             victory_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
         }

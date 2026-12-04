@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -115,6 +115,7 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 
 pub struct Validator {
     object: Object,
+    module: HMODULE,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -167,6 +168,7 @@ impl Validator {
             }
             Ok(Validator {
                 object: object.cast(),
+                module,
             })
         }
     }
@@ -192,6 +194,7 @@ impl Validator {
             ) -> Hresult = method(self.object, 3);
             let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
             if hr < 0 || result.is_null() {
+                release(result);
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
@@ -234,7 +237,11 @@ impl Validator {
 
 impl Drop for Validator {
     fn drop(&mut self) {
-        // SAFETY: we own one reference.
-        unsafe { release(self.object) };
+        // SAFETY: we own one reference to the COM object and one DLL handle
+        // from LoadLibraryW; release the object before unloading its DLL.
+        unsafe {
+            release(self.object);
+            FreeLibrary(self.module);
+        }
     }
 }

@@ -58,10 +58,11 @@ fn package_bytes() -> u64 {
         };
         entries
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
+            .map(|e| match e.file_type() {
+                Ok(ft) if ft.is_symlink() => 0,
+                Ok(ft) if ft.is_dir() => size(&e.path()),
+                Ok(ft) if ft.is_file() => e.metadata().map_or(0, |m| m.len()),
+                _ => 0,
             })
             .sum()
     }

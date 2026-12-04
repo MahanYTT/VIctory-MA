@@ -170,6 +170,7 @@ pub(super) fn with_known_write_only_retry<T>(f: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
     impl Drop for Reset {

@@ -8,6 +8,7 @@ param(
     [string]$Tag = 'v2.4.0',
     [string]$To = ''
 )
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $bin = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'amd-sdk\FidelityFX\bin' }
@@ -24,7 +25,7 @@ function Get-File([string]$Url, [string]$To) {
     New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
     $part = "$To.part"
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
+        & curl.exe --proto '=https' --location --fail --silent --show-error --progress-bar --output $part $Url
         if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
     } else {
         Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop

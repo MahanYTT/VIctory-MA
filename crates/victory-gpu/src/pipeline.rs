@@ -756,11 +756,13 @@ pub(crate) fn take_drops() -> Vec<(String, u64)> {
 }
 
 /// The stage's container, if it has one.
+const MAX_SHADER_BYTES: usize = 64 << 20;
+
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
-    if code.code.is_null() || code.size == 0 {
+    if code.code.is_null() || code.size == 0 || code.size > MAX_SHADER_BYTES {
         return None;
     }
-    // SAFETY: the title passes `size` bytes of shader code.
+    // SAFETY: non-null and bounded well below `isize::MAX`.
     Some(shader(stage, unsafe {
         std::slice::from_raw_parts(code.code, code.size)
     }))
@@ -1114,8 +1116,9 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         return E_INVALIDARG;
     };
     let part = |at: *const u8, size: usize| -> Option<&[u8]> {
-        // SAFETY: the title passes `size` bytes at each part.
-        (!at.is_null() && size > 0).then(|| unsafe { std::slice::from_raw_parts(at, size) })
+        // SAFETY: non-null and bounded well below `isize::MAX`.
+        (!at.is_null() && size > 0 && size <= MAX_SHADER_BYTES)
+            .then(|| unsafe { std::slice::from_raw_parts(at, size) })
     };
     let parts = [
         part(d.packet, d.packet_size),

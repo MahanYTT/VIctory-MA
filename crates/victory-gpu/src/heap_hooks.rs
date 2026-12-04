@@ -205,6 +205,36 @@ struct Tables {
     marks: &'static [AtomicU8],
 }
 
+/// Immutable snapshot of the currently adopted heap and its leaked tables,
+/// published behind [`ACTIVE`] so Rust readers observe a consistent `(base, len)`
+/// and table slices in one `Acquire` load without torn reads across
+/// [`let_go`] / [`adopt_now`].
+struct ActiveHeap {
+    base: usize,
+    len: usize,
+    blocks: usize,
+    deltas: &'static [AtomicU64],
+    slots: &'static [AtomicU8],
+    marks: &'static [AtomicU8],
+    told: &'static [AtomicU8],
+}
+
+static ACTIVE: AtomicPtr<ActiveHeap> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Loads the active heap snapshot in one `Acquire` load.
+#[inline]
+fn active() -> Option<&'static ActiveHeap> {
+    let ptr = ACTIVE.load(Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `ACTIVE` is only populated with a leaked `&'static ActiveHeap`
+        // (via `Box::leak` in `adopt_now`) or null (in `let_go`), so any non-null
+        // pointer stays valid and immutable for `'static`.
+        Some(unsafe { &*ptr })
+    }
+}
+
 static ADOPTED: std::sync::RwLock<Option<Tables>> = std::sync::RwLock::new(None);
 
 /// A placed shader-visible view heap of `count` records at `start`: the first
@@ -246,11 +276,23 @@ fn adopt_now(start: usize, count: usize) -> bool {
     // Everything written before: the first round reads the heap whole.
     slots[..count].iter().for_each(|s| s.store(RECORD, Relaxed));
     (0..blocks).for_each(|block| marks[block * LINE].store(1, Relaxed));
+    let snapshot: &'static ActiveHeap = Box::leak(Box::new(ActiveHeap {
+        base: start,
+        len,
+        blocks,
+        deltas,
+        slots,
+        marks,
+        told,
+    }));
     CELLS.deltas.store(deltas.as_ptr().cast_mut(), Release);
     CELLS.slots.store(slots.as_ptr().cast_mut(), Release);
     CELLS.blocks.store(marks.as_ptr().cast_mut(), Release);
     CELLS.told.store(told.as_ptr().cast_mut(), Release);
     CELLS.base.store(start as u64, Release);
+    // Published before `CELLS.len` so a stub that sees a non-zero length and
+    // calls `resolve` -> `way` always observes the matching `ActiveHeap`.
+    ACTIVE.store(std::ptr::from_ref(snapshot).cast_mut(), Release);
     // Last: a stub that sees a length sees the rest (the mirror's, which it
     // compares first, after the cells').
     CELLS.len.store(len as u64, Release);
@@ -277,6 +319,7 @@ pub(crate) fn let_go(start: u64) {
     if adopted.as_ref().is_some_and(|t| t.start == start as usize) {
         mirror(start, 0);
         CELLS.len.store(0, Release);
+        ACTIVE.store(std::ptr::null_mut(), Release);
         *adopted = None;
         tracing::info!(
             start = format_args!("{start:#x}"),
@@ -297,8 +340,10 @@ pub(crate) fn adopted(start: u64) -> bool {
 /// The hooked heap's first byte and length (0: none).
 #[inline]
 fn heap() -> (usize, usize) {
-    let len = CELLS.len.load(Acquire) as usize;
-    (CELLS.base.load(Relaxed) as usize, len)
+    match active() {
+        Some(h) => (h.base, h.len),
+        None => (0, 0),
+    }
 }
 
 /// The hooked heap's first byte and length (0: none), for `crate::pool_hooks`.
@@ -324,11 +369,20 @@ extern "system" fn resolve(block: u64) -> u64 {
 }
 
 fn way(block: usize) -> u64 {
-    let (base, len) = heap();
-    if len == 0 || block >= len.div_ceil(BLOCK) {
+    let Some(h) = active() else {
+        return 1;
+    };
+    way_in(h, block)
+}
+
+fn way_in(h: &'static ActiveHeap, block: usize) -> u64 {
+    if h.len == 0 || block >= h.blocks {
         return 1;
     }
-    let page = base + block * BLOCK;
+    let Some(slot) = h.deltas.get(block) else {
+        return 1;
+    };
+    let page = h.base + block * BLOCK;
     // No change of mapping meanwhile (the runtime's own change, if one is
     // under way, ends first).
     let _reading = crate::watch::title_memory_reading();
@@ -338,20 +392,20 @@ fn way(block: usize) -> u64 {
         return 1;
     };
     let delta = ours.wrapping_sub(page) as u64;
-    // SAFETY: the tables are leaked, as long as the length says (`block` is inside).
-    unsafe { (*CELLS.deltas.load(Acquire).add(block)).store(delta, Release) };
+    slot.store(delta, Release);
     COUNTS[WAYS].fetch_add(1, Relaxed);
     delta
 }
 
 /// The address to write the heap's byte at `at` at: ours, or the title's if
-/// there is no view of ours. `at` lies in the heap.
-fn ours(at: usize) -> usize {
-    let (base, _) = heap();
-    let block = (at - base) / BLOCK;
-    // SAFETY: as in `way`.
-    let known = unsafe { (*CELLS.deltas.load(Acquire).add(block)).load(Acquire) };
-    match if known == 0 { way(block) } else { known } {
+/// there is no view of ours. `at` lies in `h`.
+fn ours(h: &'static ActiveHeap, at: usize) -> usize {
+    let block = (at - h.base) / BLOCK;
+    let Some(slot) = h.deltas.get(block) else {
+        return at;
+    };
+    let known = slot.load(Acquire);
+    match if known == 0 { way_in(h, block) } else { known } {
         1 => at,
         delta => at.wrapping_add(delta as usize),
     }
@@ -360,24 +414,28 @@ fn ours(at: usize) -> usize {
 /// `put(address, offset, len)` for the pieces of `[at, at + n)`: in the heap
 /// a block at a time, at our address; outside it at the title's.
 fn pieces(at: usize, n: usize, mut put: impl FnMut(usize, usize, usize)) {
-    let (base, len) = heap();
+    let snapshot = active();
     let mut offset = 0;
     while offset < n {
         let here = at + offset;
-        let piece = if len != 0 && here.wrapping_sub(base) < len {
-            let piece = (BLOCK - (here - base) % BLOCK)
-                .min(n - offset)
-                .min(base + len - here);
-            put(ours(here), offset, piece);
-            piece
-        } else {
-            let piece = if len != 0 && here < base {
-                (base - here).min(n - offset)
-            } else {
-                n - offset
-            };
-            put(here, offset, piece);
-            piece
+        let piece = match snapshot {
+            Some(h) if h.len != 0 && here.wrapping_sub(h.base) < h.len => {
+                let piece = (BLOCK - (here - h.base) % BLOCK)
+                    .min(n - offset)
+                    .min(h.base + h.len - here);
+                put(ours(h, here), offset, piece);
+                piece
+            }
+            Some(h) if h.len != 0 && here < h.base => {
+                let piece = (h.base - here).min(n - offset);
+                put(here, offset, piece);
+                piece
+            }
+            _ => {
+                let piece = n - offset;
+                put(here, offset, piece);
+                piece
+            }
         };
         offset += piece;
     }
@@ -386,27 +444,27 @@ fn pieces(at: usize, n: usize, mut put: impl FnMut(usize, usize, usize)) {
 /// Notes the slots of `[at, at + n)` that lie in the heap as `note`, after
 /// their bytes are there: their blocks for the sync and for the watch too.
 fn note(at: usize, n: usize, note: u8) {
-    let (base, len) = heap();
+    let Some(h) = active() else {
+        return;
+    };
+    let (base, len) = (h.base, h.len);
     let (from, to) = (at.max(base), at.saturating_add(n).min(base + len));
     if len == 0 || from >= to {
         return;
     }
-    let (slots, marks, told) = (
-        CELLS.slots.load(Acquire),
-        CELLS.blocks.load(Acquire),
-        CELLS.told.load(Acquire),
-    );
-    // SAFETY: the tables are leaked, as long as the length says; every index
-    // is of a byte inside the heap.
-    unsafe {
-        for slot in (from - base) / SLOT..=(to - 1 - base) / SLOT {
-            (*slots.add(slot)).store(note, Release);
+    for slot in (from - base) / SLOT..=(to - 1 - base) / SLOT {
+        if let Some(s) = h.slots.get(slot) {
+            s.store(note, Release);
         }
-        for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
-            (*marks.add(block * LINE)).store(1, Release);
-            if (*told.add(block * LINE)).swap(1, AcqRel) == 0 {
-                CELLS.any.store(1, Release);
-            }
+    }
+    for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
+        if let Some(m) = h.marks.get(block * LINE) {
+            m.store(1, Release);
+        }
+        if let Some(t) = h.told.get(block * LINE)
+            && t.swap(1, AcqRel) == 0
+        {
+            CELLS.any.store(1, Release);
         }
     }
 }
@@ -487,32 +545,37 @@ pub fn import(name: &str, address: usize) -> usize {
     if !on() {
         return address;
     }
-    REAL[which].store(address, Relaxed);
+    REAL[which].store(address, std::sync::atomic::Ordering::Release);
     ours
 }
 
 unsafe extern "system-unwind" fn copy_import(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it was bound to.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[0].load(std::sync::atomic::Ordering::Acquire)) }
 }
 
 unsafe extern "system-unwind" fn move_import(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[1].load(std::sync::atomic::Ordering::Acquire)) }
 }
 
 /// # Safety
 /// `real` copies as `memmove` does; the rest are the title's.
 #[inline]
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
-    // SAFETY: the function the import was bound to, noted before the title ran.
+    if real == 0 {
+        return to;
+    }
+    // SAFETY: the function the import was bound to, noted before the title ran (non-zero).
     let real: CopyFn = unsafe { std::mem::transmute(real) };
     if !touches(to as usize, n) {
         // SAFETY: by the caller.
         return unsafe { real(to, from, n) };
     }
     let held: Vec<u8>;
-    let source = if (from as usize) < to as usize + n && (to as usize) < from as usize + n {
+    let to_end = (to as usize).saturating_add(n);
+    let from_end = (from as usize).saturating_add(n);
+    let source = if (from as usize) < to_end && (to as usize) < from_end {
         // SAFETY: by the caller.
         held = unsafe { std::slice::from_raw_parts(from, n) }.to_vec();
         held.as_ptr()
@@ -529,8 +592,12 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
 }
 
 unsafe extern "system-unwind" fn set_import(to: *mut u8, byte: i32, n: usize) -> *mut u8 {
-    // SAFETY: as in `copied`.
-    let real: SetFn = unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
+    let real = REAL[2].load(std::sync::atomic::Ordering::Acquire);
+    if real == 0 {
+        return to;
+    }
+    // SAFETY: as in `copied` (non-zero).
+    let real: SetFn = unsafe { std::mem::transmute(real) };
     if !touches(to as usize, n) {
         // SAFETY: the title's, as it asked.
         return unsafe { real(to, byte, n) };
@@ -563,37 +630,49 @@ pub(crate) fn changed(at: usize, len: usize) {
 /// the heap's blocks there have their way to our view asked for again at
 /// their next write. Takes no lock.
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let (base, n) = heap();
+    let Some(h) = active() else {
+        return;
+    };
+    let (base, n) = (h.base, h.len);
     let (from, to) = (at.max(base), at.saturating_add(len).min(base + n));
     if n == 0 || from >= to {
         return;
     }
-    let deltas = CELLS.deltas.load(Acquire);
     for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
-        // SAFETY: the tables are leaked, as long as the length says.
-        unsafe { (*deltas.add(block)).store(0, Release) };
+        if let Some(d) = h.deltas.get(block) {
+            d.store(0, Release);
+        }
     }
 }
 
 /// Tells the write watch of the heap's blocks written through our view since
 /// it was last told: before any answer it gives about title memory
 /// (`crate::watch`), so that a host copy of the buffer the heap shares
-/// memory with takes them again.
+/// memory with takes them again. Also drains any guard-fault entries buffered
+/// lock-free inside the VEH.
 #[inline]
 pub(crate) fn tell_watch() {
-    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 || CELLS.any.swap(0, AcqRel) == 0 {
+    if !HOOKED.load(Relaxed) {
         return;
     }
-    let (base, len) = heap();
-    let told = CELLS.told.load(Acquire);
-    if len == 0 || told.is_null() {
+    if GUARD_FAULT_PENDING.load(Relaxed) != 0 {
+        drain_guard_faults();
+    }
+    if CELLS.any.load(Relaxed) == 0 || CELLS.any.swap(0, AcqRel) == 0 {
         return;
     }
-    for block in 0..len.div_ceil(BLOCK) {
-        // SAFETY: the table is leaked, as long as the length says.
-        let mark = unsafe { &*told.add(block * LINE) };
-        if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
-            crate::watch::written_beside(base + block * BLOCK);
+    let Some(h) = active() else {
+        return;
+    };
+    if h.len == 0 {
+        return;
+    }
+    for block in 0..h.blocks {
+        if let Some(mark) = h.told.get(block * LINE)
+            && mark.load(Relaxed) != 0
+            && mark.swap(0, AcqRel) != 0
+        {
+            crate::watch::written_beside(h.base + block * BLOCK);
             COUNTS[TOLD].fetch_add(1, Relaxed);
         }
     }
@@ -634,6 +713,7 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
 /// `None` if it is not the hooked heap. Slots noted as no record, or given
 /// back, are cleared and left out: they are not read.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
+    drain_guard_faults();
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -832,6 +912,9 @@ fn stack(
 /// The writers of kind `kind` no hook took, most often first: (place, caller,
 /// count since the last call, in all, blocks).
 pub(crate) fn writers_line(kind: u8) -> String {
+    if kind == HEAP_WRITER {
+        drain_guard_faults();
+    }
     let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     let mut v: Vec<(u64, u64, usize, usize, usize)> = writers
         .iter()
@@ -862,6 +945,7 @@ pub(crate) fn writers_line(kind: u8) -> String {
 /// (`heap-writers.tsv`) and the pools' (`pool-writers.tsv` beside it, of
 /// `crate::pool_hooks`).
 pub fn write_trace() {
+    drain_guard_faults();
     let Some(path) = TRACE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
@@ -937,53 +1021,124 @@ fn write_trace_of(kind: u8, path: &std::path::Path) {
     }
 }
 
+const GUARD_FAULT_RING_LEN: usize = 256;
+
+/// One slot in the lock-free VEH guard-fault ring buffer.
+/// `state`: `0` = empty, `1` = writing/claiming, `2` = ready for drain.
+struct GuardFaultSlot {
+    state: AtomicU8,
+    at: AtomicUsize,
+    rip: AtomicUsize,
+}
+
+static GUARD_FAULT_RING: [GuardFaultSlot; GUARD_FAULT_RING_LEN] = [const {
+    GuardFaultSlot {
+        state: AtomicU8::new(0),
+        at: AtomicUsize::new(0),
+        rip: AtomicUsize::new(0),
+    }
+}; GUARD_FAULT_RING_LEN];
+static GUARD_FAULT_HEAD: AtomicUsize = AtomicUsize::new(0);
+static GUARD_FAULT_PENDING: AtomicUsize = AtomicUsize::new(0);
+static GUARD_FAULT_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 /// A write fault at `at` from the instruction at `rip`, on a block the watch
-/// guards. If it is the hooked heap's (at its address, or at another the
-/// title shows the same page at), no hook took that write: it is traced and
-/// taken ([`dynamic`]), or with `VICTORY_HEAP_HOOKS_STRICT=1` the process
-/// stops, naming the writer, its caller and the slot.
+/// guards. Runs inside the vectored exception handler (`watch::on_write`), so
+/// it is strictly lock-free and allocation-free: it marks a direct heap block
+/// dirty immediately and records `(at, rip)` into a fixed-size atomic ring
+/// buffer for [`drain_guard_faults`] to resolve and log outside the VEH.
 pub(crate) fn guard_fault(
     at: usize,
     rip: usize,
-    context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    _context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
 ) {
-    let (base, len) = heap();
-    if len == 0 || !HOOKED.load(Relaxed) {
+    if !HOOKED.load(Relaxed) {
         return;
     }
-    let heap_at = if at.wrapping_sub(base) < len {
-        Some(at)
-    } else {
-        crate::inplace::pages_of(at / BLOCK * BLOCK)
-            .into_iter()
-            .find(|page| page.wrapping_sub(base) < len)
-            .map(|page| page + at % BLOCK)
-    };
-    let Some(heap_at) = heap_at else {
+    let Some(h) = active() else {
         return;
     };
-    if !strict() {
-        dynamic(rip, context, heap_at);
+    if h.len == 0 {
         return;
     }
-    let slot = (heap_at - base) / SLOT;
-    let writer = place(rip);
-    let caller = place(caller(context));
-    let through = if heap_at == at {
-        String::new()
+    if at.wrapping_sub(h.base) < h.len {
+        note(at / BLOCK * BLOCK, BLOCK, RECORD);
+    }
+    let idx = GUARD_FAULT_HEAD.fetch_add(1, Relaxed) % GUARD_FAULT_RING_LEN;
+    let slot = &GUARD_FAULT_RING[idx];
+    if slot.state.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+        slot.at.store(at, Relaxed);
+        slot.rip.store(rip, Relaxed);
+        GUARD_FAULT_PENDING.fetch_add(1, Relaxed);
+        slot.state.store(2, Release);
     } else {
-        format!(" (through another address of its page, {at:#x})")
-    };
-    tracing::error!(
-        writer,
-        caller,
-        slot,
-        at = format_args!("{heap_at:#x}"),
-        "heap hooks: a write into the hooked view heap that no hook took{through}; the process stops (VICTORY_HEAP_HOOKS=1: hook this writer, or turn the hooks off)"
-    );
-    crate::host::fail(format_args!(
-        "heap hooks: {writer} (called from {caller}) wrote slot {slot} of the hooked view heap at {heap_at:#x}{through}, and no hook took it"
-    ));
+        GUARD_FAULT_DROPPED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Drains guard-fault `(at, rip)` entries recorded lock-free by [`guard_fault`]
+/// inside the VEH, resolving aliased views via `crate::inplace::pages_of` and
+/// updating `WRITERS` outside the exception handler.
+pub(crate) fn drain_guard_faults() {
+    if GUARD_FAULT_PENDING.load(Acquire) == 0 {
+        return;
+    }
+    let snapshot = active();
+    for slot in &GUARD_FAULT_RING {
+        if slot.state.compare_exchange(2, 1, Acquire, Relaxed).is_err() {
+            continue;
+        }
+        let at = slot.at.load(Relaxed);
+        let rip = slot.rip.load(Relaxed);
+        slot.state.store(0, Release);
+        GUARD_FAULT_PENDING.fetch_sub(1, Release);
+
+        let Some(h) = snapshot else {
+            continue;
+        };
+        let (base, len) = (h.base, h.len);
+        if len == 0 || !HOOKED.load(Relaxed) {
+            continue;
+        }
+        let heap_at = if at.wrapping_sub(base) < len {
+            Some(at)
+        } else {
+            crate::inplace::pages_of(at / BLOCK * BLOCK)
+                .into_iter()
+                .find(|page| page.wrapping_sub(base) < len)
+                .map(|page| page + at % BLOCK)
+        };
+        let Some(heap_at) = heap_at else {
+            continue;
+        };
+        if !strict() {
+            dynamic(rip, std::ptr::null(), heap_at);
+            continue;
+        }
+        let slot_idx = (heap_at - base) / SLOT;
+        let writer = place(rip);
+        let through = if heap_at == at {
+            String::new()
+        } else {
+            format!(" (through another address of its page, {at:#x})")
+        };
+        tracing::error!(
+            writer,
+            slot = slot_idx,
+            at = format_args!("{heap_at:#x}"),
+            "heap hooks: a write into the hooked view heap that no hook took{through}; the process stops (VICTORY_HEAP_HOOKS=1: hook this writer, or turn the hooks off)"
+        );
+        crate::host::fail(format_args!(
+            "heap hooks: {writer} wrote slot {slot_idx} of the hooked view heap at {heap_at:#x}{through}, and no hook took it"
+        ));
+    }
+    let dropped = GUARD_FAULT_DROPPED.swap(0, Relaxed);
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "heap hooks: guard-fault ring buffer filled inside VEH; some unhooked-writer entries were dropped"
+        );
+    }
 }
 
 /// Where `address` is: a hooked store's stub, the title's image, another

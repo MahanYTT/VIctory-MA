@@ -408,12 +408,20 @@ impl Recording {
     /// Unblocks any threads waiting in [`Self::wait`] or [`Self::caught_up`]
     /// if a translation worker panics while draining this recording.
     fn abort_after_panic(&self) {
-        let mut inner = held(&self.inner);
-        inner.scheduled = false;
-        inner.translated = inner.handed;
-        inner.closed = true;
-        self.done.store(true, Release);
-        self.moved.notify_all();
+        let back = {
+            let mut inner = held(&self.inner);
+            inner.scheduled = false;
+            inner.translated = inner.handed;
+            let back = std::mem::replace(&mut inner.back, 0);
+            inner.closed = true;
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            back
+        };
+        if back != 0 {
+            super::close(back as This);
+            crate::object::release(back as This);
+        }
     }
 
     /// Translates what there is.
@@ -1182,7 +1190,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if skip && op != CLOSE {
+            if op == RESET {
+                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                super::reset(list, allocator, std::ptr::null());
+            }
             continue;
         }
         if share && !binds_only(op) && !waits(op) {

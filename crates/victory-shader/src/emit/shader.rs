@@ -804,6 +804,7 @@ impl Shader {
 
     /// The finished container.
     #[cfg(test)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn finish(self) -> Vec<u8> {
         self.try_finish().expect("test DXIL")
     }

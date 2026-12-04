@@ -3639,17 +3639,21 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
     unsafe {
         for i in 0..q.GetNumStoredMessages() {
             let mut size = 0;
-            if q.GetMessage(i, None, &mut size).is_err() {
+            if q.GetMessage(i, None, &mut size).is_err() || size < size_of::<D3D12_MESSAGE>() {
                 continue;
             }
             let mut buffer = vec![0u64; size.div_ceil(8)];
             let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-            if q.GetMessage(i, Some(message), &mut size).is_err() {
+            if q.GetMessage(i, Some(message), &mut size).is_err() || size < size_of::<D3D12_MESSAGE>() {
                 continue;
             }
             let m = &*message;
             if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
-                let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                let text = if m.pDescription.is_null() || m.DescriptionByteLength == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength)
+                };
                 let text = || {
                     String::from_utf8_lossy(text)
                         .trim_end_matches('\0')

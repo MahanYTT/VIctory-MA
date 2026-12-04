@@ -5302,11 +5302,20 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let _fault = crate::timeline::span("a fault looked at");
+        thread_local! {
+            static IN_VEH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        struct VehGuard;
+        impl Drop for VehGuard {
+            fn drop(&mut self) {
+                IN_VEH.with(|in_veh| in_veh.set(false));
+            }
+        }
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
-        const READ: usize = 0;
-        const WRITE: usize = 1;
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -5317,6 +5326,19 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Reentrancy guard: if a nested fault occurs while this thread is
+        // already inside `on_write`, redirect `safecopy` faults immediately or
+        // decline to handle so we never deadlock on `GUARDS` or allocator locks.
+        if IN_VEH.with(|in_veh| in_veh.replace(true)) {
+            return match ours {
+                Some(exit) => fail(exit),
+                None => EXCEPTION_CONTINUE_SEARCH,
+            };
+        }
+        let _veh_guard = VehGuard;
+        let _fault = crate::timeline::span("a fault looked at");
+        const READ: usize = 0;
+        const WRITE: usize = 1;
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS

@@ -244,6 +244,7 @@ impl Module {
         inputs: &[Option<(u32, u8)>],
     ) {
         let mut removed = vec![false; self.insts.len()];
+        let mut replacements: HashMap<u32, V> = HashMap::new();
         for (id, drop_op) in removed.iter_mut().enumerate() {
             let Op::Call(f, args) = &self.insts[id].op else { continue };
             let name = &self.funcs[*f as usize].name;
@@ -256,15 +257,39 @@ impl Module {
             } else {
                 continue;
             };
-            let old = self.int_value(args[1]).expect("constant signature id") as usize;
+            let old = self.int_value(args[1]).expect("constant signature id");
             let column = self.int_value(args[3]).expect("constant signature column") as u8;
-            if let Some((new, width)) = map[old] && column < width {
+            let mapped = usize::try_from(old).ok().and_then(|o| map.get(o).copied().flatten());
+            if let Some((new, width)) = mapped && column < width {
                 let new = self.i32(new);
                 if let Op::Call(_, args) = &mut self.insts[id].op {
                     args[1] = new;
                 }
             } else {
                 *drop_op = true;
+                let ty = self.insts[id].ty;
+                if !self.is_void(ty) {
+                    let replacement = match self.types[ty.0 as usize] {
+                        TypeDef::Int(_) => self.int_const(ty, 0),
+                        TypeDef::Float => self.constant(ty, Const::Float(0)),
+                        _ => self.undef(ty),
+                    };
+                    replacements.insert(id as u32, replacement);
+                }
+            }
+        }
+        if !replacements.is_empty() {
+            let remap = |v: V| match v {
+                V::Inst(id) => replacements.get(&id).copied().unwrap_or(v),
+                _ => v,
+            };
+            for inst in &mut self.insts {
+                opt::map_operands(&mut inst.op, remap);
+            }
+            for block in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = block.term {
+                    block.term = Some(Term::CondBr(remap(c), t, f));
+                }
             }
         }
         for block in &mut self.blocks {

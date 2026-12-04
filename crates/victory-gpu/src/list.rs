@@ -3584,22 +3584,20 @@ mod state {
         depth: *const u64,
     ) {
         let mut range_buf = [0u64; 8];
-        let handles_vec: Vec<u64>;
+        let n = (count as usize).min(range_buf.len());
         let handles: &[u64] = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            let n = count as usize;
-            if n <= range_buf.len() {
-                for (i, slot) in range_buf[..n].iter_mut().enumerate() {
-                    *slot = first + 128 * i as u64;
-                }
-                &range_buf[..n]
-            } else {
-                handles_vec = (0..u64::from(count)).map(|i| first + 128 * i).collect();
-                &handles_vec
+            // SAFETY: the title passes the first handle when `one_range != 0`.
+            let first = unsafe { handles.read_unaligned() };
+            for (i, slot) in range_buf[..n].iter_mut().enumerate() {
+                *slot = if first == 0 {
+                    0
+                } else {
+                    first.checked_add(128 * i as u64).unwrap_or(0)
+                };
             }
+            &range_buf[..n]
         } else {
-            items(handles, count)
+            items(handles, n as u32)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -4044,14 +4042,15 @@ pub(crate) enum GroupWrites {
 /// `groups` holds `count` groups of the title, live for the call.
 unsafe fn group_barriers(groups: *const u8, count: u32, mut each: impl FnMut(u32, [u32; 4])) -> bool {
     const SIZES: [usize; 3] = [16, 64, 40];
-    if groups.is_null() {
+    if groups.is_null() || count > 256 {
         return false;
     }
-    // SAFETY: the caller's.
-    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-    for g in groups {
+    let group_ptr = groups.cast::<Group>();
+    for g_idx in 0..count as usize {
+        // SAFETY: title passed `count` groups (`<= 256`, non-null); unaligned read avoids alignment UB.
+        let g = unsafe { group_ptr.add(g_idx).read_unaligned() };
         let Some(&size) = SIZES.get(g.kind as usize) else { return false };
-        if g.count > 0 && g.barriers.is_null() {
+        if g.count > 0 && (g.barriers.is_null() || g.count > 4096) {
             return false;
         }
         for i in 0..g.count as usize {

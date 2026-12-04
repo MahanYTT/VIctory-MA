@@ -482,6 +482,7 @@ thread_local! {
 /// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
 /// (tests only; restores the previous override on unwind).
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<u32>);
     impl Drop for Reset {
@@ -2168,6 +2169,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -2333,6 +2335,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
@@ -2817,11 +2820,11 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let _out = emit(&c, &native, &p, &st, &io, &res).unwrap();
             #[cfg(windows)]
             if let Some(path) = super::validator::Validator::default_path() {
                 let mut v = super::validator::Validator::load(Some(&path)).unwrap();
-                v.validate(&mut out.dxil.clone())
+                v.validate(&mut _out.dxil.clone())
                     .unwrap_or_else(|e| panic!("dim={dim}: {e}"));
             }
         }
@@ -3070,6 +3073,7 @@ mod tests {
     }
 
     /// A pixel program of `words` with no user data.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn emit_native(words: &[u32], input_addr: u32) -> NativeProgram {
         NativeProgram {
             stage: HwStage::Ps,
@@ -3720,10 +3724,10 @@ mod tests {
             TRIANGLE | EDGE_FLAGS,
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
-            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let _ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
+                v.validate(&mut _ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
@@ -4628,7 +4632,10 @@ mod tests {
             mesh_stride: 0,
         })
         .unwrap();
+        #[cfg(windows)]
         let mut dxil = l.dxil;
+        #[cfg(not(windows))]
+        let _ = l.dxil;
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),

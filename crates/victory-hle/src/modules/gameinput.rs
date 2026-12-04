@@ -1638,6 +1638,12 @@ extern "system" fn register_device(
         context: context as usize,
         callback,
     };
+    if !out.is_null() {
+        // Write before publishing so a callback invoked immediately on the poll
+        // thread sees its own token once it observes the registration.
+        // SAFETY: checked non-null.
+        unsafe { out.write(registration.token) };
+    }
     let mut found = Vec::new();
     {
         let mut state = hub.state();
@@ -1658,10 +1664,6 @@ extern "system" fn register_device(
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
         }
-    }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
     }
     hub.deliver(found);
     S_OK
@@ -3960,6 +3962,17 @@ mod host {
                 focused.is_some(),
                 in_menu,
             );
+            if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
+                // Why the capture changes (released at random until a click, no reason logged).
+                tracing::info!(
+                    want,
+                    window_focused = focused.is_some(),
+                    in_menu,
+                    map_active,
+                    user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
+                    "native mouse capture changes"
+                );
+            }
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
             let wheel_active = crate::mousehook::is_radial_wheel_active();

@@ -28,7 +28,7 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 $part = Join-Path $dir "MFGUnlocker-v$version.zip.part"
 try {
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
+        & curl.exe --proto '=https' --location --fail --silent --show-error --progress-bar --output $part $url
         if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
     } else {
         Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing

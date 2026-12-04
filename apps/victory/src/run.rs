@@ -495,15 +495,26 @@ pub fn run(
         }
         victory_hle::start_notice::add(&NO_OUTPUT_NOTICE);
     }
-    if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
+    if let Some(mode) = upscaler.filter(|_| fsr_path && !(asked.dlss || asked.framegen)) {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", mode.name());
     }
-    if asked.any() {
+    if asked.dlss || asked.framegen {
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
             if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
+        );
+    }
+    if asked.reflex.enabled() || available.reflex {
+        println!(
+            "latency        NVIDIA Reflex {}{}",
+            if available.reflex {
+                if asked.reflex.enabled() { asked.reflex.name() } else { "on (with frame gen)" }
+            } else {
+                "asked, not available"
+            },
+            if available.reflex { ", pacing CPU submission with PCL markers" } else { "" }
         );
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
@@ -959,7 +970,7 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     victory_hle::set_before_restart(victory_hle::modules::lifecycle::stop_for_restart);
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
-    unsafe { victory_hle::mousehook::install(image.base()) };
+    unsafe { victory_hle::mousehook::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     #[cfg(windows)]

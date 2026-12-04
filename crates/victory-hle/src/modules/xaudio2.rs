@@ -215,7 +215,13 @@ extern "system" fn create_source_voice(
         ],
     );
     let decoders = streams.iter().map(|&c| (xma::Decoder::new(c, rate), c)).collect();
-    voices().insert(made as usize, Arc::new(Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new(), in_flight: 0 })));
+    voices().insert(
+        made as usize,
+        Arc::new(Voice {
+            submit_lock: Mutex::new(()),
+            state: Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new(), in_flight: 0 }),
+        }),
+    );
     once!(info, channels, rate, "XAudio2: an XMA2 source voice, decoded here into a PCM voice");
     hr
 }
@@ -296,19 +302,28 @@ struct Xma {
     in_flight: usize,
 }
 
-type Voices = HashMap<usize, Arc<Mutex<Xma>>>;
+struct Voice {
+    /// Serializes `kept.push_back` with the host `SubmitSourceBuffer` call so
+    /// concurrent submitters cannot invert FIFO order between `kept` and the
+    /// host queue. Lock order: `submit_lock` is always acquired before `state`
+    /// and never while `VOICES` is held.
+    submit_lock: Mutex<()>,
+    state: Mutex<Xma>,
+}
+
+type Voices = HashMap<usize, Arc<Voice>>;
 
 fn voices() -> std::sync::MutexGuard<'static, Voices> {
     static VOICES: std::sync::LazyLock<Mutex<Voices>> = std::sync::LazyLock::new(Default::default);
     VOICES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn voice(this: Ptr) -> Option<Arc<Mutex<Xma>>> {
+fn voice(this: Ptr) -> Option<Arc<Voice>> {
     voices().get(&(this as usize)).cloned()
 }
 
-fn lock(v: &Mutex<Xma>) -> std::sync::MutexGuard<'_, Xma> {
-    v.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(v: &Voice) -> std::sync::MutexGuard<'_, Xma> {
+    v.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Decodes a buffer of whole XMA2 packets: each stream from its first
@@ -399,22 +414,27 @@ extern "system" fn submit_source_buffer(this: Ptr, buffer: *const Buffer, wma: P
     shown.bytes = bytes;
     let data_ptr = pcm.as_ptr();
     shown.data = data_ptr.cast();
-    // Push before calling the host so a recursive callback submitting another
-    // buffer keeps `kept` in the same FIFO order as the host voice's queue.
-    {
-        let mut v = lock(&voice);
-        v.kept.push_back(pcm);
-        v.in_flight += 1;
-    }
-    // Not under our lock: the host may be calling the title back, which
-    // submits again.
-    let hr = submit(this, &shown, std::ptr::null_mut());
-    if hr < 0 {
-        let mut v = lock(&voice);
-        v.in_flight = v.in_flight.saturating_sub(1);
-        if let Some(pos) = v.kept.iter().rposition(|b| b.as_ptr() == data_ptr) {
-            v.kept.remove(pos);
+    // Serialize `kept.push_back` with the host `SubmitSourceBuffer` call via
+    // `submit_lock` so two threads cannot invert FIFO order between `kept` and
+    // the host voice queue. `voice.state` is released before calling the host.
+    let hr = {
+        let _submit = voice.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut v = lock(&voice);
+            v.kept.push_back(pcm);
+            v.in_flight += 1;
         }
+        let hr = submit(this, &shown, std::ptr::null_mut());
+        if hr < 0 {
+            let mut v = lock(&voice);
+            v.in_flight = v.in_flight.saturating_sub(1);
+            if let Some(pos) = v.kept.iter().rposition(|b| b.as_ptr() == data_ptr) {
+                v.kept.remove(pos);
+            }
+        }
+        hr
+    };
+    if hr < 0 {
         return hr;
     }
     // SAFETY: the host's `GetState`.

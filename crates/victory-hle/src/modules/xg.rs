@@ -893,11 +893,10 @@ pub extern "system" fn XGEnterExclusiveLock() -> i32 {
     1
 }
 
-/// `XGLeaveExclusiveLock()`: nothing while locking is off.
+/// `XGLeaveExclusiveLock()`: releases the lock if held by this thread, even
+/// if locking was disabled after entering.
 pub extern "system" fn XGLeaveExclusiveLock() {
-    if LOCKING.load(Ordering::Acquire) {
-        EXCLUSIVE.leave();
-    }
+    EXCLUSIVE.leave();
 }
 
 // D3D11-style descriptions (`XG_TEXTURE1D_DESC` and the others).

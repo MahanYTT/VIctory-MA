@@ -834,7 +834,12 @@ impl Decoder {
             end: bits.min(data.len().saturating_mul(8)),
         };
         let len = b.read(LENGTH_BITS) as usize;
-        let result = self.frame(&mut b, len);
+        let result = if len < LENGTH_BITS as usize || b.overread() {
+            Err(Error("frame length"))
+        } else {
+            b.end = b.end.min(len);
+            self.frame(&mut b, len)
+        };
         if result.is_err() {
             // Whatever the frame held is lost; keep the stream's timing.
             for c in 0..self.channels {
@@ -1266,16 +1271,20 @@ impl Decoder {
             quant_step += step;
             if step == -32 || step == 31 {
                 let negative = step == -32;
-                let mut quant = 0;
+                let mut quant = 0i32;
                 while b.pos + 5 <= b.end {
                     let ext = b.read(5) as i32;
                     if ext != 31 {
-                        quant += ext;
+                        quant = quant.saturating_add(ext);
                         break;
                     }
-                    quant += 31;
+                    quant = quant.saturating_add(31);
                 }
-                quant_step += if negative { -quant } else { quant };
+                quant_step = if negative {
+                    quant_step.saturating_sub(quant)
+                } else {
+                    quant_step.saturating_add(quant)
+                };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1285,11 +1294,12 @@ impl Decoder {
                     let c = self.channel_indexes[i];
                     self.ch[c].quant_step = quant_step;
                     if b.bit() {
-                        self.ch[c].quant_step += if modifier_len > 0 {
+                        let delta = if modifier_len > 0 {
                             b.read(modifier_len) as i32 + 1
                         } else {
                             1
                         };
+                        self.ch[c].quant_step = self.ch[c].quant_step.saturating_add(delta);
                     }
                 }
             }
@@ -2310,5 +2320,29 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    #[test]
+    fn decode_caps_end_to_frame_length_and_handles_extended_quant_safely() {
+        let mut dec = Decoder::new(1, 48_000);
+        let mut out = Vec::new();
+
+        // A declared frame length shorter than the 15-bit length field itself is rejected.
+        let short = [0u8; 8];
+        assert_eq!(dec.decode(&short, short.len() * 8, &mut out), Err(Error("frame length")));
+        assert_eq!(out.len(), FRAME_SAMPLES);
+
+        // A frame whose header declares a small bit length inside a large all-ones buffer
+        // (triggering step == 31 and repeated ext == 31 reads) must stop at `len` without
+        // overflowing `quant` or reading past the declared frame length.
+        let mut padded = vec![0xffu8; 4096];
+        let declared_len: u16 = 64;
+        // Put 15-bit `declared_len` into the top 15 bits, leaving bit 15 and all following bits 1.
+        padded[0] = (declared_len >> 7) as u8;
+        padded[1] = ((declared_len & 0x7f) << 1) as u8 | 1;
+        out.clear();
+        let res = dec.decode(&padded, padded.len() * 8, &mut out);
+        assert!(res.is_err());
+        assert_eq!(out.len(), FRAME_SAMPLES);
     }
 }

@@ -113,13 +113,13 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
-    written: Option<crate::watch::Tracked>,
+    written: Option<std::sync::Arc<crate::watch::Tracked>>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -139,7 +139,7 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -158,9 +158,9 @@ impl Heap {
                         batch.mirror(i, self.start + u64::from(i) * step, false);
                     }
                 }
-                Some(h)
+                Some(std::sync::Arc::new(h))
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -351,7 +351,7 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
             }
             continue;
         }
-        let mut batch = heap.host.get().and_then(|h| h.as_ref()).map(host::QueueFlusher::new);
+        let mut batch = heap.host.get().and_then(|h| h.as_deref()).map(host::QueueFlusher::new);
         mirror_into(step, heap, &mut batch, first, dst, count);
         let disjoint = !heaps.iter().any(|&(s, e, a)| a != at && s < end && start < e);
         if disjoint {
@@ -637,19 +637,53 @@ pub(crate) fn sync_heaps() {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
-            (heap.host.get(), &heap.written, increment(heap.desc.kind))
-        else {
-            continue;
-        };
-        let step = u64::from(step);
+    crate::heap_hooks::drain_guard_faults();
+    struct SyncHeapSnapshot {
+        start: u64,
+        end: u64,
+        count: u32,
+        step: u64,
+        samplers: bool,
+        host: std::sync::Arc<host::HostHeap>,
+        written: std::sync::Arc<crate::watch::Tracked>,
+    }
+    // Snapshot owned `Arc` handles under `SHADER_HEAPS.read()` and drop the
+    // read guard BEFORE fanning out across `crate::land::each_view` worker
+    // threads. Holding a Windows `SRWLOCK` read guard across worker fan-outs
+    // deadlocks if a concurrent `create_heap` / `Heap::drop` queues a write
+    // and any worker re-acquires `SHADER_HEAPS.read()`.
+    let snapshot: Vec<SyncHeapSnapshot> = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps
+            .iter()
+            .filter_map(|&(start, end, at)| {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held
+                // (`Heap::drop` takes the write lock before freeing).
+                let heap = unsafe { &*(at as *const Heap) };
+                let (Some(Some(host)), Some(written), Some(step)) =
+                    (heap.host.get(), &heap.written, increment(heap.desc.kind))
+                else {
+                    return None;
+                };
+                Some(SyncHeapSnapshot {
+                    start,
+                    end,
+                    count: heap.desc.count,
+                    step: u64::from(step),
+                    samplers: heap.samplers(),
+                    host: std::sync::Arc::clone(host),
+                    written: std::sync::Arc::clone(written),
+                })
+            })
+            .collect()
+    };
+    for entry in &snapshot {
+        let (start, end, step, samplers) = (entry.start, entry.end, entry.step, entry.samplers);
+        let host: &host::HostHeap = &entry.host;
+        let written: &crate::watch::Tracked = &entry.written;
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
-        let mirrored_count = heap.desc.count.min(host.count());
+        let mirrored_count = entry.count.min(host.count());
         let mirror_end = start + u64::from(mirrored_count) * step;
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
@@ -694,17 +728,8 @@ pub(crate) fn sync_heaps() {
             let watch_end = mirror_watch_end(start as usize, mirror_end as usize, end as usize);
             let taken = written.take(start as usize, watch_end);
             spent[0] += since(began);
-            for (range_from, range_end) in taken {
-                let range_end = range_end.min(mirror_end as usize);
-                if range_from >= range_end {
-                    continue;
-                }
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                    page += crate::watch::PAGE;
-                }
-            }
+            // Whole records, each in one part only (foxhound #504).
+            parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
@@ -713,7 +738,6 @@ pub(crate) fn sync_heaps() {
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
-        let samplers = heap.samplers();
         // (A hooked round is read through the kernel, as the donor's: a run of
         // marked slots is no page, and the heap's memory is read-only at the
         // title's addresses by design.)
@@ -726,10 +750,18 @@ pub(crate) fn sync_heaps() {
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
+                if slots.is_empty() {
+                    continue;
+                }
+                // The parts are whole records (`sync_record_parts`, the hooks'
+                // runs): the first record starts the part, and a record across
+                // a watch-page boundary is a part of its own. (Before, a record
+                // that straddled a page's start was left to the page holding its
+                // first byte, which was skipped when only the second page was
+                // written: foxhound #504.)
+                let first = slots.start;
+                let lead = from;
+                let to = (start + slots.end * step) as usize;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
@@ -857,7 +889,6 @@ pub(crate) fn sync_heaps() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
     }
-    drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, tabled, later]) {
         count.fetch_add(n, Relaxed);
@@ -1047,6 +1078,38 @@ fn mirror_watch_end(start: usize, mirror_end: usize, heap_end: usize) -> usize {
     mirror_end.checked_next_multiple_of(crate::watch::PAGE).unwrap_or(heap_end).min(heap_end)
 }
 
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// failed read of one page cannot hide the records of its neighbour.
+/// Ported from foxhound #504 (GPL-3.0).
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet: written ranges may overlap.
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
+}
+
 /// Title descriptor slots in a changed byte range that have host counterparts.
 /// `range_end` is exclusive.
 #[cfg(windows)]
@@ -1123,7 +1186,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_re
         if heaps.iter().any(|&(_, _, h)| h == heap) {
             // SAFETY: registered heaps are live (removed when dropped, which
             // takes the `SHADER_HEAPS` write lock we hold shared here).
-            unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()
+            unsafe { &*(heap as *const Heap) }.host.get()?.as_deref()
         } else {
             None
         }
@@ -1163,7 +1226,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
-        .filter_map(|heap| heap.host.get()?.as_ref())
+        .filter_map(|heap| heap.host.get()?.as_deref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }
@@ -1206,7 +1269,7 @@ pub(crate) fn constant_slots_batch(
         } else {
             let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
                 // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
-                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_deref())
             } else {
                 None
             };
@@ -1252,7 +1315,7 @@ impl Drop for Heap {
         }
         crate::heap_hooks::let_go(self.start);
         if let Some(Some(host)) = self.host.get() {
-            crate::memory::release_heap(std::ptr::from_ref(host) as usize);
+            crate::memory::release_heap(std::sync::Arc::as_ptr(host) as usize);
         }
     }
 }
@@ -2515,7 +2578,7 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
         let heap = unsafe { &*(at as *const Heap) };
         heap.host
             .get()
-            .and_then(|h| h.as_ref())
+            .and_then(|h| h.as_deref())
             .is_some_and(|host| host.slot_still_evictable(slot, raw, frame, cutoff))
     })
 }
@@ -3223,11 +3286,16 @@ pub(crate) extern "system" fn copy(
         return;
     }
     let copy_bytes = |to: u64, from: u64, bytes: usize| {
-        // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
-        };
+        {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            // (Into the hooked view heap: through our view, and noted.)
+            unsafe {
+                if !crate::heap_hooks::copy(to, from, bytes) {
+                    crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
+                }
+            };
+        }
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
@@ -3400,7 +3468,8 @@ pub(crate) extern "system" fn create_heap(
                 let lo = crate::heap_twin::start_of(end - 1).map_or(end, |twin| twin.max(start));
                 crate::watch::track(start as usize, (lo - start) as usize, true)
             })
-            .flatten(),
+            .flatten()
+            .map(std::sync::Arc::new),
     });
     // Descriptor heap hooks: the title's hooked writers tell this heap's slots.
     #[cfg(windows)]
@@ -3700,6 +3769,47 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    /// Written ranges become parts of whole records, each record touched in
+    /// exactly one part, none across a watch page unless it is one record
+    /// (foxhound #504).
+    #[cfg(windows)]
+    #[test]
+    fn dirty_parts_cover_only_touched_records_once() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            for offset in [0usize, 1, 8, step - 1] {
+                let start = page - offset;
+                let count = page / step + 3;
+                let end = start + count * step;
+                let dirty = vec![
+                    (end - 1, end + 1),
+                    (start + 1, start + 2),
+                    (start + 5, start + 8),
+                    (2 * page - 1, 2 * page + 1),
+                ];
+                let expected: Vec<_> = (0..count)
+                    .filter(|i| dirty.iter().any(|&(a, b)| a < start + (i + 1) * step && start + i * step < b))
+                    .collect();
+                let mut seen = Vec::new();
+                for (a, b) in sync_record_parts(dirty, start, step as u64, count as u32) {
+                    assert_eq!(((a - start) % step, (b - start) % step), (0, 0));
+                    assert!(a / page == (b - 1) / page || b - a == step);
+                    seen.extend((a - start) / step..(b - start) / step);
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+        // A write limited to the first byte of the second page: only the
+        // record that crosses into it, once.
+        for step in [16usize, 32] {
+            let start = page - 8;
+            assert_eq!(
+                sync_record_parts(vec![(page, page + 1)], start, step as u64, 4),
+                vec![(start, start + step)]
+            );
+        }
     }
 
     #[test]

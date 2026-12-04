@@ -312,76 +312,33 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if notify.is_empty() {
         return;
     }
-    // Rust's std sets its threads up after this callback and aborts the
-    // process if their per-thread state was touched first (the current
-    // thread's id, which our logging asks for when title code calls us).
-    // That state is put back as the thread started.
-    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save).flatten();
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main, _guard): &(Arc<LoadedImage>, bool, ActiveGuard)| {
         // SAFETY: attached images have their imports bound, and `_guard` keeps
         // `unmapped()` from letting `FreeLibrary` run while we notify.
         unsafe { image.notify(reason, *dll_main, std::ptr::null_mut()) };
     };
-    if reason == DLL_THREAD_ATTACH {
-        notify.iter().for_each(notify_one);
-    } else {
-        notify.iter().rev().for_each(notify_one);
-    }
-    if let Some(saved) = saved {
-        saved.restore();
-    }
-}
-
-/// Our own image's static TLS block on this thread (Rust's std keeps its
-/// per-thread state there), as copied before title code ran.
-struct OwnTls {
-    block: *mut u8,
-    saved: Vec<u8>,
-}
-
-/// The TLS directory the linker emits for our image (the CRT's symbol).
-#[repr(C)]
-struct TlsDirectory {
-    start: usize,
-    end: usize,
-    index: *const u32,
-    callbacks: usize,
-    zero_fill: u32,
-    characteristics: u32,
-}
-
-unsafe extern "C" {
-    static _tls_used: TlsDirectory;
-}
-
-impl OwnTls {
-    fn save() -> Option<OwnTls> {
-        let array: *const *mut u8;
-        // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
-        // image's, and Windows set up its block on this thread before
-        // calling TLS callbacks.
-        let (block, len) = unsafe {
-            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
-            let dir = &raw const _tls_used;
-            if array.is_null() || (*dir).index.is_null() {
-                return None;
-            }
-            let block = *array.add((*dir).index.read() as usize);
-            let len = (*dir).end.saturating_sub((*dir).start).saturating_add((*dir).zero_fill as usize);
-            (block, len)
-        };
-        if block.is_null() || len == 0 {
-            return None;
+    let run_notifications = || {
+        if reason == DLL_THREAD_ATTACH {
+            notify.iter().for_each(notify_one);
+        } else {
+            notify.iter().rev().for_each(notify_one);
         }
-        // SAFETY: `block` is verified non-null and `len` bytes, live for the thread's life.
-        let saved = unsafe { std::slice::from_raw_parts(block, len) }.to_vec();
-        Some(OwnTls { block, saved })
-    }
-
-    fn restore(self) {
-        // SAFETY: the same block on the same thread, no reference to it held.
-        unsafe { std::ptr::copy_nonoverlapping(self.saved.as_ptr(), self.block, self.saved.len()) };
+    };
+    // Rust's std sets up a spawned thread's `CURRENT` handle after Windows runs
+    // `DLL_THREAD_ATTACH` TLS callbacks and aborts if `std::thread::current()`
+    // was already initialized (for example by our `tracing` subscriber formatting
+    // a log event emitted from a title callback). Suppress `tracing` on this
+    // thread during `DLL_THREAD_ATTACH` on Rust-started threads rather than
+    // bitwise-restoring `_tls_used`, which would clobber live Rust
+    // `thread_local!` slots initialized during attach callbacks.
+    if reason == DLL_THREAD_ATTACH && started_by_rust() {
+        tracing::subscriber::with_default(
+            tracing::subscriber::NoSubscriber::default(),
+            run_notifications,
+        );
+    } else {
+        run_notifications();
     }
 }
 

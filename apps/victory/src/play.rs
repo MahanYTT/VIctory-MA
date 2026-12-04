@@ -1083,6 +1083,14 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether the player can be asked a question here: what they type comes from a console, and
+/// what we print goes straight to one. A launcher that reads our output line by line shows a
+/// question that ends without a new line only when something else ends the line, so the start
+/// would wait, unseen, for an answer. Not asked, each question's own no-console path runs.
+fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
 /// `picked`: DLSS was turned on in the F1 menu, which says they are fetched at
 /// the next start: they are, without asking, also after an earlier "no"
@@ -1100,7 +1108,7 @@ fn offer_dlss(picked: bool) {
         return;
     }
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
         return;
     }
@@ -1173,7 +1181,7 @@ fn fsr_auto(here: &Path, caps: &victory_hle::streamline::GpuCaps) -> &'static st
 fn offer_fsr(card: &str, upscaler: bool, auto: bool) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         if upscaler {
             println!("No AMD upscaler file: the title's own upscaling runs, without frame generation (`victory get-fsr` fetches AMD's files).");
         } else {
@@ -1260,7 +1268,7 @@ pub(crate) fn get_mfg() -> Result<()> {
 fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     let Ok(to) = mfg_home() else { return false };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         return false;
     }
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
@@ -1476,7 +1484,7 @@ fn check_shader_model() -> Result<()> {
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
-        let yes = if std::io::stdin().is_terminal() {
+        let yes = if can_ask() {
             print!("Download it now? [Y/n] ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
@@ -2149,7 +2157,7 @@ pub(crate) fn restore_console() {
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
-    if std::io::stdin().is_terminal() {
+    if can_ask() {
         print!("Press Enter to close this window.");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());

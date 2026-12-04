@@ -50,6 +50,20 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
+/// What a failed load of the game's code copy most likely means. 4551
+/// (`ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`): Windows' Smart App Control or
+/// another code integrity policy refused the copy, which victory writes and
+/// which therefore carries no signature. Pure, for testing.
+fn load_hint(code: Option<i32>, has_relocations: bool) -> &'static str {
+    if code == Some(4551) {
+        " (Windows refused an unsigned file: Smart App Control or another code integrity policy is on; victory writes this copy of the game's code itself, so it cannot be signed, and the game cannot start while that policy is on)"
+    } else if has_relocations {
+        ""
+    } else {
+        " (image has no relocations; its preferred base may be taken)"
+    }
+}
+
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
@@ -64,15 +78,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // and no imports, so loading it runs no title code.
     let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
     if module.is_null() {
+        let error = std::io::Error::last_os_error();
         bail!(
-            "LoadLibraryExW({}) failed: {}{}",
+            "LoadLibraryExW({}) failed: {error}{}",
             path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
+            load_hint(error.raw_os_error(), prepared.info.has_relocations)
         );
     }
     let loaded = LoadedImage {
@@ -624,7 +634,7 @@ impl LoadedImage {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_in, is_simple_title_dll_name};
+    use super::{file_in, is_simple_title_dll_name, load_hint};
 
     #[test]
     fn a_title_file_is_found_by_the_name_its_folder_gives_it() {
@@ -682,5 +692,13 @@ mod tests {
         ] {
             assert!(!is_simple_title_dll_name(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_code_integrity_refusal_names_smart_app_control() {
+        assert!(load_hint(Some(4551), true).contains("Smart App Control"));
+        assert!(load_hint(Some(4551), false).contains("Smart App Control"));
+        assert_eq!(load_hint(Some(5), true), "");
+        assert!(load_hint(None, false).contains("relocations"));
     }
 }

@@ -19,7 +19,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
@@ -101,7 +101,7 @@ struct SubmitState {
 }
 
 pub struct Stream {
-    dsp: *mut Dsp,
+    dsp: Arc<Dsp>,
     frames: u32,
     channels: u32,
     /// Serializes submissions so tickets advance monotonically, convolution
@@ -146,12 +146,12 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         max_channels,
         "audio DSP connected"
     );
-    let dsp = Box::new(Dsp {
+    let dsp = Arc::new(Dsp {
         max_streams,
         active: Mutex::new(0),
     });
     // SAFETY: checked non-null.
-    unsafe { out.write(Box::into_raw(dsp)) };
+    unsafe { out.write(Arc::into_raw(dsp).cast_mut()) };
     S_OK
 }
 
@@ -159,9 +159,10 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
-    // once, after its streams.
-    drop(unsafe { Box::from_raw(dsp) });
+    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected once.
+    // Active streams retain their own `Arc<Dsp>` clones so `Dsp` stays alive
+    // until every stream is deactivated.
+    drop(unsafe { Arc::from_raw(dsp.cast_const()) });
     S_OK
 }
 
@@ -228,9 +229,14 @@ pub extern "system" fn XDspActivate(
         computed = convolver.is_some(),
         "audio DSP stream activated"
     );
+    // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`; clone an
+    // independent `Arc<Dsp>` so the stream keeps `Dsp` alive even if
+    // `XDspDisconnect` runs before `XDspDeactivate`.
+    let dsp = unsafe {
+        Arc::increment_strong_count(dsp.cast_const());
+        Arc::from_raw(dsp.cast_const())
+    };
     {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active >= dsp.max_streams {
             return E_OUTOFMEMORY;
@@ -271,10 +277,10 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-    *active = active.saturating_sub(1);
+    {
+        let mut active = stream.dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+    }
     S_OK
 }
 
@@ -788,6 +794,28 @@ mod tests {
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn disconnect_before_deactivate_keeps_dsp_alive() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 1, &mut dsp),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        assert_eq!(XDspDeactivate(stream), S_OK);
     }
 }
 

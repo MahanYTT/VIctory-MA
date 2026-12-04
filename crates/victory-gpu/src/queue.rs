@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
@@ -78,7 +80,7 @@ unsafe impl Send for Held {}
 #[cfg(windows)]
 #[derive(Default)]
 struct QueueLine {
-    commands: Mutex<Vec<Held>>,
+    commands: Mutex<VecDeque<Held>>,
     retired: AtomicBool,
 }
 
@@ -212,12 +214,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
+            crate::streamline::render_submit_begin();
+            host.execute_late(taken, order);
+        });
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -243,7 +249,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held.commands);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order));
+                held.push_back(Held::Run(taken, order));
             }
         }
         register(this);
@@ -290,6 +296,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // in `submit_cut` (which does this after the same call, for the
@@ -349,7 +356,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -442,20 +449,51 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
             let all = force(q);
             // The line is ours to read whatever the title does meanwhile; a
             // queue it has released is retired and is not run.
-            let mut held = lock(&line.commands);
-            while !line.retired.load(Ordering::Acquire) {
-                match held.first() {
-                    None => break,
+            loop {
+                if line.retired.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut held = lock(&line.commands);
+                if line.retired.load(Ordering::Acquire) {
+                    break;
+                }
+                let item = match held.front() {
+                    None => {
+                        drop(held);
+                        unregister(&line);
+                        break;
+                    }
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
-                    Some(_) => {}
-                }
+                    Some(_) => match held.pop_front() {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
-                match held.remove(0) {
+                // Diagnostics: the part behind this one stands at
+                // waits that are met already, so the two could have
+                // been one host submission (one wait for the card,
+                // each range shaders write compared once).
+                #[cfg(feature = "diagnostics")]
+                if matches!(item, Held::Run(..)) {
+                    let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                    if waits > 0
+                        && matches!(held.get(waits), Some(Held::Run(..)))
+                        && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
+                    {
+                        crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                    }
+                }
+                // Drop `line.commands` before running host GPU work or recycling
+                // lists so title threads on this queue are not stalled across
+                // blocking GPU waits.
+                drop(held);
+                match item {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
@@ -479,32 +517,22 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            crate::host::two_queues::for_title(kind_of(q), 0, || {
+                                crate::streamline::render_submit_begin();
+                                host.execute_late(lists, order);
+                            });
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        crate::streamline::render_submit_begin();
                                         host.execute(&runs);
                                         true
                                     }
@@ -536,10 +564,6 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                     }
                 }
                 moved = true;
-            }
-            if held.is_empty() {
-                drop(held);
-                unregister(&line);
             }
         }
         if !moved {
@@ -852,6 +876,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -1050,7 +1075,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held.commands);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1323,7 +1348,10 @@ extern "system" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
-    crate::texture::ahead::presented();
+    {
+        crate::streamline::simulation_end(frame as u32);
+        crate::texture::ahead::presented();
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]
@@ -1821,8 +1849,8 @@ extern "system" fn copy_page_mappings(
         before_sync();
     }
     let synced = started.map(|_| std::time::Instant::now());
-    let batches = (count > 0).then(|| {
-        // SAFETY: the title passes `count` batches.
+    let batches = (count > 0 && !batches.is_null()).then(|| {
+        // SAFETY: the title passes `count` batches and `batches` is non-null.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     // And what that work's shaders write must land in the pages mapped
@@ -2232,7 +2260,7 @@ mod tests {
     #[test]
     fn a_line_in_hand_outlives_its_queue_and_is_retired() {
         let q = new_queue();
-        lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
+        lock(&queue(q).held.commands).push_back(Held::Run(vec![], vec![]));
         register(q);
         register(q);
         let worker = {
@@ -2246,7 +2274,10 @@ mod tests {
         assert_eq!(title_release(q), 0);
         assert!(worker.retired.load(Ordering::Acquire));
         assert!(!lock(&WAITING).iter().any(|(_, line)| Arc::ptr_eq(line, &worker)));
-        assert!(matches!(&lock(&worker.commands)[..], [Held::Run(..)]), "what it held is still there to read");
+        assert!(
+            lock(&worker.commands).len() == 1 && matches!(lock(&worker.commands).front(), Some(Held::Run(..))),
+            "what it held is still there to read"
+        );
     }
 
     /// A retired line is not run: what a thread that took the line before the

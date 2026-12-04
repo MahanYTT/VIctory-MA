@@ -2916,10 +2916,17 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    // Consecutive pages of one allocation (the usual case): written in
-    // place through one view.
+    // Consecutive pages of one allocation (the usual case): written through
+    // one view. Private views are filled in place; shared section windows
+    // decode into thread-local scratch and copy via raw pointers to avoid
+    // aliasing `&mut [u8]` over `Section::window()`.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = if let Some(own) = window.as_own_mut() {
+            fill(own).map(drop)
+        } else {
+            let mut data = Scratch::reused(len);
+            fill(&mut data).map(|n| window.write_at(0, &data[..n]))
+        };
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
@@ -3390,7 +3397,7 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         let bytes = |page: usize| -> Vec<u8> {
-            xmem::page_window(&[page], 0, 6400).unwrap().bytes().to_vec()
+            xmem::page_window(&[page], 0, 6400).unwrap().to_vec()
         };
         assert!(bytes(stale) == [0; 6400], "written to the page the list named before");
         assert!(bytes(right) == plain.repeat(100), "not written to the page the list names");
@@ -3597,10 +3604,10 @@ mod tests {
                 Ok(out.len())
             });
             assert_eq!((written, runs), (Ok(()), 2));
-            assert!(xmem::page_window(&new[..1], 0, PAGE).unwrap().bytes().iter().all(|&b| b == 0xa5));
-            assert!(xmem::page_window(&new[1..], 0, 100).unwrap().bytes().iter().all(|&b| b == 0xa5));
+            assert!(xmem::page_window(&new[..1], 0, PAGE).unwrap().to_vec().iter().all(|&b| b == 0xa5));
+            assert!(xmem::page_window(&new[1..], 0, 100).unwrap().to_vec().iter().all(|&b| b == 0xa5));
             for page in new {
-                xmem::page_window(&[page], 0, PAGE).unwrap().bytes().fill(0);
+                xmem::page_window(&[page], 0, PAGE).unwrap().fill(0);
             }
         }
     }

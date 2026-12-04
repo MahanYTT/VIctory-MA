@@ -391,7 +391,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -1826,7 +1826,7 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<std::rc::Rc<Key>, V> = HashMap::new();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
         let mut read_mem: HashMap<Key, V> = HashMap::new();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
@@ -1845,7 +1845,7 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, Vec<Key>, Learned),
+            Leave(usize, Vec<std::rc::Rc<Key>>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
@@ -2012,14 +2012,15 @@ impl Module {
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
+                    let key = std::rc::Rc::new(key);
+                    known.insert(std::rc::Rc::clone(&key), V::Inst(i));
                     added.push(key);
                 }
-                match self.insts[i as usize].op.clone() {
+                match &self.insts[i as usize].op {
                     Op::Load(_) if class == Effect::Pure => {
                         barriers.on_load(PtrRoot::ConstGlobal(0));
                     }
-                    Op::Load(ptr) => {
+                    &Op::Load(ptr) => {
                         if passes & (LOADS | BARRIERS) != 0 {
                             let val_ty = self.insts[i as usize].ty;
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -2107,7 +2108,18 @@ impl Module {
                             barriers.reset();
                         }
                     }
-                    Op::Store(ptr, val) => {
+                    Op::VolatileLoad(_) => {
+                        if passes & LOADS != 0 {
+                            shared_const.clear();
+                            shared_dyn.clear();
+                            unknown_loads.clear();
+                            pending_const_stores.clear();
+                            pending_dyn_stores.clear();
+                            read_mem.clear();
+                        }
+                        barriers.reset();
+                    }
+                    &Op::Store(ptr, val) => {
                         if passes & LOADS != 0 {
                             let val_ty = self.type_of(val);
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -2209,7 +2221,7 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                    &Op::AtomicRmw(_, ptr, _) | &Op::CmpXchg(ptr, _, _) => {
                         if passes & LOADS != 0 {
                             let (root, _) = self.trace_ptr(ptr, &escaped);
                             match root {
@@ -2232,7 +2244,9 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::Call(f, args) => match class {
+                    Op::Call(f, args) => {
+                        let f = *f;
+                        match class {
                         Effect::Reads => {
                             if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
@@ -2404,7 +2418,8 @@ impl Module {
                                 barriers.reset();
                             }
                         }
-                    },
+                    }
+                    }
                     Op::Phi(_) => barriers.reset(),
                     _ => {}
                 }
@@ -3660,7 +3675,7 @@ impl Module {
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::VolatileLoad(_) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
         }
@@ -5638,6 +5653,53 @@ mod tests {
         assert_eq!(count_stores_to(pa0), 1, "first dead store to pa0 eliminated");
         assert_eq!(count_stores_to(lds0), 2, "pre-barrier lds0 kept; dead post-barrier lds0 dropped");
         assert_eq!(count_stores_to(lds1), 2, "intervening dynamic lds load preserves both lds1 stores");
+        k.m.write();
+    }
+
+    #[test]
+    fn volatile_load_is_never_dropped_cse_or_hoisted_across_barriers() {
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let arr = k.m.array(4, i32t);
+        let lds = k.m.global("lds", arr, 3);
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let (k0, k9, k80) = (k.m.i32(0), k.m.i32(9), k.m.i32(80));
+        let lds0 = k.m.element(k.b, lds, k0);
+
+        // Normal LDS load, then barrier, then unused volatile load, then another volatile load,
+        // then another barrier, then another normal LDS load.
+        let l1 = k.m.load(k.b, lds0);
+        let _unused_vol = k.m.load_volatile(k.b, lds0);
+        let l2 = k.m.load(k.b, lds0);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        let v1 = k.m.load_volatile(k.b, lds0);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        let v2 = k.m.load_volatile(k.b, lds0);
+        k.m.call(k.b, k.writes, vec![l1, l2]);
+        k.m.call(k.b, k.writes, vec![v1, v2]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(ALL);
+
+        let vol_count = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::VolatileLoad(_)))
+            .count();
+        assert_eq!(vol_count, 3, "unused and repeated volatile loads must all remain");
+
+        let bar_count = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.barrier"))
+            .count();
+        assert_eq!(bar_count, 2, "barriers separated by a volatile load must not coalesce");
+
+        let st = stores(&k.m, k.b);
+        assert_ne!(st[0][0], st[0][1], "LDS load must not be reused across a volatile load");
+        assert_ne!(st[1][0], st[1][1], "volatile loads must never be merged");
         k.m.write();
     }
 

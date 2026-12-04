@@ -286,14 +286,14 @@ pub(crate) fn sync(needed: u64) {
     if !active() {
         return;
     }
-    let ours = OURS.swap(false, SeqCst);
-    if covered(ours, needed, SYNCED.load(SeqCst)) {
+    if covered(OURS.load(SeqCst), needed, SYNCED.load(SeqCst)) {
         STATS[5].fetch_add(1, Relaxed);
         return;
     }
     let started = std::time::Instant::now();
     // One sync at a time: the one ahead ([`ahead`]) may be covering these.
     let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ours = OURS.swap(false, SeqCst);
     if covered(ours, needed, SYNCED.load(SeqCst)) {
         STATS[7].fetch_add(1, Relaxed);
     } else {
