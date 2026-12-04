@@ -1770,7 +1770,7 @@ impl Queue {
             let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
             list.remove(at)
         };
-        let mut p = std::iter::from_fn(|| self.screen.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        let mut p = self.screen.pop_front();
         let mut unasked = false;
         let mut slow = false;
         let mut early_compute = false;
@@ -1778,7 +1778,6 @@ impl Queue {
             p = unclaimed(&mut self.screen_early);
         }
         if p.is_none() && !screens_only {
-            self.requested.retain(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
             if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
                 p = compute_ahead(&mut self.requested, super::library::slow_ms);
             }
