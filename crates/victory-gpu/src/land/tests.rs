@@ -468,3 +468,96 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+#[test]
+fn simd_diff_bounds_matches_scalar_across_alignments_and_tails() {
+    for len in [0usize, 1, 7, 31, 32, 33, 64, 127, 128, 129, 255, 256, 4096] {
+        let a: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8).collect();
+        let mut b = a.clone();
+
+        // Identical buffers must return None on both SIMD and scalar paths.
+        // SAFETY: `a` and `b` have length `len`.
+        unsafe {
+            assert_eq!(first_diff_offset(a.as_ptr(), b.as_ptr(), len), None);
+            assert_eq!(first_diff_offset_scalar(a.as_ptr(), b.as_ptr(), len), None);
+            assert_eq!(diff_bounds(a.as_ptr(), b.as_ptr(), len), None);
+        }
+
+        if len == 0 {
+            continue;
+        }
+        // Single-byte diffs at start, mid, end, and 32-byte boundaries.
+        let mut probes = vec![0, len / 2, len - 1];
+        if len > 32 {
+            probes.extend([31, 32]);
+        }
+        if len > 128 {
+            probes.extend([127, 128, len - 33, len - 32]);
+        }
+        for pos in probes {
+            b[pos] ^= 0xff;
+            // SAFETY: `a` and `b` have length `len`.
+            unsafe {
+                let first = first_diff_offset(a.as_ptr(), b.as_ptr(), len);
+                let first_s = first_diff_offset_scalar(a.as_ptr(), b.as_ptr(), len);
+                assert_eq!(first, first_s, "len={len} pos={pos}");
+                let start = first.expect("diff must be detected");
+                assert_eq!(start, (pos / 32) * 32, "len={len} pos={pos}");
+
+                let bounds = diff_bounds(a.as_ptr(), b.as_ptr(), len).expect("bounds");
+                let end_s = last_diff_end_scalar(a.as_ptr(), b.as_ptr(), start, len);
+                assert_eq!(bounds, (start, end_s), "len={len} pos={pos}");
+                assert!(bounds.0 <= pos && pos < bounds.1, "len={len} pos={pos} bounds={bounds:?}");
+                assert!(bounds.0.is_multiple_of(32));
+                assert!(bounds.1 == len || bounds.1.is_multiple_of(32));
+            }
+            b[pos] = a[pos];
+        }
+    }
+}
+
+#[test]
+fn collapse_landed_deduplicates_same_copy_and_nulls_mixed_copies() {
+    let c1 = 0x1000usize as *const u8;
+    let c2 = 0x2000usize as *const u8;
+    let mut entries = vec![(5, c1), (2, c1), (5, c1), (3, c1), (3, c2), (2, c1), (7, std::ptr::null())];
+    collapse_landed(&mut entries);
+    assert_eq!(entries, vec![(2, c1), (3, std::ptr::null()), (5, c1), (7, std::ptr::null())]);
+}
+
+#[test]
+fn jobs_for_threads_scales_midsize_landings_without_splitting_blocks() {
+    assert!(jobs_for_threads(&[], 4).is_empty());
+    // Realistic ~512 KiB landing across 8 blocks (16 pieces of 32 KiB each).
+    let pieces: Vec<(usize, usize)> = (0..16)
+        .map(|i| ((i / 2) * BLOCK + (i % 2) * (BLOCK / 2), BLOCK / 2))
+        .collect();
+    let multi = jobs_for_threads(&pieces, 4);
+    assert!(multi.len() >= 4, "4 threads should get >=4 jobs for 512 KiB, got {}", multi.len());
+    assert_eq!(multi.iter().cloned().flatten().collect::<Vec<_>>(), (0..pieces.len()).collect::<Vec<_>>());
+    for w in multi.windows(2) {
+        assert_ne!(pieces[w[0].end - 1].0 / BLOCK, pieces[w[1].start].0 / BLOCK);
+    }
+    let single = jobs_for_threads(&pieces, 1);
+    assert_eq!(single.len(), 2);
+}
+
+#[test]
+fn had_recycles_buffers_and_keeps_longest_span_per_block() {
+    let mut had = Had::default();
+    had.fetched(10, std::iter::empty());
+    assert!(had.0.is_empty(), "empty fetch should not push an entry");
+
+    had.fetched(10, [(1, BLOCK + 0x100, 0x100), (1, BLOCK + 0x400, 0x800), (2, 0, 0x400)].into_iter());
+    assert!(had.holds(10, (1, BLOCK + 0x400, 0x800)));
+    assert!(!had.holds(10, (1, BLOCK + 0x100, 0x100)), "shorter disjoint piece in same block is not kept");
+    assert!(had.holds(9, (2, 0x100, 0x200)));
+
+    had.landing(11);
+    assert!(had.0.is_empty());
+    assert_eq!(had.1.len(), 1, "evicted entry vec should be recycled");
+
+    had.fetched(12, [(3, 0, 0x200)].into_iter());
+    assert!(had.1.is_empty(), "recycled vec should be reused by next fetch");
+    assert!(had.holds(12, (3, 0, 0x200)));
+}
