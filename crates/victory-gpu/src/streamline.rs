@@ -475,49 +475,70 @@ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their job ids for `PENDING`/`SUBMITTED` lookup).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-/// Highest frame index handed to `slGetNewFrameToken` across DLSS Super Resolution,
-/// DLSS Frame Generation, and PCL markers, so neither path ever jumps backwards.
-static TOKEN_FRAME: AtomicU32 = AtomicU32::new(0);
-/// Highest frame index already used by DLSS Super Resolution (`VIEWPORT_DLSS`), so two
-/// `record()` calls within the same `frame::current()` tick never reuse the same token.
+/// Highest odd Streamline token index already used by DLSS Super Resolution
+/// (`VIEWPORT_DLSS`), so two `record()` calls never reuse the same token and
+/// DLSS SR never shares a `FrameToken` with even PCL/present/DLSS-G tokens.
 static LAST_DLSS_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
 static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 
-/// Advances a monotonic frame-token counter to at least `hint` (never 0) and
-/// returns the resulting index for `slGetNewFrameToken`.
-fn advance_token_frame(counter: &AtomicU32, hint: u32) -> u32 {
+/// Maps a 1-based logical title/present frame index to its even Streamline
+/// `FrameToken` index (`2, 4, 6, ...`).
+///
+/// Streamline stores common constants (`slSetConstants`) per `FrameToken`
+/// across viewports (`commonInterface.h:576`) and rejects a second call with
+/// differing constants on the same token (`eErrorDuplicatedConstants`). Keeping
+/// PCL/Reflex/DLSS-G on even tokens and DLSS Super Resolution on odd tokens
+/// prevents cross-viewport collisions under `VICTORY_RELAY` pipelining and
+/// `constants.reset` differences, while keeping all PCL markers and `Present`
+/// for a given logical frame on the exact same token.
+const fn pcl_token_index(frame: u32) -> u32 {
+    let f = if frame == 0 { 1 } else { frame };
+    f.saturating_mul(2)
+}
+
+/// Advances the present timeline strictly past `last_present` and to at least
+/// `hint.max(1)`, returning `(logical_frame, even_token_index)`.
+/// Guarantees two consecutive `present_begins` calls never reuse the same
+/// `FrameToken` and never let DLSS SR push `PRESENT_BEGUN_FRAME` ahead of
+/// `simulation_begin`.
+fn advance_present_frame(last_present: &AtomicU32, hint: u32) -> (u32, u32) {
     let hint = hint.max(1);
-    let mut cur = counter.load(Acquire);
+    let mut cur = last_present.load(Acquire);
     loop {
-        let next = cur.max(hint);
-        match counter.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+        let next = hint.max(cur.saturating_add(1));
+        match last_present.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+            Ok(_) => return (next, pcl_token_index(next)),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Allocates a strictly increasing odd Streamline `FrameToken` index
+/// (`1, 3, 5, ...`) for DLSS Super Resolution (`VIEWPORT_DLSS`), aligned to
+/// at least `floor_frame` (the present timeline) and strictly past `last_dlss`.
+fn advance_dlss_token_odd(last_dlss: &AtomicU32, floor_frame: u32, hint: u32) -> u32 {
+    let desired_frame = hint.max(floor_frame).max(1);
+    let desired_odd = desired_frame.saturating_mul(2).saturating_sub(1) | 1;
+    let mut cur = last_dlss.load(Acquire);
+    loop {
+        let min_odd = if cur == 0 { 1 } else { cur.saturating_add(2) | 1 };
+        let next = desired_odd.max(min_odd) | 1;
+        match last_dlss.compare_exchange_weak(cur, next, AcqRel, Acquire) {
             Ok(_) => return next,
             Err(actual) => cur = actual,
         }
     }
 }
 
-/// Advances `counter` to at least `hint` and strictly past `last_dlss`, so two
-/// DLSS evaluations on `VIEWPORT_DLSS` never share a `FrameToken` (which
-/// Streamline rejects with `eErrorDuplicatedConstants`), while still sharing
-/// the current frame's token with Frame Generation when `counter` already
-/// advanced for the new frame.
-fn advance_dlss_token_frame(counter: &AtomicU32, last_dlss: &AtomicU32, hint: u32) -> u32 {
-    let min_dlss = last_dlss.load(Acquire).saturating_add(1);
-    let index = advance_token_frame(counter, hint.max(min_dlss));
-    last_dlss.store(index, Release);
-    index
-}
-
-fn monotonic_token_index(hint: u32) -> u32 {
-    advance_token_frame(&TOKEN_FRAME, hint)
+fn next_present_frame(hint: u32) -> (u32, u32) {
+    advance_present_frame(&PRESENT_BEGUN_FRAME, hint)
 }
 
 fn next_dlss_token_index(hint: u32) -> u32 {
-    advance_dlss_token_frame(&TOKEN_FRAME, &LAST_DLSS_TOKEN, hint)
+    advance_dlss_token_odd(&LAST_DLSS_TOKEN, PRESENT_BEGUN_FRAME.load(Acquire), hint)
 }
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
@@ -2054,17 +2075,20 @@ pub(crate) fn reflex_ready() -> bool {
     REFLEX_READY.load(Acquire)
 }
 
-/// Whether VIctory's own Reflex pacing runs now: `slReflexSleep` on the title
-/// thread, and `pace`'s hold left out. Only when the player asked for Reflex
-/// (`VICTORY_REFLEX` or F1) and the mode last sent to Streamline is on or boost.
-/// Frame generation alone still turns the driver's low latency mode on (it
-/// needs it) but does not sleep, as before Reflex could be asked for itself.
-/// The sent mode, not the one wanted next, so the sleeps never run while
-/// Streamline was told off (frames before the first upscaled one).
+const fn reflex_sleep_enabled(reflex_ready: bool, reflex_sent: ReflexMode) -> bool {
+    reflex_ready && reflex_sent.enabled()
+}
+
+/// Whether VIctory's Reflex pacing (`slReflexSleep`) runs now: whenever Reflex
+/// is ready and the mode last sent to Streamline is `on` or `boost`, whether
+/// requested directly (`VICTORY_REFLEX` or F1) or enabled automatically for
+/// DLSS Frame Generation (which also relies on `slReflexSleep` to enforce
+/// `frame_limit_us` such as `VICTORY_FG_LIMIT_FPS=auto`).
+/// Uses the sent mode rather than the next desired mode, so sleeps never run
+/// while Streamline was told off (e.g. menu frames before the first upscaled
+/// frame).
 pub(crate) fn reflex_active() -> bool {
-    REFLEX_READY.load(Acquire)
-        && asked_reflex_mode().enabled()
-        && ReflexMode::from_sl(REFLEX_SENT.load(Acquire)).enabled()
+    reflex_sleep_enabled(REFLEX_READY.load(Acquire), ReflexMode::from_sl(REFLEX_SENT.load(Acquire)))
 }
 
 /// Updates the asked Reflex mode from the F1 menu (`off`, `on`, `boost`).
@@ -2116,7 +2140,7 @@ pub(crate) fn simulation_begin(frame: u32) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
-    let Some(token) = frame_token(sl, frame) else { return };
+    let Some(token) = frame_token(sl, pcl_token_index(frame)) else { return };
     if reflex_active() {
         call_reflex_sleep(functions, token);
     }
@@ -2135,7 +2159,7 @@ pub(crate) fn simulation_end(frame: u32) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
-    let Some(token) = frame_token(sl, frame) else { return };
+    let Some(token) = frame_token(sl, pcl_token_index(frame)) else { return };
     let began = std::time::Instant::now();
     if advance_frame(&SIM_STARTED_FRAME, frame) {
         // SAFETY: `slPCLSetMarker` is thread-safe per sl_pcl.h for a live frame token.
@@ -2164,7 +2188,7 @@ pub(crate) fn render_submit_begin() {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else {
         return;
     };
-    if let Some(token) = frame_token(sl, frame) {
+    if let Some(token) = frame_token(sl, pcl_token_index(frame)) {
         let began = std::time::Instant::now();
         // SAFETY: `slPCLSetMarker` is thread-safe per sl_pcl.h for a live frame token.
         unsafe { marker(abi::RENDER_SUBMIT_START, token) };
@@ -2699,8 +2723,13 @@ fn snapshot_fg_inputs(
     Some(snapshot)
 }
 
+/// Maximum concurrent depth/motion input snapshots kept in the FG pool.
+/// Sized with headroom for `VICTORY_RELAY=2` + `BUFFERS=8` in-flight presents
+/// and command lists; allocations remain lazy on demand and idle entries are
+/// evicted under VRAM pressure via [`evict_idle_fg_snapshots`].
+const MAX_FG_SNAPSHOTS: usize = 12;
+
 fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<Arc<FgSnapshot>> {
-    const MAX_SNAPSHOTS: usize = 8;
     // SAFETY: both resources are live.
     let descriptions = sources.map(|source| unsafe { source.GetDesc() });
     if descriptions.iter().any(|d| {
@@ -2723,7 +2752,7 @@ fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<A
     // The queue orders writes to reused textures behind frame generation.
     // Releasing a texture when its description changes also needs GPU completion.
     pool.retain(|s| Arc::strong_count(s) > 1 || s.descriptions == descriptions || s.retire_after.load(Acquire) > finished);
-    if pool.len() >= MAX_SNAPSHOTS {
+    if pool.len() >= MAX_FG_SNAPSHOTS {
         once!(warn, "DLSS Frame Generation: all input snapshots are in flight");
         return None;
     }
@@ -3793,9 +3822,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         }
     }
     let began = std::time::Instant::now();
-    let frame = monotonic_token_index(frame as u32);
-    advance_frame(&PRESENT_BEGUN_FRAME, frame);
-    let Some(token) = frame_token(sl, frame) else {
+    let (frame, token_index) = next_present_frame(frame as u32);
+    let Some(token) = frame_token(sl, token_index) else {
         once!(warn, frame, "Streamline: present_begins: no frame token");
         return None;
     };
@@ -3831,14 +3859,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         // this texture taken in front of the title's interface composite.
         let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
         let fresh = {
-            let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-            latest
-                .as_ref()
-                .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-                .and_then(|n| {
+            let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            if latest.as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed)) {
+                latest.take().and_then(|n| {
                     PRESENTED_ID.store(n.id, Relaxed);
-                    (!vram_paused && !rearm_off && !pacer_failed).then(|| (n.depth.clone(), n.motion.clone(), n.camera))
+                    (!vram_paused && !rearm_off && !pacer_failed).then_some((n.depth, n.motion, n.camera))
                 })
+            } else {
+                None
+            }
         };
         let overlay = planes.overlay.filter(|(texture, _)| {
             // SAFETY: a live texture. The composer samples the entire plane.
@@ -4545,7 +4574,7 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
     }
     REFLEX_WANTED.store(u32::MAX, Release);
     REFLEX_SENT.store(abi::REFLEX_OFF, Release);
-    for counter in [&SIM_STARTED_FRAME, &SIM_ENDED_FRAME, &RENDER_SUBMIT_FRAME, &PRESENT_BEGUN_FRAME] {
+    for counter in [&SIM_STARTED_FRAME, &SIM_ENDED_FRAME, &RENDER_SUBMIT_FRAME, &PRESENT_BEGUN_FRAME, &LAST_DLSS_TOKEN] {
         counter.store(0, Relaxed);
     }
     REFLEX_SLEEP_COUNT.store(0, Relaxed);
@@ -5349,7 +5378,8 @@ mod failing_tests {
     use std::sync::atomic::AtomicU32;
 
     use super::{
-        Mode, OUT_OF_VRAM, abi, advance_dlss_token_frame, advance_token_frame, dlss_failing,
+        MAX_FG_SNAPSHOTS, Mode, OUT_OF_VRAM, ReflexMode, abi, advance_dlss_token_odd,
+        advance_present_frame, dlss_failing, pcl_token_index, reflex_sleep_enabled,
         evaluated, fsr_needs_dlss, most_generated, past_budget, state_read, subject_matches,
     };
 
@@ -5471,22 +5501,63 @@ mod failing_tests {
     }
 
     #[test]
-    fn frame_tokens_never_go_backwards_or_duplicate_dlss() {
-        let counter = AtomicU32::new(0);
+    fn frame_tokens_disjoint_even_present_and_odd_dlss() {
+        let present = AtomicU32::new(0);
         let last_dlss = AtomicU32::new(0);
-        // Zero hint clamps to 1.
-        assert_eq!(advance_token_frame(&counter, 0), 1);
-        // Menu presents advance the timeline to 500; first gameplay upscale uses 500.
-        assert_eq!(advance_token_frame(&counter, 500), 500);
-        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 1), 500);
-        // A second DLSS evaluation within the same `frame::current()` tick advances to 501
-        // instead of reusing 500 (preventing `eErrorDuplicatedConstants`).
-        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 500), 501);
-        // Present for that frame shares 501, and present_ends advances to 502.
-        assert_eq!(advance_token_frame(&counter, 501), 501);
-        assert_eq!(advance_token_frame(&counter, 502), 502);
-        // First DLSS evaluation of frame 502 shares 502.
-        assert_eq!(advance_dlss_token_frame(&counter, &last_dlss, 502), 502);
+
+        // Zero hint clamps to logical frame 1 (even token 2).
+        assert_eq!(advance_present_frame(&present, 0), (1, 2));
+        // Menu presents advance the present timeline to 500 (even token 1000).
+        assert_eq!(advance_present_frame(&present, 500), (500, 1000));
+        assert_eq!(pcl_token_index(500), 1000);
+
+        // First gameplay DLSS SR upscale jumps near the present floor (500 -> odd 999)
+        // and never collides with present 500 (1000) or present 501 (1002).
+        let dlss_1 = advance_dlss_token_odd(&last_dlss, present.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(dlss_1, 999);
+        assert_eq!(dlss_1 % 2, 1);
+
+        // A second DLSS evaluation in the same frame advances strictly by +2 (odd 1001).
+        let dlss_2 = advance_dlss_token_odd(&last_dlss, present.load(std::sync::atomic::Ordering::Acquire), 500);
+        assert_eq!(dlss_2, 1001);
+        assert_eq!(dlss_2 % 2, 1);
+
+        // Under VICTORY_RELAY=2 pipelining, DLSS SR can record frame 502 (odd 1003)
+        // before frame 501 presents; it must NOT advance `present` or collide with 501.
+        let dlss_3 = advance_dlss_token_odd(&last_dlss, present.load(std::sync::atomic::Ordering::Acquire), 502);
+        assert_eq!(dlss_3, 1003);
+        assert_eq!(present.load(std::sync::atomic::Ordering::Acquire), 500);
+
+        // Present 501 gets (501, 1002) — matching `pcl_token_index(501)` and disjoint
+        // from every odd DLSS token (999, 1001, 1003).
+        assert_eq!(advance_present_frame(&present, 501), (501, 1002));
+        assert_eq!(pcl_token_index(501), 1002);
+
+        // Duplicate or lagging present hints still strictly advance the present token
+        // (preventing two consecutive presents from colliding on `slSetConstants`).
+        assert_eq!(advance_present_frame(&present, 501), (502, 1004));
+        assert_eq!(advance_present_frame(&present, 500), (503, 1006));
+    }
+
+    #[test]
+    fn reflex_sleep_runs_whenever_streamline_reflex_is_enabled() {
+        // Off when Reflex is not initialized.
+        assert!(!reflex_sleep_enabled(false, ReflexMode::Off));
+        assert!(!reflex_sleep_enabled(false, ReflexMode::On));
+        assert!(!reflex_sleep_enabled(false, ReflexMode::Boost));
+
+        // Off during menu / non-FG frames where Streamline was told REFLEX_OFF.
+        assert!(!reflex_sleep_enabled(true, ReflexMode::Off));
+
+        // Active whenever Streamline has Reflex On or Boost — including when
+        // enabled automatically by DLSS Frame Generation with VICTORY_REFLEX=off.
+        assert!(reflex_sleep_enabled(true, ReflexMode::On));
+        assert!(reflex_sleep_enabled(true, ReflexMode::Boost));
+    }
+
+    #[test]
+    fn fg_snapshot_pool_has_relay_headroom() {
+        const { assert!(MAX_FG_SNAPSHOTS >= 12) };
     }
 
     #[test]
