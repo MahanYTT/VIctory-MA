@@ -325,7 +325,7 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING: std::sync::RwLock<Option<HashMap<usize, Arc<Staging>>>> = std::sync::RwLock::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -911,7 +911,7 @@ impl Drop for Staging {
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let kept = STAGING
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or(0, |map| map.len() as u64);
@@ -943,7 +943,7 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return (0, 0);
     };
@@ -975,12 +975,15 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
 
+/// Marks `resource` in [`HOST_WRITTEN`] without touching [`HOST_WRITTEN_AT`].
+fn mark_host_written(resource: usize) -> bool {
+    let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+    set.get_or_insert_with(Default::default).insert(resource)
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = mark_host_written(resource as usize);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -1022,20 +1025,34 @@ pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> 
 /// asking, 2026-11-29 under Wine), written only when a view is seeded or forgotten.
 static SEEDS: std::sync::RwLock<Option<HashMap<usize, usize>>> = std::sync::RwLock::new(None);
 
+/// Whether `desc` is a block-compatible alias of a host-written texture
+/// with `(width, height, layers_levels, format)` that [`seed_later`] can copy.
+fn block_like_match(desc: &[u32; 14], width: u32, height: u32, layers_levels: u32, format: u32) -> bool {
+    let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
+    desc[5] == 0
+        && (desc[4], desc[6]) == (width, height)
+        && desc[7] & 0xFFFF == layers_levels & 0xFFFF
+        && (1..=layers_levels >> 16).contains(&(desc[7] >> 16))
+        && block(desc[8]).is_some()
+        && block(desc[8]) == block(format)
+}
+
+/// Whether any pending view in [`SEEDS`] is already scheduled to copy from `source`.
+fn has_seed_from(source: usize) -> bool {
+    SEEDS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|seeds| seeds.values().any(|&s| s == source))
+}
+
 /// A title texture the host copied into at `address` whose levels a view
 /// with description words `desc` can take: the same width, height and
 /// layers, the same bytes per element or block, no fewer levels.
 pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<This> {
     let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
     let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
-    let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
-    (desc[5] == 0
-        && (desc[4], desc[6]) == (width, height)
-        && desc[7] & 0xFFFF == layers_levels & 0xFFFF
-        && (1..=layers_levels >> 16).contains(&(desc[7] >> 16))
-        && block(desc[8]).is_some()
-        && block(desc[8]) == block(format))
-    .then_some(resource as This)
+    block_like_match(desc, width, height, layers_levels, format).then_some(resource as This)
 }
 
 /// View resource `view` takes its levels from `source` at its first use, and
@@ -1043,7 +1060,9 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 /// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
 pub(crate) fn seed_later(view: This, source: This) {
     SEEDS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
-    host_written(view);
+    // Mark `view` host-written so title memory is never uploaded over it,
+    // without overwriting `source`'s entry in `HOST_WRITTEN_AT`.
+    mark_host_written(view as usize);
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
@@ -1196,7 +1215,13 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .filter(|(at, d)| address < **at + d.0)
             .map(|(at, d)| (*at, *d))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, (bytes, width, height, layers_levels, format, source))) = hit {
+        // `resource::texture_at_with` calls `seed_later` immediately before
+        // `placed_in_host_written`; a seeded alias copies from `source` on the
+        // GPU rather than reading stale title memory.
+        if at == address && block_like_match(desc, width, height, layers_levels, format) && has_seed_from(source) {
+            return;
+        }
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -1231,7 +1256,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
@@ -1610,6 +1635,19 @@ pub(crate) struct PreludeUpload {
     hoisted: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Suppresses a pending upload of a texture that became host-written.
+/// Returns `true` only on the first suppression so duplicate hoisted/own-list
+/// checks do not emit redundant warnings.
+fn suppress_host_written_upload(
+    uploaded: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let was_uploaded = uploaded.swap(true, Relaxed);
+    let was_dirty = dirty.swap(false, Relaxed);
+    !was_uploaded || was_dirty
+}
+
 /// Whether a host copy or resolve has written the title's texture `resource`.
 fn is_host_written(resource: usize) -> bool {
     HOST_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
@@ -1655,19 +1693,24 @@ impl PreludeUpload {
         // coloured specks or a blue face for a whole scene, in about half the
         // runs (the diner's bartender).
         if prelude_recheck() && is_host_written(self.resource) {
-            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                // SAFETY: a live texture.
-                let desc = unsafe { self.copy.texture.GetDesc() };
-                tracing::warn!(
-                    n,
-                    resource = format_args!("{:#x}", self.resource),
-                    width = desc.Width,
-                    height = desc.Height,
-                    format = desc.Format.0,
-                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
-                );
+            // Clear `dirty` and mark `uploaded` so hoisted + own-list checks
+            // and future refreshes do not re-detile or double-log the same
+            // host-written texture.
+            if suppress_host_written_upload(&self.staging.uploaded, &self.staging.dirty) {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    // SAFETY: a live texture.
+                    let desc = unsafe { self.copy.texture.GetDesc() };
+                    tracing::warn!(
+                        n,
+                        resource = format_args!("{:#x}", self.resource),
+                        width = desc.Width,
+                        height = desc.Height,
+                        format = desc.Format.0,
+                        "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
+                    );
+                }
             }
             return None;
         }
@@ -2854,15 +2897,25 @@ impl Drop for DetileTimed {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
 }
 
+/// Removes `resource`'s staging buffer and returns its title memory `(at, len)`
+/// in a single write lock, avoiding a separate read lock before [`unstage`].
+pub(crate) fn unstage_memory(resource: This) -> Option<(u64, u64)> {
+    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
+    let removed = map.as_mut()?.remove(&(resource as usize))?;
+    let (at, len) = removed.memory();
+    Some((at as u64, len as u64))
+}
+
 /// Where a staged title texture's memory is: address and bytes.
+#[allow(dead_code)]
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
 }
@@ -2886,13 +2939,49 @@ fn full_fingerprint() -> bool {
 /// (a texture streams in whole mips; the small ones lie first), or of all
 /// of it a megabyte at a time with [`full_fingerprint`]. Read through the
 /// kernel, so pages not there count as zeros.
+/// Computes [`fingerprint`] directly over an already-readable byte slice.
+fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    const PIECE: usize = 1 << 20;
+    let len = bytes.len();
+    let full = full_fingerprint();
+    let mut print = 0u128;
+    let mut take = |from: usize, count: usize| {
+        print = print.rotate_left(37) ^ digest(&bytes[from..from + count]).0;
+    };
+    if full {
+        for from in (0..len).step_by(PIECE) {
+            take(from, PIECE.min(len - from));
+        }
+    } else if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
     const PIECE: usize = 1 << 20;
+    let len = len as usize;
+    if len > 0
+        && !through_copy()
+        && let Some(_mapped) = crate::watch::title_memory_reading_of_now(at as usize, len)
+        && crate::watch::soft_runs(at as usize, len).is_empty()
+        && all_there(at as *const u8, len)
+    {
+        // SAFETY: `all_there` verified the range is committed and `_mapped`
+        // keeps title mappings pinned for the duration of the read.
+        let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        return fingerprint_bytes(slice);
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
     let full = full_fingerprint();
     let mut print = 0u128;
     READ.with(|read| {
@@ -2926,7 +3015,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
@@ -2934,7 +3023,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
         .map_or(u32::MAX, |s| s.first)
@@ -2946,37 +3035,85 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    unchanged_with_fingerprint(resource, first, false).0
+}
+
+/// Like [`unchanged`], reading committed title memory directly in place when
+/// safe and optionally returning `(at, len, fingerprint)` from the same pass
+/// so the texture pass does not re-query layout or re-copy memory on a match.
+pub(crate) fn unchanged_with_fingerprint(
+    resource: This,
+    first: u32,
+    want_fingerprint: bool,
+) -> (bool, Option<(u64, u64, u64)>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
+        return (false, None);
     }
     let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
+        return (false, None);
     };
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
+        return (false, None);
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
+        return (false, None);
     };
     let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
+        return (false, None);
     };
     let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
+    let read_first = crate::resource::read_from(layout, first);
+    if from > read_first.max(copy.base) {
+        return (false, None);
     }
     let size = layout.bytes_from(from) as usize;
+    let span_len = layout.bytes_from(read_first) as usize;
+    let at = memory as u64;
+    if size > 0
+        && !through_copy()
+        && let Some(_mapped) = crate::watch::title_memory_reading_of_now(memory as usize, size)
+        && crate::watch::soft_runs(memory as usize, size).is_empty()
+        && all_there(memory, size)
+    {
+        // SAFETY: `all_there` verified the range is committed and `_mapped`
+        // keeps title mappings pinned for the duration of the read.
+        let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
+        if digest(tiled) != held {
+            return (false, None);
+        }
+        let fp = want_fingerprint.then(|| {
+            let print = if span_len <= size {
+                fingerprint_bytes(&tiled[..span_len])
+            } else {
+                fingerprint(at, span_len as u64)
+            };
+            (at, span_len as u64, print)
+        });
+        return (true, fp);
+    }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
-            return false;
+            return (false, None);
         }
-        digest(read) == held
+        if digest(read) != held {
+            return (false, None);
+        }
+        let fp = want_fingerprint.then(|| {
+            let print = if span_len <= size {
+                fingerprint_bytes(&read[..span_len])
+            } else {
+                fingerprint(at, span_len as u64)
+            };
+            (at, span_len as u64, print)
+        });
+        (true, fp)
     })
 }
 
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
+#[allow(dead_code)]
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let layout = crate::resource::texture_layout(&desc)?;
@@ -2985,7 +3122,7 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
@@ -3008,7 +3145,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     let whole = !ask
@@ -3305,9 +3442,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
     {
-        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        if let Some(s) = map.get(&(resource as usize))
+        let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize)))
             && s.first <= first.max(copy.base)
             && s.serial == copy.serial
         {
@@ -3446,7 +3582,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     }
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let (result, drop_after) = {
-        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         if let Some(existing) = map.get(&(resource as usize))
             && existing.first <= first.max(copy.base)
@@ -4493,11 +4629,90 @@ mod spare_linear_tests {
                 });
             }
         });
-        let removed = STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(texture as usize)));
+        let removed = STAGING.write().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(texture as usize)));
         drop(removed);
         drop(copy);
         assert!(live_staging_bytes() < (1u64 << 60), "STAGED[1] underflowed: {}", live_staging_bytes());
         let count = STAGED[0].load(std::sync::atomic::Ordering::Relaxed);
         assert!(count < (1u64 << 60), "STAGED[0] underflowed: {count}");
+    }
+
+    #[test]
+    fn fingerprint_bytes_matches_fingerprint_small_and_large() {
+        let mut small = vec![0x5au8; 8192];
+        for (i, b) in small.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let fp_slice = fingerprint_bytes(&small);
+        let fp_mem = fingerprint(small.as_ptr() as u64, small.len() as u64);
+        assert_ne!(fp_slice, 0);
+        assert_eq!(fp_slice, fp_mem);
+
+        let mut large = vec![0u8; 96 << 10];
+        for (i, b) in large.iter_mut().enumerate() {
+            *b = ((i >> 4) as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        let fp_large_slice = fingerprint_bytes(&large);
+        let fp_large_mem = fingerprint(large.as_ptr() as u64, large.len() as u64);
+        assert_ne!(fp_large_slice, 0);
+        assert_eq!(fp_large_slice, fp_large_mem);
+
+        // Mutating the tail window changes the fingerprint.
+        let last = large.len() - 1;
+        large[last] ^= 0xff;
+        assert_ne!(fingerprint_bytes(&large), fp_large_slice);
+    }
+
+    #[test]
+    fn suppress_host_written_upload_deduplicates_and_clears_dirty() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        assert!(suppress_host_written_upload(&uploaded, &dirty));
+        assert!(uploaded.load(Relaxed));
+        assert!(!dirty.load(Relaxed));
+        // Second check (e.g. hoisted + own-list) is deduplicated.
+        assert!(!suppress_host_written_upload(&uploaded, &dirty));
+        // Re-dirtied staging suppresses once more and clears dirty again.
+        dirty.store(true, Relaxed);
+        assert!(suppress_host_written_upload(&uploaded, &dirty));
+        assert!(!dirty.load(Relaxed));
+    }
+
+    #[test]
+    fn seed_later_preserves_source_entry_and_marks_seeded_alias() {
+        // Synthetic unique addresses/handles that never collide with live resources.
+        let addr = 0x7fff_1234_0000u64;
+        let source_id = 0x1000_0001usize;
+        let view_id = 0x1000_0002usize;
+        // BC7_UNORM (98) vs BC3_UNORM (77): both 16-byte blocks, 256x256, 1 layer, 8 mips vs 4 mips.
+        let src_layers_levels = (8u32 << 16) | 1u32;
+        let view_desc = [3u32, 0, 0, 0, 256, 0, 256, (4u32 << 16) | 1u32, 77, 1, 0, 0, 0, 0];
+
+        HOST_WRITTEN_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr, (65536, 256, 256, src_layers_levels, 98, source_id));
+        mark_host_written(source_id);
+
+        assert_eq!(host_written_block_like(addr, &view_desc), Some(source_id as This));
+        seed_later(view_id as This, source_id as This);
+
+        assert!(host_wrote(view_id));
+        assert!(has_seed_from(source_id));
+        // `seed_later` must NOT clobber `source_id`'s entry in `HOST_WRITTEN_AT`.
+        let entry = HOST_WRITTEN_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .copied();
+        assert_eq!(entry.map(|e| e.5), Some(source_id));
+        assert!(block_like_match(&view_desc, 256, 256, src_layers_levels, 98));
+
+        // Clean up global state.
+        forget(view_id);
+        forget(source_id);
+        assert!(!host_wrote(view_id));
+        assert!(!has_seed_from(source_id));
     }
 }
