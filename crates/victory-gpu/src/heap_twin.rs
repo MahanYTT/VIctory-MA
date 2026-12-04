@@ -45,7 +45,7 @@
 //!    Without either the heap is still private memory, and its copies are
 //!    made as for any other memory.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -92,9 +92,9 @@ struct Twin {
     gpu: u64,
     heap: ID3D12Heap,
     /// Of each [`CHUNK`]: whether the card reads it (a title buffer or a
-    /// constant buffer is placed there, [`note_used`]). Only those are asked
-    /// about and kept up to date; the kernel keeps the others' written pages
-    /// until they are.
+    /// constant buffer is placed there, [`note_used`]). Only those are copied
+    /// and advanced; unused chunks bridged by [`GAP_CHUNKS`] keep `after == 0`
+    /// so the write-watch journal retains their written pages until used.
     used: Vec<AtomicBool>,
     /// Of each chunk: the asking (`crate::watch`) up to which the twin holds
     /// the CPU's writes.
@@ -110,9 +110,18 @@ unsafe impl Sync for Twin {}
 /// whole heap at once took about a millisecond, measured by the change's
 /// author on an RTX 5080 / i9-13900K).
 const CHUNK: usize = 2 << 20;
-/// Chunks one piece of a sync holds at most (32 MiB): the pieces go to
-/// threads of ours, each asked of the kernel and copied up on its own.
+/// Chunks one piece of a fallback sync holds at most (32 MiB) when a wide
+/// coalesced ask is refused by the kernel.
 const PIECE: usize = 16;
+/// Unused chunks bridged between used runs in one write-watch query (8 MiB,
+/// matching `watch::AHEAD_GAP`: walking a small gap costs less than a second
+/// `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` syscall of 30–70 µs).
+const GAP_CHUNKS: usize = 4;
+/// Default title submissions coalesced into one [`ahead`] sync.
+const AHEAD_BATCH: u64 = 4;
+/// Default max coalescing window (microseconds) before [`ahead`] syncs a
+/// partial batch of title submissions.
+const AHEAD_COALESCE_US: u64 = 1500;
 
 static TWIN: OnceLock<Twin> = OnceLock::new();
 /// The twin's `[start, end)` for the quick look on hot paths (end 0: none).
@@ -227,6 +236,17 @@ fn make(start: usize, end: usize) -> Result<(), String> {
 /// counted up to it is in the twin.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static SYNCED: AtomicU64 = AtomicU64::new(0);
+/// `SEQ` threshold at which [`ahead`] wants to be woken (`u64::MAX` while
+/// [`ahead`] is actively syncing, so title threads skip locking [`WAKE`]).
+static AHEAD_WAKE_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn wake_ahead_now() {
+    if AHEAD_WAKE_SEQ.load(SeqCst) != u64::MAX {
+        let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        WAKE.1.notify_one();
+    }
+}
 
 /// The title submits `lists`: each host list is stamped with the count, so
 /// that its host submission knows whether a sync since covered what the
@@ -236,7 +256,7 @@ pub(crate) fn title_submits(lists: &[crate::object::This]) {
         return;
     }
     let seq = SEQ.fetch_add(1, SeqCst) + 1;
-    {
+    if seq >= AHEAD_WAKE_SEQ.load(SeqCst) {
         let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
         WAKE.1.notify_one();
     }
@@ -261,6 +281,7 @@ static OURS: AtomicBool = AtomicBool::new(false);
 pub(crate) fn ours(at: usize, len: usize) {
     if active() && (len == usize::MAX || contains(at as u64, len as u64)) {
         OURS.store(true, SeqCst);
+        wake_ahead_now();
     }
 }
 
@@ -297,10 +318,9 @@ pub(crate) fn sync(needed: u64) {
     if covered(ours, needed, SYNCED.load(SeqCst)) {
         STATS[7].fetch_add(1, Relaxed);
     } else {
-        // A submission without a title stamp still needs a sync. With no
-        // pending write of ours, try one ask per contiguous run of chunks.
-        let most = if !ours && needed == 0 { None } else { Some(PIECE) };
-        let all = sync_all(true, most);
+        // Coalesce gap-bridged runs into minimal `GetWriteWatch` asks; if a
+        // wide ask is refused, `sync_one` falls back to `PIECE`-sized chunks.
+        let all = sync_all(true, None);
         if ours && !all {
             OURS.store(true, SeqCst);
         }
@@ -321,34 +341,129 @@ fn sync_all(parallel: bool, most: Option<usize>) -> bool {
     // submissions is in its answer.)
     let seq = SEQ.load(SeqCst);
     let Some(t) = TWIN.get() else { return true };
-    let all = sync_one(t, parallel, most);
+    let all = sync_one(t, parallel, most, GAP_CHUNKS);
     if all {
         SYNCED.fetch_max(seq, SeqCst);
     }
     all
 }
 
+/// `VICTORY_TWIN_AHEAD_BATCH=<submissions>`: title submissions coalesced into
+/// one [`ahead`] sync (default 4; 1 disables batching).
+fn ahead_batch() -> u64 {
+    static BATCH: OnceLock<u64> = OnceLock::new();
+    *BATCH.get_or_init(|| {
+        std::env::var("VICTORY_TWIN_AHEAD_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(AHEAD_BATCH)
+    })
+}
+
+/// `VICTORY_TWIN_AHEAD_COALESCE_US=<microseconds>`: max time [`ahead`] waits
+/// for a burst of title submissions before syncing a partial batch (default
+/// 1500; 0 disables waiting).
+fn ahead_coalesce_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_TWIN_AHEAD_COALESCE_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(AHEAD_COALESCE_US)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadAction {
+    /// Nothing pending; sleep until `SEQ >= wake_at` (or `OURS`).
+    Idle(u64),
+    /// Wait briefly until `SEQ >= target` (or `OURS` / coalesce deadline).
+    Coalesce(u64),
+    /// Sync immediately.
+    SyncNow,
+}
+
+fn ahead_action(seq: u64, synced: u64, ours: bool, batch: u64, coalesce_us: u64) -> AheadAction {
+    if ours {
+        return AheadAction::SyncNow;
+    }
+    if seq <= synced {
+        return AheadAction::Idle(synced.saturating_add(1));
+    }
+    if batch <= 1 || coalesce_us == 0 || seq.saturating_sub(synced) >= batch {
+        AheadAction::SyncNow
+    } else {
+        AheadAction::Coalesce(synced.saturating_add(batch))
+    }
+}
+
 /// A thread of ours syncing the twin as the title submits, ahead of our
 /// submissions (which run a dozen of the title's behind): those then find
-/// theirs covered ([`sync`]).
+/// theirs covered ([`sync`]). Rapid title submissions are coalesced into
+/// fewer full-heap write-watch asks.
 fn ahead() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-heap-twin".into()).spawn(|| {
+            let batch = ahead_batch();
+            let coalesce_us = ahead_coalesce_us();
+            let coalesce = std::time::Duration::from_micros(coalesce_us);
             loop {
-                {
-                    let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-                    while SEQ.load(SeqCst) <= SYNCED.load(SeqCst) {
-                        g = WAKE.1.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                match ahead_action(SEQ.load(SeqCst), SYNCED.load(SeqCst), OURS.load(SeqCst), batch, coalesce_us) {
+                    AheadAction::Idle(wake_at) => {
+                        AHEAD_WAKE_SEQ.store(wake_at, SeqCst);
+                        if SEQ.load(SeqCst) < wake_at && !OURS.load(SeqCst) {
+                            let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while SEQ.load(SeqCst) <= SYNCED.load(SeqCst) && !OURS.load(SeqCst) {
+                                g = WAKE.1.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                            }
+                        }
+                        continue;
                     }
+                    AheadAction::Coalesce(target) => {
+                        let deadline = std::time::Instant::now() + coalesce;
+                        AHEAD_WAKE_SEQ.store(target, SeqCst);
+                        let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let seq = SEQ.load(SeqCst);
+                            let synced = SYNCED.load(SeqCst);
+                            if OURS.load(SeqCst) || seq >= target || seq <= synced {
+                                break;
+                            }
+                            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
+                            g = WAKE.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner()).0;
+                        }
+                        if SEQ.load(SeqCst) <= SYNCED.load(SeqCst) && !OURS.load(SeqCst) {
+                            continue;
+                        }
+                    }
+                    AheadAction::SyncNow => {}
                 }
+                AHEAD_WAKE_SEQ.store(u64::MAX, SeqCst);
                 let started = std::time::Instant::now();
-                let all = {
+                let (ran, all) = {
                     let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    sync_all(false, serial_piece())
+                    let ours = OURS.swap(false, SeqCst);
+                    if !ours && SEQ.load(SeqCst) <= SYNCED.load(SeqCst) {
+                        (false, true)
+                    } else {
+                        let all = sync_all(false, serial_piece());
+                        if ours && !all {
+                            OURS.store(true, SeqCst);
+                        }
+                        (true, all)
+                    }
                 };
-                STATS[8].fetch_add(1, Relaxed);
-                STATS[9].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                if ran {
+                    STATS[8].fetch_add(1, Relaxed);
+                    STATS[9].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                }
                 // (The kernel did not answer: not again at once, the
                 // submissions' own syncs ask in the meantime.)
                 if !all {
@@ -375,44 +490,62 @@ pub(crate) fn note_used(at: u64, len: u64) {
     let (first, last) = chunk_span(t.start, t.used.len(), at as usize, len as usize);
     let mut newly = false;
     for used in &t.used[first..=last] {
-        if !used.swap(true, SeqCst) {
+        // Monotonic false -> true: read-only check avoids hot-path atomic RMWs.
+        if !used.load(Relaxed) && !used.swap(true, SeqCst) {
             newly = true;
         }
     }
     if newly {
         OURS.store(true, SeqCst);
-        let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-        WAKE.1.notify_one();
+        wake_ahead_now();
     }
 }
 
-/// The runs of used chunks among `n` (`used(c)`), cut at `most` chunks each
-/// (`None`: not cut), as `(first, end)`.
-fn pieces(n: usize, used: impl Fn(usize) -> bool, most: Option<usize>) -> Vec<(usize, usize)> {
-    let mut pieces = Vec::new();
+/// Runs of used chunks bridged across unused gaps of at most `max_gap`
+/// chunks, cut at `most` chunks each (`None`: not cut), as `(first, end)`.
+/// Each returned span starts and ends on a used chunk.
+fn coalesced_pieces(used: &[bool], max_gap: usize, most: Option<usize>) -> Vec<(usize, usize)> {
+    let n = used.len();
+    let mut out = Vec::new();
     let mut c = 0;
     while c < n {
-        if !used(c) {
+        if !used[c] {
             c += 1;
             continue;
         }
         let first = c;
-        while c < n && most.is_none_or(|m| c - first < m) && used(c) {
-            c += 1;
+        let mut last_used = c;
+        c += 1;
+        while c < n && most.is_none_or(|m| c - first < m) {
+            if used[c] {
+                last_used = c;
+                c += 1;
+            } else if c - last_used <= max_gap {
+                c += 1;
+            } else {
+                break;
+            }
         }
-        pieces.push((first, c));
+        out.push((first, last_used + 1));
+        c = last_used + 1;
     }
-    pieces
+    out
 }
 
-/// Notes in `after` the askings the pieces were brought up to (0: the
-/// kernel did not answer, left as it was); whether all were.
-fn advance(after: &mut [u64], pieces: &[(usize, usize)], done: &[u64]) -> bool {
+/// Notes in `after` the askings the pieces were brought up to for chunks in
+/// `used` (0: the kernel did not answer, left as it was); whether all were.
+fn advance_used(after: &mut [u64], used: &[bool], pieces: &[(usize, usize)], done: &[u64]) -> bool {
     let mut all = true;
     for (&(first, end), &now) in pieces.iter().zip(done) {
         match now {
             0 => all = false,
-            now => after[first..end].iter_mut().for_each(|a| *a = now),
+            now => {
+                for c in first..end {
+                    if used[c] {
+                        after[c] = after[c].max(now);
+                    }
+                }
+            }
         }
     }
     all
@@ -437,21 +570,22 @@ fn serial_piece() -> Option<usize> {
     })
 }
 
-/// [`sync`] of the twin, run by run of used chunks; false if the kernel
-/// could not answer for some of it.
-fn sync_one(t: &Twin, parallel: bool, most: Option<usize>) -> bool {
+/// [`sync`] of the twin, run by run of coalesced used chunks; false if the
+/// kernel could not answer for some of it.
+fn sync_one(t: &Twin, parallel: bool, most: Option<usize>, max_gap: usize) -> bool {
     let mut after = t.after.lock().unwrap_or_else(|e| e.into_inner());
-    let joined = parallel && most.is_none() && can_join(&after);
-    let most = if parallel && !joined { Some(PIECE) } else { most };
-    let pieces = pieces(t.used.len(), |c| t.used[c].load(SeqCst), most);
+    let used: Vec<bool> = t.used.iter().map(|u| u.load(Acquire)).collect();
+    let pieces = coalesced_pieces(&used, max_gap, most);
+    if pieces.is_empty() {
+        return true;
+    }
     let done: Vec<AtomicU64> = pieces.iter().map(|_| AtomicU64::new(0)).collect();
     let seen: &[u64] = &after;
     let one = |k: usize| {
         let (first, end) = pieces[k];
-        let since = seen[first..end].iter().copied().min().unwrap_or(0);
+        let min_since = (first..end).filter(|&c| used[c]).map(|c| seen[c]).min().unwrap_or(0);
         let (from, to) = (t.start + first * CHUNK, (t.start + end * CHUNK).min(t.end));
-        if let Some(now) = sync_run(t, from, to, since) {
-            let now = if joined { now.max(since) } else { now };
+        if let Some(now) = sync_run(t, from, to, min_since, &used, seen) {
             done[k].store(now, SeqCst);
         }
     };
@@ -461,58 +595,103 @@ fn sync_one(t: &Twin, parallel: bool, most: Option<usize>) -> bool {
         (0..pieces.len()).for_each(one);
     }
     let done: Vec<u64> = done.iter().map(|d| d.load(SeqCst)).collect();
-    let all = advance(&mut after, &pieces, &done);
-    if joined && !all {
-        // A wide ask may be refused where smaller ones can make progress.
+    let all = advance_used(&mut after, &used, &pieces, &done);
+    if most.is_none() && !all {
+        // A wide or gap-bridged ask may be refused where smaller ones can make progress.
         drop(after);
-        return sync_one(t, parallel, Some(PIECE));
+        return sync_one(t, parallel, Some(PIECE), 0);
     }
     all
 }
 
-/// A joined range uses one prior epoch. Mixing epochs can replay an old
-/// CPU write over data written by shaders since that epoch.
-fn can_join(after: &[u64]) -> bool {
-    after.len() > PIECE && after.windows(2).all(|pair| pair[0] == pair[1])
+/// Filters `(page, write_epoch)` returned by `writes_after(..., min_since)`
+/// against per-chunk `used` and `seen` epochs so bridged unused gaps are not
+/// copied and mixed-epoch chunks never replay an older CPU write over shader
+/// data.
+fn filter_written(start: usize, from: usize, to: usize, used: &[bool], seen: &[u64], pages: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    let page_size = crate::watch::PAGE;
+    let mut out = Vec::with_capacity(pages.len());
+    for &(page, epoch) in pages {
+        let lo = (page * page_size).max(from);
+        let hi = ((page + 1) * page_size).min(to);
+        if lo >= hi {
+            continue;
+        }
+        let (c0, c1) = chunk_span(start, used.len(), lo, hi - lo);
+        let mut chunk_since = u64::MAX;
+        for c in c0..=c1 {
+            if used[c] && epoch > seen[c] {
+                chunk_since = chunk_since.min(seen[c]);
+            }
+        }
+        if chunk_since != u64::MAX {
+            out.push((page, chunk_since));
+        }
+    }
+    out
 }
 
-/// The byte ranges to copy for written `pages` (64 KiB page numbers, each
-/// with its written 4 KiB parts in `parts`, a bit each), joined where they
-/// follow one another and cut to `[from, to)`.
-fn copy_runs(pages: &[usize], parts: &[u16], from: usize, to: usize) -> Vec<(usize, usize)> {
+/// The byte ranges to copy for written `pages` (64 KiB page numbers with
+/// their prior chunk epoch, each with its written 4 KiB parts in `parts`, a
+/// bit each), restricted to `used` chunks, joined where they follow one
+/// another and cut to `[from, to)`.
+fn copy_runs_used(
+    start: usize,
+    used: &[bool],
+    pages: &[(usize, u64)],
+    parts: &[u16],
+    from: usize,
+    to: usize,
+) -> Vec<(usize, usize)> {
     let page = crate::watch::PAGE;
     let part = page / 16;
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (&p, &mask) in pages.iter().zip(parts) {
+    for (&(p, _), &mask) in pages.iter().zip(parts) {
+        if mask == 0 {
+            continue;
+        }
         for k in (0..16).filter(|k| mask >> k & 1 != 0) {
-            let at = p * page + k * part;
+            let a = (p * page + k * part).max(from);
+            let b = (p * page + (k + 1) * part).min(to);
+            if b <= a {
+                continue;
+            }
+            let (c0, c1) = chunk_span(start, used.len(), a, b - a);
+            if !(c0..=c1).any(|c| used[c]) {
+                continue;
+            }
             match runs.last_mut() {
-                Some((_, e)) if *e == at => *e = at + part,
-                _ => runs.push((at, at + part)),
+                Some((_, e)) if *e == a => *e = b,
+                _ => runs.push((a, b)),
             }
         }
     }
-    runs.into_iter()
-        .map(|(a, b)| (a.max(from), b.min(to)))
-        .filter(|(a, b)| b > a)
-        .collect()
+    runs
 }
 
-/// Copies up what the CPU wrote in `[from, to)` of the twin since asking
-/// `since`; the asking it stands under now (`None`: the kernel could not
-/// answer).
-fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<u64> {
+/// Copies up what the CPU wrote in `[from, to)` of the twin since each used
+/// chunk's `seen` asking; the asking it stands under now (`None`: the kernel
+/// could not answer).
+fn sync_run(t: &Twin, from: usize, to: usize, min_since: u64, used: &[bool], seen: &[u64]) -> Option<u64> {
     let asking = std::time::Instant::now();
-    let Some((now, pages)) = crate::watch::writes_after(from, to, false, since) else {
+    let Some((now, pages)) = crate::watch::writes_after(from, to, false, min_since) else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    // Of each page, the 4 KiB parts written since (the kernel's unit).
-    let parts = crate::watch::parts_written(&pages.iter().map(|&(p, _)| (p, since)).collect::<Vec<_>>());
+    if pages.is_empty() {
+        STATS[4].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+        return Some(now);
+    }
+    let filtered = filter_written(t.start, from, to, used, seen, &pages);
+    if filtered.is_empty() {
+        STATS[4].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+        return Some(now);
+    }
+    // Of each page, the 4 KiB parts written since its chunk's epoch (the kernel's unit).
+    let parts = crate::watch::parts_written(&filtered);
     STATS[4].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
-    let pages: Vec<usize> = pages.iter().map(|&(p, _)| p).collect();
     let mut copied = 0u64;
-    for (a, b) in copy_runs(&pages, &parts, from, to) {
+    for (a, b) in copy_runs_used(t.start, used, &filtered, &parts, from, to) {
         // SAFETY: the title's committed private memory and the twin, mapped,
         // at the same offset; `[a, b)` lies in `[t.start, t.end)`.
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (t.mapped + (a - t.start)) as *mut u8, b - a) };
@@ -645,17 +824,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joining_a_large_range_requires_one_prior_epoch() {
-        assert!(!can_join(&[41; PIECE]));
-        let mut epochs = [41; PIECE + 1];
-        assert!(can_join(&epochs));
-        epochs[PIECE] = 42;
-        assert!(!can_join(&epochs));
-        epochs[PIECE] = 0;
-        assert!(!can_join(&epochs));
-    }
-
-    #[test]
     fn off_unless_asked_and_known() {
         // Nothing is made in a test: the twin is not there, and every hot
         // path's look says so.
@@ -704,34 +872,73 @@ mod tests {
     #[test]
     fn runs_of_used_chunks() {
         let used = [false, true, true, true, false, true, false, false, true, true];
-        let at = |c: usize| used[c];
-        assert_eq!(pieces(used.len(), at, None), vec![(1, 4), (5, 6), (8, 10)]);
-        assert_eq!(pieces(used.len(), at, Some(2)), vec![(1, 3), (3, 4), (5, 6), (8, 10)]);
-        assert!(pieces(4, |_| false, None).is_empty());
-        assert_eq!(pieces(3, |_| true, Some(1)), vec![(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(coalesced_pieces(&used, 0, None), vec![(1, 4), (5, 6), (8, 10)]);
+        assert_eq!(coalesced_pieces(&used, 0, Some(2)), vec![(1, 3), (3, 4), (5, 6), (8, 10)]);
+        assert!(coalesced_pieces(&[false; 4], 0, None).is_empty());
+        assert_eq!(coalesced_pieces(&[true; 3], 0, Some(1)), vec![(0, 1), (1, 2), (2, 3)]);
     }
 
     #[test]
-    fn askings_advance_only_where_answered() {
+    fn coalesced_pieces_bridge_small_gaps_without_trailing_unused() {
+        // Gaps of 1 and 2 chunks are bridged with max_gap = 2; gap of 3 splits.
+        let used = [false, true, false, true, false, false, true, false, false, false, true, false];
+        assert_eq!(coalesced_pieces(&used, 2, None), vec![(1, 7), (10, 11)]);
+        // Gap of 1 bridged, gap of 2 splits with max_gap = 1.
+        assert_eq!(coalesced_pieces(&used, 1, None), vec![(1, 4), (6, 7), (10, 11)]);
+        // When `most` cuts before the next used chunk, trailing unused chunks are not included.
+        let capped = [true, false, false, true, true];
+        assert_eq!(coalesced_pieces(&capped, 2, Some(3)), vec![(0, 1), (3, 5)]);
+    }
+
+    #[test]
+    fn askings_advance_only_where_answered_and_used() {
         let mut after = vec![3; 6];
-        assert!(!advance(&mut after, &[(0, 2), (3, 5)], &[9, 0]));
+        let used = [true, true, false, true, true, true];
+        assert!(!advance_used(&mut after, &used, &[(0, 3), (3, 5)], &[9, 0]));
+        // Chunk 2 is unused so it keeps its prior epoch (3); chunks 3..5 failed (0).
         assert_eq!(after, vec![9, 9, 3, 3, 3, 3]);
-        assert!(advance(&mut after, &[(2, 6)], &[11]));
-        assert_eq!(after, vec![9, 9, 11, 11, 11, 11]);
+        assert!(advance_used(&mut after, &used, &[(2, 6)], &[11]));
+        assert_eq!(after, vec![9, 9, 3, 11, 11, 11]);
+        // Never regresses if an earlier epoch is reported.
+        assert!(advance_used(&mut after, &used, &[(0, 2)], &[5]));
+        assert_eq!(after, vec![9, 9, 3, 11, 11, 11]);
+    }
+
+    #[test]
+    fn filter_written_skips_unused_gaps_and_stale_mixed_epochs() {
+        let page = crate::watch::PAGE;
+        let pages_per_chunk = CHUNK / page;
+        let start = 10 * CHUNK;
+        let used = [true, false, true];
+        let seen = [100u64, 0, 200];
+        let base_page = start / page;
+        let pages = [
+            // Chunk 0 (used, seen=100): epoch 100 skipped, 101 kept with since=100.
+            (base_page, 100),
+            (base_page + 1, 101),
+            // Chunk 1 (unused gap, seen=0): epoch 250 skipped.
+            (base_page + pages_per_chunk, 250),
+            // Chunk 2 (used, seen=200): epoch 150 (old CPU write!) skipped, 201 kept with since=200.
+            (base_page + 2 * pages_per_chunk, 150),
+            (base_page + 2 * pages_per_chunk + 1, 201),
+        ];
+        let kept = filter_written(start, start, start + 3 * CHUNK, &used, &seen, &pages);
+        assert_eq!(kept, vec![(base_page + 1, 100), (base_page + 2 * pages_per_chunk + 1, 200)]);
     }
 
     #[test]
     fn written_parts_become_joined_copies() {
         let page = crate::watch::PAGE;
         let part = page / 16;
+        let used = [true; 4];
         // Page 2: parts 0, 1 and 15; page 3: part 0 (follows page 2's last).
-        let runs = copy_runs(&[2, 3], &[0b1000_0000_0000_0011, 1], 0, usize::MAX);
+        let runs = copy_runs_used(0, &used, &[(2, 0), (3, 0)], &[0b1000_0000_0000_0011, 1], 0, 4 * CHUNK);
         assert_eq!(runs, vec![(2 * page, 2 * page + 2 * part), (2 * page + 15 * part, 3 * page + part)]);
         // Cut to the asked range, and an empty cut left out.
-        let runs = copy_runs(&[2], &[u16::MAX], 2 * page + part / 2, 2 * page + part);
+        let runs = copy_runs_used(0, &used, &[(2, 0)], &[u16::MAX], 2 * page + part / 2, 2 * page + part);
         assert_eq!(runs, vec![(2 * page + part / 2, 2 * page + part)]);
-        assert!(copy_runs(&[2], &[1], 3 * page, 4 * page).is_empty());
-        assert!(copy_runs(&[2], &[0], 0, usize::MAX).is_empty());
+        assert!(copy_runs_used(0, &used, &[(2, 0)], &[1], 3 * page, 4 * page).is_empty());
+        assert!(copy_runs_used(0, &used, &[(2, 0)], &[0], 0, 4 * CHUNK).is_empty());
     }
 
     #[test]
@@ -743,5 +950,21 @@ mod tests {
         assert!(!covered(true, 5, 9));
         // Stamp unknown: made.
         assert!(!covered(false, 0, 9));
+    }
+
+    #[test]
+    fn ahead_action_batches_and_respects_ours() {
+        // Nothing pending -> Idle waiting for synced + 1.
+        assert_eq!(ahead_action(5, 5, false, 4, 1500), AheadAction::Idle(6));
+        // Partial burst (1..3 submissions) -> Coalesce up to synced + 4.
+        assert_eq!(ahead_action(6, 5, false, 4, 1500), AheadAction::Coalesce(9));
+        assert_eq!(ahead_action(8, 5, false, 4, 1500), AheadAction::Coalesce(9));
+        // Full batch reached -> SyncNow.
+        assert_eq!(ahead_action(9, 5, false, 4, 1500), AheadAction::SyncNow);
+        // `ours` forces immediate sync even when seq <= synced.
+        assert_eq!(ahead_action(5, 5, true, 4, 1500), AheadAction::SyncNow);
+        // Batching disabled (batch=1 or coalesce_us=0) -> SyncNow immediately.
+        assert_eq!(ahead_action(6, 5, false, 1, 1500), AheadAction::SyncNow);
+        assert_eq!(ahead_action(6, 5, false, 4, 0), AheadAction::SyncNow);
     }
 }

@@ -27,9 +27,10 @@
 //! writes for a submission after submitting it is left to a later round (the
 //! console's card could miss it as well).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Whether the switch is on.
+#[inline]
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_AT_SUBMIT"))
@@ -41,8 +42,9 @@ pub(crate) fn on() -> bool {
 /// be asked for (it is `asked + 1` then). A round asked for and not begun
 /// yet (`asked >= done + 2`: the one before it is not done) begins after
 /// now; with `asked == done + 1` round `asked` may be running already.
+#[inline]
 pub(crate) fn round_after(asked: u64, done: u64) -> (u64, bool) {
-    if asked >= done + 2 { (asked, false) } else { (asked + 1, true) }
+    if asked.saturating_sub(done) >= 2 { (asked, false) } else { (asked.saturating_add(1), true) }
 }
 
 thread_local! {
@@ -52,8 +54,14 @@ thread_local! {
     static MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The line is about to do a submission that needs round `mark`.
+/// The line is about to do a submission that needs round `mark` (or 0 when a
+/// submission finishes, flushing any deferred [`prep_wrote`] floor update
+/// once all of its writes have completed).
+#[inline]
 pub(crate) fn set_mark(mark: u64) {
+    if mark == 0 && PREP_DIRTY.load(Acquire) {
+        let _ = flush_prep_dirty();
+    }
     MARK.set(mark);
 }
 
@@ -61,17 +69,41 @@ pub(crate) fn set_mark(mark: u64) {
 /// began after a step of a submission being prepared wrote, or may have
 /// written, title memory of a heap of descriptors ([`prep_wrote`]).
 static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
+/// Whether [`prep_wrote`] was called since `PREP_FLOOR` was last sampled via
+/// `crate::descriptor::round_mark()`. Coalesces multiple prep writes in a
+/// single submission into one `SYNC_ROUNDS` lock acquisition after all writes
+/// finish.
+static PREP_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn flush_prep_dirty_with(dirty: &AtomicBool, floor: &AtomicU64, sample: impl FnOnce() -> u64) -> u64 {
+    let current = floor.load(Relaxed);
+    if !dirty.load(Acquire) {
+        return current;
+    }
+    if !dirty.swap(false, AcqRel) {
+        return floor.load(Relaxed);
+    }
+    let mark = sample();
+    if mark > current { floor.fetch_max(mark, Relaxed).max(mark) } else { current }
+}
+
+#[inline]
+fn flush_prep_dirty() -> u64 {
+    flush_prep_dirty_with(&PREP_DIRTY, &PREP_FLOOR, crate::descriptor::round_mark)
+}
 
 /// A step of the submission being prepared wrote, or may have written, title
 /// memory of a heap of descriptors: every submission prepared after it waits
 /// for a round begun after now.
+#[inline]
 pub(crate) fn prep_wrote() {
-    PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
+    PREP_DIRTY.store(true, Release);
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
 }
 
 /// The round the submission about to be prepared needs (its mark, at least
 /// [`PREP_FLOOR`]); 0 if none is known (or the switch is off).
+#[inline]
 pub(crate) fn needed() -> u64 {
     if !on() {
         return 0;
@@ -81,7 +113,7 @@ pub(crate) fn needed() -> u64 {
             STATS[NO_MARK].fetch_add(1, Relaxed);
             0
         }
-        m => m.max(PREP_FLOOR.load(Relaxed)),
+        m => m.max(flush_prep_dirty()),
     }
 }
 
@@ -100,6 +132,7 @@ const NO_MARK: usize = 5;
 pub(crate) const LATE_ROUNDS: usize = 6;
 
 /// The submitting thread waited `ns` for the heaps' records.
+#[inline]
 pub(crate) fn heaps_waited(ns: u64) {
     STATS[HEAPS_NS].fetch_add(ns, Relaxed);
     STATS[HEAPS].fetch_add(1, Relaxed);
@@ -144,6 +177,41 @@ mod tests {
         assert_eq!(round_after(4, 2), (4, false));
         // Everything done: ask anew.
         assert_eq!(round_after(7, 7), (8, true));
+    }
+
+    /// Multiple prep writes coalesce into a single `round_mark` sample and
+    /// clean reads never invoke the sampler.
+    #[test]
+    fn prep_dirty_coalesces_floor_samples() {
+        let dirty = AtomicBool::new(false);
+        let floor = AtomicU64::new(0);
+        let mut samples = 0u64;
+
+        // Clean read does not call sampler.
+        assert_eq!(flush_prep_dirty_with(&dirty, &floor, || { samples += 1; 10 }), 0);
+        assert_eq!(samples, 0);
+
+        // Multiple dirty marks coalesce into one sample on flush.
+        dirty.store(true, Release);
+        dirty.store(true, Release);
+        dirty.store(true, Release);
+        assert_eq!(flush_prep_dirty_with(&dirty, &floor, || { samples += 1; 12 }), 12);
+        assert_eq!(samples, 1);
+        assert!(!dirty.load(Acquire));
+
+        // Subsequent clean read returns cached floor without sampling.
+        assert_eq!(flush_prep_dirty_with(&dirty, &floor, || { samples += 1; 99 }), 12);
+        assert_eq!(samples, 1);
+
+        // Lower sampled mark does not regress the floor.
+        dirty.store(true, Release);
+        assert_eq!(flush_prep_dirty_with(&dirty, &floor, || { samples += 1; 7 }), 12);
+        assert_eq!(samples, 2);
+
+        // Higher sampled mark advances the floor.
+        dirty.store(true, Release);
+        assert_eq!(flush_prep_dirty_with(&dirty, &floor, || { samples += 1; 19 }), 19);
+        assert_eq!(samples, 3);
     }
 
     /// A simulation of the rounds' thread: whatever the times of asking,
