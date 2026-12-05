@@ -68,6 +68,14 @@ const ZIPPED_LOGS: &str = "FILE EXPLORER OPENS WITH THE ZIP";
 const NO_LOGS_FOUND: &str = "NO LOG FOUND: NOTHING WAS ZIPPED";
 /// What the zip thread says when it is done, taken by [`Menu::frame`] into the note.
 static ZIP_DONE: Mutex<Option<String>> = Mutex::new(None);
+/// Target NVIDIA driver shader heap size (`0x001ABC0F`) applied from the F1 menu.
+const NV_HEAP_TARGET_MB: u32 = 2048;
+/// Confirmation note when `NVIDIA SHADER HEAP` is already at 2048 MB.
+const CONFIRM_NV_HEAP_REAPPLY: &str = "ALREADY 2048 MB. PRESS ENTER AGAIN TO RE-APPLY";
+/// Prevents opening multiple overlapping UAC prompts for `nv-profile`.
+static NV_HEAP_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Result posted by the `victory-nv-profile` background thread: `(optional new row label, note)`.
+static NV_HEAP_DONE: Mutex<Option<(Option<String>, String)>> = Mutex::new(None);
 
 /// The note for how zipping the logs went; `true`: the zip is made and should be shown.
 fn zip_note(outcome: &std::io::Result<(PathBuf, Vec<String>)>) -> (String, bool) {
@@ -458,8 +466,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         NV_HEAP => [
             "NVIDIA DRIVER SHADER HEAP (0X001ABC0F) FOR VICTORY.EXE.",
-            "DEFAULT 512 MB CAN HANG UNDER HARDWARE RT (2100+ PSOS).",
-            "FIX ONCE (ADMIN): VICTORY NV-PROFILE --MB 2048",
+            "DEFAULT 512 MB CAN HANG UNDER HEAVY SHADERS OR RT.",
+            "PRESS ENTER / A TO SET 2048 MB (OPENS ADMIN PROMPT).",
         ],
         "VICTORY_NO_VIGNETTE" => [
             "OFF: THE PICTURE'S VIGNETTE IS LEFT OUT.",
@@ -836,6 +844,40 @@ fn build_restart_script(play: &str, args: &str, pid: u32, then: Then) -> String 
     format!(
         "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; {env}{call}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
     )
+}
+
+/// Builds a PowerShell script that invokes `<exe> nv-profile --mb <mb>` through
+/// Windows UAC (`-Verb RunAs`), returning the child exit code or `1223`
+/// (`ERROR_CANCELLED`) when the user dismisses the prompt.
+fn build_nv_profile_uac_script(exe_path: &str, mb: u32) -> String {
+    let quoted = ps_single_quote(exe_path);
+    format!(
+        "try {{ $p = Start-Process -FilePath {quoted} -ArgumentList @('nv-profile','--mb','{mb}') -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch [System.ComponentModel.Win32Exception] {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; exit 1 }} catch {{ exit 1 }}"
+    )
+}
+
+/// Maps the exit code from [`build_nv_profile_uac_script`] to an updated F1
+/// row label (on success) and status-bar note.
+fn nv_heap_outcome(code: Option<i32>, mb: u32) -> (Option<String>, String) {
+    match code {
+        Some(0) => (
+            Some(format!("{mb} MB (SET - RESTART TO APPLY)")),
+            format!("SHADER HEAP SET TO {mb} MB. RESTART GAME TO APPLY"),
+        ),
+        Some(1223) => (None, "ADMIN PROMPT CANCELLED".to_owned()),
+        _ => (None, format!("COULD NOT SET HEAP. RUN ADMIN: VICTORY NV-PROFILE --MB {mb}")),
+    }
+}
+
+fn resolve_nv_profile_exe() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && exe.is_file()
+    {
+        return Some(exe);
+    }
+    std::env::var_os("VICTORY_MENU_PLAY")
+        .map(PathBuf::from)
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && p.is_file())
 }
 
 /// Completes a restart requested by [`Menu::frame`] AFTER the presenter lock has been
@@ -1586,7 +1628,9 @@ impl Menu {
                 let val_txt = if item.var == NV_HEAP { shown } else { format!("< {shown} >") };
                 c.text(val_x, y, &val_txt, "Consolas", f_row, selected && disabled.is_none(), val_col, shadow);
 
-                let tag = if is_changed {
+                let tag = if item.var == NV_HEAP && (val_txt.contains("DEFAULT") || val_txt.contains("LOW")) {
+                    "ADMIN"
+                } else if is_changed {
                     if is_live { "*LIVE" } else { "*" }
                 } else if is_live {
                     "LIVE"
@@ -1594,7 +1638,7 @@ impl Menu {
                     ""
                 };
                 if !tag.is_empty() {
-                    let tag_col = if is_changed { theme::AMBER } else { theme::MINT };
+                    let tag_col = if is_changed || tag == "ADMIN" { theme::AMBER } else { theme::MINT };
                     c.text_right(width as i32 - pad_x, y + s(2, pct) as i32, tag, "Consolas", f_tag, true, tag_col, shadow);
                 }
             } else {
@@ -1736,7 +1780,7 @@ impl Menu {
         }
         let item = &ITEMS[i];
         if item.var == NV_HEAP {
-            "RUN ADMIN: VICTORY NV-PROFILE --MB 2048".clone_into(&mut self.note);
+            "PRESS ENTER / A TO SET 2048 MB (ADMIN PROMPT)".clone_into(&mut self.note);
             return false;
         }
         let n = item.values().len() as isize;
@@ -1963,6 +2007,61 @@ impl Menu {
         .to_owned();
     }
 
+    /// Launches an elevated `victory nv-profile --mb 2048` via Windows UAC on a
+    /// background thread so the present loop never stalls waiting on the prompt.
+    fn apply_nv_heap(&mut self, confirmed: bool) {
+        if NV_HEAP_RUNNING.load(Ordering::Acquire) {
+            self.note = "ADMIN PROMPT ALREADY OPEN...".to_owned();
+            return;
+        }
+        let current = self.value(NV_HEAP).to_ascii_uppercase();
+        let already_target = current.starts_with(&format!("{NV_HEAP_TARGET_MB} MB"))
+            && (current.contains("(OK)") || current.contains("(SET"));
+        if already_target && !confirmed {
+            self.note = CONFIRM_NV_HEAP_REAPPLY.to_owned();
+            return;
+        }
+        let Some(exe) = resolve_nv_profile_exe() else {
+            self.note = format!("RUN ADMIN: VICTORY NV-PROFILE --MB {NV_HEAP_TARGET_MB}");
+            return;
+        };
+        if NV_HEAP_RUNNING.swap(true, Ordering::AcqRel) {
+            self.note = "ADMIN PROMPT ALREADY OPEN...".to_owned();
+            return;
+        }
+        let script = build_nv_profile_uac_script(&exe.to_string_lossy(), NV_HEAP_TARGET_MB);
+        let encoded = encode_powershell_command(&script);
+        let spawned = std::thread::Builder::new().name("victory-nv-profile".to_owned()).spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let status = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let code = match status {
+                Ok(s) => s.code(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "settings menu: failed to start elevated nv-profile prompt");
+                    None
+                }
+            };
+            match code {
+                Some(0) => tracing::info!(mb = NV_HEAP_TARGET_MB, "settings menu: NVIDIA shader heap updated via UAC"),
+                Some(1223) => tracing::info!("settings menu: NVIDIA shader heap UAC prompt cancelled"),
+                other => tracing::warn!(exit_code = ?other, mb = NV_HEAP_TARGET_MB, "settings menu: elevated nv-profile exited non-zero"),
+            }
+            let result = nv_heap_outcome(code, NV_HEAP_TARGET_MB);
+            *NV_HEAP_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            NV_HEAP_RUNNING.store(false, Ordering::Release);
+        });
+        if spawned.is_ok() {
+            self.note = format!("OPENING ADMIN PROMPT (SET {NV_HEAP_TARGET_MB} MB)...");
+        } else {
+            NV_HEAP_RUNNING.store(false, Ordering::Release);
+            self.note = format!("RUN ADMIN: VICTORY NV-PROFILE --MB {NV_HEAP_TARGET_MB}");
+        }
+    }
+
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
             self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
@@ -2077,6 +2176,15 @@ impl Menu {
             self.note = done;
             self.changed = true;
         }
+        if let Some((new_label, note)) = NV_HEAP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(label) = new_label
+                && let Some(nv_row) = ITEMS.iter().position(|item| item.var == NV_HEAP)
+            {
+                self.values[nv_row] = label;
+            }
+            self.note = note.chars().take(COLUMNS as usize).collect();
+            self.changed = true;
+        }
         if let Some(restart) = self.pending_restart.take() {
             return Some(restart);
         }
@@ -2152,7 +2260,7 @@ impl Menu {
             if !open {
                 continue;
             }
-            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_NV_HEAP_REAPPLY].contains(&self.note.as_str());
             if confirmed {
                 self.note.clear();
             }
@@ -2234,6 +2342,7 @@ impl Menu {
                     }
                     None => BINDS_OFF.clone_into(&mut self.note),
                 },
+                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == NV_HEAP) => self.apply_nv_heap(confirmed),
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
                     SAVE_RESTART => {
@@ -3017,8 +3126,26 @@ mod tests {
         assert!(menu.hidden(nv_row), "empty NV_HEAP row stays hidden");
         menu.values[nv_row] = "2048 MB (OK)".to_owned();
         assert!(!menu.hidden(nv_row));
-        assert!(!menu.change(nv_row, 1), "NV_HEAP row is read-only");
-        assert!(menu.note.contains("NV-PROFILE --MB 2048"));
+        assert!(!menu.change(nv_row, 1), "NV_HEAP row does not cycle with arrows");
+        assert!(menu.note.contains("2048 MB"));
+
+        // Elevated UAC script properly quotes paths with spaces and apostrophes.
+        let ps = build_nv_profile_uac_script(r"C:\Games\Mahan's Dump\victory.exe", 2048);
+        assert!(ps.contains(r"'C:\Games\Mahan''s Dump\victory.exe'"), "{ps}");
+        assert!(ps.contains("-Verb RunAs") && ps.contains("'nv-profile','--mb','2048'"), "{ps}");
+        assert!(ps.contains("1223"), "{ps}");
+
+        // Exit codes map to label updates, cancel notice, or CLI fallback hint.
+        let (lbl_ok, note_ok) = nv_heap_outcome(Some(0), 2048);
+        assert_eq!(lbl_ok.as_deref(), Some("2048 MB (SET - RESTART TO APPLY)"));
+        assert!(note_ok.contains("RESTART"));
+        assert_eq!(nv_heap_outcome(Some(1223), 2048), (None, "ADMIN PROMPT CANCELLED".to_owned()));
+        let (lbl_err, note_err) = nv_heap_outcome(Some(1), 2048);
+        assert!(lbl_err.is_none() && note_err.contains("NV-PROFILE --MB 2048"));
+
+        // Pressing Enter when already 2048 MB asks for confirmation instead of popping UAC immediately.
+        menu.apply_nv_heap(false);
+        assert_eq!(menu.note, CONFIRM_NV_HEAP_REAPPLY);
     }
 
     #[test]

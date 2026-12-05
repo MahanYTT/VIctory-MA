@@ -398,9 +398,12 @@ pub fn rt_warning(status: &HeapStatus, exe: &str) -> Option<String> {
 pub fn menu_label(status: &HeapStatus) -> Option<String> {
     match status {
         HeapStatus::Unavailable => None,
-        HeapStatus::Default => Some("512 MB (DEFAULT - RUN VICTORY NV-PROFILE --MB 2048)".to_owned()),
+        HeapStatus::Default => Some("512 MB (DEFAULT - ENTER TO SET 2048 MB)".to_owned()),
         HeapStatus::Set { mb, .. } if *mb < RECOMMENDED_MIN_MB => {
-            Some(format!("{mb} MB (LOW FOR RT - RUN VICTORY NV-PROFILE --MB 2048)"))
+            Some(format!("{mb} MB (LOW - ENTER TO SET 2048 MB)"))
+        }
+        HeapStatus::Set { mb, .. } if *mb < 2048 => {
+            Some(format!("{mb} MB (OK - ENTER FOR 2048 MB)"))
         }
         HeapStatus::Set { mb, .. } => Some(format!("{mb} MB (OK)")),
     }

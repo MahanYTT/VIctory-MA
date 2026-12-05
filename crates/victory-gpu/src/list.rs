@@ -5900,6 +5900,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_rewritten_back_texture_after_reuse_is_read_back() {
+        let _turn = crate::indirect::tests::warp_turn();
         use crate::object::guid;
         use crate::resource::{create_committed, readback_test_descriptions};
         let Some(_) = crate::host::host() else {
@@ -6291,6 +6292,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cross_format_bc7_to_bc6h_copy_preserves_every_bit() {
+        let _turn = crate::indirect::tests::warp_turn();
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::Interface;
@@ -6552,6 +6554,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn clear_dsv_skips_empty_masked_flags() {
+        let _turn = crate::indirect::tests::warp_turn();
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,

@@ -58,7 +58,7 @@
 
 1. Download `victory.exe` from the **[latest VIctory-MA release](https://github.com/MahanYTT/VIctory-MA/releases/latest)**.
 2. Place `victory.exe` beside `game_scarlett_master.exe` in your game dump folder.
-3. *(NVIDIA users, once)* Open an **Administrator** PowerShell prompt in that folder and raise NVIDIA's shader heap from `512 MB` to `2,048 MB`:
+3. *(NVIDIA users, once)* Raise NVIDIA's shader heap from `512 MB` to `2,048 MB` — either directly inside the game via **F1 → NVIDIA SHADER HEAP** (press **Enter / A** to open the Windows Administrator prompt automatically), or from an Administrator PowerShell prompt:
    ```powershell
    .\victory.exe nv-profile --mb 2048
    ```
