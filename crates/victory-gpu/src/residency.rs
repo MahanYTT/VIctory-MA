@@ -200,6 +200,8 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        crate::pool::release_spares_under_pressure();
+        crate::tiles::reclaim_spare_heaps();
     }
 }
 
@@ -360,6 +362,15 @@ fn watch_while_idle() {
                     continue;
                 }
                 if let Some(status) = memory_status() {
+                    let was = pressured();
+                    let pressure = next_pressure(was, status.ullAvailPhys, available_commit(&status));
+                    if pressure != was {
+                        PRESSURED.store(pressure, Ordering::Relaxed);
+                    }
+                    if pressure || critical_commit() {
+                        crate::pool::release_spares_under_pressure();
+                        crate::tiles::reclaim_spare_heaps();
+                    }
                     trim::look(status.ullAvailPhys, status.ullTotalPhys);
                 }
             }
@@ -407,6 +418,8 @@ pub(crate) fn refresh() {
                 card_shared_in_use_mib = shared >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
+            crate::pool::release_spares_under_pressure();
+            crate::tiles::reclaim_spare_heaps();
         } else {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
@@ -571,67 +584,215 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 /// for the process's size.
 ///
 /// **On unless turned off**, on every PC: `VICTORY_LOW_MEMORY=0` (`victory play
-/// --keep-memory`) turns it off. For a day (30 November 2026) it was on by itself only where
-/// less than 48 GiB was installed. That was taken back: the session that stood still for
-/// 16.8 s (below) was on a PC of 64 GB with other programs open, so what counts is the memory
-/// free at the time, which the lines below go by, not the memory installed. Stand-ins for PCs
-/// with 32 and 16 GB needed it to get through the world's load at all (free memory at 263 and
-/// 144 MB). What it can do to the display driver, and what is done about that, is in
-/// [`quiet`] below. A line given outright (`VICTORY_TRIM_MB`, `VICTORY_TRIM_SET_MB`) is an
-/// ask of its own, also with it off; `VICTORY_TRIM=0` turns everything off.
+/// --keep-memory`) turns it off. A line given outright (`VICTORY_TRIM_MB`,
+/// `VICTORY_TRIM_SET_MB`) is an ask of its own, also with it off; `VICTORY_TRIM=0` turns
+/// everything off.
 ///
 /// When the PC runs short: below `VICTORY_TRIM_MB` MB free, or unless that is given below a
-/// tenth of the PC's memory, 3 GiB at least and 8 GiB at most.
-///
-/// Most of what the process holds in memory it does not touch. Measured on 2026-11-29 (RTX 3090
-/// Ti, 64 GB, the prologue at 2560x1440 with frame generation): a working set of 40.0 GB with
-/// 5.0 GB of the PC's memory left; emptied once from outside, 2.3 GB, and 3.8 GB half a minute
-/// later with the game running on, the PC's available memory at 24.5 GB and no frame of the
-/// seconds after over 62 ms (as before it). What lay there: 13.1 GB of the display driver's own
-/// shader cache files, mapped by it and read at the start; the title's heaps and pages as it
-/// left them; our own heaps; windows of title memory nothing reads again.
-///
-/// Windows takes such pages itself when memory runs out, but late, and then from every program
-/// at once: on that PC a play session with more held by other programs ran down to 2.6 GB free
-/// and stood still for 16.8 s. So the layer does it for its own process first, on a thread of
-/// its own: what is taken stays valid (a page touched again comes back without the disk while
-/// it is still in memory), pages locked for the card are not taken, and nothing the title or
-/// the layer reads changes.
-///
-/// It is done again no sooner than half a minute later, and two minutes later when the last
-/// one gave back less than 512 MB (the memory is then held by others, or in use).
+/// tenth of the PC's memory, 3 GiB at least and 8 GiB at most. To avoid thrashing on brief
+/// dips right at the line (e.g., 3,183 MB free against a 3,240 MB line), a non-emergency
+/// low-memory trim requires 3 consecutive 1-second samples below the line and applies a
+/// 512 MiB recovery hysteresis before re-arming (unless free memory drops 512 MiB deeper or
+/// enters emergency `< line / 3`).
 ///
 /// **For its size too** (`VICTORY_TRIM_SET_MB`; `auto` unless turned off): whenever the
 /// process holds more than that in memory, whatever the PC has free, and then no sooner than
-/// two minutes after the last time. `auto` is two fifths of the PC's memory, 6 GiB at least
-/// and 20 at most. With the whole working set emptied every 30 s
-/// for a run the process stayed between 2 and 17 GB and the frames came as without (6.4 ms
-/// from one to the next and 58 over 50 ms, against 7.2 and 47). What Windows does with what it
-/// is handed: pages of files are free at once; pages the process had written stay in memory
-/// until something else wants the room, and only then go to the page file. With memory to
-/// spare the page file's use did not move through runs with this on (2,031 to 2,051 MB before,
-/// during and after); on a stand-in for a 16 GB PC it rose by 2.1 GB, pages of other programs.
-/// What the game committed is given back when it ends.
+/// three minutes after the last time. `auto` is half of the PC's memory, 8 GiB at least and
+/// 24 GiB at most (16 GiB on a 32 GiB PC, avoiding premature trims at 13 GiB while gigabytes
+/// of RAM remain free).
 ///
-/// **Not while the display driver makes pipelines** ([`quiet`]). Three runs of thirty in which
-/// the working set was emptied in the first minute and a half stood still about 101 s in,
-/// where the game's world begins and its pipelines are first drawn, and the title ended itself
-/// as it does after a frame of half a minute (two of some 340 runs without did the same). The
-/// stacks of one (`run.rs`, the stall watch) have a thread of Direct3D's inside NVIDIA's
-/// `NvMemMapStoragex.dll`, the driver's store of compiled programs in mapped files, holding the
-/// driver's lock, and thirteen of our pipeline threads and one that translates a list waiting
-/// for it. The pages of those files had been taken out of the process shortly before. So for
-/// its size the working set is emptied only when no pipeline has been made or loaded for a
-/// minute and none waits to be; when the PC is short of memory, after ten seconds of that, or
-/// at once below a third of the line.
+/// **Non-blocking incremental trimming**: a single persistent background worker thread
+/// (`victory-trim`) performs the trim so `trim::look` never blocks the submission sweep or
+/// render thread, with an atomic in-flight guard that coalesces concurrent triggers. Instead
+/// of calling monolithic `K32EmptyWorkingSet` — which holds the Windows kernel working-set
+/// lock across the entire 8–13 GB working set for 700–1,280 ms and wipes the active working
+/// set down to ~1.4 GB — the worker trims incrementally via 32 MiB `VirtualUnlock` chunks
+/// with brief yields between chunks (clean file-mapped `MEM_MAPPED` pages first, then large
+/// `MEM_PRIVATE` regions) and stops as soon as the working-set floor or free-RAM recovery
+/// target is reached. Monolithic `K32EmptyWorkingSet` is retained strictly as a last-resort
+/// fallback during genuine emergency OOM (`physical < line / 3`) when incremental trimming
+/// could not recover `line / 2` free.
+///
+/// Cooldown is 90 s after a trim that freed at least 1 GiB, 180 s when it freed less than
+/// 1 GiB (the memory is actively held), and 15 s in emergency low-memory conditions.
+///
+/// **Not while the display driver makes pipelines** ([`quiet`]): for its size the working set
+/// is trimmed only when no pipeline has been made or loaded for a minute and none waits to be;
+/// when the PC is short of memory, after ten seconds of that, or at once below a third of the
+/// line.
 mod trim {
     use super::{GIB, MIB};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Consecutive 1-second samples below `line` required before a non-emergency low-memory trim.
+    pub(super) const SUSTAINED_SHORT_SAMPLES: u32 = 3;
+    /// Free-RAM hysteresis margin (512 MiB) used both to stop an incremental low-memory trim
+    /// once headroom recovers and to prevent re-triggering right at the threshold.
+    pub(super) const HYSTERESIS_BYTES: u64 = 512 * MIB;
+    /// Minimum active working-set floor preserved during non-emergency trims (4 GiB).
+    pub(super) const SOFT_FLOOR_BYTES: u64 = 4 * GIB;
+    /// Emergency floor kept during incremental emergency trims before falling back (2 GiB).
+    pub(super) const EMERGENCY_FLOOR_BYTES: u64 = 2 * GIB;
+    /// Chunk size per `VirtualUnlock` call so no single syscall holds the kernel working-set
+    /// lock long enough to stall active render/title threads.
+    const CHUNK_BYTES: usize = 64 << 20;
+    /// Re-check working set / free RAM after this many bytes of unlocked virtual range.
+    const CHECK_EVERY_BYTES: u64 = 256 << 20;
+    /// Maximum wall-clock duration per incremental trim phase so a pass never stalls for
+    /// 10+ seconds scanning multi-dozen-GiB virtual address spaces.
+    const MAX_PHASE_DURATION: Duration = Duration::from_millis(400);
+    /// Skip small regions (< 1 MiB mapped, < 4 MiB private) that are typically hot.
+    const MIN_MAPPED_REGION: usize = 1 << 20;
+    const MIN_PRIVATE_REGION: usize = 4 << 20;
+    /// Minimum working set required before invoking last-resort `K32EmptyWorkingSet`, so
+    /// shared-VRAM pressure does not repeatedly crush an already-small working set to ~1 GiB.
+    const EMERGENCY_FALLBACK_MIN_WS: u64 = 4 * GIB;
+    /// Normal / low-yield / size / emergency cooldowns in milliseconds.
+    pub(super) const REST_NORMAL_MS: u64 = 90_000;
+    pub(super) const REST_LOW_YIELD_MS: u64 = 180_000;
+    pub(super) const REST_SIZE_MS: u64 = 180_000;
+    pub(super) const REST_EMERGENCY_MS: u64 = 15_000;
+    pub(super) const REST_EMERGENCY_LOW_YIELD_MS: u64 = 60_000;
+    /// Yield threshold below which the longer cooldown applies (1 GiB).
+    const LOW_YIELD_BYTES: u64 = GIB;
+
+    /// Why a trim was triggered.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TrimReason {
+        /// Free physical RAM dropped below `line`.
+        Short { line: u64, emergency: bool },
+        /// Process working set exceeded `line`.
+        Size { line: u64 },
+    }
+
+    /// Snapshot of inputs for a single queued trim job.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TrimJob {
+        reason: TrimReason,
+        physical_before: u64,
+        min_ws: u64,
+    }
+
+    /// Pure trigger / cooldown / hysteresis state machine (no OS calls) so every edge case is
+    /// deterministically unit-testable.
+    #[derive(Debug, Default)]
+    pub(super) struct TrimGate {
+        below_line_streak: u32,
+        need_recovery: bool,
+        last_end_ms: u64,
+        last_gave_bytes: u64,
+    }
+
+    impl TrimGate {
+        pub(super) const fn new() -> Self {
+            Self {
+                below_line_streak: 0,
+                need_recovery: false,
+                last_end_ms: 0,
+                last_gave_bytes: 0,
+            }
+        }
+
+        /// Record completion of a trim pass.
+        pub(super) fn record_complete(&mut self, now_ms: u64, gave_bytes: u64, was_short: bool) {
+            self.last_end_ms = now_ms.max(1);
+            self.last_gave_bytes = gave_bytes;
+            self.below_line_streak = 0;
+            if was_short {
+                self.need_recovery = true;
+            }
+        }
+
+        /// Decide whether a new trim should be dispatched now.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn evaluate(
+            &mut self,
+            now_ms: u64,
+            physical: u64,
+            ws: u64,
+            min_ws: u64,
+            quiet_ms: u64,
+            short_line: Option<u64>,
+            size_line: Option<u64>,
+            busy: bool,
+        ) -> Option<TrimReason> {
+            // Update sustained-pressure streak and recovery hysteresis even while busy or in
+            // cooldown so state stays accurate when the gate re-opens.
+            let mut short_reason = None;
+            if let Some(line) = short_line {
+                if physical >= line.saturating_add(HYSTERESIS_BYTES) {
+                    self.need_recovery = false;
+                }
+                if physical < line {
+                    self.below_line_streak = self.below_line_streak.saturating_add(1);
+                    let emergency = physical < line / 3;
+                    let deep_short = physical < line.saturating_sub(HYSTERESIS_BYTES);
+                    let hysteresis_ok = !self.need_recovery || deep_short || emergency;
+                    let sustained_ok = emergency || self.below_line_streak >= SUSTAINED_SHORT_SAMPLES;
+                    let quiet_ok = emergency || quiet_ms >= 10_000;
+                    if hysteresis_ok && sustained_ok && quiet_ok {
+                        short_reason = Some(TrimReason::Short { line, emergency });
+                    }
+                } else {
+                    self.below_line_streak = 0;
+                }
+            } else {
+                self.below_line_streak = 0;
+                self.need_recovery = false;
+            }
+
+            if busy || (min_ws > 0 && ws <= min_ws) {
+                return None;
+            }
+
+            let reason = if let Some(r) = short_reason {
+                r
+            } else if quiet_ms >= 60_000 {
+                // 1 GiB hysteresis above `min_ws` stops repeated trims right at the floor.
+                let floor = if min_ws > 0 { min_ws.saturating_add(GIB) } else { 0 };
+                let line = size_line.map(|s| s.max(floor)).filter(|line| ws >= *line)?;
+                TrimReason::Size { line }
+            } else {
+                return None;
+            };
+
+            let wait = match reason {
+                TrimReason::Short { emergency: true, .. } => {
+                    if self.last_end_ms != 0 && self.last_gave_bytes < LOW_YIELD_BYTES {
+                        REST_EMERGENCY_LOW_YIELD_MS
+                    } else {
+                        REST_EMERGENCY_MS
+                    }
+                }
+                TrimReason::Short { emergency: false, .. } => rest(self.last_gave_bytes),
+                TrimReason::Size { .. } => rest(self.last_gave_bytes).max(REST_SIZE_MS),
+            };
+            if self.last_end_ms != 0 && now_ms.saturating_sub(self.last_end_ms) < wait {
+                return None;
+            }
+
+            // Reset streak once dispatched so a subsequent cycle must re-confirm pressure.
+            self.below_line_streak = 0;
+            Some(reason)
+        }
+    }
 
     static BUSY: AtomicBool = AtomicBool::new(false);
-    /// When the last one ended (coarse ms; 0: none yet), and what it gave back, bytes.
-    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static GATE: Mutex<TrimGate> = Mutex::new(TrimGate::new());
+
+    /// Persistent background worker mailbox (single thread, coalesced non-blocking dispatch).
+    struct TrimWorker {
+        job: Mutex<Option<TrimJob>>,
+        wake: Condvar,
+    }
+
+    impl TrimWorker {
+        fn new() -> Self {
+            Self { job: Mutex::new(None), wake: Condvar::new() }
+        }
+    }
 
     /// The line in bytes under which memory is short on a PC of `total` bytes; `None`: off.
     pub(super) fn line(total: u64, off: bool, mb: Option<u64>) -> Option<u64> {
@@ -642,13 +803,13 @@ mod trim {
     }
 
     /// The size in bytes over which the process's memory is handed back whatever the PC has
-    /// free, on a PC of `total` bytes: a number of MB, or `auto` (two fifths of the PC's
-    /// memory, 6 GiB at least and 20 at most). `None`: not for its size.
+    /// free, on a PC of `total` bytes: a number of MB, or `auto` (half of the PC's memory,
+    /// 8 GiB at least and 24 GiB at most). `None`: not for its size.
     pub(super) fn set_line(total: u64, off: bool, spec: Option<&str>) -> Option<u64> {
         match spec.map(str::trim) {
             _ if off => None,
             None | Some("") | Some("0") => None,
-            Some("auto") => Some((total / 5 * 2).clamp(6 * GIB, 20 * GIB)),
+            Some("auto") => Some((total / 2).clamp(8 * GIB, 24 * GIB)),
             Some(v) => v.parse::<u64>().ok().filter(|mb| *mb > 0).map(|mb| mb * MIB),
         }
     }
@@ -669,6 +830,37 @@ mod trim {
             None => None,
         };
         (short, size)
+    }
+
+    /// How long after a trim that gave back `gave` bytes the next may come, ms.
+    pub(super) fn rest(gave: u64) -> u64 {
+        if gave < LOW_YIELD_BYTES { REST_LOW_YIELD_MS } else { REST_NORMAL_MS }
+    }
+
+    /// Target working-set floor (bytes) that incremental trimming stops at so we never strip
+    /// the process's active working set down to ~1.4 GB and trigger immediate page-fault storms.
+    pub(super) fn target_working_set(ws: u64, min_ws: u64, reason: TrimReason) -> u64 {
+        let floor = match reason {
+            TrimReason::Size { line } => (line / 4 * 3).max(SOFT_FLOOR_BYTES),
+            TrimReason::Short { emergency: false, .. } => (ws / 2).max(SOFT_FLOOR_BYTES),
+            TrimReason::Short { emergency: true, .. } => EMERGENCY_FLOOR_BYTES,
+        };
+        floor.max(min_ws).min(ws)
+    }
+
+    /// Free physical RAM target (bytes) at which a low-memory trim has recovered enough headroom
+    /// and can stop early (`None` for size-based trims).
+    pub(super) fn recovery_free_target(reason: TrimReason) -> Option<u64> {
+        match reason {
+            TrimReason::Short { line, emergency: false } => Some(line.saturating_add(HYSTERESIS_BYTES)),
+            TrimReason::Short { line, emergency: true } => Some(line),
+            TrimReason::Size { .. } => None,
+        }
+    }
+
+    /// Whether the incremental trim has met its goal and should stop early.
+    pub(super) fn trim_goal_met(ws: u64, free: u64, target_ws: u64, recovery_free: Option<u64>) -> bool {
+        ws <= target_ws || recovery_free.is_some_and(|goal| free >= goal)
     }
 
     /// The two lines here, as the switches give them (read once, and said once).
@@ -705,11 +897,6 @@ mod trim {
         lines
     }
 
-    /// How long after a trim that gave back `gave` bytes the next may come, ms.
-    pub(super) fn rest(gave: u64) -> u64 {
-        if gave < 512 * MIB { 120_000 } else { 30_000 }
-    }
-
     fn working_set() -> u64 {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -719,74 +906,201 @@ mod trim {
         c.WorkingSetSize as u64
     }
 
-    /// Asked once a second with the PC's free and whole memory.
+    /// Incrementally unlock regions of `target_type` (`MEM_MAPPED` or `MEM_PRIVATE`) at least
+    /// `min_region` bytes in `CHUNK_BYTES` pieces, yielding briefly between chunks and stopping
+    /// early as soon as `trim_goal_met` returns true.
+    fn trim_regions(
+        target_type: u32,
+        min_region: usize,
+        target_ws: u64,
+        recovery_free: Option<u64>,
+        deadline: std::time::Instant,
+    ) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery, VirtualUnlock,
+        };
+        let mut at: usize = 0;
+        let mut since_check: u64 = 0;
+        // SAFETY: querying our own address space and calling `VirtualUnlock` on unlocked
+        // committed pages, which per Windows documentation releases them from the working set
+        // without altering their contents.
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            while VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+                let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+                let accessible = (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && info.Protect != 0;
+                if info.State == MEM_COMMIT && info.Type == target_type && size >= min_region && accessible {
+                    let mut piece = base;
+                    let end = base.saturating_add(size);
+                    while piece < end {
+                        let len = (end - piece).min(CHUNK_BYTES);
+                        VirtualUnlock(piece as *mut _, len);
+                        piece = piece.saturating_add(len);
+                        since_check = since_check.saturating_add(len as u64);
+                        std::thread::yield_now();
+                        if since_check >= CHECK_EVERY_BYTES {
+                            since_check = 0;
+                            if trim_goal_met(working_set(), super::physical_free(), target_ws, recovery_free) {
+                                return true;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                return false;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                let Some(next) = base.checked_add(size.max(0x1000)) else { break };
+                at = next;
+            }
+        }
+        trim_goal_met(working_set(), super::physical_free(), target_ws, recovery_free)
+    }
+
+    fn run_trim_job(job: TrimJob) {
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE};
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let began = std::time::Instant::now();
+        // Release idle GPU/PC spare blocks first so committed 64 MiB D3D12 heaps
+        // return to Windows before incremental/emergency working-set trimming runs.
+        crate::pool::release_spares_under_pressure();
+        crate::tiles::reclaim_spare_heaps();
+        let ws_before = working_set();
+        let target_ws = target_working_set(ws_before, job.min_ws, job.reason);
+        let recovery_free = recovery_free_target(job.reason);
+
+        // Phase 1: clean file-mapped regions (e.g., driver shader caches) — free RAM immediately
+        // with zero pagefile writes.
+        let mut met = trim_goal_met(ws_before, super::physical_free(), target_ws, recovery_free);
+        if !met {
+            let deadline = std::time::Instant::now() + MAX_PHASE_DURATION;
+            met = trim_regions(MEM_MAPPED, MIN_MAPPED_REGION, target_ws, recovery_free, deadline);
+        }
+        // Phase 2: large private regions if still above target / still short of RAM.
+        if !met {
+            let deadline = std::time::Instant::now() + MAX_PHASE_DURATION;
+            let _ = trim_regions(MEM_PRIVATE, MIN_PRIVATE_REGION, target_ws, recovery_free, deadline);
+        }
+
+        // Phase 3: last-resort emergency fallback only when critically short of RAM (< line / 3),
+        // incremental trimming could not recover `line / 2` free, and the working set is still
+        // large enough (> 4 GiB) that emptying it meaningfully frees RAM rather than thrashing.
+        let mut used_fallback = false;
+        let mut fallback_ok = true;
+        if let TrimReason::Short { line, emergency: true } = job.reason
+            && super::physical_free() < line / 2
+            && working_set() > EMERGENCY_FALLBACK_MIN_WS.max(job.min_ws)
+        {
+            used_fallback = true;
+            // SAFETY: our own process; emergency fallback to prevent imminent OOM.
+            fallback_ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+        }
+
+        let took = began.elapsed().as_millis();
+        let ws_after = working_set();
+        let free = super::physical_free();
+        let (private, shared) = super::where_memory_is();
+        let gave = free.saturating_sub(job.physical_before);
+        let why = match job.reason {
+            TrimReason::Short { line, emergency } => format!(
+                "the PC ran {}short of memory ({} MB free, under the line of {} MB)",
+                if emergency { "critically " } else { "" },
+                job.physical_before / MIB,
+                line / MIB
+            ),
+            TrimReason::Size { line } => format!(
+                "the process held {} MB, over the line of {} MB (play --keep-memory: left with it)",
+                ws_before / MIB,
+                line / MIB
+            ),
+        };
+        let mode = if used_fallback { "emergency full trim" } else { "incremental trim" };
+        tracing::warn!(
+            target: "victory_gpu::memory",
+            "{why}: the process's memory it does not touch was handed back in {took} ms ({mode}; VICTORY_TRIM=0: not done): \
+             {} -> {} MB in the working set (target {} MB), {} MB free now{}; {} MB private, {} MB of the PC's memory shared with the card in use",
+            ws_before / MIB,
+            ws_after / MIB,
+            target_ws / MIB,
+            free / MIB,
+            if fallback_ok { "" } else { "; Windows refused" },
+            private / MIB,
+            shared / MIB
+        );
+        let now_ms = crate::host::coarse_ms().max(1);
+        let was_short = matches!(job.reason, TrimReason::Short { .. });
+        GATE.lock().unwrap_or_else(|e| e.into_inner()).record_complete(now_ms, gave, was_short);
+        BUSY.store(false, Ordering::Release);
+    }
+
+    fn worker() -> Option<&'static TrimWorker> {
+        static WORKER: OnceLock<Option<&'static TrimWorker>> = OnceLock::new();
+        *WORKER.get_or_init(|| {
+            // Leak one small `TrimWorker` so the persistent background thread can hold a
+            // `&'static TrimWorker` without `Arc` overhead or drop-order issues on exit.
+            let w: &'static TrimWorker = Box::leak(Box::new(TrimWorker::new()));
+            let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || loop {
+                let job = {
+                    let mut guard = w.job.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.take()
+                };
+                if let Some(job) = job {
+                    run_trim_job(job);
+                }
+            });
+            match spawned {
+                Ok(_) => Some(w),
+                Err(error) => {
+                    tracing::warn!(target: "victory_gpu::memory", %error, "no background thread for working-set trimming");
+                    None
+                }
+            }
+        })
+    }
+
+    /// Asked once a second with the PC's free and whole memory. Always non-blocking.
     pub(super) fn look(physical: u64, total: u64) {
+        let (line, set) = asked(total);
+        if line.is_none() && set.is_none() {
+            return;
+        }
         let min_ws = super::WORKING_SET_MIN.load(Ordering::Relaxed);
         let ws = working_set();
-        if min_ws > 0 && ws <= min_ws {
-            return;
-        }
-        let (line, set) = asked(total);
         let quiet = super::quiet();
-        let short = line.filter(|line| physical < *line && (quiet >= 10_000 || physical < *line / 3));
-        // (The process's size is asked for only where the PC is not short already;
-        // 1 GiB hysteresis above `min_ws` stops repeated trims right at the floor.)
-        let large = if short.is_none() && quiet >= 60_000 {
-            let floor = if min_ws > 0 { min_ws.saturating_add(1024 * super::MIB) } else { 0 };
-            set.map(|s| s.max(floor)).filter(|line| ws >= *line)
-        } else {
-            None
-        };
-        if short.is_none() && large.is_none() {
-            return;
-        }
         let now = crate::host::coarse_ms();
-        let last = LAST[0].load(Ordering::Relaxed);
-        let wait = rest(LAST[1].load(Ordering::Relaxed)).max(if short.is_some() { 0 } else { 120_000 });
-        if last != 0 && now.saturating_sub(last) < wait {
+        let busy = BUSY.load(Ordering::Acquire);
+        let reason = GATE.lock().unwrap_or_else(|e| e.into_inner()).evaluate(
+            now,
+            physical,
+            ws,
+            min_ws,
+            quiet,
+            line,
+            set,
+            busy,
+        );
+        let Some(reason) = reason else {
+            return;
+        };
+        if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
-        if BUSY.swap(true, Ordering::Relaxed) {
+        let Some(w) = worker() else {
+            BUSY.store(false, Ordering::Release);
             return;
+        };
+        {
+            let mut guard = w.job.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(TrimJob { reason, physical_before: physical, min_ws });
         }
-        let spawned = std::thread::Builder::new().name("victory-trim".into()).spawn(move || {
-            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let (set, began) = (working_set(), std::time::Instant::now());
-            // SAFETY: our own process; the call takes pages out of its working set and changes
-            // nothing they hold.
-            let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
-            let took = began.elapsed().as_millis();
-            let free = super::physical_free();
-            let (private, shared) = super::where_memory_is();
-            let gave = free.saturating_sub(physical);
-            let why = match (short, large) {
-                (Some(line), _) => {
-                    format!("the PC ran short of memory ({} MB free, under the line of {} MB)", physical / MIB, line / MIB)
-                }
-                (None, Some(line)) => {
-                    format!("the process held {} MB, over the line of {} MB (play --keep-memory: left with it)", set / MIB, line / MIB)
-                }
-                (None, None) => String::new(),
-            };
-            tracing::warn!(
-                target: "victory_gpu::memory",
-                "{why}: the process's memory it does not touch was handed back in {took} ms (VICTORY_TRIM=0: not done): \
-                 {} -> {} MB in the working set, {} MB free now{}; {} MB private, {} MB of the PC's memory shared with the card in use",
-                set / MIB,
-                working_set() / MIB,
-                free / MIB,
-                if ok { "" } else { "; Windows refused" },
-                private / MIB,
-                shared / MIB
-            );
-            LAST[1].store(gave, Ordering::Relaxed);
-            LAST[0].store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
-            BUSY.store(false, Ordering::Relaxed);
-        });
-        if spawned.is_err() {
-            BUSY.store(false, Ordering::Relaxed);
-        }
+        w.wake.notify_one();
     }
 }
 
@@ -1346,35 +1660,172 @@ mod tests {
 
     #[test]
     fn memory_is_short_below_a_tenth_of_the_pc_within_three_and_eight_gib() {
-        use super::trim::{line, rest};
+        use super::trim::{REST_LOW_YIELD_MS, REST_NORMAL_MS, handing_back, line, lines, rest, set_line};
         assert_eq!(line(64 * GIB, false, None), Some(64 * GIB / 10));
         assert_eq!(line(16 * GIB, false, None), Some(3 * GIB));
         assert_eq!(line(128 * GIB, false, None), Some(8 * GIB));
         assert_eq!(line(64 * GIB, false, Some(12_000)), Some(12_000 * MIB));
         assert_eq!(line(64 * GIB, true, Some(12_000)), None);
-        // For its size: not unless asked; `auto` by the PC's memory; a number is MB.
-        use super::trim::set_line;
+        // For its size: not unless asked; `auto` is half of RAM clamped to [8, 24] GiB; a number is MB.
         assert_eq!(set_line(64 * GIB, false, None), None);
         assert_eq!(set_line(64 * GIB, false, Some("0")), None);
-        assert_eq!(set_line(64 * GIB, false, Some("auto")), Some(20 * GIB));
-        assert_eq!(set_line(32 * GIB, false, Some("auto")), Some(32 * GIB / 5 * 2));
-        assert_eq!(set_line(8 * GIB, false, Some("auto")), Some(6 * GIB));
+        assert_eq!(set_line(64 * GIB, false, Some("auto")), Some(24 * GIB));
+        assert_eq!(set_line(32 * GIB, false, Some("auto")), Some(16 * GIB));
+        assert_eq!(set_line(8 * GIB, false, Some("auto")), Some(8 * GIB));
         assert_eq!(set_line(64 * GIB, false, Some(" 24000 ")), Some(24_000 * MIB));
         assert_eq!(set_line(64 * GIB, true, Some("auto")), None);
         // On unless turned off, whatever the PC has installed; and what that turns on.
-        use super::trim::{handing_back, lines};
         assert!(handing_back(None) && handing_back(Some("1")) && handing_back(Some("auto")) && handing_back(Some("")));
         assert!(!handing_back(Some("0")) && !handing_back(Some(" 0 ")));
         assert_eq!(lines(64 * GIB, false, false, None, None), (None, None));
-        assert_eq!(lines(64 * GIB, true, false, None, None), (Some(64 * GIB / 10), Some(20 * GIB)));
-        assert_eq!(lines(16 * GIB, true, false, None, None), (Some(3 * GIB), Some(16 * GIB / 5 * 2)));
+        assert_eq!(lines(64 * GIB, true, false, None, None), (Some(64 * GIB / 10), Some(24 * GIB)));
+        assert_eq!(lines(16 * GIB, true, false, None, None), (Some(3 * GIB), Some(8 * GIB)));
         // A line given outright holds with them off; nothing does with everything off.
         assert_eq!(lines(64 * GIB, false, false, Some(20_000), None), (Some(20_000 * MIB), None));
-        assert_eq!(lines(64 * GIB, false, false, None, Some("auto")), (None, Some(20 * GIB)));
+        assert_eq!(lines(64 * GIB, false, false, None, Some("auto")), (None, Some(24 * GIB)));
         assert_eq!(lines(16 * GIB, true, true, Some(20_000), Some("auto")), (None, None));
-        // A trim that gave back little is not repeated for two minutes.
-        assert_eq!(rest(100 * MIB), 120_000);
-        assert_eq!(rest(4 * GIB), 30_000);
+        // A trim that gave back less than 1 GiB rests 3 minutes; otherwise 90 seconds.
+        assert_eq!(rest(100 * MIB), REST_LOW_YIELD_MS);
+        assert_eq!(rest(509 * MIB), REST_LOW_YIELD_MS);
+        assert_eq!(rest(4 * GIB), REST_NORMAL_MS);
+    }
+
+    #[test]
+    fn trim_gate_requires_sustained_shortage_and_hysteresis_before_retriggering() {
+        use super::trim::{HYSTERESIS_BYTES, REST_LOW_YIELD_MS, TrimGate, TrimReason};
+        let short = Some(3240 * MIB);
+        let size = Some(16 * GIB);
+        let mut gate = TrimGate::new();
+
+        // Transient 1-2 second dips just under 3240 MB do not trigger a trim.
+        assert_eq!(gate.evaluate(1_000, 3183 * MIB, 10 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(gate.evaluate(2_000, 3205 * MIB, 10 * GIB, 0, 20_000, short, size, false), None);
+        // Recovery above the line resets the streak.
+        assert_eq!(gate.evaluate(3_000, 3300 * MIB, 10 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(gate.evaluate(4_000, 3183 * MIB, 10 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(gate.evaluate(5_000, 3183 * MIB, 10 * GIB, 0, 20_000, short, size, false), None);
+        // Third consecutive sample below the line fires a non-emergency short trim.
+        assert_eq!(
+            gate.evaluate(6_000, 3183 * MIB, 10 * GIB, 0, 20_000, short, size, false),
+            Some(TrimReason::Short { line: 3240 * MIB, emergency: false })
+        );
+
+        // While busy, concurrent polls are coalesced (never dispatch a second trim).
+        assert_eq!(gate.evaluate(7_000, 3100 * MIB, 10 * GIB, 0, 20_000, short, size, true), None);
+
+        // Trim completes having freed 509 MiB (< 1 GiB -> 180s cooldown + hysteresis armed).
+        gate.record_complete(7_000, 509 * MIB, true);
+
+        // 55s later, hovering at 3205 MB (within hysteresis) is blocked by cooldown and hysteresis.
+        for t in [60_000, 61_000, 62_000] {
+            assert_eq!(gate.evaluate(t, 3205 * MIB, 8 * GIB, 0, 20_000, short, size, false), None);
+        }
+
+        // Even after 180s cooldown elapses, hovering at 3205 MB without ever recovering above
+        // `line + 512 MiB` (or dropping 512 MiB deeper) does NOT re-trigger thrashing.
+        for t in [7_000 + REST_LOW_YIELD_MS, 8_000 + REST_LOW_YIELD_MS, 9_000 + REST_LOW_YIELD_MS] {
+            assert_eq!(gate.evaluate(t, 3205 * MIB, 8 * GIB, 0, 20_000, short, size, false), None);
+        }
+
+        // Once free RAM genuinely recovers above `line + HYSTERESIS_BYTES`, the gate re-arms.
+        let t_rec = 10_000 + REST_LOW_YIELD_MS;
+        assert_eq!(
+            gate.evaluate(t_rec, 3240 * MIB + HYSTERESIS_BYTES, 8 * GIB, 0, 20_000, short, size, false),
+            None
+        );
+        // Three sustained samples below the line now trigger again.
+        assert_eq!(gate.evaluate(t_rec + 1_000, 3100 * MIB, 8 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(gate.evaluate(t_rec + 2_000, 3100 * MIB, 8 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(
+            gate.evaluate(t_rec + 3_000, 3100 * MIB, 8 * GIB, 0, 20_000, short, size, false),
+            Some(TrimReason::Short { line: 3240 * MIB, emergency: false })
+        );
+    }
+
+    #[test]
+    fn trim_gate_emergency_bypasses_streak_and_uses_short_cooldown() {
+        use super::trim::{REST_EMERGENCY_MS, TrimGate, TrimReason};
+        let short = Some(3240 * MIB);
+        let mut gate = TrimGate::new();
+
+        // Below `line / 3` (< 1080 MiB): fires on the very first sample, even with quiet = 0.
+        assert_eq!(
+            gate.evaluate(1_000, 900 * MIB, 10 * GIB, 0, 0, short, None, false),
+            Some(TrimReason::Short { line: 3240 * MIB, emergency: true })
+        );
+        gate.record_complete(2_000, GIB, true);
+
+        // Blocked during the 15s emergency cooldown, allowed once it elapses.
+        assert_eq!(gate.evaluate(2_000 + REST_EMERGENCY_MS - 1, 900 * MIB, 10 * GIB, 0, 0, short, None, false), None);
+        assert_eq!(
+            gate.evaluate(2_000 + REST_EMERGENCY_MS, 900 * MIB, 10 * GIB, 0, 0, short, None, false),
+            Some(TrimReason::Short { line: 3240 * MIB, emergency: true })
+        );
+    }
+
+    #[test]
+    fn trim_targets_preserve_active_working_set_and_stop_on_recovery() {
+        use super::trim::{
+            EMERGENCY_FLOOR_BYTES, HYSTERESIS_BYTES, SOFT_FLOOR_BYTES, TrimReason, recovery_free_target,
+            target_working_set, trim_goal_met,
+        };
+        // Size trim at 16 GiB line aims for 75% (12 GiB), never wiping down to 1.4 GiB.
+        let size = TrimReason::Size { line: 16 * GIB };
+        assert_eq!(target_working_set(17 * GIB, 0, size), 12 * GIB);
+        assert_eq!(recovery_free_target(size), None);
+
+        // Non-emergency short trim keeps at least half of current WS (and >= 4 GiB), and stops
+        // as soon as free RAM recovers above `line + 512 MiB`.
+        let short = TrimReason::Short { line: 3240 * MIB, emergency: false };
+        assert_eq!(target_working_set(10 * GIB, 0, short), 5 * GIB);
+        assert_eq!(target_working_set(6 * GIB, 0, short), SOFT_FLOOR_BYTES);
+        assert_eq!(target_working_set(10 * GIB, 6 * GIB, short), 6 * GIB);
+        let goal = recovery_free_target(short);
+        assert_eq!(goal, Some(3240 * MIB + HYSTERESIS_BYTES));
+        assert!(!trim_goal_met(8 * GIB, 3500 * MIB, 5 * GIB, goal));
+        assert!(trim_goal_met(8 * GIB, 3240 * MIB + HYSTERESIS_BYTES, 5 * GIB, goal));
+        assert!(trim_goal_met(5 * GIB, 3300 * MIB, 5 * GIB, goal));
+
+        // Emergency short trim uses 2 GiB floor (or `min_ws` if higher).
+        let emerg = TrimReason::Short { line: 3240 * MIB, emergency: true };
+        assert_eq!(target_working_set(10 * GIB, 0, emerg), EMERGENCY_FLOOR_BYTES);
+        assert_eq!(recovery_free_target(emerg), Some(3240 * MIB));
+    }
+
+    #[test]
+    fn trim_gate_enforces_size_cooldown_min_ws_hysteresis_and_deep_shortage_override() {
+        use super::trim::{HYSTERESIS_BYTES, REST_NORMAL_MS, REST_SIZE_MS, TrimGate, TrimReason};
+        let short = Some(3240 * MIB);
+        let size = Some(16 * GIB);
+        let mut gate = TrimGate::new();
+
+        // Working set at 13,028 MB on a 32 GB PC is below the 16 GiB auto size line: no trim.
+        assert_eq!(gate.evaluate(10_000, 5855 * MIB, 13_028 * MIB, 0, 120_000, short, size, false), None);
+
+        // Respects `min_ws + 1 GiB` floor hysteresis even when `size` is lower.
+        assert_eq!(gate.evaluate(11_000, 8 * GIB, 16 * GIB, 16 * GIB, 120_000, short, size, false), None);
+        assert_eq!(
+            gate.evaluate(12_000, 8 * GIB, 17 * GIB, 16 * GIB, 120_000, short, size, false),
+            Some(TrimReason::Size { line: 17 * GIB })
+        );
+        // Size trim completes with high yield (>= 1 GiB), yet size trims still wait 180s.
+        gate.record_complete(13_000, 3 * GIB, false);
+        assert_eq!(gate.evaluate(13_000 + REST_NORMAL_MS, 8 * GIB, 18 * GIB, 0, 120_000, short, size, false), None);
+        assert_eq!(
+            gate.evaluate(13_000 + REST_SIZE_MS, 8 * GIB, 18 * GIB, 0, 120_000, short, size, false),
+            Some(TrimReason::Size { line: 16 * GIB })
+        );
+
+        // Deep shortage (> 512 MiB below line) overrides `need_recovery` once cooldown elapses.
+        gate.record_complete(200_000, 2 * GIB, true);
+        let t = 200_000 + REST_NORMAL_MS;
+        let deep = 3240 * MIB - HYSTERESIS_BYTES - MIB;
+        assert_eq!(gate.evaluate(t, deep, 10 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(gate.evaluate(t + 1_000, deep, 10 * GIB, 0, 20_000, short, size, false), None);
+        assert_eq!(
+            gate.evaluate(t + 2_000, deep, 10 * GIB, 0, 20_000, short, size, false),
+            Some(TrimReason::Short { line: 3240 * MIB, emergency: false })
+        );
     }
 
     #[test]

@@ -308,64 +308,105 @@ impl Bools {
     /// answer.
     fn meet_in(
         &self,
-        at: usize,
+        initial_at: usize,
         work: &mut Vec<u32>,
         budget: &mut usize,
         seen: &mut Meets,
     ) -> bool {
-        // Constants either fail or say nothing.
-        let mut kept = at;
-        for i in at..work.len() {
-            let (b, holds) = (work[i] >> 1, work[i] & 1 != 0);
-            if b > Bool::TRUE.0 {
-                work[kept] = work[i];
-                kept += 1;
-            } else if (b == Bool::TRUE.0) != holds {
+        struct Frame {
+            at: usize,
+            end: usize,
+            before: usize,
+            variable: u32,
+            tried_true: bool,
+        }
+
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut at = initial_at;
+        'descend: loop {
+            // Constants either fail or say nothing.
+            let mut kept = at;
+            let mut failed = false;
+            for i in at..work.len() {
+                let (b, holds) = (work[i] >> 1, work[i] & 1 != 0);
+                if b > Bool::TRUE.0 {
+                    work[kept] = work[i];
+                    kept += 1;
+                } else if (b == Bool::TRUE.0) != holds {
+                    failed = true;
+                    break;
+                }
+            }
+            let leaf_result = if failed {
                 work.truncate(at);
-                return false;
+                Some(false)
+            } else {
+                work.truncate(kept);
+                if kept == at || *budget == 0 {
+                    work.truncate(at);
+                    Some(true)
+                } else {
+                    // As a set: neither order nor repeats change the search.
+                    work[at..].sort_unstable();
+                    let mut end = at + 1;
+                    for i in at + 1..kept {
+                        if work[i] != work[end - 1] {
+                            work[end] = work[i];
+                            end += 1;
+                        }
+                    }
+                    work.truncate(end);
+                    if let Some(&splits) = seen.none.get(&work[at..]) {
+                        let within = splits <= *budget;
+                        *budget = budget.saturating_sub(splits);
+                        work.truncate(at);
+                        Some(!within)
+                    } else {
+                        let before = *budget;
+                        *budget -= 1;
+                        let top = |code: u32| self.nodes[(code >> 1) as usize].0;
+                        let variable = work[at..].iter().map(|&c| top(c)).min().expect("not empty");
+                        for i in at..end {
+                            let (lo, _) = self.split(Bool(work[i] >> 1), variable);
+                            work.push(lo.0 << 1 | work[i] & 1);
+                        }
+                        frames.push(Frame {
+                            at,
+                            end,
+                            before,
+                            variable,
+                            tried_true: false,
+                        });
+                        at = end;
+                        continue 'descend;
+                    }
+                }
+            };
+
+            if leaf_result == Some(true) {
+                work.truncate(initial_at);
+                return true;
             }
-        }
-        work.truncate(kept);
-        if kept == at || *budget == 0 {
-            work.truncate(at);
-            return true;
-        }
-        // As a set: neither order nor repeats change the search.
-        work[at..].sort_unstable();
-        let mut end = at + 1;
-        for i in at + 1..kept {
-            if work[i] != work[end - 1] {
-                work[end] = work[i];
-                end += 1;
+
+            while let Some(frame) = frames.last_mut() {
+                if !frame.tried_true {
+                    frame.tried_true = true;
+                    for i in frame.at..frame.end {
+                        let (_, hi) = self.split(Bool(work[i] >> 1), frame.variable);
+                        work.push(hi.0 << 1 | work[i] & 1);
+                    }
+                    at = frame.end;
+                    continue 'descend;
+                }
+                if seen.none.len() < MAX_MEETS {
+                    seen.none
+                        .insert(work[frame.at..frame.end].into(), frame.before - *budget);
+                }
+                work.truncate(frame.at);
+                frames.pop();
             }
+            return false;
         }
-        work.truncate(end);
-        if let Some(&splits) = seen.none.get(&work[at..]) {
-            let within = splits <= *budget;
-            *budget = budget.saturating_sub(splits);
-            work.truncate(at);
-            return !within;
-        }
-        let before = *budget;
-        *budget -= 1;
-        let top = |code: u32| self.nodes[(code >> 1) as usize].0;
-        let v = work[at..].iter().map(|&c| top(c)).min().expect("not empty");
-        let mut found = false;
-        for value in [false, true] {
-            for i in at..end {
-                let (lo, hi) = self.split(Bool(work[i] >> 1), v);
-                work.push((if value { hi } else { lo }).0 << 1 | work[i] & 1);
-            }
-            if self.meet_in(end, work, budget, seen) {
-                found = true;
-                break;
-            }
-        }
-        if !found && seen.none.len() < MAX_MEETS {
-            seen.none.insert(work[at..end].into(), before - *budget);
-        }
-        work.truncate(at);
-        found
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -375,41 +416,90 @@ impl Bools {
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (v, lo, hi) = self.nodes[b.0 as usize];
-        if v == TERMINAL {
-            return b;
+    fn forget(&mut self, mut b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        struct Branch {
+            key: Bool,
+            variable: u32,
+            high: Bool,
+            low_result: Option<Bool>,
         }
-        if let Some(&r) = memo.get(&b) {
-            return r;
+
+        let mut pending: Vec<Branch> = Vec::new();
+        'descend: loop {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            let mut result = if v == TERMINAL {
+                b
+            } else if let Some(&r) = memo.get(&b) {
+                r
+            } else {
+                pending.push(Branch {
+                    key: b,
+                    variable: v,
+                    high: hi,
+                    low_result: None,
+                });
+                b = lo;
+                continue;
+            };
+            while let Some(branch) = pending.last_mut() {
+                if let Some(low) = branch.low_result {
+                    result = if self.born[branch.variable as usize] >= from {
+                        self.or(low, result)
+                    } else {
+                        self.mk(branch.variable, low, result)
+                    };
+                    memo.insert(branch.key, result);
+                    pending.pop();
+                } else {
+                    branch.low_result = Some(result);
+                    b = branch.high;
+                    continue 'descend;
+                }
+            }
+            return result;
         }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
-        } else {
-            self.mk(v, lo, hi)
-        };
-        memo.insert(b, r);
-        r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (bv, lo, hi) = self.nodes[b.0 as usize];
-        if bv == TERMINAL || bv > v {
-            return b;
+    fn restrict(&mut self, mut b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        struct Branch {
+            key: Bool,
+            variable: u32,
+            high: Bool,
+            low_result: Option<Bool>,
         }
-        if bv == v {
-            return if value { hi } else { lo };
+
+        let mut pending: Vec<Branch> = Vec::new();
+        'descend: loop {
+            let (bv, lo, hi) = self.nodes[b.0 as usize];
+            let mut result = if bv == TERMINAL || bv > v {
+                b
+            } else if bv == v {
+                if value { hi } else { lo }
+            } else if let Some(&r) = memo.get(&b) {
+                r
+            } else {
+                pending.push(Branch {
+                    key: b,
+                    variable: bv,
+                    high: hi,
+                    low_result: None,
+                });
+                b = lo;
+                continue;
+            };
+            while let Some(branch) = pending.last_mut() {
+                if let Some(low) = branch.low_result {
+                    result = self.mk(branch.variable, low, result);
+                    memo.insert(branch.key, result);
+                    pending.pop();
+                } else {
+                    branch.low_result = Some(result);
+                    b = branch.high;
+                    continue 'descend;
+                }
+            }
+            return result;
         }
-        if let Some(&r) = memo.get(&b) {
-            return r;
-        }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
-        let r = self.mk(bv, l, h);
-        memo.insert(b, r);
-        r
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
@@ -2046,5 +2136,89 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn deep_bdd_forget_restrict_meet_do_not_overflow_stack() {
+        // Run on a 512 KiB stack (half of Windows' 1 MiB default) to prove
+        // iterative traversal handles 4,096-level BDD chains safely.
+        let handle = std::thread::Builder::new()
+            .name("deep_bdd_stack_safety".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 4_096;
+                let mut bools = Bools::new();
+                let atoms: Vec<Bool> = (0..DEPTH)
+                    .map(|i| bools.atom(Atom::Lane(Value(i as u32)), i))
+                    .collect();
+
+                let mut conj = Bool::TRUE;
+                let mut conj_prefix = Bool::TRUE;
+                let mut conj_half = Bool::TRUE;
+                for i in (0..DEPTH).rev() {
+                    conj = bools.and(atoms[i], conj);
+                    if i < DEPTH - 1 {
+                        conj_prefix = bools.and(atoms[i], conj_prefix);
+                    }
+                    if i < DEPTH / 2 {
+                        conj_half = bools.and(atoms[i], conj_half);
+                    }
+                }
+
+                let mut disj = Bool::FALSE;
+                let mut disj_prefix = Bool::FALSE;
+                for i in (0..DEPTH).rev() {
+                    disj = bools.or(atoms[i], disj);
+                    if i < DEPTH - 1 {
+                        disj_prefix = bools.or(atoms[i], disj_prefix);
+                    }
+                }
+                assert!(!bools.overflow);
+
+                // restrict at the deepest variable (level DEPTH - 1)
+                let last_var = (DEPTH - 1) as u32;
+                assert_eq!(
+                    bools.restrict(conj, last_var, true, &mut Map::default()),
+                    conj_prefix
+                );
+                assert_eq!(
+                    bools.restrict(conj, last_var, false, &mut Map::default()),
+                    Bool::FALSE
+                );
+                assert_eq!(
+                    bools.restrict(disj, last_var, true, &mut Map::default()),
+                    Bool::TRUE
+                );
+                assert_eq!(
+                    bools.restrict(disj, last_var, false, &mut Map::default()),
+                    disj_prefix
+                );
+
+                // forget across deep chains
+                assert_eq!(
+                    bools.forget(conj, DEPTH / 2, &mut Map::default()),
+                    conj_half
+                );
+                assert_eq!(bools.forget(conj, 0, &mut Map::default()), Bool::TRUE);
+                assert_eq!(
+                    bools.forget(disj, DEPTH / 2, &mut Map::default()),
+                    Bool::TRUE
+                );
+
+                // meet_in (satisfiable, unsatisfiable with Meets memoization, and budget exhaustion)
+                assert!(bools.meet(&[(conj, true)]));
+                let mut seen = Meets::default();
+                assert!(!bools.meet_seen(&[(conj, true), (atoms[DEPTH - 1], false)], &mut seen));
+                assert!(!seen.none.is_empty());
+                assert!(!bools.meet_seen(&[(conj, true), (atoms[DEPTH - 1], false)], &mut seen));
+                assert!(!bools.meet(&[(disj, false), (atoms[DEPTH - 1], true)]));
+                assert!(bools.meet_within(
+                    &[(conj, true), (atoms[DEPTH - 1], false)],
+                    100,
+                    &mut Meets::default(),
+                ));
+            })
+            .expect("spawn deep_bdd_stack_safety thread");
+        handle.join().expect("deep_bdd_stack_safety thread panicked");
     }
 }

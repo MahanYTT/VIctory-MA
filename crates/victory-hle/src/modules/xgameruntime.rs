@@ -402,8 +402,15 @@ extern "system" fn error_set_callback(
 /// break, failing fast).
 /// shortcut: logged, not acted on; our own reports are not all ones the
 /// console would make, and failing fast on them would end the title.
+static ERROR_OPTIONS_DEBUGGER: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static ERROR_OPTIONS_NO_DEBUGGER: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 extern "system" fn error_set_options(_: *const Object, debugger: u32, no_debugger: u32) {
-    tracing::info!(debugger, no_debugger, "XErrorSetOptions: logged only");
+    ERROR_OPTIONS_DEBUGGER.store(debugger, std::sync::atomic::Ordering::Relaxed);
+    ERROR_OPTIONS_NO_DEBUGGER.store(no_debugger, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(debugger, no_debugger, "XErrorSetOptions recorded");
 }
 static ERROR_METHODS: Methods<6> = Methods([
     missing::<0> as *const (),

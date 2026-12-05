@@ -222,9 +222,17 @@ unsafe impl Sync for SectionView {}
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
 /// (nothing was asked of the host), with the host's error if it refused.
-pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+fn aligned_range(start: u64, len: u64) -> Option<(u64, u64, u64)> {
     let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let end = start.checked_add(len.max(1))?.checked_next_multiple_of(K64 as u64)?;
+    let bytes = end.checked_sub(at)?;
+    Some((at, end, bytes))
+}
+
+pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let Some((at, _, bytes)) = aligned_range(start, len) else {
+        return Err(None);
+    };
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
@@ -368,7 +376,11 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, O
     // A section made with `SEC_COMMIT`: the whole section is the heap, and `at` is where the run
     // shows it (the views of a run follow one another in memory and in the section alike).
     if let Some(heap) = section_heap(device, &stretch) {
-        return Ok((heap, None, run_offset + (at - first as u64)));
+        let offset = at
+            .checked_sub(first as u64)
+            .and_then(|delta| run_offset.checked_add(delta))
+            .ok_or_else(|| (NoDirect::NotOpenable, "offset outside run".to_owned()))?;
+        return Ok((heap, None, offset));
     }
     let run_section = stretch.section as usize;
     let original_section = stretch.original_section;
@@ -408,9 +420,9 @@ fn forget_regions(at: usize, len: usize) {
 /// reason a copy must be made and what the registry said.
 fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
-    let at = start & !(K64 as u64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
-    let bytes = end - at;
+    let Some((at, end, bytes)) = aligned_range(start, len) else {
+        return Err((NoDirect::NotOpenable, "aligned range overflow".to_owned()));
+    };
     let (heap, keep, offset) = region_for(device, at, end)?;
     let buffer = match place(device, &heap, offset, bytes) {
         Ok(buffer) => buffer,
@@ -426,8 +438,7 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
 /// placed over it, with the in-place byte cap and the refusals counted.
 fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     use crate::residency::NoDirect;
-    let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let (at, _, bytes) = aligned_range(start, len)?;
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most()
         && !committed_run(at as usize, bytes as usize)
     {

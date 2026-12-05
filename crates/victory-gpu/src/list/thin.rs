@@ -108,6 +108,393 @@ pub(crate) fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
 
+/// Maximum root parameters tracked per shader side (D3D12 limit: 64 dwords).
+const ROOT_PARAMS: usize = 64;
+/// Maximum 32-bit constants tracked per root parameter.
+const MAX_CACHED_CONSTANTS: usize = 64;
+/// Maximum descriptor heaps tracked inline (D3D12 allows at most 2 shader-visible heaps).
+const MAX_CACHED_HEAPS: usize = 4;
+/// Maximum viewport payload bytes cached (16 D3D12 viewports).
+const MAX_CACHED_VIEWPORT_BYTES: usize = 16 * size_of::<D3D12_VIEWPORT>();
+/// Maximum scissor payload bytes cached (16 D3D12 scissor rects).
+const MAX_CACHED_SCISSOR_BYTES: usize = 16 * size_of::<RECT>();
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RootKind {
+    #[default]
+    None,
+    Table,
+    View,
+    Constants,
+}
+
+/// Bitmask covering `len` 32-bit root constants starting at `offset` (`offset + len <= 64`).
+#[inline]
+fn const_mask(offset: usize, len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else if len == MAX_CACHED_CONSTANTS {
+        u64::MAX
+    } else {
+        ((1u64 << len) - 1) << offset
+    }
+}
+
+/// Shadow of one root-parameter table (graphics or compute) on a thin list.
+struct RootSide {
+    known: u64,
+    kind: [RootKind; ROOT_PARAMS],
+    value: [u64; ROOT_PARAMS],
+    const_known: [u64; ROOT_PARAMS],
+    constants: Option<Box<[[u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]>>,
+}
+
+impl Default for RootSide {
+    fn default() -> Self {
+        Self {
+            known: 0,
+            kind: [RootKind::None; ROOT_PARAMS],
+            value: [0; ROOT_PARAMS],
+            const_known: [0; ROOT_PARAMS],
+            constants: None,
+        }
+    }
+}
+
+impl RootSide {
+    #[inline]
+    fn clear(&mut self) {
+        self.known = 0;
+    }
+
+    #[inline]
+    fn set_word(&mut self, kind: RootKind, slot: u32, value: u64) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        if self.known & bit != 0 && self.kind[s] == kind && self.value[s] == value {
+            return false;
+        }
+        self.kind[s] = kind;
+        self.value[s] = value;
+        self.known |= bit;
+        true
+    }
+
+    /// Fast path for single-dword root constant updates (`Set*Root32BitConstant`).
+    #[inline]
+    fn set_constant(&mut self, slot: u32, offset: u32, value: u32) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        let off = offset as usize;
+        if off >= MAX_CACHED_CONSTANTS {
+            self.known &= !bit;
+            return true;
+        }
+        let cbit = 1u64 << off;
+        let was_consts = self.known & bit != 0 && self.kind[s] == RootKind::Constants;
+        let table = self.constants.get_or_insert_with(|| Box::new([[0u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]));
+        if was_consts && (self.const_known[s] & cbit != 0) && table[s][off] == value {
+            return false;
+        }
+        if !was_consts {
+            self.const_known[s] = 0;
+        }
+        table[s][off] = value;
+        self.const_known[s] |= cbit;
+        self.kind[s] = RootKind::Constants;
+        self.known |= bit;
+        true
+    }
+
+    fn set_constants(&mut self, slot: u32, offset: u32, values: &[u32]) -> bool {
+        let s = slot as usize;
+        if s >= ROOT_PARAMS {
+            return true;
+        }
+        let bit = 1u64 << s;
+        let off = offset as usize;
+        let Some(end) = off.checked_add(values.len()) else {
+            self.known &= !bit;
+            return true;
+        };
+        if end > MAX_CACHED_CONSTANTS {
+            self.known &= !bit;
+            return true;
+        }
+        let mask = const_mask(off, values.len());
+        let was_consts = self.known & bit != 0 && self.kind[s] == RootKind::Constants;
+        let table = self.constants.get_or_insert_with(|| Box::new([[0u32; MAX_CACHED_CONSTANTS]; ROOT_PARAMS]));
+        let buf = &mut table[s];
+        if was_consts && (self.const_known[s] & mask == mask) && buf[off..end] == *values {
+            return false;
+        }
+        if !was_consts {
+            self.const_known[s] = 0;
+        }
+        buf[off..end].copy_from_slice(values);
+        self.const_known[s] |= mask;
+        self.kind[s] = RootKind::Constants;
+        self.known |= bit;
+        true
+    }
+}
+
+/// Shadow of a thin list's guest-recorded state across piece splits, cleared
+/// on list reset / `ClearState` / abandon.
+struct FrontState {
+    pipeline: Option<u64>,
+    topology: Option<u32>,
+    stencil_ref: Option<u32>,
+    depth_bounds: Option<(u64, u64)>,
+    sample_mask: Option<u64>,
+    blend_factor: Option<Option<[u32; 4]>>,
+    heaps_set: bool,
+    heaps_len: u8,
+    heaps: [usize; MAX_CACHED_HEAPS],
+    viewports_set: bool,
+    viewports_len: u16,
+    viewports: [u8; MAX_CACHED_VIEWPORT_BYTES],
+    scissors_set: bool,
+    scissors_len: u16,
+    scissors: [u8; MAX_CACHED_SCISSOR_BYTES],
+    index: Option<IndexView>,
+    vertex_known: u32,
+    vertex: [VertexView; 32],
+    roots: [RootSide; 2],
+}
+
+impl Default for FrontState {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            topology: None,
+            stencil_ref: None,
+            depth_bounds: None,
+            sample_mask: None,
+            blend_factor: None,
+            heaps_set: false,
+            heaps_len: 0,
+            heaps: [0; MAX_CACHED_HEAPS],
+            viewports_set: false,
+            viewports_len: 0,
+            viewports: [0; MAX_CACHED_VIEWPORT_BYTES],
+            scissors_set: false,
+            scissors_len: 0,
+            scissors: [0; MAX_CACHED_SCISSOR_BYTES],
+            index: None,
+            vertex_known: 0,
+            vertex: [VertexView::default(); 32],
+            roots: [RootSide::default(), RootSide::default()],
+        }
+    }
+}
+
+impl FrontState {
+    fn clear(&mut self) {
+        self.pipeline = None;
+        self.topology = None;
+        self.stencil_ref = None;
+        self.depth_bounds = None;
+        self.sample_mask = None;
+        self.blend_factor = None;
+        self.heaps_set = false;
+        self.heaps_len = 0;
+        self.viewports_set = false;
+        self.viewports_len = 0;
+        self.scissors_set = false;
+        self.scissors_len = 0;
+        self.index = None;
+        self.vertex_known = 0;
+        self.roots[0].clear();
+        self.roots[1].clear();
+    }
+
+    #[inline]
+    fn set_pipeline_known(&mut self, pipeline: u64) {
+        self.pipeline = Some(pipeline);
+    }
+
+    #[inline]
+    fn invalidate_pipeline(&mut self) {
+        self.pipeline = None;
+    }
+
+    #[inline]
+    fn pipeline(&mut self, pipeline: u64) -> bool {
+        if self.pipeline == Some(pipeline) {
+            return false;
+        }
+        self.pipeline = Some(pipeline);
+        true
+    }
+
+    #[inline]
+    fn topology(&mut self, v: u32) -> bool {
+        if self.topology == Some(v) {
+            return false;
+        }
+        self.topology = Some(v);
+        true
+    }
+
+    #[inline]
+    fn stencil_ref(&mut self, v: u32) -> bool {
+        if self.stencil_ref == Some(v) {
+            return false;
+        }
+        self.stencil_ref = Some(v);
+        true
+    }
+
+    #[inline]
+    fn depth_bounds(&mut self, min_bits: u64, max_bits: u64) -> bool {
+        let pair = (min_bits, max_bits);
+        if self.depth_bounds == Some(pair) {
+            return false;
+        }
+        self.depth_bounds = Some(pair);
+        true
+    }
+
+    #[inline]
+    fn sample_mask(&mut self, mask: u64) -> bool {
+        if self.sample_mask == Some(mask) {
+            return false;
+        }
+        self.sample_mask = Some(mask);
+        true
+    }
+
+    #[inline]
+    fn table(&mut self, compute: bool, slot: u32, handle: u64) -> bool {
+        self.roots[usize::from(compute)].set_word(RootKind::Table, slot, handle)
+    }
+
+    #[inline]
+    fn view(&mut self, compute: bool, slot: u32, address: u64) -> bool {
+        self.roots[usize::from(compute)].set_word(RootKind::View, slot, address)
+    }
+
+    #[inline]
+    fn constant(&mut self, compute: bool, slot: u32, offset: u32, value: u32) -> bool {
+        self.roots[usize::from(compute)].set_constant(slot, offset, value)
+    }
+
+    #[inline]
+    fn constants(&mut self, compute: bool, slot: u32, offset: u32, values: &[u32]) -> bool {
+        self.roots[usize::from(compute)].set_constants(slot, offset, values)
+    }
+
+    #[inline]
+    fn blend_factor(&mut self, bits: Option<[u32; 4]>) -> bool {
+        if self.blend_factor == Some(bits) {
+            return false;
+        }
+        self.blend_factor = Some(bits);
+        true
+    }
+
+    fn heaps(&mut self, items: &[This]) -> bool {
+        let len = items.len();
+        let Some(cached_len) = u8::try_from(len).ok().filter(|_| len <= MAX_CACHED_HEAPS) else {
+            self.heaps_set = false;
+            return true;
+        };
+        if self.heaps_set
+            && self.heaps_len == cached_len
+            && self.heaps[..len].iter().zip(items).all(|(&a, &b)| a == b as usize)
+        {
+            return false;
+        }
+        for (dst, &src) in self.heaps[..len].iter_mut().zip(items) {
+            *dst = src as usize;
+        }
+        self.heaps_len = cached_len;
+        self.heaps_set = true;
+        true
+    }
+
+    #[inline]
+    fn viewports(&mut self, bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        let Some(cached_len) = u16::try_from(len).ok().filter(|_| len <= MAX_CACHED_VIEWPORT_BYTES) else {
+            self.viewports_set = false;
+            return true;
+        };
+        if self.viewports_set && self.viewports_len == cached_len && &self.viewports[..len] == bytes {
+            return false;
+        }
+        self.viewports[..len].copy_from_slice(bytes);
+        self.viewports_len = cached_len;
+        self.viewports_set = true;
+        true
+    }
+
+    #[inline]
+    fn scissors(&mut self, bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        let Some(cached_len) = u16::try_from(len).ok().filter(|_| len <= MAX_CACHED_SCISSOR_BYTES) else {
+            self.scissors_set = false;
+            return true;
+        };
+        if self.scissors_set && self.scissors_len == cached_len && &self.scissors[..len] == bytes {
+            return false;
+        }
+        self.scissors[..len].copy_from_slice(bytes);
+        self.scissors_len = cached_len;
+        self.scissors_set = true;
+        true
+    }
+
+    #[inline]
+    fn index_buffer(&mut self, view: Option<IndexView>) -> bool {
+        let v = view.unwrap_or_default();
+        if self.index == Some(v) {
+            return false;
+        }
+        self.index = Some(v);
+        true
+    }
+
+    fn vertex_buffers(&mut self, start: u32, count: u32, views: Option<&[VertexView]>) -> bool {
+        let first = start as usize;
+        if count == 0 || first >= self.vertex.len() {
+            return false;
+        }
+        let n = (count as usize).min(self.vertex.len() - first);
+        let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
+        match views {
+            Some(slice) => {
+                if slice.len() < n {
+                    self.vertex_known &= !mask;
+                    return true;
+                }
+                if self.vertex_known & mask == mask && self.vertex[first..first + n] == slice[..n] {
+                    return false;
+                }
+                self.vertex[first..first + n].copy_from_slice(&slice[..n]);
+                self.vertex_known |= mask;
+                true
+            }
+            None => {
+                let empty = VertexView::default();
+                if self.vertex_known & mask == mask && self.vertex[first..first + n].iter().all(|v| *v == empty) {
+                    return false;
+                }
+                self.vertex[first..first + n].fill(empty);
+                self.vertex_known |= mask;
+                true
+            }
+        }
+    }
+}
+
 /// What a title list keeps: the recording being written and the words of it
 /// not handed over yet.
 #[derive(Default)]
@@ -118,8 +505,12 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
-    /// Where in `words` the call [`Self::put`] wrote last begins.
-    last: Option<usize>,
+    /// Last observed value of [`coalesce`]; flips clear [`Self::state`].
+    cache_seen: bool,
+    /// Shadow of guest state for eliding redundant state calls.
+    state: FrontState,
+    /// Redundant state calls elided since the last batched flush into [`REPEATS`].
+    repeats: u64,
 }
 
 impl Drop for Front {
@@ -158,6 +549,69 @@ fn free_unreplayed(stream: &[u64]) {
 }
 
 impl Front {
+    /// Flushes locally counted elided calls into [`REPEATS`] in one atomic op.
+    #[inline]
+    fn flush_repeats(&mut self) {
+        if self.repeats != 0 {
+            REPEATS.fetch_add(self.repeats, Relaxed);
+            self.repeats = 0;
+        }
+    }
+
+    #[inline]
+    fn sync_state_cache(&mut self) -> bool {
+        let now = coalesce();
+        if now != self.cache_seen {
+            self.state.clear();
+            self.cache_seen = now;
+        }
+        now
+    }
+
+    /// Updates [`Self::state`] for a plain command and returns `true` when the
+    /// call is redundant and may be left out of the stream.
+    #[inline]
+    fn elide_plain(&mut self, op: u64, args: &[u64]) -> bool {
+        if op == RESET || op == plain_op::CLEAR_STATE {
+            self.state.clear();
+            if self.sync_state_cache()
+                && let Some(&p) = args.first()
+            {
+                self.state.set_pipeline_known(p);
+            }
+            return false;
+        }
+        if op == MIRROR_FRAME {
+            self.state.invalidate_pipeline();
+            return false;
+        }
+        if op > plain_op::SET_PIPELINE && op != plain_op::SAMPLE_MASK {
+            return false;
+        }
+        if !self.sync_state_cache() {
+            return false;
+        }
+        let changed = match op {
+            plain_op::TOPOLOGY => args.first().is_none_or(|&v| self.state.topology(v as u32)),
+            plain_op::STENCIL_REF => args.first().is_none_or(|&v| self.state.stencil_ref(v as u32)),
+            plain_op::DEPTH_BOUNDS => args.get(1).is_none_or(|&max| self.state.depth_bounds(args[0], max)),
+            plain_op::COMPUTE_TABLE => args.get(1).is_none_or(|&h| self.state.table(true, args[0] as u32, h)),
+            plain_op::GRAPHICS_TABLE => args.get(1).is_none_or(|&h| self.state.table(false, args[0] as u32, h)),
+            plain_op::COMPUTE_CONSTANT => args
+                .get(2)
+                .is_none_or(|&off| self.state.constant(true, args[0] as u32, off as u32, args[1] as u32)),
+            plain_op::GRAPHICS_CONSTANT => args
+                .get(2)
+                .is_none_or(|&off| self.state.constant(false, args[0] as u32, off as u32, args[1] as u32)),
+            plain_op::COMPUTE_VIEW => args.get(1).is_none_or(|&a| self.state.view(true, args[0] as u32, a)),
+            plain_op::GRAPHICS_VIEW => args.get(1).is_none_or(|&a| self.state.view(false, args[0] as u32, a)),
+            plain_op::SET_PIPELINE => args.first().is_none_or(|&p| self.state.pipeline(p)),
+            plain_op::SAMPLE_MASK => args.first().is_none_or(|&m| self.state.sample_mask(m)),
+            _ => true,
+        };
+        !changed
+    }
+
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
@@ -168,12 +622,16 @@ impl Front {
         }
         free_unreplayed(&self.words);
         self.words.clear();
-        self.last = None;
+        self.state.clear();
+        self.flush_repeats();
     }
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() < CHUNK + 256 {
+            self.words = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        }
         let recording = Arc::new(Recording::new(kind));
         {
             let mut live = held(&LIVE);
@@ -229,12 +687,12 @@ impl Front {
 
     /// Translates what was written just now, here ([`Self::here`]).
     fn run_here(&mut self) {
+        self.flush_repeats();
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
-        self.last = None;
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
-            op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
+            op == plain_op::DRAW || op == plain_op::DRAW_INDEXED || op == plain_op::EXECUTE_INDIRECT
         });
         STATS[4].fetch_add(u64::from(draw), Relaxed);
         recording.translate_one(words);
@@ -245,11 +703,22 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if coalesce() && repeats(&self.words, self.last, op, args) {
-            REPEATS.fetch_add(1, Relaxed);
+        if self.elide_plain(op, args) {
+            self.repeats += 1;
             return;
         }
-        self.last = Some(self.words.len());
+        const MAX_PAYLOAD_WORDS: usize = if (u64::MAX >> 16) < usize::MAX as u64 {
+            (u64::MAX >> 16) as usize
+        } else {
+            usize::MAX
+        };
+        if args.len() > MAX_PAYLOAD_WORDS {
+            return;
+        }
+        let Some(total) = args.len().checked_add(1) else {
+            return;
+        };
+        self.words.reserve(total);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -264,20 +733,49 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.last = None;
-        self.words.push(0);
-        self.words.extend_from_slice(args);
+        const MAX_PAYLOAD_WORDS: usize = if (u64::MAX >> 16) < usize::MAX as u64 {
+            (u64::MAX >> 16) as usize
+        } else {
+            usize::MAX
+        };
+        let mut payload_words = args.len();
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
+            let Some(next) = payload_words.checked_add(blob.len().div_ceil(8)) else {
+                return;
             };
+            payload_words = next;
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
+        if payload_words > MAX_PAYLOAD_WORDS {
+            return;
+        }
+        let Some(total) = payload_words.checked_add(1) else {
+            return;
+        };
+        let at = self.words.len();
+        self.words.reserve(total);
+        // SAFETY: `reserve(total)` guarantees `capacity >= at + total`; we write
+        // every word in `at..at + total` (header, `args`, and each blob's words
+        // with trailing padding zeroed before `copy_nonoverlapping`) before
+        // updating `len` to `at + total`.
+        unsafe {
+            let base = self.words.as_mut_ptr().add(at);
+            base.write(op | (payload_words as u64) << 16);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), base.add(1), args.len());
+            let mut cursor = 1 + args.len();
+            for blob in blobs {
+                let n_bytes = blob.len();
+                if n_bytes == 0 {
+                    continue;
+                }
+                let n_words = n_bytes.div_ceil(8);
+                if n_bytes & 7 != 0 {
+                    base.add(cursor + n_words - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), base.add(cursor).cast::<u8>(), n_bytes);
+                cursor += n_words;
+            }
+            self.words.set_len(at + total);
+        }
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -286,13 +784,13 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.flush_repeats();
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
-        self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -408,30 +906,85 @@ impl Recording {
     /// Unblocks any threads waiting in [`Self::wait`] or [`Self::caught_up`]
     /// if a translation worker panics while draining this recording.
     fn abort_after_panic(&self) {
-        let mut inner = held(&self.inner);
-        inner.scheduled = false;
-        inner.translated = inner.handed;
-        inner.closed = true;
-        self.done.store(true, Release);
-        self.moved.notify_all();
+        let back = {
+            let mut inner = held(&self.inner);
+            inner.scheduled = false;
+            inner.translated = inner.handed;
+            let back = std::mem::replace(&mut inner.back, 0);
+            inner.closed = true;
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            back
+        };
+        if back != 0 {
+            super::close(back as This);
+            crate::object::release(back as This);
+        }
     }
 
-    /// Translates what there is.
+    /// Translates what there is, popping subsequent chunks under the same
+    /// lock that records completion and flushing [`STATS`] once per run.
     fn run(&self) {
-        loop {
-            let (chunk, back) = {
-                let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
-                    return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+        let (mut chunk, back) = {
+            let mut inner = held(&self.inner);
+            let Some(chunk) = inner.chunks.pop_front() else {
+                inner.scheduled = false;
+                return;
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
+            }
+            (chunk, inner.back as This)
+        };
+        let (mut total_calls, mut total_us) = (0u64, 0u64);
+        loop {
+            let (calls, us, closed) = self.translate_chunk(back, &chunk);
+            total_calls += calls;
+            total_us += us;
+            let (next_chunk, finished) = {
+                let mut inner = held(&self.inner);
+                inner.kept.push(chunk);
+                inner.translated += 1;
+                if inner.waiters > 0 {
+                    self.moved.notify_all();
+                }
+                #[cfg(feature = "diagnostics")]
+                if repeat::on() {
+                    inner.us += us;
+                }
+                let finished = if closed {
+                    inner.closed = true;
+                    let kept = std::mem::take(&mut inner.kept);
+                    crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    let rec_us = std::mem::take(&mut inner.us);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let rec_us = 0u64;
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    Some((kept, rec_us))
+                } else {
+                    None
+                };
+                let next = inner.chunks.pop_front();
+                if next.is_none() {
+                    inner.scheduled = false;
+                }
+                (next, finished)
+            };
+            if let Some((kept, rec_us)) = finished {
+                self.finish_closed(kept, rec_us);
+            }
+            match next_chunk {
+                Some(next) => chunk = next,
+                None => break,
+            }
+        }
+        if total_calls != 0 {
+            STATS[0].fetch_add(total_calls, Relaxed);
+        }
+        if total_us != 0 {
+            STATS[1].fetch_add(total_us, Relaxed);
         }
     }
 
@@ -460,8 +1013,9 @@ impl Recording {
         self.translated(words, closed, false);
     }
 
-    /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    /// Translates one stream chunk and returns `(calls, elapsed_us, closed)`.
+    #[inline]
+    fn translate_chunk(&self, back: This, stream: &[u64]) -> (u64, u64, bool) {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
@@ -469,7 +1023,27 @@ impl Recording {
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
-        let us = began.elapsed().as_micros() as u64;
+        (calls, began.elapsed().as_micros() as u64, closed)
+    }
+
+    /// Post-lock cleanup once a recording has translated its closing chunk.
+    fn finish_closed(&self, kept: Vec<Vec<u64>>, _us: u64) {
+        #[cfg(feature = "diagnostics")]
+        if repeat::on() {
+            repeat::closed(&kept, _us);
+        }
+        give_back(kept);
+        STATS[2].fetch_add(1, Relaxed);
+        // (Not in the tests, which have no line.)
+        #[cfg(test)]
+        let _ = crate::queue::line_moved;
+        #[cfg(not(test))]
+        crate::queue::line_moved();
+    }
+
+    /// [`translate`] of a stream, counted; whether it closed the list.
+    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let (calls, us, closed) = self.translate_chunk(back, stream);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -495,20 +1069,12 @@ impl Recording {
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
             let us = std::mem::take(&mut inner.us);
+            #[cfg(not(feature = "diagnostics"))]
+            let us = 0u64;
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
-            #[cfg(feature = "diagnostics")]
-            if repeat::on() {
-                repeat::closed(&kept, us);
-            }
-            give_back(kept);
-            STATS[2].fetch_add(1, Relaxed);
-            // (Not in the tests, which have no line.)
-            #[cfg(test)]
-            let _ = crate::queue::line_moved;
-            #[cfg(not(test))]
-            crate::queue::line_moved();
+            self.finish_closed(kept, us);
         }
     }
 }
@@ -519,7 +1085,7 @@ impl Drop for Recording {
         for chunk in &inner.chunks {
             free_unreplayed(chunk);
         }
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)));
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -531,7 +1097,7 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
@@ -682,30 +1248,26 @@ impl Word for f32 {
     }
 }
 
-/// Whether a state call written again right after itself is left out of the
-/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+/// Whether repeated state calls are left out of the stream: follows
+/// `VICTORY_THIN_COALESCE` when explicitly set (`0` or empty turns it off),
+/// and otherwise follows `VICTORY_STATE_CACHE` (`crate::rootcache::on()`).
+#[inline]
 fn coalesce() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var_os("VICTORY_THIN_COALESCE").map(|v| match v.to_str() {
+            Some(s) => {
+                let trimmed = s.trim_ascii();
+                !trimmed.is_empty() && trimmed != "0"
+            }
+            None => !v.is_empty(),
+        })
+    });
+    explicit.unwrap_or_else(crate::rootcache::on)
 }
 
 /// Calls left out as repeats since the last line of the log.
 static REPEATS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether the call `op` with `args` is the one that begins at `last` in
-/// `words` once more, with nothing written since, and run twice in a row it
-/// does what it does run once: true of the plain ops up to `SET_PIPELINE`
-/// (root arguments, the pipeline, topology, stencil reference, depth
-/// bounds). Draws, dispatches, copies, writes and waits behind them do their
-/// work each time and are never left out.
-fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
-    op <= Plain::SET_PIPELINE as u64
-        && last.is_some_and(|at| {
-            words.len() == at + 1 + args.len()
-                && words[at] == op | (args.len() as u64) << 16
-                && words[at + 1..] == *args
-        })
-}
 
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later.
@@ -714,6 +1276,11 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        #[allow(dead_code, non_upper_case_globals)]
+        mod plain_op {
+            use super::Plain;
+            $(pub(super) const $op: u64 = Plain::$op as u64;)*
+        }
         $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -721,11 +1288,15 @@ macro_rules! plain {
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
-                $(n if n == Plain::$op as u64 => {
-                    let mut words = w.iter();
-                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
-                    let _ = words;
-                    $was(list $(, $a)*);
+                $(plain_op::$op => {
+                    if let [$($a),*, ..] = *w {
+                        $was(list $(, Word::unword($a))*);
+                    } else {
+                        let mut words = w.iter();
+                        $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
+                        let _ = words;
+                        $was(list $(, $a)*);
+                    }
                 })*
                 _ => return false,
             }
@@ -840,21 +1411,60 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     Ok(())
 }
 
-/// The bytes of `count` things at `items` (none if null).
-fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
-    if items.is_null() || count == 0 {
-        return &[];
+/// The bytes of `count` things at `items`, or `None` if `items` is null when
+/// `count > 0` or `count * size_of::<T>()` overflows `isize::MAX`.
+#[inline]
+fn try_bytes_of<'a, T>(items: *const T, count: usize) -> Option<&'a [u8]> {
+    if count == 0 {
+        return Some(&[]);
     }
-    let Some(bytes) = count.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize) else {
-        return &[];
-    };
+    if items.is_null() {
+        return None;
+    }
+    let bytes = count.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize)?;
     // SAFETY: `items` is non-null, `bytes <= isize::MAX`, and the title passes `count` items.
-    unsafe { std::slice::from_raw_parts(items.cast(), bytes) }
+    Some(unsafe { std::slice::from_raw_parts(items.cast(), bytes) })
 }
 
-/// Where the things are in a stream (null for none).
+/// The bytes of `count` things at `items` (none if null or overflow).
+/// Only for fixed-count payloads (`0` or `1`) where header counts cannot desynchronize.
+fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
+    try_bytes_of(items, if items.is_null() { 0 } else { count }).unwrap_or(&[])
+}
+
+/// `count` aligned items at `items`, or `None` if null, misaligned, or overflowing.
+#[inline]
+fn try_slice_of<'a, T>(items: *const T, count: usize) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    if items.is_null()
+        || !items.is_aligned()
+        || count.checked_mul(size_of::<T>()).is_none_or(|n| n > isize::MAX as usize)
+    {
+        return None;
+    }
+    // SAFETY: `items` is non-null, aligned for `T`, total bytes fit in `isize::MAX`, and the title passes `count` items.
+    Some(unsafe { std::slice::from_raw_parts(items, count) })
+}
+
+/// Where `count` things start in a stream (null for none or if `w[from..]`
+/// holds fewer words than `count * size_of::<T>()`).
 fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
-    if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
+    if count == 0 {
+        return std::ptr::null();
+    }
+    let Some(words) = count.checked_mul(size_of::<T>()).map(|b| b.div_ceil(8)) else {
+        return std::ptr::null();
+    };
+    let Some(end) = from.checked_add(words) else {
+        return std::ptr::null();
+    };
+    if end > w.len() {
+        std::ptr::null()
+    } else {
+        w[from..].as_ptr().cast()
+    }
 }
 
 /// [`at`] where an empty array is not null.
@@ -865,14 +1475,26 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
 
 /// A view's record as it is now (zeros for no view), so that its slot may be
 /// written again: the copy stands for the handle.
-fn record(handle: u64) -> [u64; RECORD] {
-    let mut words = [0u64; RECORD];
-    if handle != 0 {
-        // SAFETY: a descriptor slot the title passes (they are larger).
+#[inline]
+fn copy_record(dst: &mut [u64], handle: u64) {
+    debug_assert!(dst.len() >= RECORD);
+    if handle == 0 {
+        dst[..RECORD].fill(0);
+    } else {
+        if size_of::<RtvRecord>() & 7 != 0 {
+            dst[RECORD - 1] = 0;
+        }
+        // SAFETY: `dst` has at least `RECORD` `u64`s (`>= size_of::<RtvRecord>()` bytes),
+        // and `handle` points to a descriptor slot passed by the title (they are larger).
         unsafe {
-            std::ptr::copy_nonoverlapping(handle as *const u8, words.as_mut_ptr().cast(), size_of::<RtvRecord>())
+            std::ptr::copy_nonoverlapping(handle as *const u8, dst.as_mut_ptr().cast(), size_of::<RtvRecord>())
         };
     }
+}
+
+fn record(handle: u64) -> [u64; RECORD] {
+    let mut words = [0u64; RECORD];
+    copy_record(&mut words, handle);
     words
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
@@ -926,10 +1548,136 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
     place
 }
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+impl Front {
+    fn record_barrier(&mut self, count: u32, barriers: *const Barrier) {
+        if barriers.is_null() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(barriers, count as usize) else {
+            return;
+        };
+        self.put_with(BARRIER, &[u64::from(count)], &[bytes]);
     }
+
+    fn record_viewports(&mut self, count: u32, items: *const D3D12_VIEWPORT) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() && !self.state.viewports(bytes) {
+            self.repeats += 1;
+            return;
+        }
+        self.put_with(VIEWPORTS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_scissors(&mut self, count: u32, items: *const RECT) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() && !self.state.scissors(bytes) {
+            self.repeats += 1;
+            return;
+        }
+        self.put_with(SCISSORS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_heaps(&mut self, count: u32, items: *const This) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() {
+            if let Some(slice) = try_slice_of(items, count as usize) {
+                if !self.state.heaps(slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else {
+                self.state.heaps_set = false;
+            }
+        }
+        self.put_with(HEAPS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_constants(&mut self, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
+        let count = if values.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(values, count as usize) else {
+            return;
+        };
+        let compute = op == COMPUTE_CONSTANTS;
+        if self.sync_state_cache() {
+            if let Some(slice) = try_slice_of(values, count as usize) {
+                if !self.state.constants(compute, slot, offset, slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else if (slot as usize) < ROOT_PARAMS {
+                self.state.roots[usize::from(compute)].known &= !(1u64 << slot);
+            }
+        }
+        self.put_with(
+            op,
+            &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
+            &[bytes],
+        );
+    }
+
+    fn record_vertex_buffers(&mut self, start: u32, count: u32, views: *const VertexView) {
+        if self.closed || self.recording.is_none() || start >= 32 || count == 0 {
+            return;
+        }
+        let count = count.min(32 - start);
+        let given = !views.is_null();
+        let bytes: &[u8] = if given {
+            let Some(bytes) = try_bytes_of(views, count as usize) else {
+                return;
+            };
+            bytes
+        } else {
+            &[]
+        };
+        if self.sync_state_cache() {
+            let slice = if given {
+                try_slice_of(views, count as usize)
+            } else {
+                None
+            };
+            if !given || slice.is_some() {
+                if !self.state.vertex_buffers(start, count, slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else {
+                let first = start as usize;
+                let n = count as usize;
+                let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
+                self.state.vertex_known &= !mask;
+            }
+        }
+        self.put_with(
+            VERTEX_BUFFERS,
+            &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
+            &[bytes],
+        );
+    }
+}
+
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    front(this).record_barrier(count, barriers);
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -942,12 +1690,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 return;
             }
             super::PackedGroups::Narrow(items) => {
-                front(this).put_with(
-                    BARRIER_GROUPS,
-                    &[u64::from(items.len() as u32) | (1u64 << 63)],
-                    &[bytes_of(items.as_ptr(), items.len())],
-                );
-                return;
+                if let Ok(narrow_count) = u32::try_from(items.len())
+                    && let Some(bytes) = try_bytes_of(items.as_ptr(), items.len())
+                {
+                    front(this).put_with(
+                        BARRIER_GROUPS,
+                        &[u64::from(narrow_count) | (1u64 << 63)],
+                        &[bytes],
+                    );
+                    return;
+                }
             }
             super::PackedGroups::Global => {}
         }
@@ -955,28 +1707,30 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
-    let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    front(this).record_viewports(count, items);
 }
 extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
-    let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    front(this).record_scissors(count, items);
 }
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     let given = !factor.is_null();
-    front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+    // SAFETY: `factor` is non-null when `given` is true and points to four floats passed by the title.
+    let bits = given.then(|| unsafe { factor.read_unaligned() }.map(f32::to_bits));
+    if front.sync_state_cache() && !front.state.blend_factor(bits) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
-    let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    front(this).record_heaps(count, items);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
-    let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
-        op,
-        &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
-        &[bytes_of(values, count as usize)],
-    );
+    front(this).record_constants(op, slot, count, values, offset);
 }
 extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
     constants(this, COMPUTE_CONSTANTS, slot, count, values, offset);
@@ -985,16 +1739,21 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
     constants(this, GRAPHICS_CONSTANTS, slot, count, values, offset);
 }
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     let given = !view.is_null();
-    front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    // SAFETY: `view` is non-null when `given` is true and points to an `IndexView` passed by the title.
+    let copied = given.then(|| unsafe { view.read_unaligned() });
+    if front.sync_state_cache() && !front.state.index_buffer(copied) {
+        front.repeats += 1;
+        return;
+    }
+    front.put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
-    let given = !views.is_null();
-    front(this).put_with(
-        VERTEX_BUFFERS,
-        &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
-        &[bytes_of(views, count as usize)],
-    );
+    front(this).record_vertex_buffers(start, count, views);
 }
 /// Returns the `i`-th RTV handle in a single contiguous range starting at
 /// `base` (128-byte stride), keeping null (`0`) null and rejecting `u64`
@@ -1024,9 +1783,9 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
             }
         };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        copy_record(&mut records[i * RECORD..(i + 1) * RECORD], handle);
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    copy_record(&mut records[count * RECORD..(count + 1) * RECORD], depth);
     let records = &records[..(count + 1) * RECORD];
     front(this).put_with(
         TARGETS,
@@ -1039,11 +1798,14 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
+    let Some(rect_bytes) = try_bytes_of(rects, count as usize) else {
+        return;
+    };
     let view = record(handle);
     front(this).put_with(
         CLEAR_RTV,
         &[u64::from(count)],
-        &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
+        &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), rect_bytes],
     );
 }
 extern "system" fn clear_dsv(
@@ -1059,11 +1821,14 @@ extern "system" fn clear_dsv(
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
+    let Some(rect_bytes) = try_bytes_of(rects, count as usize) else {
+        return;
+    };
     let view = record(handle);
     front(this).put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
-        &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
+        &[bytes_of(view.as_ptr(), RECORD), rect_bytes],
     );
 }
 extern "system" fn copy_texture_region(
@@ -1102,30 +1867,11 @@ extern "system" fn copy_texture_region_x(
 /// Calls that only bind or set state: the card runs nothing for them, so a
 /// full wait after them waits for no more than one before them
 /// ([`super::wait_share`]).
+#[inline]
 fn binds_only(op: u64) -> bool {
-    [
-        Plain::TOPOLOGY as u64,
-        Plain::STENCIL_REF as u64,
-        Plain::DEPTH_BOUNDS as u64,
-        Plain::COMPUTE_TABLE as u64,
-        Plain::GRAPHICS_TABLE as u64,
-        Plain::COMPUTE_CONSTANT as u64,
-        Plain::GRAPHICS_CONSTANT as u64,
-        Plain::COMPUTE_VIEW as u64,
-        Plain::GRAPHICS_VIEW as u64,
-        Plain::SET_PIPELINE as u64,
-        Plain::CLEAR_STATE as u64,
-        Plain::SAMPLE_MASK as u64,
-        VIEWPORTS,
-        SCISSORS,
-        BLEND_FACTOR,
-        HEAPS,
-        COMPUTE_CONSTANTS,
-        GRAPHICS_CONSTANTS,
-        INDEX_BUFFER,
-        VERTEX_BUFFERS,
-    ]
-    .contains(&op)
+    op <= plain_op::CLEAR_STATE
+        || op == plain_op::SAMPLE_MASK
+        || (VIEWPORTS..=VERTEX_BUFFERS).contains(&op)
 }
 
 /// The calls that may record a full wait, and nothing else on the card.
@@ -1142,25 +1888,45 @@ impl Drop for Quiet {
     }
 }
 
+#[inline]
+fn not_null<T>(p: *const T) -> bool {
+    !p.is_null()
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let share = super::wait_share();
+    let mut quiet_armed = false;
     let _quiet = share.then(|| {
         super::QUIET.set(Some(0));
         Quiet
     });
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let head = stream[i];
+        let (op, len) = (head & 0xffff, (head >> 16) as usize);
         let Some((w, next)) = stream_payload(stream, i, len) else {
             break;
         };
         i = next;
         calls += 1;
-        if calls % 64 == 0 {
+        if !skip && (calls & 63) == 0 {
             skip = left();
+        }
+        // Fast path for the common case: active recording executing a plain command.
+        if !skip && op < Plain::END as u64 {
+            if share {
+                if waits(op) {
+                    quiet_armed = true;
+                } else if quiet_armed && !binds_only(op) {
+                    super::QUIET.set(Some(0));
+                    quiet_armed = false;
+                }
+            }
+            run_plain(op, list, w);
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -1173,8 +1939,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
-            if share {
+            if share && quiet_armed {
                 super::QUIET.set(Some(0));
+                quiet_armed = false;
             }
             // (A recording let go of drops it unrun.)
             if !skip {
@@ -1182,14 +1949,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if skip && op != CLOSE {
+            if op == RESET {
+                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                super::reset(list, allocator, std::ptr::null());
+            }
             continue;
         }
-        if share && !binds_only(op) && !waits(op) {
-            super::QUIET.set(Some(0));
-        }
-        if run_plain(op, list, w) {
-            continue;
+        if share {
+            if waits(op) {
+                quiet_armed = true;
+            } else if quiet_armed && !binds_only(op) {
+                super::QUIET.set(Some(0));
+                quiet_armed = false;
+            }
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
@@ -1203,61 +1976,129 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 closed = true;
             }
             BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
+                let ptr = if n == 0 { at_or(w, 1) } else { at(w, 1, n) };
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    super::barrier(list, count, ptr);
+                }
             }
             BARRIER_GROUPS => {
                 if w[0] & (1u64 << 63) != 0 {
-                    super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
-                } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
+                    let count = (w[0] & 0xFFFF_FFFF) as usize;
+                    let ptr = if count == 0 { at_or(w, 1) } else { at(w, 1, count) };
+                    if count == 0 || not_null(ptr) {
+                        super::replay_narrow_barrier_groups(list, count, ptr);
+                    }
+                } else if let Ok(count) = u32::try_from(n) {
+                    super::barrier_groups(list, count, std::ptr::null());
                 }
             }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+            VIEWPORTS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::viewports(list, count, ptr);
+                }
+            }
+            SCISSORS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::scissors(list, count, ptr);
+                }
+            }
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            HEAPS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::heaps(list, count, ptr);
+                }
+            }
             COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                if w.len() >= 2
+                    && let Ok(count) = u32::try_from(w[1])
+                {
+                    let ptr = at(w, 2, count as usize);
+                    if count == 0 || not_null(ptr) {
+                        state::compute_constants(list, w[0] as u32, count, ptr, (w[0] >> 32) as u32);
+                    }
+                }
             }
             GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                if w.len() >= 2
+                    && let Ok(count) = u32::try_from(w[1])
+                {
+                    let ptr = at(w, 2, count as usize);
+                    if count == 0 || not_null(ptr) {
+                        state::graphics_constants(list, w[0] as u32, count, ptr, (w[0] >> 32) as u32);
+                    }
+                }
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                if w.len() >= 2 {
+                    let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                    if w[1] != 0 {
+                        let views = if count == 0 { at_or(w, 2) } else { at(w, 2, count as usize) };
+                        if not_null(views) {
+                            state::vertex_buffers(list, start, count, views);
+                        }
+                    } else {
+                        state::vertex_buffers(list, start, count, std::ptr::null());
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+            }
+            TARGETS => {
+                let n = n.min(8);
+                if w.len() >= 3 + (n + 1) * RECORD {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
             }
             MIRROR_FRAME => state::mirror_frame(list, w[0] as This, w[1]),
             CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
+                let rects = at(w, 1 + RECORD + 2, n);
+                if w.len() >= 1 + RECORD + 2
+                    && let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(rects))
+                {
+                    super::clear_rtv(
+                        list,
+                        w[1..].as_ptr() as u64,
+                        at_or(w, 1 + RECORD),
+                        count,
+                        rects,
+                    );
+                }
             }
             CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
+                let rects = at(w, 3 + RECORD, n);
+                if w.len() >= 3 + RECORD
+                    && let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(rects))
+                {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        count,
+                        rects,
+                    );
+                }
             }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
@@ -1494,76 +2335,270 @@ mod repeat {
 
 #[cfg(test)]
 mod repeat_tests {
-    use super::{CLOSE, Plain, repeats};
+    use super::*;
 
-    /// A stream holding one call, and where it begins (behind another word).
-    fn written(op: u64, args: &[u64]) -> (Vec<u64>, Option<usize>) {
-        let mut words = vec![7, op | (args.len() as u64) << 16];
-        words.extend_from_slice(args);
-        (words, Some(1))
-    }
-
-    fn after(first: (u64, &[u64]), op: u64, args: &[u64]) -> bool {
-        let (words, last) = written(first.0, first.1);
-        repeats(&words, last, op, args)
-    }
-
-    #[test]
-    fn a_state_call_written_again_is_a_repeat() {
-        let pipeline = Plain::SET_PIPELINE as u64;
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(after((pipeline, &[0x1000]), pipeline, &[0x1000]));
-        assert!(after((table, &[2, 0x5000]), table, &[2, 0x5000]));
-    }
-
-    #[test]
-    fn another_call_or_other_words_are_not() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(!after((table, &[2, 0x5000]), table, &[2, 0x5008]));
-        assert!(!after(
-            (table, &[2, 0x5000]),
-            Plain::COMPUTE_TABLE as u64,
-            &[2, 0x5000]
-        ));
-        // The words that end a call are not taken for a call: a draw whose
-        // base vertex is 4 and first instance 0 (TOPOLOGY's number), then
-        // topology 4.
-        let draw = Plain::DRAW_INDEXED as u64;
-        assert!(!after(
-            (draw, &[36, 1, 0, 4, 0]),
-            Plain::TOPOLOGY as u64,
-            &[4]
-        ));
-        // A constant at the offset that is CLOSE's number, then the close.
-        assert!(!after(
-            (Plain::COMPUTE_CONSTANT as u64, &[0, 7, CLOSE]),
-            CLOSE,
-            &[]
-        ));
-    }
-
-    #[test]
-    fn work_is_done_each_time() {
-        for op in [
-            Plain::DRAW,
-            Plain::DISPATCH,
-            Plain::COPY_RESOURCE,
-            Plain::WRITE32,
-            Plain::SYNC,
-        ] {
-            let op = op as u64;
-            assert!(!after((op, &[1, 1, 1]), op, &[1, 1, 1]));
+    fn decode_ops(w: &[u64]) -> Vec<u64> {
+        let (mut i, mut out) = (0, Vec::new());
+        while i < w.len() {
+            let (op, len) = (w[i] & 0xffff, (w[i] >> 16) as usize);
+            let Some((_, next)) = stream_payload(w, i, len) else {
+                break;
+            };
+            out.push(op);
+            i = next;
         }
-        assert!(!after((CLOSE, &[]), CLOSE, &[]));
+        out
+    }
+
+    fn detached_front(pipeline: u64) -> Front {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(RESET, &[pipeline]);
+        f
     }
 
     #[test]
-    fn nothing_may_be_written_between() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        let (mut words, last) = written(table, &[2, 0x5000]);
-        words.push(0);
-        assert!(!repeats(&words, last, table, &[2, 0x5000]));
-        assert!(!repeats(&words, None, table, &[2, 0x5000]));
+    fn non_adjacent_and_cross_draw_state_calls_are_elided() {
+        let mut f = detached_front(0x1000);
+        // Same pipeline as initial reset pipeline is elided.
+        f.put(plain_op::SET_PIPELINE, &[0x1000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[0, 0x5000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6000]);
+        f.put(plain_op::TOPOLOGY, &[4]);
+        f.put(plain_op::SAMPLE_MASK, &[0xffff]);
+        f.put(plain_op::DRAW_INDEXED, &[36, 1, 0, 0, 0]);
+        // Re-binding the exact same non-adjacent state after a draw is elided.
+        f.put(plain_op::SET_PIPELINE, &[0x1000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[0, 0x5000]);
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6000]);
+        f.put(plain_op::TOPOLOGY, &[4]);
+        f.put(plain_op::SAMPLE_MASK, &[0xffff]);
+        // Changing one slot or side is NOT elided.
+        f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6008]);
+        f.put(plain_op::COMPUTE_TABLE, &[0, 0x5000]);
+        f.put(plain_op::DRAW_INDEXED, &[36, 1, 0, 0, 0]);
+
+        let ops = decode_ops(&f.words);
+        assert_eq!(
+            ops,
+            vec![
+                RESET,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::TOPOLOGY,
+                plain_op::SAMPLE_MASK,
+                plain_op::DRAW_INDEXED,
+                plain_op::GRAPHICS_TABLE,
+                plain_op::COMPUTE_TABLE,
+                plain_op::DRAW_INDEXED,
+            ]
+        );
+        assert_eq!(f.repeats, 6);
+    }
+
+    #[test]
+    fn work_commands_are_never_elided() {
+        let mut f = detached_front(0);
+        for op in [
+            plain_op::DRAW,
+            plain_op::DISPATCH,
+            plain_op::COPY_RESOURCE,
+            plain_op::WRITE32,
+            plain_op::SYNC,
+        ] {
+            f.put(op, &[1, 1, 1]);
+            f.put(op, &[1, 1, 1]);
+        }
+        let ops = decode_ops(&f.words);
+        // RESET + 2x each of the 5 work ops
+        assert_eq!(ops.len(), 11);
+        assert_eq!(f.repeats, 0);
+    }
+
+    #[test]
+    fn state_persists_across_piece_splits_and_resets_on_clear_state_and_reset() {
+        let mut f = detached_front(0x1000);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]);
+        // Simulate a chunk split (words drained + repeats flushed) without touching global READY.
+        f.words.clear();
+        f.flush_repeats();
+        assert_eq!(f.repeats, 0);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]);
+        assert!(f.words.is_empty());
+        assert_eq!(f.repeats, 2);
+
+        // CLEAR_STATE invalidates all state and sets the new pipeline.
+        f.put(plain_op::CLEAR_STATE, &[0x2000]);
+        f.put(plain_op::SET_PIPELINE, &[0x2000]); // elided
+        f.put(plain_op::STENCIL_REF, &[4]); // must be recorded again
+        f.put(plain_op::GRAPHICS_VIEW, &[2, 0x9000]); // must be recorded again
+        assert_eq!(
+            decode_ops(&f.words),
+            vec![plain_op::CLEAR_STATE, plain_op::STENCIL_REF, plain_op::GRAPHICS_VIEW]
+        );
+        assert_eq!(f.repeats, 3);
+
+        // RESET clears everything again.
+        f.words.clear();
+        f.flush_repeats();
+        assert_eq!(f.repeats, 0);
+        f.put(RESET, &[0]);
+        f.put(plain_op::STENCIL_REF, &[4]);
+        assert_eq!(decode_ops(&f.words), vec![RESET, plain_op::STENCIL_REF]);
+    }
+
+    #[test]
+    fn front_state_root_constants_views_and_ia_semantics() {
+        let mut s = FrontState::default();
+        // Root constants: single and multi-dword share the same slot state.
+        assert!(s.constants(false, 0, 0, &[10, 20, 30]));
+        assert!(!s.constants(false, 0, 0, &[10, 20, 30]));
+        assert!(!s.constants(false, 0, 1, &[20]));
+        assert!(s.constants(false, 0, 1, &[21]));
+        assert!(!s.constants(false, 0, 0, &[10, 21, 30]));
+        // Overwriting the same slot with a view invalidates constants there.
+        assert!(s.view(false, 0, 0xdead));
+        assert!(!s.view(false, 0, 0xdead));
+        assert!(s.constants(false, 0, 0, &[10, 21, 30]));
+        // Compute side is independent of graphics side.
+        assert!(s.constants(true, 0, 0, &[10, 21, 30]));
+        assert!(!s.constants(true, 0, 0, &[10, 21, 30]));
+
+        // Vertex buffers: partial slot ranges and null clears.
+        let v0 = VertexView::default();
+        let bytes = [1u8; size_of::<VertexView>()];
+        // SAFETY: `VertexView` is plain integer fields with no invalid bit patterns.
+        let v1: VertexView = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert!(s.vertex_buffers(0, 2, Some(&[v1, v0])));
+        assert!(!s.vertex_buffers(0, 1, Some(&[v1])));
+        assert!(!s.vertex_buffers(1, 1, None));
+        assert!(s.vertex_buffers(0, 1, None));
+        assert!(!s.vertex_buffers(0, 2, None));
+
+        // Index buffer.
+        assert!(s.index_buffer(None));
+        assert!(!s.index_buffer(None));
+
+        // Viewports, scissors, blend factor, heaps.
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        assert!(!s.viewports(&[1, 2, 3, 4]));
+        assert!(s.viewports(&[1, 2, 3, 5]));
+        assert!(s.scissors(&[9, 8, 7, 6]));
+        assert!(!s.scissors(&[9, 8, 7, 6]));
+        assert!(s.blend_factor(Some([1, 2, 3, 4])));
+        assert!(!s.blend_factor(Some([1, 2, 3, 4])));
+        assert!(s.blend_factor(None));
+        assert!(!s.blend_factor(None));
+        let h1 = 0x100 as This;
+        let h2 = 0x200 as This;
+        assert!(s.heaps(&[h1, h2]));
+        assert!(!s.heaps(&[h1, h2]));
+        assert!(s.heaps(&[h2, h1]));
+
+        // Clear invalidates everything.
+        s.clear();
+        assert!(s.constants(false, 0, 0, &[10, 21, 30]));
+        assert!(s.vertex_buffers(0, 2, None));
+        assert!(s.index_buffer(None));
+        assert!(s.viewports(&[1, 2, 3, 5]));
+        assert!(s.scissors(&[9, 8, 7, 6]));
+        assert!(s.blend_factor(None));
+        assert!(s.heaps(&[h2, h1]));
+    }
+
+    #[test]
+    fn single_constant_and_sparse_offset_elision_preserve_semantics() {
+        let mut s = FrontState::default();
+        // Writing at a non-zero offset on a fresh slot must NOT mark lower offsets as known-zero.
+        assert!(s.constant(false, 2, 3, 42));
+        assert!(!s.constant(false, 2, 3, 42));
+        assert!(!s.constants(false, 2, 3, &[42]));
+        assert!(s.constants(false, 2, 0, &[0, 0, 0, 42]));
+        assert!(!s.constants(false, 2, 0, &[0, 0, 0, 42]));
+        assert!(!s.constant(false, 2, 0, 0));
+        assert!(s.constant(false, 2, 0, 7));
+        assert!(!s.constants(false, 2, 0, &[7, 0, 0, 42]));
+
+        // Full 64-dword constant range and out-of-range invalidation.
+        let full = [0x1234_5678u32; MAX_CACHED_CONSTANTS];
+        assert!(s.constants(true, 1, 0, &full));
+        assert!(!s.constants(true, 1, 0, &full));
+        assert!(!s.constant(true, 1, 63, 0x1234_5678));
+        assert!(s.constant(true, 1, 64, 1)); // out of range invalidates slot 1
+        assert!(s.constant(true, 1, 63, 0x1234_5678));
+
+        // Inline viewports/scissors oversize invalidation and re-caching.
+        let big_vp = vec![0xabu8; MAX_CACHED_VIEWPORT_BYTES + 1];
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        assert!(!s.viewports(&[1, 2, 3, 4]));
+        assert!(s.viewports(&big_vp));
+        assert!(s.viewports(&[1, 2, 3, 4]));
+        let big_sc = vec![0xcdu8; MAX_CACHED_SCISSOR_BYTES + 1];
+        assert!(s.scissors(&[5, 6, 7, 8]));
+        assert!(!s.scissors(&[5, 6, 7, 8]));
+        assert!(s.scissors(&big_sc));
+        assert!(s.scissors(&[5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn put_with_zeroes_trailing_padding_bytes_and_preserves_payload() {
+        let mut f = detached_front(0);
+        f.words.clear();
+        // Pre-poison spare capacity with non-zero words to ensure trailing padding is zeroed.
+        f.words.extend_from_slice(&[u64::MAX; 16]);
+        f.words.clear();
+        let odd_blob = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let empty_blob: [u8; 0] = [];
+        let aligned_blob = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02u8];
+        f.put_with(VIEWPORTS, &[0x1234], &[&odd_blob, &empty_blob, &aligned_blob]);
+        // Header + 1 arg + 1 word (odd_blob) + 0 words (empty) + 1 word (aligned_blob) = 4 words.
+        assert_eq!(f.words.len(), 4);
+        assert_eq!(f.words[0], VIEWPORTS | (3u64 << 16));
+        assert_eq!(f.words[1], 0x1234);
+        assert_eq!(f.words[2].to_le_bytes(), [0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0]);
+        assert_eq!(f.words[3].to_le_bytes(), aligned_blob);
+    }
+
+    #[test]
+    fn vertex_buffers_and_slice_serializers_guard_counts_and_payloads() {
+        let mut f = detached_front(0);
+        f.words.clear();
+
+        // Out-of-range start or zero count emits nothing.
+        f.record_vertex_buffers(32, 4, std::ptr::dangling());
+        f.record_vertex_buffers(0, 0, std::ptr::dangling());
+        assert!(f.words.is_empty());
+
+        // Non-null `views` with `start = 30, count = 100` clamps header count
+        // to `2` (`32 - 30`) and writes only 2 `VertexView`s, keeping header
+        // count and payload words synchronized without reading past the 2 views.
+        let bytes = [0x5au8; size_of::<VertexView>()];
+        // SAFETY: `VertexView` consists of plain integer fields.
+        let v: VertexView = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        let two = [v, v];
+        f.record_vertex_buffers(30, 100, two.as_ptr());
+        let expected_words = 2 + (2 * size_of::<VertexView>()).div_ceil(8);
+        assert_eq!(f.words[0], VERTEX_BUFFERS | ((expected_words as u64) << 16));
+        assert_eq!(f.words[1], 30u64 | (2u64 << 32));
+        assert_eq!(f.words[2], 1);
+        assert_eq!(f.words.len(), 1 + expected_words);
+
+        // Null `views` clears bounded slots (`count` clamped to `32 - start`) with 0 blob words.
+        f.words.clear();
+        f.record_vertex_buffers(4, 100, std::ptr::null());
+        assert_eq!(f.words[0], VERTEX_BUFFERS | (2u64 << 16));
+        assert_eq!(f.words[1], 4u64 | (28u64 << 32));
+        assert_eq!(f.words[2], 0);
+        assert_eq!(f.words.len(), 3);
+
+        // Overflowed `try_bytes_of` and short streams in `at` return `None` / null
+        // so a truncated payload can never desynchronize from its header count.
+        assert!(try_bytes_of(std::ptr::NonNull::<u64>::dangling().as_ptr(), usize::MAX).is_none());
+        let short = [0u64; 3];
+        assert!(at::<VertexView>(&short, 2, 2).is_null());
+        assert!(at::<u64>(&short, 1, usize::MAX).is_null());
     }
 }
 
@@ -1709,7 +2744,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 55, 73, 99, 124, 125, 126];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -1741,7 +2776,8 @@ mod tests {
         let w = &w[5..];
         assert_eq!((w[0] & 0xffff, w[0] >> 16), (COMPUTE_CONSTANTS, 4));
         // SAFETY: as above.
-        assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
+        assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 1) }, [7, 8, 9]);
+        assert!(at::<[u32; 3]>(&w[1..], 2, 3).is_null());
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
     }
 

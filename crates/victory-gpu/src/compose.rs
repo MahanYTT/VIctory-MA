@@ -22,6 +22,38 @@ pub(crate) fn shadow_lift() -> f32 {
         .clamp(0.0, 0.3)
 }
 
+/// The picture's exposure offset in EV (`VICTORY_EXPOSURE`): -2 to +2, 0 or unset is off.
+pub(crate) fn exposure_ev() -> f32 {
+    parse_exposure(std::env::var("VICTORY_EXPOSURE").ok().as_deref())
+}
+
+/// An EV offset from the switch's text: a finite number, clamped to -2..=2; anything else is 0.
+fn parse_exposure(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0)
+}
+
+/// The factor on linear light for an offset of `ev` stops: +1 EV doubles it, -1 EV halves it.
+pub(crate) fn exposure_scale(ev: f32) -> f32 {
+    ev.exp2()
+}
+
+/// Whether the exposure offset is active: every present path then draws the picture
+/// instead of copying it (a scale of 1 leaves the copy as it was).
+pub(crate) fn exposure_active() -> bool {
+    exposure_scale(exposure_ev()) != 1.0
+}
+
+/// How a whole, overlay-free plane of view format `view` is shown while the exposure
+/// is active: a linear float plane is drawn alone and unclamped (`ps_single`); any other
+/// goes through the plane composer (`ps`, with the SDR gamma 2.2 maths).
+pub(crate) fn exposure_uses_single(view: DXGI_FORMAT) -> bool {
+    view == DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
 /// Where a plane is shown: its source rectangle (pixels of its texture,
 /// left, top, right, bottom; `None`: all of it) and its place on the screen
 /// (fractions of it, the same order; `None`: all of it), as
@@ -57,11 +89,11 @@ impl Placement {
 }
 
 /// Root constants: each plane's source and place (8 each), whether there
-/// is a second plane, then the shadow lift.
-const CONSTANTS: u32 = 18;
+/// is a second plane, the shadow lift, then the exposure scale (1 is off).
+const CONSTANTS: u32 = 19;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=19, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -69,6 +101,7 @@ cbuffer Planes : register(b0) {
     float4 scene_source; float4 scene_place;
     float4 over_source; float4 over_place;
     uint has_over; float shadow_lift;
+    float exposure;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -111,6 +144,11 @@ float4 ps(V v) : SV_Target {
     float4 o = (has_over & 1u) != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     if ((has_over & 2u) != 0) return float4(clean(o.rgb), clean1(o.a));
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    // VICTORY_EXPOSURE: scale linear light (gamma 2.2), before the lift and the interface.
+    if (exposure != 1.0) {
+        s.rgb = clean(pow(max(s.rgb, 0), 2.2) * exposure);
+        s.rgb = pow(s.rgb, 1.0 / 2.2);
+    }
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
@@ -121,7 +159,11 @@ float4 ps(V v) : SV_Target {
 // would show (a float swap chain keeps values above one).
 [RootSignature(RS)]
 float4 ps_single(V v) : SV_Target {
-    return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
+    float3 c = scene.SampleLevel(smooth_, v.uv, 0).rgb;
+    if (exposure != 1.0) {
+        c *= exposure;
+    }
+    return float4(c, 1);
 }
 "#;
 
@@ -296,8 +338,8 @@ impl Composer {
         formats: [DXGI_FORMAT; 2],
         size: [u32; 2],
     ) -> Option<ID3D12Resource> {
-        // A scene modified by shadow lift would no longer match the HUD-less tag.
-        if shadow_lift() != 0.0 || formats[0] != DXGI_FORMAT_R8G8B8A8_UNORM {
+        // A scene modified by shadow lift or exposure would no longer match the HUD-less tag.
+        if shadow_lift() != 0.0 || exposure_active() || formats[0] != DXGI_FORMAT_R8G8B8A8_UNORM {
             return None;
         }
         // SAFETY: a live interface resource.
@@ -354,7 +396,7 @@ impl Composer {
         format: DXGI_FORMAT,
         size: [u32; 2],
     ) -> Option<ID3D12Resource> {
-        if shadow_lift() != 0.0 || format != DXGI_FORMAT_R8G8B8A8_UNORM {
+        if shadow_lift() != 0.0 || exposure_active() || format != DXGI_FORMAT_R8G8B8A8_UNORM {
             return None;
         }
         // SAFETY: a live base scene resource.
@@ -453,6 +495,7 @@ impl Composer {
         }
         constants[16] = u32::from(overlay.is_some()) | (u32::from(interface_only) << 1);
         constants[17] = shadow_lift().to_bits();
+        constants[18] = if interface_only { 1.0f32 } else { exposure_scale(exposure_ev()) }.to_bits();
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -542,6 +585,59 @@ mod ring_tests {
         assert_eq!(slots, vec![0, 1, 2, 3, 0, 1, 2, 3]);
         assert_eq!(turn, 8);
         assert_eq!(FG_PLANE_RING, 4);
+    }
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn exposure_text_is_parsed_and_clamped() {
+        assert_eq!(parse_exposure(None), 0.0);
+        assert_eq!(parse_exposure(Some("")), 0.0);
+        assert_eq!(parse_exposure(Some("abc")), 0.0);
+        assert_eq!(parse_exposure(Some("NaN")), 0.0);
+        assert_eq!(parse_exposure(Some("inf")), 0.0);
+        assert_eq!(parse_exposure(Some("0")), 0.0);
+        assert_eq!(parse_exposure(Some("-1")), -1.0);
+        assert_eq!(parse_exposure(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_exposure(Some("+1")), 1.0);
+        assert_eq!(parse_exposure(Some("1.25")), 1.25);
+        assert_eq!(parse_exposure(Some("9")), 2.0);
+        assert_eq!(parse_exposure(Some("-9")), -2.0);
+    }
+
+    #[test]
+    fn an_ev_step_is_a_factor_of_two_in_linear_light() {
+        assert_eq!(exposure_scale(0.0), 1.0);
+        assert_eq!(exposure_scale(1.0), 2.0);
+        assert_eq!(exposure_scale(-1.0), 0.5);
+        assert_eq!(exposure_scale(2.0), 4.0);
+        assert!((exposure_scale(0.5) - std::f32::consts::SQRT_2).abs() < 1e-6);
+        assert!((exposure_scale(-0.5) * exposure_scale(0.5) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_shader_scales_before_the_interface_and_only_for_a_real_offset() {
+        assert!(SOURCE.contains("float exposure;"));
+        assert!(SOURCE.contains("if (exposure != 1.0)"));
+        assert!(SOURCE.contains("num32BitConstants=19"));
+        assert_eq!(CONSTANTS, 19);
+    }
+
+    #[test]
+    fn single_plane_shader_applies_exposure() {
+        let start = SOURCE.find("float4 ps_single").expect("ps_single");
+        let body = &SOURCE[start..];
+        assert!(body.contains("c *= exposure;"));
+    }
+
+    #[test]
+    fn exposure_picks_the_drawing_format_path() {
+        assert!(exposure_uses_single(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R10G10B10A2_UNORM));
     }
 }
 
@@ -689,6 +785,7 @@ mod tests {
                 }
                 constants[16] = 1;
                 constants[17] = lift.to_bits();
+                constants[18] = 1.0f32.to_bits();
                 l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
                 l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
                 l.IASetPrimitiveTopology(

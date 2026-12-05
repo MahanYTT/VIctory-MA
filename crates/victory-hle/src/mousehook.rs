@@ -1811,8 +1811,9 @@ pub fn vehicle_seat() -> VehicleSeat {
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
-    if base == 0 {
+pub unsafe fn install(base: usize, image_size: usize) {
+    const MIN_IMAGE_SIZE: usize = GLOBAL_COMP_REGISTRY + 32 * GLOBAL_COMP_REG_STRIDE;
+    if base == 0 || image_size < MIN_IMAGE_SIZE {
         return;
     }
     if !gameinput::native_mouse_enabled() {

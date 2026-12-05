@@ -379,8 +379,17 @@ extern "system" fn add_ref(this: *mut Resolver) -> u32 {
 }
 
 extern "system" fn release(this: *mut Resolver) -> u32 {
-    // SAFETY: as in `host`.
-    let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null; live proxy until refcount reaches 0.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 0 {
+        // SAFETY: prevent wraparound on over-release.
+        unsafe { (*this).refs.store(0, Ordering::Release) };
+        return 0;
+    }
+    let left = prev - 1;
     if left == 0 {
         // SAFETY: made by `MFCreateSourceResolver`; this was the last
         // reference, to the proxy and to the host object it holds.
@@ -550,8 +559,13 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
         unsafe { std::mem::transmute(create) };
     let mut host = std::ptr::null_mut();
     let hr = create(&mut host);
-    if hr < 0 || host.is_null() {
+    if hr < 0 {
         return hr;
+    }
+    if host.is_null() {
+        // SAFETY: `out` was checked non-null above.
+        unsafe { out.write(std::ptr::null_mut()) };
+        return windows_sys::Win32::Foundation::E_POINTER;
     }
     let proxy = Box::new(Resolver {
         vtable: &METHODS,

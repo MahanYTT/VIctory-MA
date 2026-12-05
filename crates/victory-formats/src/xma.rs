@@ -229,6 +229,173 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     (end / 8 < data.len()).then_some(end)
 }
 
+/// Two-slice packet view: `first` followed seamlessly by `second`.
+struct SplitData<'a> {
+    first: &'a [u8],
+    second: &'a [u8],
+}
+
+impl SplitData<'_> {
+    fn len(&self) -> usize {
+        self.first.len() + self.second.len()
+    }
+
+    fn get(&self, index: usize) -> Option<u8> {
+        if index < self.first.len() {
+            Some(self.first[index])
+        } else {
+            self.second.get(index - self.first.len()).copied()
+        }
+    }
+
+    fn packet(&self, index: usize) -> Option<Packet> {
+        let start = index.checked_mul(PACKET_BYTES)?;
+        let h = u32::from_be_bytes([
+            self.get(start)?,
+            self.get(start + 1)?,
+            self.get(start + 2)?,
+            self.get(start + 3)?,
+        ]);
+        Some(Packet {
+            frames: h >> 26,
+            first_frame_bit: (h >> 11) & 0x7fff,
+            skip: h & 0xff,
+        })
+    }
+}
+
+struct SplitCursor<'a> {
+    data: SplitData<'a>,
+    pos: usize,
+}
+
+impl SplitCursor<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        if self.pos.is_multiple_of(PACKET_BITS) {
+            let previous = self.pos / PACKET_BITS;
+            if previous > 0 {
+                let skip = self.data.packet(previous - 1)?.skip as usize;
+                self.pos = (previous + skip) * PACKET_BITS;
+            }
+            self.pos += HEADER_BITS;
+        }
+        let byte = self.data.get(self.pos / 8)?;
+        let bit = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(bit as u32)
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
+    }
+}
+
+/// Reads the frame starting at bit `start` inside `first`, continuing seamlessly
+/// into `second` when the frame spans the boundary between the two packet buffers.
+///
+/// `Frame::next`, when `Some(bit)`, is a bit offset in the combined `[first | second]`
+/// space: values `< (first.len() / PACKET_BYTES) * PACKET_BYTES * 8` lie in `first`,
+/// and values at or above that threshold lie in `second`.
+pub fn read_frame_split(first: &[u8], second: &[u8], start: usize) -> Option<Frame> {
+    if second.is_empty() {
+        return read_frame(first, start);
+    }
+    let first_len = (first.len() / PACKET_BYTES) * PACKET_BYTES;
+    let first = &first[..first_len];
+    if start >= first.len() * 8 || start % PACKET_BITS < HEADER_BITS {
+        return None;
+    }
+    let data = SplitData { first, second };
+    let mut cursor = SplitCursor { data: SplitData { first, second }, pos: start };
+    let bits = cursor.bits(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    let mut cursor = SplitCursor { data: SplitData { first, second }, pos: start };
+    for _ in 0..bits / 8 {
+        out.push(cursor.bits(8)? as u8);
+    }
+    let tail = (bits % 8) as u32;
+    if tail != 0 {
+        out.push((cursor.bits(tail)? << (8 - tail)) as u8);
+    }
+    let end = cursor.pos;
+    let next = next_frame_split(&data, start, end);
+    Some(Frame {
+        data: out,
+        bits,
+        start,
+        next,
+    })
+}
+
+fn next_frame_split(data: &SplitData<'_>, start: usize, end: usize) -> Option<usize> {
+    let index = start / PACKET_BITS;
+    let header = data.packet(index)?;
+    if header.first_frame_bit as usize + LENGTH_BITS as usize > PACKET_BITS - HEADER_BITS {
+        return None;
+    }
+    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    let mut number = 0;
+    while at < start {
+        let mut cursor = SplitCursor {
+            data: SplitData { first: data.first, second: data.second },
+            pos: at,
+        };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize {
+            return None;
+        }
+        at += bits;
+        number += 1;
+    }
+    let last = number + 1 >= header.frames;
+    let mut end = end;
+    let ends_in_packet_without_frames = end / PACKET_BITS != index
+        && !end.is_multiple_of(PACKET_BITS)
+        && data.packet(end / PACKET_BITS)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS)
+        || (last && end / PACKET_BITS == index)
+        || ends_in_packet_without_frames
+    {
+        let mut next =
+            (end - 1) / PACKET_BITS + 1 + data.packet((end - 1) / PACKET_BITS)?.skip as usize;
+        let mut header = data.packet(next)?;
+        while header.frames == 0 {
+            next += 1 + header.skip as usize;
+            header = data.packet(next)?;
+        }
+        if header.first_frame_bit as usize + LENGTH_BITS as usize > PACKET_BITS - HEADER_BITS {
+            return None;
+        }
+        end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    }
+    (end / 8 < data.len()).then_some(end)
+}
+
+/// Returns `true` if `start` begins a frame in `data` whose bits run past the
+/// end of `data` (needing a continuation buffer).
+pub fn frame_truncated(data: &[u8], start: usize) -> bool {
+    if start % PACKET_BITS < HEADER_BITS || start / 8 >= data.len() {
+        return false;
+    }
+    let mut cursor = Cursor { data, pos: start };
+    let mut saw_zero = false;
+    let mut bits = 0usize;
+    for _ in 0..LENGTH_BITS {
+        let Some(bit) = cursor.bit() else {
+            return saw_zero;
+        };
+        saw_zero |= bit == 0;
+        bits = (bits << 1) | bit as usize;
+    }
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return false;
+    }
+    read_frame(data, start).is_none()
+}
+
 // Bitstream reading inside a frame.
 
 struct Bits<'a> {
@@ -834,7 +1001,12 @@ impl Decoder {
             end: bits.min(data.len().saturating_mul(8)),
         };
         let len = b.read(LENGTH_BITS) as usize;
-        let result = self.frame(&mut b, len);
+        let result = if len < LENGTH_BITS as usize || b.overread() {
+            Err(Error("frame length"))
+        } else {
+            b.end = b.end.min(len);
+            self.frame(&mut b, len)
+        };
         if result.is_err() {
             // Whatever the frame held is lost; keep the stream's timing.
             for c in 0..self.channels {
@@ -1266,16 +1438,20 @@ impl Decoder {
             quant_step += step;
             if step == -32 || step == 31 {
                 let negative = step == -32;
-                let mut quant = 0;
+                let mut quant = 0i32;
                 while b.pos + 5 <= b.end {
                     let ext = b.read(5) as i32;
                     if ext != 31 {
-                        quant += ext;
+                        quant = quant.saturating_add(ext);
                         break;
                     }
-                    quant += 31;
+                    quant = quant.saturating_add(31);
                 }
-                quant_step += if negative { -quant } else { quant };
+                quant_step = if negative {
+                    quant_step.saturating_sub(quant)
+                } else {
+                    quant_step.saturating_add(quant)
+                };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1285,11 +1461,12 @@ impl Decoder {
                     let c = self.channel_indexes[i];
                     self.ch[c].quant_step = quant_step;
                     if b.bit() {
-                        self.ch[c].quant_step += if modifier_len > 0 {
+                        let delta = if modifier_len > 0 {
                             b.read(modifier_len) as i32 + 1
                         } else {
                             1
                         };
+                        self.ch[c].quant_step = self.ch[c].quant_step.saturating_add(delta);
                     }
                 }
             }
@@ -2310,5 +2487,77 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    #[test]
+    fn decode_caps_end_to_frame_length_and_handles_extended_quant_safely() {
+        let mut dec = Decoder::new(1, 48_000);
+        let mut out = Vec::new();
+
+        // A declared frame length shorter than the 15-bit length field itself is rejected.
+        let short = [0u8; 8];
+        assert_eq!(dec.decode(&short, short.len() * 8, &mut out), Err(Error("frame length")));
+        assert_eq!(out.len(), FRAME_SAMPLES);
+
+        // A frame whose header declares a small bit length inside a large all-ones buffer
+        // (triggering step == 31 and repeated ext == 31 reads) must stop at `len` without
+        // overflowing `quant` or reading past the declared frame length.
+        let mut padded = vec![0xffu8; 4096];
+        let declared_len: u16 = 64;
+        // Put 15-bit `declared_len` into the top 15 bits, leaving bit 15 and all following bits 1.
+        padded[0] = (declared_len >> 7) as u8;
+        padded[1] = ((declared_len & 0x7f) << 1) as u8 | 1;
+        out.clear();
+        let res = dec.decode(&padded, padded.len() * 8, &mut out);
+        assert!(res.is_err());
+        assert_eq!(out.len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn read_frame_split_reads_frames_spanning_two_buffers() {
+        let mut buf0 = vec![0xffu8; PACKET_BYTES];
+        let mut buf1 = vec![0xffu8; PACKET_BYTES];
+        let put = |buf: &mut [u8], at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                buf[p / 8] = (buf[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        // Frame starts 20 bits before the end of buf0 and finishes 11 bits into buf1 (31 bits total).
+        let first_bit = PACKET_BITS - HEADER_BITS - 20;
+        put(&mut buf0, 0, (1 << 26) | ((first_bit as u32) << 11), 32);
+        let start = HEADER_BITS + first_bit;
+        put(&mut buf0, start, 31, 15);
+        put(&mut buf0, start + 15, 0b10, 2);
+        put(&mut buf0, start + 17, 0, 3); // top 3 bits of gain in buf0
+
+        // buf1: 1 frame starting after the 11-bit tail of the spanning frame.
+        put(&mut buf1, 0, (1 << 26) | (11 << 11), 32);
+        put(&mut buf1, HEADER_BITS, 0, 11); // remaining 11 bits of spanning frame
+        // Second complete silent frame in buf1.
+        let second_start = HEADER_BITS + 11;
+        put(&mut buf1, second_start, 31, 15);
+        put(&mut buf1, second_start + 15, 0b10, 2);
+        put(&mut buf1, second_start + 17, 0, 14);
+
+        // Single-buffer read fails and reports truncation.
+        assert!(read_frame(&buf0, start).is_none());
+        assert!(frame_truncated(&buf0, start));
+
+        // Split-buffer read reconstructs the spanning frame and points `next` into buf1.
+        let frame = read_frame_split(&buf0, &buf1, start).expect("spanning frame");
+        assert_eq!(frame.bits, 31);
+        assert_eq!(frame.start, start);
+        assert_eq!(frame.next, Some(PACKET_BITS + second_start));
+
+        let mut dec = Decoder::new(1, 48_000);
+        let mut out = Vec::new();
+        assert!(dec.decode(&frame.data, frame.bits, &mut out).is_ok());
+        assert_eq!(out.len(), FRAME_SAMPLES);
+
+        // Next frame in buf1 decodes normally.
+        let next_frame = read_frame(&buf1, second_start).expect("second frame");
+        assert!(dec.decode(&next_frame.data, next_frame.bits, &mut out).is_ok());
+        assert_eq!(out.len(), 2 * FRAME_SAMPLES);
     }
 }

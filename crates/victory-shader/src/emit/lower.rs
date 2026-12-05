@@ -745,6 +745,19 @@ pub(super) use analysis::{
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
+
+/// `VICTORY_LEGACY_FINITE`: the values a legacy multiply takes as numbers and no infinities
+/// ([`super::bitcode::opt`]'s `assumed_finite`): 1 constant buffer reads, 2 texture reads, 4 buffer
+/// reads, 8 sums, products, selects, minima and maxima of such values, 16 a loop's phi of them.
+/// Default 0: each one is proved. 31 (all of them) took 1.5 ms of the 3.9 ms the zero guards cost
+/// a frame on an RTX 2080 Ti (boat scene, 2026-12-02), but a test on an RTX 5090 showed
+/// dark speckled blotches on roads at sunset with 31 that were gone with 0, so 31 stays opt-in
+/// until the value that is not finite is found. It only acts where the legacy products are
+/// guarded (`host_rdna`: AMD RDNA cards, or `VICTORY_HOST_RDNA=1`).
+fn legacy_finite() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("VICTORY_LEGACY_FINITE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) & 31)
+}
 use analysis::{
     UavOrder, all_lane_blocks_of, every_thread_blocks, lane_constant_masks, lane_uniform,
     lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, long_loops, meeting_mode, need,
@@ -848,6 +861,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
 }
@@ -4643,7 +4657,8 @@ impl<'a> Lower<'a> {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let k = legacy_finite();
+            let (fa, fb) = (self.s.m.assumed_finite(a, k, 8), self.s.m.assumed_finite(b, k, 8));
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b {
                 // Never -0.
@@ -4657,14 +4672,26 @@ impl<'a> Lower<'a> {
                 return self.s.m.bin(c, Bin::Mul, a, b);
             }
             let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let asked = match (fa, fb) {
-                _ if exact && not_zero(self, a) => b,
-                _ if exact && not_zero(self, b) => a,
-                (true, _) if !exact => a,
-                (_, true) if !exact => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
+            let min_on = super::cost::on(super::cost::Rewrite::LegacyMin);
+            let asked = if !min_on && exact && not_zero(self, a) {
+                b
+            } else if !min_on && exact && not_zero(self, b) {
+                a
+            } else {
+                // `VICTORY_LEGACY_MIN` (off): test `min(|a|, |b|) == 0` for every pair, also
+                // where one factor is known finite (testing that one alone would do):
+                // Mesa's NIR folds only `min(|a|, |b|) == 0 ? 0 : a * b` into one
+                // `v_mul_dx9_zero_f32`; the test of the finite factor stayed a compare and
+                // a select after the multiply. The zero is +0 either way
+                // (`emit::cost::tests::legacy_min_form_is_the_legacy_product`). Off: the
+                // test of the finite factor alone (when `!exact`), or the min form.
+                match super::cost::legacy_zero_test(fa && !exact, fb && !exact, min_on) {
+                    super::cost::ZeroTest::A => a,
+                    super::cost::ZeroTest::B => b,
+                    super::cost::ZeroTest::Min => {
+                        let (a, b) = (self.unary(6, a), self.unary(6, b));
+                        self.binary(36, a, b)
+                    }
                 }
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
@@ -6318,8 +6345,9 @@ impl<'a> Lower<'a> {
                 let bit = k(self, 1u32 << (src & 31));
                 let m = self.s.m.bin(c, Bin::And, word, bit);
                 let running = self.s.m.cmp(c, pred::NE, m, z);
-                let t = self.read_lane(to, ks);
-                let v = self.read_lane(x, ks);
+                let safe_src = self.s.m.select(c, running, ks, me);
+                let t = self.read_lane(to, safe_src);
+                let v = self.read_lane(x, safe_src);
                 let eq = self.s.m.cmp(c, pred::EQ, t, me);
                 let hit = self.s.m.select(c, running, eq, off);
                 r = self.s.m.select(c, hit, v, r);
@@ -6430,7 +6458,7 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        if self.s.title_lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
@@ -6561,8 +6589,9 @@ impl<'a> Lower<'a> {
                 };
                 self.write(inst, Reg::V(reg), x, guard);
             } else {
-                // Clear, then set: two atomics, so lanes writing other
-                // bytes of the dword keep theirs.
+                // Atomic compare-exchange loop so other lanes never observe a
+                // transient cleared byte/half and concurrent writes to distinct
+                // sub-dwords in the same dword preserve each other's bits.
                 let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 if name != base {
                     // The data's high half.
@@ -6574,11 +6603,22 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, mask, sh);
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
-                use super::bitcode::Rmw;
                 let guard = both(self, guard, inside);
                 let at = self.begin_guarded(guard);
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                let pre = self.cur;
+                let init = self.s.m.load(pre, p);
+                let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(pre, Term::Br(lp));
+                let i32t = self.s.t.i32;
+                let old = self.s.m.phi(lp, i32t);
+                self.cur = lp;
+                let cleared = self.s.m.bin(lp, Bin::And, old, keep);
+                let new = self.s.m.bin(lp, Bin::Or, cleared, x);
+                let prev = self.s.m.cmpxchg(lp, p, old, new);
+                let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+                self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+                self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+                self.cur = exit;
                 self.end_guarded(at, &[]);
             }
             return Ok(());
@@ -10474,14 +10514,16 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, raw_lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                if self.mask_data == MaskData::Host && !matches!(raw_lane, V::Const(_)) {
                     self.s.flags |= flags::WAVE_OPS;
                 } else {
                     self.cross_lane(false)?;
                 }
+                let lane_mask = self.s.m.i32(if self.x.native.wave64 { 63 } else { 31 });
+                let lane = self.s.m.bin(self.cur, Bin::And, raw_lane, lane_mask);
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -10558,6 +10600,8 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let lane_mask = self.s.m.i32(if self.x.native.wave64 { 63 } else { 31 });
+                let lane = self.s.m.bin(c, Bin::And, lane, lane_mask);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
@@ -11170,8 +11214,17 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                let mut acc = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
+                acc
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -14860,13 +14913,19 @@ impl<'a> Lower<'a> {
         // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
         // and 512 samples a texel were cut to 128.
         let own = self.trips.get(&h).copied().unwrap_or(0);
-        match super::loop_limit() {
+        let limit = match super::loop_limit() {
             // (the environment BRDF table's programs: [`long_loops`])
             LOOP_LIMIT if self.s.pixel && long_loops() => own.max(1 << 12),
             LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
             LOOP_LIMIT => own.max(1 << 12),
             named => named,
+        };
+        // A program named with a limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has it in
+        // place of its stage's.
+        match super::loop_limit() {
+            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
+            _ => limit,
         }
     }
 

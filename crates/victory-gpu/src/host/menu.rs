@@ -4,6 +4,7 @@
 //! CLEAR SHADER CACHE, GPU adapter picker, M&K key bindings, gamepad menu navigation,
 //! GRAY SHADOW LIFT, FORCE 3X ON RTX 40, and Series S picture modes.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -25,10 +26,11 @@ const CLEAR: usize = 1;
 const RESET: usize = 2;
 const EXPORT: usize = 3;
 const IMPORT: usize = 4;
-const CLOSE: usize = 5;
-const SAVE_QUIT: usize = 6;
-const SAVE_RESTART: usize = 7;
-const SAVE_NEXT: usize = 8;
+const LOGS: usize = 5;
+const CLOSE: usize = 6;
+const SAVE_QUIT: usize = 7;
+const SAVE_RESTART: usize = 8;
+const SAVE_NEXT: usize = 9;
 const IMPORT_NAME: usize = 56;
 const SCENE_DRAWS: u64 = 100;
 const UPLOADS: usize = 4;
@@ -54,6 +56,37 @@ const ABOUT_IMPORT: [&str; 3] = [
     "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
     "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
 ];
+const ABOUT_LOGS: [&str; 3] = [
+    "ZIPS THE NEWEST PLAY LOG AND CRASH LOGS AND SHOWS THE ZIP",
+    "IN FILE EXPLORER: ATTACH THAT ZIP TO YOUR ISSUE REPORT.",
+    "NO SAVES, SETTINGS OR GAME FILES GO IN IT.",
+];
+/// The note while the logs are zipped (on a thread of its own: a large log takes a moment).
+const ZIPPING_LOGS: &str = "ZIPPING THE LOGS, ONE MOMENT";
+/// The notes when the zip thread is done: the zip is made, no log was found, or it failed.
+const ZIPPED_LOGS: &str = "FILE EXPLORER OPENS WITH THE ZIP";
+const NO_LOGS_FOUND: &str = "NO LOG FOUND: NOTHING WAS ZIPPED";
+/// What the zip thread says when it is done, taken by [`Menu::frame`] into the note.
+static ZIP_DONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The note for how zipping the logs went; `true`: the zip is made and should be shown.
+fn zip_note(outcome: &std::io::Result<(PathBuf, Vec<String>)>) -> (String, bool) {
+    use std::io::ErrorKind;
+    match outcome {
+        Ok((_, names)) if names.is_empty() => (NO_LOGS_FOUND.to_owned(), false),
+        Ok(_) => (ZIPPED_LOGS.to_owned(), true),
+        Err(e) if e.kind() == ErrorKind::NotFound && e.to_string() == "no logs found" => (NO_LOGS_FOUND.to_owned(), false),
+        Err(e) => {
+            let why = match e.kind() {
+                ErrorKind::PermissionDenied => "ACCESS DENIED",
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "DISK FULL",
+                ErrorKind::NotFound => "A LOG OR FOLDER IS GONE",
+                _ => "SEE THE LOG FILE",
+            };
+            (format!("ZIP FAILED: {why}"), false)
+        }
+    }
+}
 const PICK_TITLE: &str = "IMPORT SAVE";
 const PICK_HELP: &str = "UP/DOWN PICK   ENTER TWICE IMPORTS IT";
 const PICK_NONE: &str = "NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER";
@@ -96,6 +129,12 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
+const REFLEX: &str = "VICTORY_REFLEX";
+const ABOUT_REFLEX_RESTART: [&str; 3] = [
+    "RESTART REQUIRED TO START REFLEX: THIS RUN STARTED WITH",
+    "IT OFF AND WITHOUT FRAME GEN. SAVE AND RESTART NOW",
+    "TURNS IT ON. AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
+];
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
@@ -108,9 +147,9 @@ const S_OUT_4K_NOTE: &str = "UNDER 10 GB OF VIDEO MEMORY 4K MAY STRUGGLE OR CRAS
 const HUD_SIDE: &str = "VICTORY_HUD_SIDE";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
-    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
+    "AT 1080P THE VALUES ARE SCENE SIZES. AT 1440P OR 4K",
+    "THE ROW SHOWS YOUR MODE AND ITS TARGET SIZE IF DLSS RUNS.",
+    "WITHOUT DLSS THE OUTPUT STAYS AT 1080P. NO DLAA HERE.",
 ];
 const REPO: &str = "GITHUB.COM/MAHANYTT/VICTORY-MA";
 const ADAPTER: &str = "VICTORY_ADAPTER";
@@ -188,6 +227,11 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
     "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
 ];
+const ABOUT_EXPOSURE: [&str; 3] = [
+    "BRIGHTENS OR DARKENS THE PICTURE, BEFORE THE INTERFACE.",
+    "+1 IS TWICE THE LIGHT. THE GAME'S OWN EXPOSURE STAYS.",
+    "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+];
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
@@ -200,6 +244,7 @@ const ITEMS: &[Item] = &[
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: REFLEX, label: "NVIDIA REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: HUD_SIDE, label: "FPS AND STATS POSITION", values: &[("left", "TOP LEFT"), ("right", "TOP RIGHT")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -223,6 +268,7 @@ const ITEMS: &[Item] = &[
     Item { var: SHARPENER, label: "SHARPENER", values: &[("", "NIS"), ("cas", "CAS")], live: true },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
+    Item { var: "VICTORY_EXPOSURE", label: "EXPOSURE", values: &[("-1", "-1 EV"), ("-0.5", "-0.5 EV"), ("0", "0 (OFF)"), ("0.5", "+0.5 EV"), ("1", "+1 EV")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
@@ -285,6 +331,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
             "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
             "COOLER. NONE: AS MANY AS THE PC MAKES.",
+        ],
+        REFLEX => [
+            "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND",
+            "BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY,",
+            "RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP.",
         ],
         "VICTORY_FPS_LINE" => [
             "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
@@ -485,6 +536,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        "VICTORY_EXPOSURE" => ABOUT_EXPOSURE,
         SHARPEN => [
             "SHARPENS THE PICTURE DLSS MAKES, BEFORE THE INTERFACE IS",
             "DRAWN. HIGHER IS SHARPER. ONLY WITH DLSS ON. APPLIES LIVE",
@@ -526,12 +578,13 @@ const ABOUT_SAVE_QUIT: [&str; 3] = [
     "",
 ];
 
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 10] = [
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
+    "ZIP LOGS FOR A BUG REPORT",
     "CLOSE",
     "SAVE AND CLOSE GAME",
     "SAVE AND RESTART NOW",
@@ -786,7 +839,9 @@ pub(super) fn finish_restart(then: Then, own_command: bool) {
 }
 
 fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+    item.live
+        || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+        || (item.var == REFLEX && crate::streamline::reflex_ready())
 }
 
 /// `VICTORY_HUD_SIDE=right` (F1, FPS AND STATS POSITION): the frame-rate line and the stats
@@ -830,7 +885,49 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
     if matches!(item.var, "VICTORY_SHADOW_LIFT" | SHARPEN) && value.is_empty() {
         return Some(0);
     }
+    // Unset is OFF, the middle step.
+    if item.var == "VICTORY_EXPOSURE" && value.is_empty() {
+        return item.values().iter().position(|(v, _)| *v == "0");
+    }
     item.values().iter().position(|(v, _)| *v == value)
+}
+
+/// The value `RESET ALL TO PLAY DEFAULTS` sets `item` to (normally its first choice,
+/// except rows whose neutral default sits in the middle of the list).
+fn default_value(item: &Item) -> &'static str {
+    if item.var == "VICTORY_EXPOSURE" {
+        "0"
+    } else {
+        item.values[0].0
+    }
+}
+
+/// At larger Series S outputs the saved numbers select upscaling modes. Show the
+/// size the launcher targets with DLSS. A missing SDK or the PC FSR path
+/// can keep the smaller output at startup, so the preview is conditional.
+fn large_series_s_resolution(
+    scene: &str, picture: &str, dlss: &str, pc_fsr: bool, streamline_configured: bool,
+) -> Option<String> {
+    let output = match picture {
+        "1440" => [2560, 1440],
+        "4k" => [3840, 2160],
+        _ => return None,
+    };
+    let (_, mut mode) = *S_MODES.iter().find(|(size, _)| *size == scene)?;
+    if matches!(dlss, "" | "off") {
+        if !pc_fsr {
+            return Some("1280X720 (THE GAME)".to_owned());
+        }
+        mode = "quality";
+    }
+    let item = ITEMS.iter().find(|i| i.var == DLSS)?;
+    let choice = shown_value(item, mode);
+    if pc_fsr || !streamline_configured {
+        return Some(choice);
+    }
+    let target = crate::streamline::Mode::from_name(mode)?.for_series_s_output(output);
+    let [width, height] = target.render_size(output);
+    Some(format!("{choice} ({width}X{height})"))
 }
 
 fn shown_value(item: &Item, value: &str) -> String {
@@ -1019,7 +1116,13 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                if i.var == REFLEX {
+                    match crate::streamline::ReflexMode::from_env_value(&v) {
+                        crate::streamline::ReflexMode::Off => String::new(),
+                        crate::streamline::ReflexMode::On => "on".to_owned(),
+                        crate::streamline::ReflexMode::Boost => "boost".to_owned(),
+                    }
+                } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
                 } else {
                     v
@@ -1285,6 +1388,7 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
         let val_x = s(366, pct) as i32;
         let mut y = (div1_y + s(8, pct)) as i32;
 
@@ -1301,6 +1405,15 @@ impl Menu {
                 let disabled = self.disabled_reason(row);
                 let shown = if disabled.is_some() {
                     if item.var == FG_TYPE { shown_value(item, value) } else { "UNAVAILABLE".to_owned() }
+                } else if item.var == S_RES {
+                    large_series_s_resolution(
+                        value,
+                        self.value(S_OUT),
+                        self.value(DLSS),
+                        self.value(FG_TYPE) == "fsr4",
+                        streamline_configured,
+                    )
+                    .unwrap_or_else(|| shown_value(item, value))
                 } else {
                     shown_value(item, value)
                 };
@@ -1319,11 +1432,12 @@ impl Menu {
                     theme::DISABLED
                 } else {
                     match shown.as_str() {
-                        "ON" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
-                        "OFF" | "0% (OFF)" | "NOT SET" => theme::MUTED,
+                        "ON" | "ON + BOOST" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
+                        "OFF" | "0% (OFF)" | "0 (OFF)" | "NOT SET" => theme::MUTED,
                         "DLSS" | "FSR 3" | "FSR 4" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
                         | "DLAA (NATIVE)" | "NATIVE AA" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
                         | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" => theme::CYAN,
+                        _ if item.var == S_RES => theme::CYAN,
                         _ => theme::TEXT,
                     }
                 };
@@ -1345,7 +1459,7 @@ impl Menu {
                 let act_idx = row - ITEMS.len();
                 let act_col = if act_idx == SAVE_RESTART || act_idx == SAVE_QUIT {
                     theme::PINK
-                } else if act_idx == SAVE_NEXT || act_idx == EXPORT || act_idx == IMPORT {
+                } else if act_idx == SAVE_NEXT || act_idx == EXPORT || act_idx == IMPORT || act_idx == LOGS {
                     theme::CYAN
                 } else if act_idx == CLEAR || act_idx == RESET {
                     theme::AMBER
@@ -1362,7 +1476,6 @@ impl Menu {
         // Per-item description + Footer
         c.fill_rect(pad_x as u32, footer_y, width.saturating_sub(pad_x as u32), footer_y + border, theme::DIVIDER);
         let mut fy = (footer_y + s(7, pct)) as i32;
-        let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
         let (about, about_col): ([&str; 3], _) = if self.at == ITEMS.len() + PRELOAD {
             (ABOUT_PRELOAD, theme::CYAN)
         } else if self.at == ITEMS.len() + CLEAR {
@@ -1371,6 +1484,8 @@ impl Menu {
             (ABOUT_EXPORT, theme::CYAN)
         } else if self.at == ITEMS.len() + IMPORT {
             (ABOUT_IMPORT, theme::CYAN)
+        } else if self.at == ITEMS.len() + LOGS {
+            (ABOUT_LOGS, theme::CYAN)
         } else if let Some(reason) = self.disabled_reason(self.at) {
             let mut lines = ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var));
             lines[2] = reason;
@@ -1383,6 +1498,8 @@ impl Menu {
             (ABOUT_FORCE_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
             (ABOUT_SHADOW_LIFT, theme::CYAN)
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_EXPOSURE") {
+            (ABOUT_EXPOSURE, theme::CYAN)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && !streamline_configured
@@ -1392,6 +1509,15 @@ impl Menu {
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             (ABOUT_FRAMEGEN_RESTART, theme::AMBER)
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX)
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+            && !streamline_configured
+        {
+            (ABOUT_NO_DLSS, theme::AMBER)
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX && !live(i))
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+        {
+            (ABOUT_REFLEX_RESTART, theme::AMBER)
         } else if self.at == ITEMS.len() + SAVE_RESTART {
             (ABOUT_SAVE_RESTART, theme::PINK)
         } else if self.at == ITEMS.len() + SAVE_NEXT {
@@ -1489,6 +1615,9 @@ impl Menu {
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
+        if item.var == REFLEX && !live(item) && !matches!(self.values[i].as_str(), "" | "off") {
+            "RESTART REQUIRED TO ENABLE NVIDIA REFLEX".clone_into(&mut self.note);
+        }
         if item.var == S_OUT && self.values[i] == "4k" {
             S_OUT_4K_NOTE.clone_into(&mut self.note);
         }
@@ -1533,6 +1662,7 @@ impl Menu {
         }
         match var {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            REFLEX => crate::streamline::set_reflex_mode(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             HUD_SIDE => hud_right().store(value == "right", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
@@ -1638,6 +1768,42 @@ impl Menu {
         self.import_at = picked.and_then(|p| self.imports.iter().position(|n| *n == p)).unwrap_or(0);
     }
 
+    /// Zips the logs for a bug report into `reports` in the home folder and shows the zip in
+    /// File Explorer, on a thread of its own: level-9 deflate of a long play log takes a while,
+    /// and the game keeps drawing meanwhile. The outcome goes to the log and the menu note.
+    fn zip_logs(&mut self) {
+        let Some(home) = crate::log_zip::home() else {
+            self.note = "NO HOME FOLDER FOR THE LOGS IN THIS START".to_owned();
+            return;
+        };
+        let titles: Vec<_> = crate::save_share::data().into_iter().collect();
+        let current = crate::log_zip::current_log();
+        let zipping = std::thread::Builder::new().name("victory-log-zip".to_owned()).spawn(move || {
+            // In the game a log is tailed at a lower cap than the command's: the zip is built
+            // in the game's own memory.
+            let outcome = crate::log_zip::make_capped(&home, &titles, current.as_deref(), crate::log_zip::MOST_IN_GAME, crate::log_zip::TAIL);
+            match &outcome {
+                Ok((zip, names)) => {
+                    if names.is_empty() {
+                        tracing::warn!(zip = %zip.display(), "settings menu: the logs zip holds no log file");
+                    }
+                    tracing::info!(zip = %zip.display(), files = ?names, "settings menu: logs zipped for a report");
+                }
+                Err(e) => tracing::warn!(error = %e, home = %home.display(), "settings menu: logs not zipped"),
+            }
+            let (note, show) = zip_note(&outcome);
+            if let (true, Ok((zip, _))) = (show, &outcome) {
+                crate::log_zip::show(zip);
+            }
+            *ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+        });
+        self.note = match zipping {
+            Ok(_) => ZIPPING_LOGS,
+            Err(_) => "THE LOGS COULD NOT BE ZIPPED",
+        }
+        .to_owned();
+    }
+
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
             self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
@@ -1713,7 +1879,7 @@ impl Menu {
             self.note = "COULD NOT RESET THE SETTINGS FILE".to_owned();
             return;
         }
-        let defaults: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        let defaults: Vec<String> = ITEMS.iter().map(|i| default_value(i).to_owned()).collect();
         self.values = defaults;
         self.clamp_for_caps();
         self.started = self.values.clone();
@@ -1738,6 +1904,10 @@ impl Menu {
     /// and `Some((then, own_command))` if a restart was requested.
     pub(super) fn frame(&mut self) -> Option<(Then, bool)> {
         self.warmup();
+        if let Some(done) = ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.note = done;
+            self.changed = true;
+        }
         if let Some(restart) = self.pending_restart.take() {
             return Some(restart);
         }
@@ -1901,6 +2071,7 @@ impl Menu {
                     }
                     RESET => self.reset(),
                     EXPORT => self.export_save(),
+                    LOGS => self.zip_logs(),
                     IMPORT => {
                         self.read_imports();
                         self.import_at = 0;
@@ -2179,9 +2350,33 @@ mod tests {
     }
 
     #[test]
+    fn series_s_resolution_row_follows_the_selected_output() {
+        let item = ITEMS.iter().find(|i| i.var == S_RES).unwrap();
+        for (picture, size, mode, pc_fsr, sdk, expected) in [
+            ("", "540", "performance", false, true, "960X540"),
+            ("1440", "720", "quality", false, true, "QUALITY (1280X720)"),
+            ("1440", "626", "balanced", false, true, "BALANCED (1280X720)"),
+            ("1440", "540", "performance", false, true, "PERFORMANCE (1280X720)"),
+            ("1440", "360", "ultraperformance", false, true, "ULTRA PERFORMANCE (853X480)"),
+            ("4k", "360", "ultraperformance", false, true, "ULTRA PERFORMANCE (1280X720)"),
+            ("4k", "720", "quality", false, true, "QUALITY (1280X720)"),
+            ("4k", "720", "off", false, true, "1280X720 (THE GAME)"),
+            ("4k", "360", "ultraperformance", false, false, "ULTRA PERFORMANCE"),
+            ("4k", "540", "performance", true, true, "PERFORMANCE"),
+            ("4k", "720", "off", true, false, "QUALITY"),
+            ("4k", "custom", "quality", false, true, "CUSTOM"),
+        ] {
+            let shown = large_series_s_resolution(size, picture, mode, pc_fsr, sdk)
+                .unwrap_or_else(|| shown_value(item, size));
+            assert_eq!(shown, expected, "{picture} / {size} / {pc_fsr} / {sdk}");
+        }
+    }
+
+    #[test]
     fn reset_settings_reports_errors_and_accepts_missing_file() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_lift = std::env::var_os("VICTORY_SHADOW_LIFT");
+        let saved_exposure = std::env::var_os("VICTORY_EXPOSURE");
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
         let mut menu = settings_test_menu();
@@ -2197,11 +2392,15 @@ mod tests {
         menu.reset_at(&file);
         assert_eq!(menu.note, "COULD NOT RESET THE SETTINGS FILE");
         assert!(file.is_dir());
-        // SAFETY: serialised by `ENV_LOCK`; restore the variable `apply_live` touched.
+        // SAFETY: serialised by `ENV_LOCK`; restore the variables `apply_live` touched.
         unsafe {
             match saved_lift {
                 Some(v) => std::env::set_var("VICTORY_SHADOW_LIFT", v),
                 None => std::env::remove_var("VICTORY_SHADOW_LIFT"),
+            }
+            match saved_exposure {
+                Some(v) => std::env::set_var("VICTORY_EXPOSURE", v),
+                None => std::env::remove_var("VICTORY_EXPOSURE"),
             }
         }
     }
@@ -2291,6 +2490,7 @@ mod tests {
     fn reset_restores_defaults_and_live_toggles() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_lift = std::env::var_os("VICTORY_SHADOW_LIFT");
+        let saved_exposure = std::env::var_os("VICTORY_EXPOSURE");
         let started: Vec<String> = ITEMS.iter().map(|i| i.values.last().unwrap().0.to_owned()).collect();
         let mut menu = Menu {
             values: started.clone(),
@@ -2315,17 +2515,22 @@ mod tests {
         super::super::panel::shown().store(true, Ordering::Relaxed);
         menu.reset_at(&file);
         assert!(!file.exists());
-        let defaults: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        let defaults: Vec<String> = ITEMS.iter().map(|i| default_value(i).to_owned()).collect();
         assert_eq!(menu.values, defaults);
         assert_eq!(menu.started, defaults);
+        assert_eq!(menu.value("VICTORY_EXPOSURE"), "0", "exposure resets to 0 (OFF), not -1 EV");
         assert!(fps_line_on().load(Ordering::Relaxed));
         assert!(!super::super::panel::shown().load(Ordering::Relaxed));
         assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
-        // SAFETY: serialised by `ENV_LOCK`; restore the variable `apply_live` touched.
+        // SAFETY: serialised by `ENV_LOCK`; restore the variables `apply_live` touched.
         unsafe {
             match saved_lift {
                 Some(v) => std::env::set_var("VICTORY_SHADOW_LIFT", v),
                 None => std::env::remove_var("VICTORY_SHADOW_LIFT"),
+            }
+            match saved_exposure {
+                Some(v) => std::env::set_var("VICTORY_EXPOSURE", v),
+                None => std::env::remove_var("VICTORY_EXPOSURE"),
             }
         }
     }
@@ -2439,5 +2644,62 @@ mod tests {
         assert_eq!((menu.values[out].as_str(), menu.note.as_str()), ("4k", S_OUT_4K_NOTE));
         menu.change(out, 1);
         assert!(menu.note.is_empty());
+    }
+
+    #[test]
+    fn exposure_is_live_defaults_to_zero_and_resets_to_zero() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_exp = std::env::var_os("VICTORY_EXPOSURE");
+        let saved_lift = std::env::var_os("VICTORY_SHADOW_LIFT");
+        let saved_file = std::env::var_os("VICTORY_MENU_FILE");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: serialised by `ENV_LOCK`.
+        unsafe {
+            std::env::remove_var("VICTORY_EXPOSURE");
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+        }
+        let row = Menu::item_idx("VICTORY_EXPOSURE").unwrap();
+        assert!(live(&ITEMS[row]));
+        assert_eq!(shown_value(&ITEMS[row], ""), "0 (OFF)");
+        assert_eq!(default_value(&ITEMS[row]), "0");
+        let mut menu = settings_test_menu();
+        menu.change_and_save(row, 1);
+        assert_eq!(menu.values[row], "0.5");
+        assert_eq!(std::env::var("VICTORY_EXPOSURE").as_deref(), Ok("0.5"));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("VICTORY_EXPOSURE=0.5"), "{saved}");
+        menu.reset_at(&file);
+        assert_eq!(menu.values[row], "0");
+        assert_eq!(std::env::var("VICTORY_EXPOSURE").as_deref(), Ok("0"));
+        // SAFETY: serialised by `ENV_LOCK`.
+        unsafe {
+            match saved_exp { Some(v) => std::env::set_var("VICTORY_EXPOSURE", v), None => std::env::remove_var("VICTORY_EXPOSURE") }
+            match saved_lift { Some(v) => std::env::set_var("VICTORY_SHADOW_LIFT", v), None => std::env::remove_var("VICTORY_SHADOW_LIFT") }
+            match saved_file { Some(v) => std::env::set_var("VICTORY_MENU_FILE", v), None => std::env::remove_var("VICTORY_MENU_FILE") }
+        }
+    }
+
+    #[test]
+    fn the_zip_note_says_how_it_went() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(ACTIONS[LOGS], "ZIP LOGS FOR A BUG REPORT");
+        for line in ABOUT_LOGS.iter().chain(&[ZIPPING_LOGS, ZIPPED_LOGS, NO_LOGS_FOUND, "ZIP FAILED: A LOG OR FOLDER IS GONE"]) {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+        }
+        let ok = Ok((PathBuf::from("a.zip"), vec!["x.log".to_owned()]));
+        assert_eq!(zip_note(&ok), (ZIPPED_LOGS.to_owned(), true));
+        let empty = Ok((PathBuf::from("a.zip"), Vec::new()));
+        assert_eq!(zip_note(&empty), (NO_LOGS_FOUND.to_owned(), false));
+        assert_eq!(zip_note(&Err(Error::new(ErrorKind::NotFound, "no logs found"))), (NO_LOGS_FOUND.to_owned(), false));
+        for (kind, text) in [
+            (ErrorKind::PermissionDenied, "ZIP FAILED: ACCESS DENIED"),
+            (ErrorKind::NotFound, "ZIP FAILED: A LOG OR FOLDER IS GONE"),
+            (ErrorKind::Other, "ZIP FAILED: SEE THE LOG FILE"),
+        ] {
+            let (note, show) = zip_note(&Err(Error::new(kind, "x")));
+            assert_eq!((note.as_str(), show), (text, false));
+            assert!(note.len() <= COLUMNS as usize, "{note}");
+        }
     }
 }

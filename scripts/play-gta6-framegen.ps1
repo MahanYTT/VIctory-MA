@@ -37,8 +37,11 @@ function Test-GameDir([string]$d) {
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
     if (Test-Path -LiteralPath $txt) {
-        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
-        if (Test-GameDir $d) { return $d }
+        $line = Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1
+        if ($null -ne $line) {
+            $d = $line.Trim().Trim('"')
+            if (Test-GameDir $d) { return $d }
+        }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
         $cands = @(Get-ChildItem -LiteralPath $drive.Root -Directory -ErrorAction SilentlyContinue)

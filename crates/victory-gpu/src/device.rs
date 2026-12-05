@@ -178,6 +178,7 @@ pub extern "system" fn create(
     if newer {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    DEVICE_CREATED.store(true, std::sync::atomic::Ordering::Release);
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
@@ -203,6 +204,10 @@ pub extern "system" fn create_with_level(
 /// the newer layouts (two more methods each; see `list` and `queue`),
 /// although the interface version stays 2.4. See [`layout_is_newer`].
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once a device has been created; `D3D12ConfigureVirtualMemoryX` must
+/// be called before device creation and fails with `E_FAIL` afterwards.
+static DEVICE_CREATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The build of the game runtime stub linked into the title, as the first
 /// `InitializeApiImpl*` call passes it (major in the high 32 bits, minor in
@@ -269,17 +274,24 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
 pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+    const VM_LOWEST_MIN: u64 = 0x8000_0000;
+    const VM_HIGHEST_MAX: u64 = 1u64 << 40;
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
     };
+    if DEVICE_CREATED.load(std::sync::atomic::Ordering::Acquire) {
+        return E_FAIL;
+    }
     tracing::info!(
         flags = config.flags,
         page_table_pages = config.page_table_pages,
         preserved_bytes = config.preserved_bytes,
         "graphics virtual memory"
     );
-    (config.lowest, config.highest) = user_space();
+    let (lowest, highest) = user_space();
+    config.lowest = lowest.clamp(VM_LOWEST_MIN, VM_HIGHEST_MAX);
+    config.highest = highest.clamp(config.lowest, VM_HIGHEST_MAX);
     S_OK
 }
 
@@ -441,6 +453,14 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
             w.copy_from_slice(&[1, 32, 64, units * 64, 1, 1]);
             S_OK
         }),
+        // PROTECTED_RESOURCE_SESSION_SUPPORT: single node, no protected sessions.
+        10 => answer(2, &|w| {
+            if w[0] != 0 {
+                return E_INVALIDARG;
+            }
+            w[1] = 0;
+            S_OK
+        }),
         // ROOT_SIGNATURE: the highest asked for, up to 1.1.
         12 => answer(1, &|w| {
             if w[0] == 0 {
@@ -477,6 +497,16 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
         // OPTIONS4: 64 KiB-aligned MSAA textures, no shared resource tier,
         // native 16-bit shader operations.
         23 => fixed(&[1, 0, 1]),
+        // SERIALIZATION: single node, heap serialization tier 0.
+        24 => answer(2, &|w| {
+            if w[0] != 0 {
+                return E_INVALIDARG;
+            }
+            w[1] = 0;
+            S_OK
+        }),
+        // CROSS_NODE: single-node GPU, no cross-node sharing or atomics.
+        25 => fixed(&[0, 0]),
         // OPTIONS5: SRV-only tiled resource tier 3, render passes tier 0,
         // ray tracing tier 1.1.
         27 => fixed(&[1, 0, 11]),
@@ -486,6 +516,21 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
         30 => fixed(&[0, 1, 2, 8, 0]),
         // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
         32 => fixed(&[10, 100]),
+        // OPTIONS8: unaligned block textures supported.
+        36 => fixed(&[1]),
+        // OPTIONS9: mesh shader pipeline stats, full-range RT array index,
+        // 64-bit atomics on typed/groupshared, derivatives in MS/AS, no WaveMMA.
+        37 => fixed(&[1, 1, 1, 1, 1, 0]),
+        // OPTIONS10: VRS sum combiner and mesh shader per-primitive shading rate.
+        39 => fixed(&[1, 1]),
+        // OPTIONS11: 64-bit atomics on descriptor heap resources.
+        40 => fixed(&[1]),
+        // OPTIONS12: MSPrimitivesPipelineStatisticIncludesCulledPrimitives (FALSE),
+        // EnhancedBarriersSupported (1), RelaxedFormatCastingSupported (1).
+        41 => fixed(&[0, 1, 1]),
+        // OPTIONS13: unrestricted copy pitch, vertex alignment, inverted viewport Y/Z,
+        // cross-dimension texture copies, alpha blend factor.
+        42 => fixed(&[1, 1, 1, 1, 1, 1]),
         _ => {
             tracing::warn!(feature, size, "device feature query not implemented");
             E_NOTIMPL
@@ -695,6 +740,42 @@ fn dump_description(slot: usize, calls: u32, desc: *const u8) {
 /// layout are not decoded), nor compute ones by default: those calls fail
 /// as they always did, with `out` null. Answering `S_OK` without making
 /// the pipeline would hand the title whatever its stack held as an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LooseLogMode {
+    None,
+    Detailed,
+    Summary,
+}
+
+/// Logging cadence for refused loose-part `Deserialize*PipelineStateX` calls:
+/// - First call (when not opted into `loose_trace`): one detailed `WARN`.
+/// - Subsequent powers of two >= 64: lightweight count-only `DEBUG` without
+///   kernel memory reads, metadata/FSPX parsing, or multi-KB hex formatting.
+fn loose_log_mode(calls: u32, traced: bool) -> LooseLogMode {
+    if traced {
+        LooseLogMode::None
+    } else if calls == 1 {
+        LooseLogMode::Detailed
+    } else if calls >= 64 && calls.is_power_of_two() {
+        LooseLogMode::Summary
+    } else {
+        LooseLogMode::None
+    }
+}
+
+fn hex_preview(bytes: &[u8], limit: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let shown = bytes.len().min(limit);
+    let mut out = String::with_capacity(24 + shown * 2);
+    use std::fmt::Write as _;
+    let _ = write!(out, "{:#x} bytes: ", bytes.len());
+    for &v in &bytes[..shown] {
+        out.push(HEX[usize::from(v >> 4)] as char);
+        out.push(HEX[usize::from(v & 0x0f)] as char);
+    }
+    out
+}
+
 pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     this: This,
     desc: *const u8,
@@ -704,6 +785,9 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     static MAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    static DESERIALIZE_DUMP_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> =
+        std::sync::OnceLock::new();
     let compute = SLOT == 0x218;
     let calls = CALLS[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
@@ -713,12 +797,11 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         unsafe { *out = std::ptr::null() };
     }
     #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("VICTORY_DESERIALIZE_DUMP") {
-        dump_description_dir(
-            std::path::Path::new(&dir),
-            desc,
-            if compute { 1 } else { 7 },
-        );
+    if let Some(dir) = DESERIALIZE_DUMP_DIR
+        .get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_DUMP").map(std::path::PathBuf::from))
+        .as_deref()
+    {
+        dump_description_dir(dir, desc, if compute { 1 } else { 7 });
     }
     let make = SLOT == 0x218
         && *MAKE.get_or_init(|| std::env::var("VICTORY_LOOSE_PIPELINES").as_deref() == Ok("1"));
@@ -728,9 +811,21 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     let traced = pipeline::loose_trace::rejected(SLOT, desc);
     #[cfg(not(windows))]
     let traced = false;
-    let log = !traced && (calls <= 4 || calls.is_power_of_two());
-    if !make && !log {
-        return E_NOTIMPL;
+    let log_mode = loose_log_mode(calls, traced);
+    let method = if compute {
+        "DeserializeComputePipelineStateX"
+    } else {
+        "DeserializeGraphicsPipelineStateX"
+    };
+    if !make {
+        match log_mode {
+            LooseLogMode::None => return E_NOTIMPL,
+            LooseLogMode::Summary => {
+                tracing::debug!(method, calls, "loose-part pipeline deserialize refused");
+                return E_NOTIMPL;
+            }
+            LooseLogMode::Detailed => {}
+        }
     }
     // Title memory at `at`, read through the kernel: neither the
     // description nor its parts are known to be mapped.
@@ -749,19 +844,13 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         .map(|i| words.get(1 + 2 * i..3 + 2 * i).and_then(|w| read(w[0], w[1])))
         .collect();
     let part = |i: usize| parts.get(i).and_then(|p| p.as_deref());
-    let built = (SLOT == 0x218).then(|| match (part(0), part(2), part(3)) {
+    let built = make.then(|| match (part(0), part(2), part(3)) {
         (Some(packet), Some(code), Some(meta)) => {
             victory_shader::loose_compute(packet, code, meta).map_err(|e| e.to_string())
         }
         _ => Err("a part is not readable".to_owned()),
     });
-    if log {
-        let hex = |p: Option<&[u8]>| {
-            p.map(|b| {
-                let shown: String = b.iter().take(0x400).map(|v| format!("{v:02x}")).collect();
-                format!("{:#x} bytes: {shown}", b.len())
-            })
-        };
+    if log_mode == LooseLogMode::Detailed {
         let metadata: Vec<String> = (3..pairs)
             .step_by(2)
             .map(|i| {
@@ -778,10 +867,13 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             .collect();
         let stages = deserialize_parts(desc, if compute { 1 } else { 7 });
         tracing::warn!(
-            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
+            method,
             calls,
             description = format_args!("{words:x?}"),
-            parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
+            parts = format_args!(
+                "{:?}",
+                parts.iter().map(|p| p.as_deref().map(|b| hex_preview(b, 0x400))).collect::<Vec<_>>()
+            ),
             metadata = format_args!("{metadata:?}"),
             program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
             stages = format_args!("{stages}"),
@@ -956,6 +1048,7 @@ static FUNCTIONS: Table<160> = {
     f[38] = resource::copyable_footprints as *const (); // 0x130
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
+    f[44] = resource::create_at_address as *const (); // 0x160 CreatePlacedResourceX
     f[48] = queue::create_x as *const (); // 0x180
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8 DeserializeGraphicsPipelineStateX
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
@@ -1027,6 +1120,7 @@ mod tests {
             (0x130, resource::copyable_footprints as *const (), "GetCopyableFootprints"),
             (0x138, query::create as *const (), "CreateQueryHeap"),
             (0x148, signature::create as *const (), "CreateCommandSignature"),
+            (0x160, resource::create_at_address as *const (), "CreatePlacedResourceX"),
             (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
             (0x1e8, descriptor::create_sampler_x as *const (), "CreateSamplerX"),
             (0x1f0, pipeline::create_compute_x as *const (), "CreateComputePipelineStateX"),
@@ -1067,6 +1161,8 @@ mod tests {
         }
     }
 
+    static DEVICE_CREATED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
         let mut device = std::ptr::null();
@@ -1076,6 +1172,7 @@ mod tests {
 
     #[test]
     fn creation_hands_out_the_device() {
+        let _guard = DEVICE_CREATED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (hr, device) = create_as(&IID);
         assert_eq!(hr, S_OK);
         assert_eq!(device, super::device());
@@ -1093,6 +1190,7 @@ mod tests {
 
     #[test]
     fn newer_device_levels_are_the_same_device() {
+        let _guard = DEVICE_CREATED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // ID3D12Device11, as the title asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[DEVICE11]);
         assert_eq!((hr, device), (S_OK, super::device()));
@@ -1127,6 +1225,7 @@ mod tests {
     /// `D3D12CreateDevice` hands out the one device for levels up to 12_2.
     #[test]
     fn creation_by_feature_level() {
+        let _guard = DEVICE_CREATED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut device = std::ptr::null();
         assert_eq!(create_with_level(std::ptr::null(), 0xc000, &IID, &mut device), S_OK);
         assert_eq!(device, super::device());
@@ -1185,6 +1284,8 @@ mod tests {
 
     #[test]
     fn virtual_memory_configuration_reports_user_space() {
+        let _guard = DEVICE_CREATED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = DEVICE_CREATED.swap(false, std::sync::atomic::Ordering::AcqRel);
         let mut config = VirtualMemory {
             flags: 0,
             page_table_pages: 7,
@@ -1193,10 +1294,16 @@ mod tests {
             highest: 0,
         };
         assert_eq!(configure_virtual_memory(&mut config), S_OK);
-        assert!(0 < config.lowest && config.lowest < config.highest);
-        let heap = Box::new(0u8);
-        assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
+        assert!(config.lowest >= 0x8000_0000);
+        assert!(config.highest <= (1u64 << 40));
+        assert!(config.lowest < config.highest);
         assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+        // After device creation, virtual memory configuration fails with E_FAIL.
+        let (hr, _) = create_as(&IID);
+        assert_eq!(hr, S_OK);
+        assert_eq!(configure_virtual_memory(&mut config), E_FAIL);
+        assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+        DEVICE_CREATED.store(prior, std::sync::atomic::Ordering::Release);
     }
 
     /// A cached pipeline is refused with `out` cleared, and its description
@@ -1291,10 +1398,32 @@ mod tests {
         // Normal and high queue priorities.
         assert_eq!(ask(20, vec![0, 100, 0]).1[2], 1);
         assert_eq!(ask(20, vec![0, 10_000, 1]).1[2], 0);
+        // Protected resource session support, serialization, and cross-node.
+        assert_eq!(ask(10, vec![0, 9]), (S_OK, vec![0, 0]));
+        assert_eq!(ask(10, vec![1, 0]).0, E_INVALIDARG);
+        assert_eq!(ask(10, vec![0]).0, E_INVALIDARG);
+        assert_eq!(ask(24, vec![0, 9]), (S_OK, vec![0, 0]));
+        assert_eq!(ask(24, vec![1, 0]).0, E_INVALIDARG);
+        assert_eq!(ask(24, vec![0]).0, E_INVALIDARG);
+        assert_eq!(ask(25, vec![9, 9]), (S_OK, vec![0, 0]));
+        assert_eq!(ask(25, vec![0]).0, E_INVALIDARG);
         // Ray tracing 1.1, mesh shaders and sampler feedback, VRS tier 2.
         assert_eq!(ask(27, vec![0; 3]).1[2], 11);
         assert_eq!(ask(32, vec![0; 2]), (S_OK, vec![10, 100]));
         assert_eq!(ask(30, vec![0; 5]).1[2], 2);
+        // OPTIONS8..9 and OPTIONS10..13 with strict struct-size checks.
+        assert_eq!(ask(36, vec![0]), (S_OK, vec![1]));
+        assert_eq!(ask(36, vec![0; 2]).0, E_INVALIDARG);
+        assert_eq!(ask(37, vec![0; 6]), (S_OK, vec![1, 1, 1, 1, 1, 0]));
+        assert_eq!(ask(37, vec![0; 5]).0, E_INVALIDARG);
+        assert_eq!(ask(39, vec![0; 2]), (S_OK, vec![1, 1]));
+        assert_eq!(ask(39, vec![0; 3]).0, E_INVALIDARG);
+        assert_eq!(ask(40, vec![0]), (S_OK, vec![1]));
+        assert_eq!(ask(40, vec![0; 2]).0, E_INVALIDARG);
+        assert_eq!(ask(41, vec![9, 0, 0]), (S_OK, vec![0, 1, 1]));
+        assert_eq!(ask(41, vec![0; 2]).0, E_INVALIDARG);
+        assert_eq!(ask(42, vec![0; 6]), (S_OK, vec![1, 1, 1, 1, 1, 1]));
+        assert_eq!(ask(42, vec![0; 5]).0, E_INVALIDARG);
         // The wrong size is refused; an unknown query is not implemented.
         assert_eq!(ask(8, vec![0; 5]).0, E_INVALIDARG);
         assert_eq!(ask(43, vec![0; 4]).0, E_NOTIMPL);
@@ -1358,5 +1487,21 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn loose_pipeline_log_mode_avoids_repeated_detailed_parses() {
+        assert_eq!(loose_log_mode(1, false), LooseLogMode::Detailed);
+        assert_eq!(loose_log_mode(2, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(4, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(32, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(64, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(65, false), LooseLogMode::None);
+        assert_eq!(loose_log_mode(2048, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(16384, false), LooseLogMode::Summary);
+        assert_eq!(loose_log_mode(1, true), LooseLogMode::None);
+        assert_eq!(loose_log_mode(64, true), LooseLogMode::None);
+        assert_eq!(hex_preview(&[0x0a, 0xff, 0x10], 2), "0x3 bytes: 0aff");
+        assert_eq!(hex_preview(&[], 0x400), "0x0 bytes: ");
     }
 }

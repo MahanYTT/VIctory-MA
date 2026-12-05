@@ -315,16 +315,16 @@ pub extern "system" fn WSAConnectByList(
     reserved: *mut c_void,
 ) -> i32 {
     if !list.is_null() {
-        // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
-        let entries = unsafe {
-            let count = usize::try_from(list.cast::<i32>().read()).unwrap_or(0);
-            std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count)
-        };
-        if !entries
-            .iter()
-            .all(|e| reachable("network connect blocked", e.addr, e.len))
-        {
-            return 0;
+        // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`; unaligned reads avoid alignment UB.
+        let count = usize::try_from(unsafe { list.cast::<i32>().read_unaligned() }).unwrap_or(0);
+        // SAFETY: entries start at offset 8 in `SOCKET_ADDRESS_LIST`.
+        let base = unsafe { list.add(8) };
+        for i in 0..count {
+            // SAFETY: element `i` within `count` entries of `SOCKET_ADDRESS_LIST`.
+            let e = unsafe { base.add(i * size_of::<SocketAddress>()).cast::<SocketAddress>().read_unaligned() };
+            if !reachable("network connect blocked", e.addr, e.len) {
+                return 0;
+            }
         }
     }
     host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
@@ -433,7 +433,13 @@ pub extern "system" fn WSAIoctl(
     let result = host!("ws2_32.dll", "WSAIoctl": extern "system" fn(Socket, u32, *const c_void, u32, *mut c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
         s, code, input, input_len, output, output_len, returned, overlapped, completion,
     );
-    if result == 0 && code == SIO_GET_EXTENSION_FUNCTION_POINTER && input_len >= 16 {
+    if result == 0
+        && code == SIO_GET_EXTENSION_FUNCTION_POINTER
+        && !input.is_null()
+        && !output.is_null()
+        && input_len >= 16
+        && (output_len as usize) >= size_of::<usize>()
+    {
         // SAFETY: the host just read a GUID from `input` and wrote a pointer to `output`.
         unsafe {
             let ours = match input.cast::<Guid>().read_unaligned() {

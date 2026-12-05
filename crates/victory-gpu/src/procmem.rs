@@ -191,6 +191,47 @@ pub(crate) fn system_memory() -> (u64, u64) {
     (m.ullAvailPhys, m.ullAvailPageFile)
 }
 
+/// The PC's commit charge for `host::memory_now`, queried via
+/// `K32GetPerformanceInfo`. Returns an empty string if the query fails.
+pub(crate) fn commit_charge_now() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    // SAFETY: plain data the call fills in.
+    let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    pi.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: a sized structure the call fills in.
+    if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
+        let page = pi.PageSize as u64;
+        let bytes = |pages: usize| (pages as u64).saturating_mul(page);
+        commit_charge(bytes(pi.CommitTotal), bytes(pi.CommitLimit), bytes(pi.CommitPeak), bytes(pi.PhysicalTotal))
+    } else {
+        String::new()
+    }
+}
+
+/// The PC's commit charge for `host::memory_now`, all programs together: what
+/// Windows must back with RAM or the page file now (`total`), its `limit`
+/// (RAM plus the page files as they are now), the most since Windows started
+/// (`peak`, for every program and run since), and the RAM it is set against.
+/// What passes the RAM is what only a page file can back: with none, Windows
+/// refuses commit at the RAM, less what the system holds that is not
+/// pageable.
+fn commit_charge(total: u64, limit: u64, peak: u64, ram: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let past = |b: u64| match b.saturating_sub(ram) {
+        0 => "within the RAM".to_owned(),
+        over => format!("{} MB past the RAM", mb(over)),
+    };
+    format!(
+        "; the PC's commit charge {} MB of a limit of {} MB, against {} MB of RAM ({}; the most since Windows started {} MB, {})",
+        mb(total),
+        mb(limit),
+        mb(ram),
+        past(total),
+        mb(peak),
+        past(peak)
+    )
+}
+
 /// What the process heaps hold: bytes allocated and bytes committed
 /// (the difference is free but kept), and how many heaps.
 fn heaps() -> (u64, u64, usize) {
@@ -373,6 +414,27 @@ mod tests {
     #[test]
     fn own_sum_saturates() {
         assert_eq!(own_sum(u64::MAX, 1, 1), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn a_charge_within_the_ram_says_so() {
+        const MB: u64 = 1 << 20;
+        let line = commit_charge(17_123 * MB, 50_906 * MB, 18_000 * MB, 31_650 * MB);
+        assert_eq!(
+            line,
+            "; the PC's commit charge 17123 MB of a limit of 50906 MB, against 31650 MB of RAM (within the RAM; the most \
+             since Windows started 18000 MB, within the RAM)"
+        );
+    }
+
+    #[test]
+    fn what_passes_the_ram_is_named_now_and_at_its_peak() {
+        const MB: u64 = 1 << 20;
+        let line = commit_charge(30_000 * MB, 34_734 * MB, 32_647 * MB, 32_000 * MB);
+        assert!(line.contains("against 32000 MB of RAM (within the RAM;"), "{line}");
+        assert!(line.ends_with("the most since Windows started 32647 MB, 647 MB past the RAM)"), "{line}");
+        let over = commit_charge(33_000 * MB, 34_734 * MB, 33_000 * MB, 32_000 * MB);
+        assert!(over.contains("(1000 MB past the RAM;"), "{over}");
     }
 
     #[test]

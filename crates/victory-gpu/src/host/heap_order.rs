@@ -20,14 +20,22 @@
 //! pass done and holds it until its refreshes are queued (on the thread that
 //! does the pass aside, `crate::host::aside`); a list can only skip the pass
 //! after that mark, and is translated whole before it is submitted, so its
-//! submission waits for the pass (at most `VICTORY_THIN_UPLOAD_WAIT_US`) and
-//! claims its refreshes ahead of it. The pass's own list keeps its steps:
-//! claimed by an earlier submission, they run twice (only pages written
-//! since are copied again where memory is write-watched).
+//! submission waits for the pass (at most `VICTORY_THIN_HEAP_WAIT_US`, or
+//! `VICTORY_THIN_UPLOAD_WAIT_US`, default 250 µs) and claims its refreshes
+//! ahead of it. The pass's own list keeps its steps: claimed by an earlier
+//! submission, they run twice (only pages written since are copied again
+//! where memory is write-watched).
 
 use super::*;
 use crate::texture::hoist::{Hoist, Open};
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+/// Default cap for waiting on an in-flight heap buffer pass (250 µs).
+/// `heap_buffer_pass` runs asynchronously on `victory-aside` (often 2–12 ms);
+/// keeping the submit-thread wait tightly bounded prevents multi-millisecond
+/// submission stalls while still catching nearly-finished passes.
+const DEFAULT_WAIT_US: u64 = 250;
 
 /// The refreshes one pass found.
 pub(crate) struct Pass {
@@ -42,6 +50,20 @@ fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_HEAP_ORDER").is_none_or(|v| v != "0"))
 }
 
+/// How long a submission waits at most for an in-flight heap buffer pass
+/// (`VICTORY_THIN_HEAP_WAIT_US`, falling back to `VICTORY_THIN_UPLOAD_WAIT_US`,
+/// 250 µs when neither is set).
+fn wait_limit() -> Duration {
+    static US: OnceLock<u64> = OnceLock::new();
+    Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("VICTORY_THIN_HEAP_WAIT_US")
+            .or_else(|_| std::env::var("VICTORY_THIN_UPLOAD_WAIT_US"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_WAIT_US)
+    }))
+}
+
 /// Whether the heap buffer pass's refreshes are claimed by the next
 /// submission: asked, and lists are thin.
 pub(crate) fn on() -> bool {
@@ -50,7 +72,7 @@ pub(crate) fn on() -> bool {
         let on = wanted() && crate::list::thin::on();
         if on {
             tracing::info!(
-                limit_us = crate::texture::hoist::wait_limit().as_micros() as u64,
+                limit_us = wait_limit().as_micros() as u64,
                 "thin lists: the heap buffer pass's refreshes are claimed by the next submission, ahead of its lists \
                  (VICTORY_THIN_HEAP_ORDER)"
             );
@@ -72,26 +94,65 @@ static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// What a pass found, queued for the next submission; `open` ends after.
 pub(crate) fn push(open: Open<'static, Pass>, refreshes: &[aside::Refresh]) {
+    let refreshes: Vec<aside::Refresh> = refreshes.iter().filter(|(_, from, to)| to > from).cloned().collect();
     if !refreshes.is_empty() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(refreshes.len() as u64, Ordering::Relaxed);
-        QUEUED.push(Pass { refreshes: refreshes.to_vec() });
+        QUEUED.push(Pass { refreshes });
     }
     drop(open);
 }
 
-/// The steps of what `passes` found, in the order found, and their bytes.
-fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
-    let mut bytes = 0;
-    let steps = passes
-        .iter()
-        .flat_map(|p| &p.refreshes)
-        .filter(|(_, from, to)| to > from)
-        .map(|(shadow, from, to)| {
-            bytes += to - from;
-            Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
-        })
-        .collect();
+/// Coalesces overlapping or duplicate `(from, to)` ranges per host copy when
+/// multiple passes accumulate before a submission claims them. Single-pass
+/// claims skip sorting entirely and move ranges directly.
+fn coalesce_ranges<S>(mut passes: Vec<Vec<(S, u64, u64)>>, key_of: impl Fn(&S) -> usize) -> Vec<(S, u64, u64)> {
+    if passes.len() <= 1 {
+        let Some(mut single) = passes.pop() else {
+            return Vec::new();
+        };
+        single.retain(|(_, from, to)| to > from);
+        return single;
+    }
+    let total: usize = passes.iter().map(Vec::len).sum();
+    let mut all: Vec<(usize, S, u64, u64)> = Vec::with_capacity(total);
+    for pass in passes {
+        for (shadow, from, to) in pass {
+            if to > from {
+                all.push((key_of(&shadow), shadow, from, to));
+            }
+        }
+    }
+    all.sort_unstable_by_key(|&(k, _, from, to)| (k, from, to));
+    let mut merged: Vec<(S, u64, u64)> = Vec::with_capacity(all.len());
+    let mut prev_key: Option<usize> = None;
+    for (k, shadow, from, to) in all {
+        if prev_key == Some(k)
+            && let Some(last) = merged.last_mut()
+            && from <= last.2
+        {
+            if to > last.2 {
+                last.2 = to;
+            }
+            continue;
+        }
+        prev_key = Some(k);
+        merged.push((shadow, from, to));
+    }
+    merged
+}
+
+/// Moves the ranges from `passes` into `Step::Refresh` entries without
+/// re-cloning each `Arc<Shadow>`, coalescing duplicates across multiple passes.
+fn steps(passes: Vec<Pass>) -> (Vec<Step>, u64) {
+    let raw: Vec<Vec<aside::Refresh>> = passes.into_iter().map(|p| p.refreshes).collect();
+    let ranges = coalesce_ranges(raw, |shadow| std::sync::Arc::as_ptr(shadow) as usize);
+    let mut bytes = 0u64;
+    let mut steps = Vec::with_capacity(ranges.len());
+    for (shadow, from, to) in ranges {
+        bytes += to - from;
+        steps.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
+    }
     (steps, bytes)
 }
 
@@ -99,7 +160,7 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
 /// what passes queued (waiting for those this submission's lists may have
 /// skipped) goes in front of `first`'s steps.
 pub(crate) fn take_into(first: &HostList) {
-    let taken = QUEUED.take(crate::texture::hoist::wait_limit());
+    let taken = QUEUED.take(wait_limit());
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -110,11 +171,21 @@ pub(crate) fn take_into(first: &HostList) {
     if taken.items.is_empty() {
         return;
     }
-    let (steps, bytes) = steps(&taken.items);
-    STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
+    let pass_count = taken.items.len() as u64;
+    let (mut steps, bytes) = steps(taken.items);
+    if steps.is_empty() {
+        return;
+    }
+    STATS[2].fetch_add(pass_count, Ordering::Relaxed);
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    first.deferred().copies.splice(0..0, steps);
+    let copies = &mut first.deferred().copies;
+    if copies.is_empty() {
+        *copies = steps;
+    } else {
+        steps.append(copies);
+        *copies = steps;
+    }
 }
 
 /// The five-second line (when on).
@@ -130,4 +201,32 @@ pub(crate) fn line() {
          timeouts",
         bytes as f64 / 1e6
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_single_pass_filters_empty_and_preserves_order() {
+        let passes = vec![vec![(2usize, 100, 200), (1usize, 50, 50), (1usize, 0, 64)]];
+        let out = coalesce_ranges(passes, |&id| id);
+        assert_eq!(out, vec![(2, 100, 200), (1, 0, 64)]);
+    }
+
+    #[test]
+    fn coalesce_multiple_passes_merges_overlapping_and_adjacent_ranges() {
+        let passes = vec![
+            vec![(1usize, 0, 100), (2usize, 500, 600), (1usize, 300, 400)],
+            vec![(1usize, 50, 150), (1usize, 150, 200), (2usize, 500, 600), (3usize, 10, 10)],
+        ];
+        let out = coalesce_ranges(passes, |&id| id);
+        assert_eq!(out, vec![(1, 0, 200), (1, 300, 400), (2, 500, 600)]);
+    }
+
+    #[test]
+    fn coalesce_empty_passes_returns_empty() {
+        let out = coalesce_ranges::<usize>(Vec::new(), |&id| id);
+        assert!(out.is_empty());
+    }
 }

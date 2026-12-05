@@ -66,19 +66,26 @@ struct Given {
 
 struct Side {
     given: [Given; PARAMS],
+    given_known: u64,
     constants: Vec<Vec<u32>>,
     known: u64,
 }
 
 impl Default for Side {
     fn default() -> Self {
-        Side { given: [Given::default(); PARAMS], constants: Vec::new(), known: 0 }
+        Side {
+            given: [Given::default(); PARAMS],
+            given_known: 0,
+            constants: Vec::new(),
+            known: 0,
+        }
     }
 }
 
 impl Side {
+    #[inline]
     fn clear(&mut self) {
-        self.given = [Given::default(); PARAMS];
+        self.given_known = 0;
         self.known = 0;
     }
 }
@@ -99,18 +106,24 @@ pub(crate) struct Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        for i in 0..KINDS.len() {
-            if self.issued[i] != 0 {
-                ISSUED[i].fetch_add(self.issued[i], Relaxed);
-            }
-            if self.skipped[i] != 0 {
-                SKIPPED[i].fetch_add(self.skipped[i], Relaxed);
-            }
-        }
+        self.flush_stats();
     }
 }
 
 impl Cache {
+    fn flush_stats(&mut self) {
+        for i in 0..KINDS.len() {
+            if self.issued[i] != 0 {
+                ISSUED[i].fetch_add(self.issued[i], Relaxed);
+                self.issued[i] = 0;
+            }
+            if self.skipped[i] != 0 {
+                SKIPPED[i].fetch_add(self.skipped[i], Relaxed);
+                self.skipped[i] = 0;
+            }
+        }
+    }
+
     pub(crate) fn sync(&mut self) -> bool {
         let now = on();
         if now != self.seen {
@@ -121,6 +134,7 @@ impl Cache {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.flush_stats();
         for side in &mut self.sides {
             side.clear();
         }
@@ -148,6 +162,7 @@ impl Cache {
         self.vertex_known &= !(1u32.checked_shl(slot).unwrap_or(0));
     }
 
+    #[inline]
     fn count(&mut self, kind: Kind, issue: bool) -> bool {
         let at = kind as usize;
         if issue {
@@ -181,12 +196,15 @@ impl Cache {
         if !self.seen || param as usize >= PARAMS {
             return true;
         }
+        let bit = 1u64 << param;
         let given = Given { kind: kind as u8 + 1, value };
-        let slot = &mut self.sides[usize::from(compute)].given[param as usize];
-        if *slot == given {
+        let side = &mut self.sides[usize::from(compute)];
+        let slot = &mut side.given[param as usize];
+        if side.given_known & bit != 0 && *slot == given {
             return self.count(kind, false);
         }
         *slot = given;
+        side.given_known |= bit;
         self.count(kind, true)
     }
 
@@ -218,6 +236,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn cache() -> Cache {
         let mut c = Cache::default();
@@ -288,10 +307,34 @@ mod tests {
         c.vertex(&[(1, 2, 3), (4, 5, 6)]);
         c.index((1, 2, 3));
         c.clear();
+        assert_eq!(c.sides[0].given_known, 0);
+        assert_eq!(c.sides[1].given_known, 0);
         assert!(c.constants(false, 0, &[7]));
         assert!(c.descriptor(true, Kind::Table, 1, 9));
         assert!(c.vertex(&[(1, 2, 3), (4, 5, 6)]));
         assert!(c.index((1, 2, 3)));
+    }
+
+    #[test]
+    fn clear_flushes_stats_without_double_counting_on_drop() {
+        let mut c = cache();
+        assert!(c.descriptor(false, Kind::Cbv, 0, 0x1000));
+        assert!(!c.descriptor(false, Kind::Cbv, 0, 0x1000));
+        assert_eq!(c.issued[Kind::Cbv as usize], 1);
+        assert_eq!(c.skipped[Kind::Cbv as usize], 1);
+        let before_i = ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed);
+        let before_s = SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed);
+        c.clear();
+        // clear() flushes local counters into the globals and zeroes them so Drop cannot double-count.
+        assert_eq!(c.issued[Kind::Cbv as usize], 0);
+        assert_eq!(c.skipped[Kind::Cbv as usize], 0);
+        assert!(ISSUED[Kind::Cbv as usize].load(Ordering::Relaxed) > before_i);
+        assert!(SKIPPED[Kind::Cbv as usize].load(Ordering::Relaxed) > before_s);
+        // A second flush or Drop with zeroed local counters is a no-op on c.
+        c.flush_stats();
+        assert_eq!(c.issued.iter().sum::<u64>(), 0);
+        assert_eq!(c.skipped.iter().sum::<u64>(), 0);
+        drop(c);
     }
 
     #[test]
@@ -349,5 +392,6 @@ mod tests {
         assert_eq!(now, on());
         assert_eq!(c.vertex_known, 0);
         assert_eq!(c.sides[0].known, 0);
+        assert_eq!(c.sides[0].given_known, 0);
     }
 }

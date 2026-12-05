@@ -220,31 +220,172 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     Some((h.heap.clone(), index, runs))
 }
 
-/// Gives the runs `runs` of the pool's heap at `index` back; runs that
-/// touch become one. A heap with every tile free goes back to the card,
-/// unless it is the pool's only one. (Called when the texture that held
-/// the tiles is dropped: nothing on the card reads through its mappings
-/// any more, as for any host texture that is dropped.)
-fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
+/// Default number of completely empty 64 MiB tile heaps kept in `POOL` when not under pressure.
+const TILE_SPARE_HEAPS_DEFAULT: usize = 1;
+/// Upper bound for `VICTORY_TILE_SPARE_HEAPS`.
+const TILE_SPARE_HEAPS_MAX: usize = 4;
+
+fn tile_spare_heaps_of(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(TILE_SPARE_HEAPS_DEFAULT, |n| n.min(TILE_SPARE_HEAPS_MAX))
+}
+
+fn tile_spare_heaps() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| tile_spare_heaps_of(std::env::var("VICTORY_TILE_SPARE_HEAPS").ok().as_deref()))
+}
+
+/// Detaches completely empty heaps from `pool` beyond `keep`, updating stats
+/// and returning the detached heaps so the caller can drop them outside `POOL`.
+fn detach_empty_heaps(pool: &mut [Option<Heap>], keep: usize) -> Vec<Heap> {
+    let mut kept = 0usize;
+    let mut retired = Vec::new();
+    for slot in pool.iter_mut() {
+        let all_free = slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES);
+        if all_free {
+            if kept < keep {
+                kept += 1;
+            } else if let Some(heap) = slot.take() {
+                STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+                retired.push(heap);
+            }
         }
     }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-        STATS[8].fetch_add(1, Ordering::Relaxed);
+    retired
+}
+
+/// Releases all completely empty mip-tile heaps immediately under commit or
+/// memory pressure. Non-blocking (`try_lock`) and drops D3D12 heaps outside
+/// `POOL`'s lock.
+pub(crate) fn reclaim_spare_heaps() -> usize {
+    let retired = {
+        let Ok(mut pool) = POOL.try_lock() else {
+            return 0;
+        };
+        detach_empty_heaps(&mut pool, 0)
+    };
+    let count = retired.len();
+    drop(retired);
+    count
+}
+
+/// Gives the runs `runs` of the pool's heap at `index` back; runs that
+/// touch become one. Completely empty heaps beyond the spare cap (or all of
+/// them under commit/memory pressure) go back to the card outside `POOL`'s
+/// lock. (Called when the texture or retired mip levels that held the tiles
+/// are dropped: nothing on the card reads through those mappings any more.)
+fn give_back(index: usize, runs: &[(u32, u32)]) {
+    let retired = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(h)) = pool.get_mut(index) else {
+            return;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
+        }
+        h.free = joined;
+        let keep = if crate::residency::pressured() || crate::residency::critical_commit() {
+            0
+        } else {
+            tile_spare_heaps()
+        };
+        detach_empty_heaps(&mut pool, keep)
+    };
+    // Drop detached D3D12 heaps outside POOL's lock so driver Release does not block tile allocs.
+    drop(retired);
+}
+
+/// Tile runs unmapped from a live reserved texture and waiting for in-flight
+/// GPU submissions to finish (`crate::host::retire`) before returning to `POOL`.
+struct RetiringRuns(Vec<(usize, u32, u32)>);
+
+impl Drop for RetiringRuns {
+    fn drop(&mut self) {
+        let mut bytes = 0u64;
+        let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
+        for &(index, start, tiles) in &self.0 {
+            by_heap.entry(index).or_default().push((start, tiles));
+            bytes += u64::from(tiles) * TILE;
+        }
+        for (index, runs) in by_heap {
+            give_back(index, &runs);
+        }
+        STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Per-level claim generation tracking so an out-of-order or stale `unclaim`
+/// from an earlier command list can never clear a newer list's active claim.
+#[derive(Debug)]
+struct ClaimState {
+    /// Next non-zero generation/epoch assigned to a claiming list.
+    next_epoch: u64,
+    /// Active claim epoch per mip level (`0` = unclaimed).
+    epochs: [u64; 32],
+}
+
+impl ClaimState {
+    const fn new() -> Self {
+        Self { next_epoch: 1, epochs: [0; 32] }
+    }
+
+    /// Claims every bit in `fresh` that is currently unclaimed (`epochs[b] == 0`),
+    /// returning `(won_mask, epoch)`. Returns `(0, 0)` if nothing was won.
+    fn claim(&mut self, fresh: u32) -> (u32, u64) {
+        let mut won = 0u32;
+        let epoch = self.next_epoch;
+        let mut bits = fresh;
+        while bits != 0 {
+            let level = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.epochs[level] == 0 {
+                self.epochs[level] = epoch;
+                won |= 1u32 << level;
+            }
+        }
+        if won != 0 {
+            self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+            (won, epoch)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Clears bits in `levels` ONLY if their stored epoch matches `epoch`.
+    /// Returns the bitmask of levels actually unclaimed.
+    fn unclaim_epoch(&mut self, levels: u32, epoch: u64) -> u32 {
+        if epoch == 0 {
+            return 0;
+        }
+        let mut cleared = 0u32;
+        let mut bits = levels;
+        while bits != 0 {
+            let level = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.epochs[level] == epoch {
+                self.epochs[level] = 0;
+                cleared |= 1u32 << level;
+            }
+        }
+        cleared
+    }
+
+    /// Unconditionally clears claim epochs for `levels` (e.g., once tiles are
+    /// mapped or for legacy callers that do not pass an epoch).
+    fn clear_mask(&mut self, levels: u32) {
+        let mut bits = levels;
+        while bits != 0 {
+            let level = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            self.epochs[level] = 0;
+        }
     }
 }
 
@@ -254,8 +395,44 @@ struct Given {
     levels: Vec<bool>,
     /// Whether the small levels the card packs together have theirs.
     packed: bool,
-    /// The runs taken: the heap's place, first tile, tiles.
-    runs: Vec<(usize, u32, u32)>,
+    /// The runs taken per standard level: (heap index, first tile, tiles).
+    level_runs: Vec<Vec<(usize, u32, u32)>>,
+    /// The runs taken for packed mips: (heap index, first tile, tiles).
+    packed_runs: Vec<(usize, u32, u32)>,
+    /// Epoch-keyed claims for zero-init before card writes.
+    claims: ClaimState,
+}
+
+impl Given {
+    fn new(standard_len: usize) -> Self {
+        Self {
+            levels: vec![false; standard_len],
+            packed: false,
+            level_runs: vec![Vec::new(); standard_len],
+            packed_runs: Vec::new(),
+            claims: ClaimState::new(),
+        }
+    }
+
+    fn all_runs(&self) -> Vec<(usize, u32, u32)> {
+        let mut out = Vec::new();
+        for runs in &self.level_runs {
+            out.extend_from_slice(runs);
+        }
+        out.extend_from_slice(&self.packed_runs);
+        out
+    }
+
+    fn total_bytes(&self) -> u64 {
+        let std_bytes: u64 = self
+            .level_runs
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(|run| u64::from(run.2) * TILE)
+            .sum();
+        let packed_bytes: u64 = self.packed_runs.iter().map(|run| u64::from(run.2) * TILE).sum();
+        std_bytes + packed_bytes
+    }
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -279,9 +456,6 @@ pub(crate) struct Tiled {
     held: AtomicU32,
     /// The levels the card itself wrote, in lists submitted so far.
     card: AtomicU32,
-    /// The levels a recorded list of the card's own writes has already
-    /// written with zeros first ([`Tiled::claim`]).
-    claimed: AtomicU32,
 }
 
 impl Tiled {
@@ -335,11 +509,7 @@ impl Tiled {
         STATS[1].fetch_add(full, Ordering::Relaxed);
         STATS[4].fetch_add(1, Ordering::Relaxed);
         Some(Tiled {
-            given: Mutex::new(Given {
-                levels: vec![false; standard.len()],
-                packed: false,
-                runs: Vec::new(),
-            }),
+            given: Mutex::new(Given::new(standard.len())),
             standard,
             packed: packed_tiles,
             levels,
@@ -347,7 +517,6 @@ impl Tiled {
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
-            claimed: AtomicU32::new(0),
         })
     }
 
@@ -389,8 +558,12 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        let (changed, reclaimed) = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card }, true);
         let missing = self.without_locked(&given, named) != 0;
+        drop(given);
+        if !reclaimed.is_empty() {
+            crate::host::retire(RetiringRuns(reclaimed));
+        }
         (changed, missing)
     }
 
@@ -416,27 +589,60 @@ impl Tiled {
         texture: &ID3D12Resource,
         levels: u32,
     ) -> bool {
+        self.card_wrote_on_inner(queue, device, texture, levels, None)
+    }
+
+    /// Epoch-scoped variant of [`Tiled::card_wrote_on`]: if mapping fails,
+    /// only claims belonging to `epoch` are released so a newer list's claim
+    /// is never clobbered.
+    #[allow(dead_code)]
+    pub(crate) fn card_wrote_on_epoch(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        levels: u32,
+        epoch: u64,
+    ) -> bool {
+        self.card_wrote_on_inner(queue, device, texture, levels, Some(epoch))
+    }
+
+    fn card_wrote_on_inner(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        levels: u32,
+        epoch: Option<u64>,
+    ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.card.load(Ordering::Relaxed);
-        let changed = self.give_locked(
+        let (changed, _) = self.give_locked(
             &mut given,
             queue,
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            false,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
-        // dropped, so neither `card` nor `claimed` should keep it.
+        // dropped, so neither `card` nor `claims` should keep it.
         let without = self.without_locked(&given, levels);
         let backed = levels & !without;
         if backed != 0 {
             self.card.fetch_or(backed, Ordering::Relaxed);
+            given.claims.clear_mask(backed);
         }
         if without != 0 {
-            self.unclaim(without);
+            match epoch {
+                Some(ep) => {
+                    given.claims.unclaim_epoch(without, ep);
+                }
+                None => given.claims.clear_mask(without),
+            }
         }
         changed
     }
@@ -456,13 +662,34 @@ impl Tiled {
         }
     }
 
+    /// Epoch-keyed version of [`Tiled::claim`]: returns `(claimed_levels, epoch)`
+    /// atomically under `given`'s lock so a later [`Tiled::unclaim_epoch`] can
+    /// only release claims owned by this specific list generation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn claim_epoch(&self, levels: u32) -> (u32, u64) {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = self.without_locked(&given, levels);
+        given.claims.claim(fresh)
+    }
+
+    /// Gives up the claim on `levels` ONLY for levels whose active claim epoch
+    /// matches `epoch` (preventing a stale/reset list from clearing a newer
+    /// list's claim). Returns the bitmask of levels actually released.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn unclaim_epoch(&self, levels: u32, epoch: u64) -> u32 {
+        if levels == 0 || epoch == 0 {
+            return 0;
+        }
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.claims.unclaim_epoch(levels, epoch)
+    }
+
     /// Of `levels`, the ones that have no tiles now and that no list
     /// recorded before has claimed: the caller's list writes them with
     /// zeros before the card's own write, so that what the write does not
     /// cover is not what the tiles' last owner left.
     pub(crate) fn claim(&self, levels: u32) -> u32 {
-        let fresh = self.without(levels);
-        fresh & !self.claimed.fetch_or(fresh, Ordering::Relaxed)
+        self.claim_epoch(levels).0
     }
 
     /// Gives up the claim on `levels` ([`Tiled::claim`]): the zeros of the
@@ -470,14 +697,16 @@ impl Tiled {
     /// reset without being submitted, the zeros could not be recorded, or
     /// no tiles could be had), so the next list that writes them sends its
     /// own.
-    /// shortcut: a second list recorded between the claim and this sends
-    /// no zeros; if it is the first whose write gets tiles, what that
-    /// write does not cover is what the tiles' last owner left.
     pub(crate) fn unclaim(&self, levels: u32) {
-        self.claimed.fetch_and(!levels, Ordering::Relaxed);
+        if levels == 0 {
+            return;
+        }
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.claims.clear_mask(levels);
     }
 
     /// Of `levels` (a bit a level), the ones that have no tiles now.
+    #[allow(dead_code)]
     pub(crate) fn without(&self, levels: u32) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.without_locked(&given, levels)
@@ -517,9 +746,11 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        let (changed, _) = self.give_locked(&mut given, queue, device, texture, named, may, false);
+        changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -528,7 +759,8 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
-    ) -> bool {
+        reclaim_unused: bool,
+    ) -> (bool, Vec<(usize, u32, u32)>) {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -584,14 +816,111 @@ impl Tiled {
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::tiles_mapped_on(queue);
             match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
-            }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
+                Some(level) => {
+                    given.levels[level] = true;
+                    given.claims.clear_mask(1u32 << level);
+                    for &(start, count) in &runs {
+                        given.level_runs[level].push((index, start, count));
+                    }
+                }
+                None => {
+                    given.packed = true;
+                    let packed_mask = if first_packed < 32 {
+                        self.every_level() & !((1u32 << first_packed) - 1)
+                    } else {
+                        0
+                    };
+                    given.claims.clear_mask(packed_mask);
+                    for &(start, count) in &runs {
+                        given.packed_runs.push((index, start, count));
+                    }
+                }
             }
             STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut reclaimed = Vec::new();
+        if reclaim_unused {
+            for level in 0..first_packed {
+                if given.levels[level as usize] && !has(level) {
+                    let tiles = self.standard[level as usize];
+                    let at = D3D12_TILED_RESOURCE_COORDINATE {
+                        X: 0,
+                        Y: 0,
+                        Z: 0,
+                        Subresource: level,
+                    };
+                    let size = D3D12_TILE_REGION_SIZE {
+                        NumTiles: tiles,
+                        ..Default::default()
+                    };
+                    let flag = D3D12_TILE_RANGE_FLAG_NULL;
+                    let began = std::time::Instant::now();
+                    // SAFETY: a live reserved texture; one region of `tiles` tiles
+                    // unmapped with NULL range flag (tier 2 reads zeros / drops writes).
+                    unsafe {
+                        queue.UpdateTileMappings(
+                            texture,
+                            1,
+                            Some(&raw const at),
+                            Some(&raw const size),
+                            None,
+                            1,
+                            Some(&raw const flag),
+                            None,
+                            Some(&raw const tiles),
+                            D3D12_TILE_MAPPING_FLAG_NONE,
+                        );
+                    }
+                    STATS[6].fetch_add(1, Ordering::Relaxed);
+                    STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    crate::host::tiles_mapped_on(queue);
+                    given.levels[level as usize] = false;
+                    given.claims.clear_mask(1u32 << level);
+                    reclaimed.append(&mut given.level_runs[level as usize]);
+                }
+            }
+            if self.packed > 0 && given.packed && !(first_packed..self.levels).any(has) {
+                let tiles = self.packed;
+                let at = D3D12_TILED_RESOURCE_COORDINATE {
+                    X: 0,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: first_packed,
+                };
+                let size = D3D12_TILE_REGION_SIZE {
+                    NumTiles: tiles,
+                    ..Default::default()
+                };
+                let flag = D3D12_TILE_RANGE_FLAG_NULL;
+                let began = std::time::Instant::now();
+                // SAFETY: a live reserved texture; packed mip region unmapped with NULL.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        texture,
+                        1,
+                        Some(&raw const at),
+                        Some(&raw const size),
+                        None,
+                        1,
+                        Some(&raw const flag),
+                        None,
+                        Some(&raw const tiles),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+                STATS[6].fetch_add(1, Ordering::Relaxed);
+                STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::host::tiles_mapped_on(queue);
+                given.packed = false;
+                let packed_mask = if first_packed < 32 {
+                    self.every_level() & !((1u32 << first_packed) - 1)
+                } else {
+                    0
+                };
+                given.claims.clear_mask(packed_mask);
+                reclaimed.append(&mut given.packed_runs);
+            }
         }
         let with_tiles = |level: u32| {
             if level < first_packed {
@@ -601,7 +930,7 @@ impl Tiled {
             }
         };
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        self.shown.swap(shown, Ordering::Relaxed) != shown
+        (self.shown.swap(shown, Ordering::Relaxed) != shown, reclaimed)
     }
 
     /// The first level a view of the texture may show; `None` while no
@@ -637,7 +966,7 @@ impl Tiled {
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
+        given.total_bytes()
     }
 }
 
@@ -646,7 +975,7 @@ impl Drop for Tiled {
         let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut bytes = 0;
         let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
-        for &(index, start, tiles) in &given.runs {
+        for (index, start, tiles) in given.all_runs() {
             by_heap.entry(index).or_default().push((start, tiles));
             bytes += u64::from(tiles) * TILE;
         }
@@ -1234,12 +1563,12 @@ void look() {
         let upload = rig.filled(&layout, |_| 0xa5);
         let read = rig.round_trip(&first, &layout, Some(&upload));
         assert!(all(&read[level as usize], 0xa5));
-        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let runs = first_tiles.given.lock().unwrap().all_runs();
         drop(first_tiles);
         drop(first);
         let (second, second_tiles) = rig.reserved(&desc);
         rig.give(&second_tiles, &second, 1 << level);
-        let reused = second_tiles.given.lock().unwrap().runs == runs;
+        let reused = second_tiles.given.lock().unwrap().all_runs() == runs;
         let unwritten = rig.round_trip(&second, &layout, None);
         eprintln!(
             "a level given tiles and not written reads {:?} (its tiles are the first texture's: {reused})",
@@ -1266,7 +1595,7 @@ void look() {
         // Level 1 of a 1024 texture: four tiles.
         assert!(tiled.standard.len() > 1 && tiled.standard[1] >= 2);
         rig.give(&tiled, &texture, 1 << 1);
-        let runs = tiled.given.lock().unwrap().runs.len();
+        let runs = tiled.given.lock().unwrap().all_runs().len();
         eprintln!("level 1 ({} tiles) was mapped on {runs} ranges", tiled.standard[1]);
         assert!(runs >= 2, "the single free tiles were not used first");
         let upload = rig.filled(&layout, |_| 0x77);
@@ -1573,15 +1902,10 @@ void look() {
             packed: 0,
             levels: 2,
             full: TILE,
-            given: Mutex::new(Given {
-                levels: vec![false, false],
-                packed: false,
-                runs: Vec::new(),
-            }),
+            given: Mutex::new(Given::new(2)),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
-            claimed: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);
@@ -1601,11 +1925,7 @@ void look() {
     #[test]
     fn with_level_guards_shift_overflow_at_32_levels() {
         let tiled = Tiled {
-            given: Mutex::new(Given {
-                levels: vec![false; 32],
-                packed: false,
-                runs: Vec::new(),
-            }),
+            given: Mutex::new(Given::new(32)),
             standard: vec![1; 32],
             packed: 0,
             levels: 34,
@@ -1613,7 +1933,6 @@ void look() {
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
-            claimed: AtomicU32::new(0),
         };
         assert_eq!(tiled.with_level(0), 1);
         assert_eq!(tiled.with_level(31), 1 << 31);
@@ -1621,5 +1940,75 @@ void look() {
         assert_eq!(tiled.with_level(33), 0);
         // Prevent Drop from underflowing global STATS counters.
         std::mem::forget(tiled);
+    }
+
+    #[test]
+    fn unclaim_epoch_prevents_stale_list_from_clobbering_newer_claim() {
+        let tiled = Tiled {
+            given: Mutex::new(Given::new(4)),
+            standard: vec![1; 4],
+            packed: 0,
+            levels: 4,
+            full: 0,
+            shown: AtomicU32::new(u32::MAX),
+            held: AtomicU32::new(0),
+            card: AtomicU32::new(0),
+        };
+        // List A claims level 1 (epoch 1).
+        let (won_a, epoch_a) = tiled.claim_epoch(1 << 1);
+        assert_eq!(won_a, 1 << 1);
+        assert_ne!(epoch_a, 0);
+
+        // List B tries to claim level 1 while List A holds it -> gets nothing (epoch 0).
+        let (won_b, epoch_b) = tiled.claim_epoch(1 << 1);
+        assert_eq!((won_b, epoch_b), (0, 0));
+
+        // List B failing cannot unclaim List A's active claim.
+        assert_eq!(tiled.unclaim_epoch(1 << 1, epoch_b), 0);
+        assert_eq!(tiled.claim_epoch(1 << 1), (0, 0));
+
+        // List A unclaims its own epoch -> level 1 becomes claimable again.
+        assert_eq!(tiled.unclaim_epoch(1 << 1, epoch_a), 1 << 1);
+
+        // List C claims level 1 with a newer epoch (epoch_c > epoch_a).
+        let (won_c, epoch_c) = tiled.claim_epoch(1 << 1);
+        assert_eq!(won_c, 1 << 1);
+        assert!(epoch_c > epoch_a);
+
+        // A stale/duplicate unclaim from List A (epoch_a) MUST NOT clear List C's claim.
+        assert_eq!(tiled.unclaim_epoch(1 << 1, epoch_a), 0);
+        assert_eq!(tiled.claim_epoch(1 << 1), (0, 0), "List C's claim must remain intact");
+
+        // List C unclaims its own epoch -> level 1 is free again.
+        assert_eq!(tiled.unclaim_epoch(1 << 1, epoch_c), 1 << 1);
+        let (won_d, epoch_d) = tiled.claim_epoch(1 << 1);
+        assert_eq!(won_d, 1 << 1);
+        assert!(epoch_d > epoch_c);
+
+        std::mem::forget(tiled);
+    }
+
+    #[test]
+    fn claim_state_tracks_disjoint_levels_across_concurrent_lists() {
+        let mut claims = ClaimState::new();
+        let (w1, e1) = claims.claim((1 << 0) | (1 << 2));
+        assert_eq!(w1, (1 << 0) | (1 << 2));
+        let (w2, e2) = claims.claim((1 << 1) | (1 << 2));
+        assert_eq!(w2, 1 << 1, "level 2 already claimed by list 1");
+        assert_ne!(e1, e2);
+
+        // Unclaiming list 1 leaves list 2's level 1 intact.
+        assert_eq!(claims.unclaim_epoch(w1, e1), (1 << 0) | (1 << 2));
+        let (w3, _) = claims.claim((1 << 0) | (1 << 1) | (1 << 2));
+        assert_eq!(w3, (1 << 0) | (1 << 2));
+    }
+
+    #[test]
+    fn tile_spare_heaps_env_parsing_and_bounds() {
+        assert_eq!(tile_spare_heaps_of(None), TILE_SPARE_HEAPS_DEFAULT);
+        assert_eq!(tile_spare_heaps_of(Some("bad")), TILE_SPARE_HEAPS_DEFAULT);
+        assert_eq!(tile_spare_heaps_of(Some("0")), 0);
+        assert_eq!(tile_spare_heaps_of(Some(" 2 ")), 2);
+        assert_eq!(tile_spare_heaps_of(Some("99")), TILE_SPARE_HEAPS_MAX);
     }
 }

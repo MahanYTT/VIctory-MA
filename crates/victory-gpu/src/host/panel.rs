@@ -93,7 +93,7 @@ enum Kind {
 
 fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
     match kind {
-        Kind::Stats => (s(226, pct).max(170), s(394, pct).max(290)),
+        Kind::Stats => (s(226, pct).max(170), s(409, pct).max(305)),
         Kind::Notice(cols, lines) => {
             let w = s((cols.max(20) * 9 + 28).min(560), pct).max(220);
             let h = s(lines.max(1) * 20 + 20, pct).max(40);
@@ -202,6 +202,37 @@ struct Pc {
     commit_left: u64,
 }
 
+/// The NVIDIA Reflex row: off, or on/boost (with the latest PCL sim-to-GPU latency when available).
+fn reflex_row(reading: crate::streamline::ReflexReading) -> StatRow {
+    use crate::streamline::{ReflexMode, ReflexReading};
+    match reading {
+        ReflexReading::Off => StatRow::Metric {
+            label: "REFLEX",
+            value: "OFF".to_owned(),
+            color: theme::MUTED,
+            bold: false,
+            small: false,
+        },
+        ReflexReading::Active { mode, latency_us } => {
+            let mode_text = match mode {
+                ReflexMode::Boost => "ON + BOOST",
+                ReflexMode::On | ReflexMode::Off => "ON",
+            };
+            let value = match latency_us {
+                Some(us) => format!("{mode_text}  {:.1} MS", us as f64 / 1e3),
+                None => mode_text.to_owned(),
+            };
+            StatRow::Metric {
+                label: "REFLEX",
+                value,
+                color: theme::MINT,
+                bold: true,
+                small: false,
+            }
+        }
+    }
+}
+
 fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<StatRow> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
@@ -247,6 +278,7 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         StatRow::Metric { label: "LONGEST", value: format!("{worst:.0} ms"), color: theme::MUTED, bold: false, small: false },
         StatRow::Metric { label: fg_lbl, value: fg_val, color: fg_col, bold: true, small: false },
         StatRow::Metric { label: dlss_lbl, value: dlss_val, color: theme::CYAN, bold: false, small: false },
+        reflex_row(crate::streamline::reflex_reading()),
         StatRow::Metric { label: "RT", value: rt_val, color: rt_col, bold: rt_bold, small: false },
         StatRow::Divider,
         StatRow::Metric { label: "DRAWS", value: format!("{:.0}", c[10]), color: theme::TEXT, bold: false, small: false },
@@ -803,6 +835,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full:
@@ -834,6 +869,7 @@ impl Default for Sample {
             commit_left: None,
             shared: 0.0,
             shared_budget: 0.0,
+            ram_slow: None,
         }
     }
 }
@@ -900,6 +936,13 @@ fn advice(s: &Sample) -> Vec<String> {
         let idle = (s.ms - s.gpu_ms).max(0.0);
         add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help.to_owned());
     }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(
+            format!("NOTE: YOUR RAM RUNS AT {running} MT/S, ITS STICKS ARE MADE FOR {made_for}"),
+            "TURN ON XMP OR EXPO IN YOUR PC'S BIOS, IF THE BOARD HAS IT".to_owned(),
+        );
+    }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
             format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
@@ -965,6 +1008,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1061,6 +1106,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1175,6 +1221,16 @@ mod tests {
     }
 
     #[test]
+    fn advisor_notes_slow_desktop_ram() {
+        let base = Sample { fps: 30.0, ms: 33.3, gpu_ms: 20.0, vram: 5.0, budget: 10.0, dlss: Some("quality"), ..Sample::default() };
+        let slow = advice(&Sample { ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
+    }
+
+    #[test]
     fn a_corner_box_stays_in_the_picture() {
         assert_eq!(corner(100, (264, 400), (1920, 1080), false), (10, 10));
         assert_eq!(corner(275, (726, 1100), (3840, 2160), false), (28, 28));
@@ -1183,5 +1239,27 @@ mod tests {
         assert_eq!(corner(275, (726, 1100), (3840, 2160), true), (3840 - 726 - 28, 28));
         assert_eq!(corner(100, (264, 400), (268, 300), true), (0, 0));
         assert_eq!(corner(100, (264, 400), (200, 300), true), (0, 0));
+    }
+
+    #[test]
+    fn reflex_status_is_told() {
+        use crate::streamline::{ReflexMode, ReflexReading};
+        let lv = |row| match row {
+            StatRow::Metric { label, value, .. } => (label, value),
+            StatRow::Divider => unreachable!(),
+        };
+        assert_eq!(lv(reflex_row(ReflexReading::Off)), ("REFLEX", "OFF".to_owned()));
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None })),
+            ("REFLEX", "ON".to_owned())
+        );
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: Some(12_400) })),
+            ("REFLEX", "ON  12.4 MS".to_owned())
+        );
+        assert_eq!(
+            lv(reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(18_700) })),
+            ("REFLEX", "ON + BOOST  18.7 MS".to_owned())
+        );
     }
 }

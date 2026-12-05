@@ -218,11 +218,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             for i in inputs {
                 for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
+                    let vgpr = u16::from(i.vgpr) + u16::from(channel);
+                    if vgpr >= crate::ir::MAX_VGPRS {
+                        return Err(ShaderError::Malformed(
+                            "vertex input VGPR exceeds register capacity",
+                        ));
+                    }
                     let input = Input::Attribute {
                         row: i.row,
                         channel,
                     };
-                    loaded.push((Reg::V(u16::from(i.vgpr + channel)), input));
+                    loaded.push((Reg::V(vgpr), input));
                 }
             }
             (loaded, &[][..], &outputs[..])

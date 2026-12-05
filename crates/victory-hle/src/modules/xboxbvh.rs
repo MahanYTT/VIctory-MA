@@ -114,9 +114,9 @@ extern "system" fn rehydrate_batched(
 extern "system" fn rehydrate_cpu(
     _this: *mut c_void,
     _device: This,
-    _desc: *const XboxBuildDesc,
+    desc: *const XboxBuildDesc,
 ) -> HRESULT {
-    S_OK
+    victory_gpu::hwrt::rehydrate_cpu(desc)
 }
 
 /// `XboxBvhBuilder::ValidateRehydrateAccelerationStructureBuildDesc(...)`.

@@ -777,12 +777,15 @@ fn narrow_ptr(host: &Option<Vec<u8>>, title: *const c_char) -> *const c_char {
 /// A volume root on a virtual drive (`G:\`) as the root of the host volume
 /// its folder is on (`C:\`); calls that want a root refuse a folder.
 fn host_volume_root(path: &mut Option<Vec<u16>>) {
-    if let Some(host) = path
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(host) = path {
+        let tail = host.strip_prefix(&VERBATIM).unwrap_or(&host[..]);
+        if let [letter, colon, sep, ..] = tail[..]
+            && colon == u16::from(b':')
+            && SEPARATORS.contains(&sep)
+        {
+            *host = vec![letter, colon, sep, 0];
+        }
     }
 }
 
@@ -1254,6 +1257,39 @@ fn overlapped_offset(overlapped: *mut c_void) -> u64 {
 /// no run of zeros was left in 8 starts out of 8.
 ///
 /// Synchronous as the title's own reads are: an asynchronous handle's read is waited for.
+/// Thread-local manual-reset Win32 event for synchronous overlapped bounce
+/// reads. Closed automatically when the thread exits.
+struct BounceEvent(usize);
+
+impl BounceEvent {
+    fn get() -> Option<*mut c_void> {
+        thread_local! {
+            static EVENT: BounceEvent = {
+                // SAFETY: manual-reset, initially unsignaled, unnamed Win32 event.
+                let h = unsafe {
+                    windows_sys::Win32::System::Threading::CreateEventW(
+                        std::ptr::null(),
+                        1,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                BounceEvent(h as usize)
+            };
+        }
+        EVENT.with(|e| (e.0 != 0).then_some(e.0 as *mut c_void))
+    }
+}
+
+impl Drop for BounceEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: event handle created by `CreateEventW` and owned by this thread-local.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as *mut c_void) };
+        }
+    }
+}
+
 fn bounced_read(
     file: *mut c_void,
     buffer: *mut u8,
@@ -1261,12 +1297,20 @@ fn bounced_read(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_NOACCESS, GetLastError, SetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NOACCESS, GetLastError, SetLastError};
     if buffer.is_null() {
         // SAFETY: plain thread-local error setter.
         unsafe { SetLastError(ERROR_NOACCESS) };
         return 0;
     }
+    let event = if overlapped.is_null() {
+        std::ptr::null_mut()
+    } else {
+        let Some(e) = BounceEvent::get() else {
+            return 0;
+        };
+        e
+    };
     let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
     let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
     const CHUNK: usize = 8 << 20;
@@ -1276,8 +1320,17 @@ fn bounced_read(
     while total < len {
         let want = ((len - total) as usize).min(CHUNK) as u32;
         let mut got: u32 = 0;
-        // OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, hEvent (none: the handle).
-        let mut ov: [u64; 4] = [0, 0, offset, 0];
+        // OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, hEvent.
+        // Using a private manual-reset event with the low bit set prevents
+        // concurrent overlapped I/O on the same handle from waking us early
+        // (avoiding stack `ov` / `tmp` UAF) and suppresses spurious IOCP packets.
+        let mut ov: [u64; 4] = if overlapped.is_null() {
+            [0, 0, offset, 0]
+        } else {
+            // SAFETY: thread-local manual-reset event created by `BounceEvent::get`.
+            unsafe { windows_sys::Win32::System::Threading::ResetEvent(event) };
+            [0, 0, offset, (event as usize as u64) | 1]
+        };
         let ov_ptr: *mut c_void = if overlapped.is_null() {
             std::ptr::null_mut()
         } else {
@@ -1291,7 +1344,7 @@ fn bounced_read(
         if ok == 0 {
             // SAFETY: plain call.
             let error = unsafe { GetLastError() };
-            if total > 0 {
+            if total > 0 && error == ERROR_HANDLE_EOF {
                 break;
             }
             // SAFETY: plain call.
@@ -2087,5 +2140,21 @@ mod tests {
         assert_eq!(ok, 0);
         // SAFETY: plain Win32 query.
         assert_eq!(unsafe { windows_sys::Win32::Foundation::GetLastError() }, windows_sys::Win32::Foundation::ERROR_NOACCESS);
+    }
+
+    #[test]
+    fn host_volume_root_strips_verbatim_prefix() {
+        let mut verbatim = Some(w(r"\\?\D:\Games\Title\data.bin"));
+        host_volume_root(&mut verbatim);
+        assert_eq!(verbatim, Some(w(r"D:\")));
+
+        let mut plain = Some(w(r"C:\Users\test\file.txt"));
+        host_volume_root(&mut plain);
+        assert_eq!(plain, Some(w(r"C:\")));
+
+        let mut unc = Some(w(r"\\?\UNC\server\share\file.bin"));
+        let expected_unc = unc.clone();
+        host_volume_root(&mut unc);
+        assert_eq!(unc, expected_unc);
     }
 }

@@ -58,6 +58,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// The logs for a report in one zip (`victory zip-logs`).
+pub use victory_gpu::log_zip;
 #[cfg(windows)]
 pub use victory_gpu::commit;
 /// Lines the start adds to the notice at the top of the picture.
@@ -186,7 +188,7 @@ mod tests {
         );
         // Console-only DLLs never pass through.
         assert_eq!(
-            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
+            r.classify("xmem.dll", &name("XMemUnimplementedConsoleOnly")),
             None
         );
     }

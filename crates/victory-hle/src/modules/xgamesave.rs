@@ -824,8 +824,11 @@ extern "system" fn read_blobs(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
-    // SAFETY: the title passes its count.
-    let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes its count.
+    let wanted = unsafe { *count };
     let blobs = match read(c, names(blob_names, wanted)) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,

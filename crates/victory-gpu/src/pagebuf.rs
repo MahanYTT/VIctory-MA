@@ -582,7 +582,8 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             None => (None, 0),
         };
         if place == Where::Direct && cpu == 0 {
-            // Do not leak a 64 MiB L0 heap into `pool` when direct CPU mapping failed.
+            // Do not leak a 64 MiB L0 heap or inflate STATS[5] when direct CPU mapping failed.
+            STATS[5].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
             *direct_refused = true;
             return None;
         }

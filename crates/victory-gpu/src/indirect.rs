@@ -90,6 +90,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
+    // Group-uniform early-out: threadgroups completely past `eff_count` skip
+    // LDS writes and both group barriers.
+    uint first = id.x - gi;
+    if (first >= eff_count) {
+        return;
+    }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
@@ -141,7 +147,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
+    if (active && kind > 2 && asked > 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -149,59 +155,68 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+    uint n = min(64u, eff_count - first);
+    if (gi == 0) {
+        bool any_cost = false;
+        for (uint c_idx = 0; c_idx < n; c_idx++) {
+            if (costs[c_idx] > 0) {
+                any_cost = true;
+                break;
+            }
+        }
+        if (!any_cost) {
+            for (uint k = 0; k < n; k++) {
+                fits[k] = 1;
+            }
+        } else {
+            // What the records charge, from `before` on, in lane order: a
+            // record that does not fit whole runs empty and takes the rest
+            // (`rest`).
+            // Only the group's own records are walked (one, clamped alone).
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
                 }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
             }
-            fits[k] = fit;
-        }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+            // Diagnostics: the records that run empty for want of budget, and
+            // the largest cost there was (small ones are not told).
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
+    if (gi == 0 && kind > 2 && all_asked > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
@@ -351,6 +366,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
+#[inline]
 fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
@@ -361,11 +377,13 @@ fn min_stride(kind: u32) -> Option<u32> {
 }
 
 /// Whether `addr` is a non-null, 4-byte aligned GPU virtual address.
+#[inline]
 fn valid_gpu_va(addr: u64) -> bool {
     addr != 0 && addr.is_multiple_of(4)
 }
 
 /// Validates record alignment and returns the scratch byte size `stride * records`.
+#[inline]
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
@@ -400,7 +418,7 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, bytes, (false, wait)).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -421,10 +439,10 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (true, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, bytes, (true, wait)).then_some(dst)
 }
 
-/// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
+/// [`record_clamp_validated`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
 #[allow(clippy::too_many_arguments)]
@@ -436,10 +454,12 @@ fn clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
+    bytes: u64,
     (ahead, wait): (bool, bool),
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait));
+    let recorded =
+        record_clamp_validated(c, &list.list, (dst, before), budget, src, count, spec, bytes, (ahead, wait));
     if recorded {
         list.indirect_readable(dst);
     }
@@ -467,8 +487,27 @@ fn record_clamp_as(
 }
 
 /// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    flags: (bool, bool),
+) -> bool {
+    let Some(bytes) = validate_layout(spec, src.1, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    record_clamp_validated(c, l, dst, budget, src, count, spec, bytes, flags)
+}
+
+/// [`record_clamp`] when `validate_layout` has already succeeded and returned `bytes`.
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_validated(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -476,15 +515,9 @@ fn record_clamp(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
+    bytes: u64,
     (ahead, wait): (bool, bool),
 ) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
     if !valid_gpu_va(src_base) || !valid_gpu_va(dst_gpu) || !valid_gpu_va(budget) {
@@ -554,7 +587,9 @@ fn record_clamp(
     // SAFETY: open command list; live root signature, PSO, and buffers for indirect clamping.
     unsafe {
         // Earlier shader writes to the argument, count, and budget buffers first.
-        crate::barstat::rb(l, &first[..first_len]);
+        if first_len > 0 {
+            crate::barstat::rb(l, &first[..first_len]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -632,12 +667,13 @@ pub(crate) fn open_batch(
     let mut source_count = 1usize;
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
-    for (i, (id, buffer)) in others.enumerate() {
+    for (id, buffer) in others {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
-            (ids[i + 1], sources[i + 1]) = (*id, at);
+            ids[source_count] = *id;
+            sources[source_count] = at;
             source_bufs[source_count] = buffer;
             source_count += 1;
         }
@@ -718,8 +754,10 @@ pub(super) fn pre_clamp_barriers<const N: usize>(
             len += 1;
         }
     }
-    out[len] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    len += 1;
+    if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        out[len] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        len += 1;
+    }
     (out, len)
 }
 
@@ -3965,6 +4003,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         );
         assert_eq!(no_wait_len, 1);
         assert_eq!(no_wait[0].Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+
+        let (_, noop_len) = pre_clamp_barriers::<4>(
+            &[&src, &count, &budget],
+            &dst,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            false,
+        );
+        assert_eq!(noop_len, 0, "must omit redundant UAV->UAV transition");
     }
 
     /// Scoped UAV barriers order a prior GPU shader's UAV write to the indirect

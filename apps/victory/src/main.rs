@@ -6,7 +6,14 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod play;
+mod preload_gate;
+#[cfg(windows)]
+mod preload_resume;
+#[cfg(windows)]
+mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -515,6 +522,32 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
     },
+    /// Raise NVIDIA's shader heap for the game (512 MiB by default) to 2 GiB, or --mb 1024,
+    /// in a driver profile of its own: with ray tracing the device was lost (0x887A0005) once
+    /// the heap filled (#4, #100). Run from an administrator prompt; --status shows the setting
+    /// now, --remove deletes the profile.
+    #[cfg(windows)]
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the game runs as (a renamed victory.exe); may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
+    /// Zip the logs a bug report needs (the newest play log, `crashes.log`
+    /// and the newest crash log) into `reports` in `%LOCALAPPDATA%\victory`
+    /// (or `VICTORY_HOME`) and show the zip in File Explorer: attach that zip
+    /// to the issue. No saves, settings or game files go in it. F1's ZIP LOGS
+    /// FOR A BUG REPORT does the same in the game.
+    #[cfg(windows)]
+    ZipLogs,
     /// Print the highest shader model the card the game runs on runs here
     /// (`play` asks it in a process of its own).
     #[cfg(windows)]
@@ -676,6 +709,10 @@ fn main() -> Result<()> {
             play::clear_stale_shaders(named_cache);
         }
     }
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Pads { .. }) {
+        play::pad_settings();
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -731,6 +768,8 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
+            // VICTORY_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
+            preload_gate::start();
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
             if !used || !warm::precompile_known_shaders(jobs)? {
@@ -763,10 +802,23 @@ fn main() -> Result<()> {
         Command::GetMfg => play::get_mfg(),
         #[cfg(windows)]
         Command::Pads { seconds } => {
-            play::pad_settings();
             victory_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
         }
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
+        #[cfg(windows)]
+        Command::ZipLogs => zip_logs(),
         #[cfg(windows)]
         Command::ShaderModel => {
             // The card asked: the game's (`victory play` reads the last line, the model).
@@ -827,6 +879,28 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `victory zip-logs`: the logs for a report in one zip (`victory_hle::log_zip`).
+#[cfg(windows)]
+fn zip_logs() -> Result<()> {
+    use anyhow::Context;
+    use victory_hle::log_zip;
+    let home = log_zip::home().context("no %LOCALAPPDATA% (or VICTORY_HOME) to find the logs in")?;
+    let data = victory_core::Config::load()?.data_dir;
+    let (zip, names) = log_zip::make(&home, &log_zip::titles_in(&data), None)
+        .with_context(|| format!("zipping the logs in {} and {}", home.join("logs").display(), data.display()))?;
+    for name in &names {
+        println!("in the zip: {name}");
+    }
+    if names.is_empty() {
+        println!("No log file is in the zip.");
+    }
+    let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
+    println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
+    println!("Attach this zip to your issue.");
+    log_zip::show(&zip);
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

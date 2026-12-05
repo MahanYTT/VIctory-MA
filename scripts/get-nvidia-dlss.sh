@@ -5,16 +5,68 @@
 # where victory.exe looks for them: %LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64.
 # NVIDIA's files stay under NVIDIA's licences; read the licence files it saves.
 #
-#   get-nvidia-dlss.sh <wine prefix> [streamline tag]
+#   get-nvidia-dlss.sh <wine prefix> [streamline tag] --expected-sha256 <hex>
+#   get-nvidia-dlss.sh <wine prefix> [streamline tag] --allow-unverified
 #
 # The prefix is the one you run victory.exe in (with umu-run or Proton, the "pfx"
 # folder). Needs curl and python3. Nothing is run from the download.
 set -euo pipefail
 
-prefix=${1:?usage: get-nvidia-dlss.sh <wine prefix> [streamline tag]}
-tag=${2:-v2.14.16}
+usage() {
+  echo "usage: get-nvidia-dlss.sh <wine prefix> [streamline tag] (--expected-sha256 <hex> | --allow-unverified)" >&2
+  exit 2
+}
+
+expected_sha256=""
+allow_unverified=0
+positional=()
+while (($#)); do
+  case "$1" in
+    --expected-sha256)
+      (($# >= 2)) || usage
+      expected_sha256=$2
+      shift 2
+      ;;
+    --expected-sha256=*)
+      expected_sha256=${1#*=}
+      shift
+      ;;
+    --allow-unverified)
+      allow_unverified=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      echo "unknown option: $1" >&2
+      usage
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+(( ${#positional[@]} >= 1 && ${#positional[@]} <= 2 )) || usage
+prefix=${positional[0]}
+tag=${positional[1]:-v2.14.16}
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $tag" >&2; exit 2; }
 [[ -d $prefix/drive_c ]] || { echo "$prefix has no drive_c: start victory.exe in it once, or make it with wineboot" >&2; exit 2; }
+
+if [[ -n $expected_sha256 ]]; then
+  [[ $expected_sha256 =~ ^[0-9a-fA-F]{64}$ ]] || { echo "invalid --expected-sha256 (expected 64 hex chars): $expected_sha256" >&2; exit 2; }
+  expected_sha256=${expected_sha256,,}
+elif (( !allow_unverified )); then
+  echo "refusing to extract unverified native DLLs for Streamline $tag: pass --expected-sha256 <hex> (or --allow-unverified to opt out)" >&2
+  exit 2
+fi
 
 user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
@@ -34,7 +86,18 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 echo "NVIDIA Streamline $tag from github.com/NVIDIA-RTX/Streamline (about 260 MB download, 70 MB kept):"
 curl --fail --location --proto '=https' --tlsv1.2 --progress-bar --output "$work/sl.zip" "$url"
-echo "sha256 $(sha256sum "$work/sl.zip" | cut -d' ' -f1)  streamline-sdk-$tag.zip"
+actual_sha256=$(sha256sum "$work/sl.zip" | cut -d' ' -f1)
+actual_sha256=${actual_sha256,,}
+echo "sha256 $actual_sha256  streamline-sdk-$tag.zip"
+if [[ -n $expected_sha256 ]]; then
+  if [[ $actual_sha256 != "$expected_sha256" ]]; then
+    echo "SHA-256 mismatch for streamline-sdk-$tag.zip: got $actual_sha256, expected $expected_sha256; refusing to extract" >&2
+    exit 1
+  fi
+  echo "SHA-256 verified."
+else
+  echo "WARNING: extracting Streamline $tag without SHA-256 verification (--allow-unverified)." >&2
+fi
 
 mkdir -p "$bin"
 # Only these names are taken, each written under its own base name, so nothing in

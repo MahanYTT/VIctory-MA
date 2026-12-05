@@ -59,6 +59,29 @@ pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
 const GAMERTAG: &str = "Player";
 
+/// Limit this offline name to 15 printable ASCII bytes for compatibility.
+fn parse_gamertag(value: Option<&str>) -> Option<&str> {
+    let text = value?.trim();
+    (!text.is_empty() && text.len() <= 15 && text.bytes().all(|b| (b' '..=b'~').contains(&b)))
+        .then_some(text)
+}
+
+fn gamertag() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let value = std::env::var("VICTORY_GAMERTAG").ok();
+        match parse_gamertag(value.as_deref()) {
+            Some(name) => name.to_owned(),
+            None => {
+                if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                    tracing::warn!("VICTORY_GAMERTAG must contain 1-15 printable ASCII bytes; using Player");
+                }
+                GAMERTAG.to_owned()
+            }
+        }
+    })
+}
+
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
 static USER: User = User;
@@ -118,6 +141,9 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
+    if options & 0x03 == 0x03 {
+        return xasync::E_INVALIDARG;
+    }
     tracing::info!(options, "XUserAddAsync: the offline local user");
     xasync::XAsyncBegin(
         block,
@@ -169,7 +195,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => gamertag(),
     };
     put_string(text, size, buffer, used)
 }
@@ -425,6 +451,28 @@ mod tests {
     use super::*;
     use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
     use crate::modules::xgameruntime::method as slot;
+
+    #[test]
+    fn configured_gamertag_rejects_invalid_values() {
+        assert_eq!(parse_gamertag(Some("Bowes 123")), Some("Bowes 123"));
+        assert_eq!(parse_gamertag(Some("")), None);
+        assert_eq!(parse_gamertag(Some("bad\0name")), None);
+        assert_eq!(parse_gamertag(Some("1234567890123456")), None);
+        assert_eq!(parse_gamertag(Some("名字")), None);
+    }
+
+    #[test]
+    fn configured_name_is_returned_for_each_gamertag_component() {
+        let Ok(expected) = std::env::var("VICTORY_GAMERTAG") else { return };
+        if parse_gamertag(Some(&expected)).is_none() { return; }
+        for (component, want) in [(0, expected.trim()), (1, expected.trim()), (2, ""), (3, expected.trim())] {
+            let mut out = [0u8; 64];
+            let mut used = 0;
+            assert_eq!(get_gamertag(&OBJECT, std::ptr::null(), component, out.len(), out.as_mut_ptr(), &mut used), S_OK);
+            assert_eq!(&out[..used - 1], want.as_bytes());
+            assert_eq!(out[used - 1], 0);
+        }
+    }
 
     #[test]
     fn the_user_table_has_room_after_its_last_method() {

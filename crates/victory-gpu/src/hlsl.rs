@@ -276,7 +276,12 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
             Encoding: DXC_CP_UTF8.0,
         };
         let (target, entry) = (windows::core::HSTRING::from(target), windows::core::HSTRING::from(entry));
-        let arguments = [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3")];
+        // HLSL 2018, as `D3DCompile` reads it: DXC's default, HLSL 2021, refuses `||`, `&&` and `?:` on
+        // vectors, which these helpers are written with. Under Wine (its own `d3dcompiler_47`) the
+        // ambient light's `raise` came here and failed ("operands for short-circuiting logical binary
+        // operator must be scalar"), so the whole stand-in was off; with 2018 every helper the system's
+        // compiler refused compiled here (2026-12-01).
+        let arguments = [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3"), w!("-HV"), w!("2018")];
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
             if let Ok(errors) = result.GetErrorBuffer() {
@@ -345,5 +350,28 @@ mod tests {
         } else {
             assert!(compile_compute("probe", PROBE).is_err());
         }
+    }
+
+    /// `||` and `?:` on vectors, as the helpers use them.
+    const VECTOR_LOGIC: &str = r#"
+        RWByteAddressBuffer b : register(u0);
+        [RootSignature("UAV(u0)")]
+        [numthreads(1, 1, 1)]
+        void main() {
+            float2 v = asfloat(b.Load2(0));
+            bool2 out_of_range = v < 0.0 || v > 1.0;
+            float2 kept = out_of_range ? 0.0 : v;
+            b.Store2(0, asuint(kept));
+        }
+    "#;
+
+    /// DXC takes the helpers' HLSL 2018 (its default, 2021, refuses vector `||` and `?:`).
+    #[test]
+    fn dxc_takes_vector_logic_as_d3dcompile_does() {
+        if dxc_library().is_err() {
+            return;
+        }
+        let code = dxc_compile("vector logic", VECTOR_LOGIC).expect("DXC compiles HLSL 2018");
+        assert!(is_dxil(&code));
     }
 }

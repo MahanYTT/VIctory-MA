@@ -1638,6 +1638,12 @@ extern "system" fn register_device(
         context: context as usize,
         callback,
     };
+    if !out.is_null() {
+        // Write before publishing so a callback invoked immediately on the poll
+        // thread sees its own token once it observes the registration.
+        // SAFETY: checked non-null.
+        unsafe { out.write(registration.token) };
+    }
     let mut found = Vec::new();
     {
         let mut state = hub.state();
@@ -1658,10 +1664,6 @@ extern "system" fn register_device(
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
         }
-    }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
     }
     hub.deliver(found);
     S_OK
@@ -1894,6 +1896,35 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
 
+extern "system" fn create_force_feedback_effect(
+    _: *const c_void,
+    _motor: u32,
+    _params: *const c_void,
+    out: Out,
+) -> HRESULT {
+    tracing::warn!(slot = "0x30", "input device CreateForceFeedbackEffect not implemented");
+    fail(out, E_NOTIMPL)
+}
+
+extern "system" fn create_raw_device_report(
+    _: *const c_void,
+    _report_id: u32,
+    _kind: u32,
+    out: Out,
+) -> HRESULT {
+    tracing::warn!(slot = "0x70", "input device CreateRawDeviceReport not implemented");
+    fail(out, E_NOTIMPL)
+}
+
+extern "system" fn get_raw_device_feature(
+    _: *const c_void,
+    _report_id: u32,
+    out: Out,
+) -> HRESULT {
+    tracing::warn!(slot = "0x78", "input device GetRawDeviceFeature not implemented");
+    fail(out, E_NOTIMPL)
+}
+
 /// Past the methods we know, so that a method a newer title adds logs
 /// instead of jumping into whatever follows the table. The input object's.
 extern "system" fn beyond_input<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1930,7 +1961,7 @@ static DEVICE: Table<29> = Table([
     device_info as *const (),         // 0x18
     device_status as *const (),       // 0x20
     battery_state as *const (),       // 0x28 battery
-    unsupported::<0x30> as *const (), // force feedback
+    create_force_feedback_effect as *const (), // 0x30 force feedback
     motor_powered_on as *const (),    // 0x38 force feedback motor powered on
     unsupported::<0x40> as *const (), //
     unsupported::<0x48> as *const (), // haptics
@@ -1938,8 +1969,8 @@ static DEVICE: Table<29> = Table([
     unsupported::<0x58> as *const (), // input synchronization
     unsupported::<0x60> as *const (), //
     unsupported::<0x68> as *const (), // power off
-    unsupported::<0x70> as *const (), // raw device access
-    unsupported::<0x78> as *const (), //
+    create_raw_device_report as *const (), // 0x70 raw device access
+    get_raw_device_feature as *const (),   // 0x78 raw device feature
     unsupported::<0x80> as *const (), //
     unsupported::<0x88> as *const (), //
     unsupported::<0x90> as *const (), //
@@ -2084,10 +2115,16 @@ pub(crate) fn module() -> HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
         // Titles import it by ordinal only.
-        exports: vec![HleExport {
-            name: "#1",
-            address: GameInputCreate as *const () as usize,
-        }],
+        exports: vec![
+            HleExport {
+                name: "#1",
+                address: GameInputCreate as *const () as usize,
+            },
+            HleExport {
+                name: "GameInputCreate",
+                address: GameInputCreate as *const () as usize,
+            },
+        ],
     }
 }
 
@@ -3960,6 +3997,17 @@ mod host {
                 focused.is_some(),
                 in_menu,
             );
+            if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
+                // Why the capture changes (released at random until a click, no reason logged).
+                tracing::info!(
+                    want,
+                    window_focused = focused.is_some(),
+                    in_menu,
+                    map_active,
+                    user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
+                    "native mouse capture changes"
+                );
+            }
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
             let wheel_active = crate::mousehook::is_radial_wheel_active();

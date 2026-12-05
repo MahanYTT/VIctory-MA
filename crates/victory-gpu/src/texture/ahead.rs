@@ -351,10 +351,23 @@ pub(crate) fn listed(copy: &HostTexture) {
         }
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    let timed_out = {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
+        while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+            way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| job.staging.clone())
+    };
+    if let Some(staging) = timed_out {
+        // After the 1,000 ms wait expires while the COPY-queue job is still
+        // in flight, retire its staging buffer under `staging.last` so the
+        // draw list allocates a separate upload buffer instead of racing CPU
+        // `detile` against `CopyTextureRegion`, and so a late `finish()`
+        // cannot clear `dirty` or overwrite `copy.holds`.
+        let _last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        staging.mark_superseded();
+        let _ = copy.ahead.compare_exchange(PENDING, LISTED, AcqRel, Relaxed);
     }
 }
 
@@ -522,11 +535,26 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        let staging = &job.staging;
+        let superseded = {
+            let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            let superseded = staging.is_superseded();
+            // After listed() times out, the in-flight staging buffer is marked
+            // superseded and replaced by a fresh buffer; and if a draw list
+            // took over the buffer (`once == false`), only an unsuperseded
+            // one-shot upload can still be marked clean or update `holds`.
+            if !superseded && staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+                    last.hash.map(|hash| (staging.first, hash));
+            }
+            superseded
+        };
+        if !superseded {
+            let _ = job.copy.ahead.compare_exchange(PENDING, DONE, AcqRel, Relaxed);
+        }
+        BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -735,6 +763,180 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    #[test]
+    #[ignore = "requires its own Windows process with VICTORY_PRELUDE_UPLOADS=1"]
+    fn late_completion_keeps_a_newer_list_refresh() {
+        let _guard = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain();
+        use crate::texture::upload_from;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        assert!(crate::texture::prelude_uploads());
+        let host = crate::host::host().expect("a D3D12 device is required");
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: this test owns the allocation through the end of the readback.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!ptr.is_null());
+        // SAFETY: VirtualAlloc committed at least size bytes.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+        tiled.fill(0x1b);
+        let resource = crate::resource::texture_at(ptr as u64, &desc).unwrap();
+        crate::resource::want_level(resource, 0);
+        let copy = crate::resource::host_copy(resource).unwrap();
+
+        let Some(Taken::New(job)) = claim(resource, 0, u64::MAX) else { panic!("not taken") };
+        let worker = Worker::new(&host.device, workers().unwrap().clone()).unwrap();
+        worker.copy(std::slice::from_ref(&job), 1).unwrap();
+
+        let submit = |elapsed: &mut std::time::Duration| {
+            let list = host.new_list().unwrap();
+            let before = std::time::Instant::now();
+            upload_from(&list, resource, 0);
+            *elapsed = before.elapsed();
+            list.close();
+            host.execute(&[&list]);
+        };
+
+        // Keep the worker's completion pending after the real fence has signaled.
+        // The first draw list supersedes the in-flight buffer after listed() times out.
+        let mut waited = std::time::Duration::ZERO;
+        submit(&mut waited);
+        assert!(waited >= std::time::Duration::from_secs(1), "{waited:?}");
+        assert!(job.staging.is_superseded());
+        let list_staging = super::super::staging(resource, &copy, 0).unwrap();
+        assert!(!Arc::ptr_eq(&list_staging, &job.staging));
+        assert!(!list_staging.once.load(Relaxed));
+        assert!(!list_staging.dirty.load(Relaxed));
+
+        const ROW_PITCH: u32 = 1024;
+        const LEVEL_BYTES: usize = ROW_PITCH as usize * 64;
+        let updated = vec![0xb7; LEVEL_BYTES];
+        list_staging.layout.tile(tiled, 0, 0, &updated, ROW_PITCH as usize, LEVEL_BYTES).unwrap();
+        list_staging.refresh();
+        assert!(list_staging.dirty.load(Relaxed));
+        finish(vec![job]);
+        assert!(list_staging.dirty.load(Relaxed));
+        submit(&mut waited);
+
+        let back = host.read_back_buffer(LEVEL_BYTES as u64).unwrap();
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the readback buffer lives until the copy completes.
+            pResource: unsafe { std::mem::transmute_copy(&back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
+                        Width: 256,
+                        Height: 256,
+                        Depth: 1,
+                        RowPitch: ROW_PITCH,
+                    },
+                },
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the host texture lives until the copy completes.
+            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: these are valid locations for one BC7 mip.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the completed command filled the whole readback buffer.
+        let (first, matched) = unsafe {
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), LEVEL_BYTES);
+            let result = (bytes[0], bytes == updated);
+            back.Unmap(0, None);
+            result
+        };
+        drop(list);
+        drop(list_staging);
+        drop(copy);
+        crate::texture::forget(resource as usize);
+        // SAFETY: all commands are complete and neither source reference is used again.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+        assert!(matched, "first BC7 byte was {first:#04x}, expected 0xb7");
+    }
+
+    #[test]
+    fn finish_keeps_list_refresh_when_superseded_or_not_once() {
+        let _guard = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain();
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: test-owned virtual memory for placing the synthetic texture.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // SAFETY: committed allocation of `whole` bytes.
+        unsafe { std::ptr::write_bytes(at, 0x22, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            // SAFETY: test-owned memory.
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else {
+            crate::texture::forget(texture as usize);
+            // SAFETY: test-owned memory.
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            return;
+        };
+        job.staging.refresh();
+        // Simulate listed() timing out: mark the job's staging superseded, switch
+        // `ahead` to `LISTED`, allocate a fresh list staging buffer, and refresh
+        // new bytes into it.
+        job.staging.mark_superseded();
+        copy.ahead.store(LISTED, Release);
+        // SAFETY: committed allocation of `whole` bytes.
+        unsafe { std::ptr::write_bytes(at, 0x99, whole) };
+        let fresh = super::super::staging(texture, &copy, 0).unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &job.staging));
+        fresh.once.store(false, Relaxed);
+        fresh.refresh();
+        fresh.note_held();
+        let newer_holds = *copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(newer_holds.is_some());
+        assert!(fresh.dirty.load(Relaxed));
+
+        finish(vec![job.clone()]);
+        assert!(fresh.dirty.load(Relaxed));
+        assert_eq!(copy.ahead.load(Acquire), LISTED);
+        assert_eq!(*copy.holds.lock().unwrap_or_else(|e| e.into_inner()), newer_holds);
+
+        crate::texture::forget(texture as usize);
+        drop(fresh);
+        drop(job);
+        drop(copy);
+        // SAFETY: test-owned memory is no longer referenced.
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

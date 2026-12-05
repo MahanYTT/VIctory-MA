@@ -128,6 +128,9 @@ impl Shard {
     }
 
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
+        if self.parts.is_empty() {
+            return WHOLE;
+        }
         match self.parts.get(&page) {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
@@ -137,21 +140,36 @@ impl Shard {
 
 struct Notes([RwLock<Shard>; SHARDS]);
 
-struct HeldShards<'a> {
-    shards: u64,
-    write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
+#[expect(clippy::large_enum_variant, reason = "stack-allocated shard guards avoid per-query heap allocation")]
+enum HeldShards<'a> {
+    Empty,
+    One {
+        shard: usize,
+        guard: std::sync::RwLockWriteGuard<'a, Shard>,
+    },
+    Many {
+        guards: [Option<std::sync::RwLockWriteGuard<'a, Shard>>; SHARDS],
+    },
 }
 
 impl HeldShards<'_> {
-    fn place(&self, page: usize) -> usize {
-        let shard = shard_of(page);
-        assert!(self.shards >> shard & 1 != 0, "page {page:#x}: its part is not held");
-        (self.shards & ((1u64 << shard) - 1)).count_ones() as usize
-    }
-
     fn note(&mut self, page: usize, parts: u16, now: u64, sync_epochs: bool) -> u64 {
-        let at = self.place(page);
-        self.write[at].note(page, parts, now, sync_epochs)
+        let shard = shard_of(page);
+        match self {
+            HeldShards::One { shard: held, guard } if *held == shard => guard.note(page, parts, now, sync_epochs),
+            HeldShards::Many { guards } => {
+                if let Some(guard) = guards[shard].as_mut() {
+                    guard.note(page, parts, now, sync_epochs)
+                } else {
+                    debug_assert!(false, "page {page:#x}: its part is not held");
+                    0
+                }
+            }
+            _ => {
+                debug_assert!(false, "page {page:#x}: its part is not held");
+                0
+            }
+        }
     }
 }
 
@@ -175,6 +193,7 @@ impl Notes {
         self.shard_mut(page).note(page, parts, now, sync_epochs)
     }
 
+    #[cfg(test)]
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         self.read(shard_of(page)).parts_since(page, taken)
     }
@@ -230,8 +249,61 @@ impl Notes {
         }
     }
 
+    fn parts_written(&self, pages: &[(usize, u64)]) -> Vec<u16> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        if !parts_on() {
+            return vec![WHOLE; pages.len()];
+        }
+        let mut out = Vec::with_capacity(pages.len());
+        let mut cached: Option<(usize, std::sync::RwLockReadGuard<'_, Shard>)> = None;
+        for &(page, taken) in pages {
+            let shard = shard_of(page);
+            let guard = match cached {
+                Some((held, ref g)) if held == shard => g,
+                _ => {
+                    cached = None;
+                    &cached.insert((shard, self.read(shard))).1
+                }
+            };
+            out.push(guard.parts_since(page, taken));
+        }
+        out
+    }
+
+    fn for_each_in_range(&self, first: usize, last: usize, mut f: impl FnMut(usize, u64)) {
+        match pieces(first, last) {
+            Some(pieces) => {
+                for (from, to) in pieces {
+                    let s = self.read(shard_of(from));
+                    for (&p, &w) in s.written.range(from..to) {
+                        f(p, w);
+                    }
+                }
+            }
+            None => {
+                for (p, w) in self.range(first, last) {
+                    f(p, w);
+                }
+            }
+        }
+    }
+
     fn hold(&self, shards: u64) -> HeldShards<'_> {
-        let mut held = HeldShards { shards, write: Vec::new() };
+        if shards == 0 {
+            return HeldShards::Empty;
+        }
+        if shards & (shards - 1) == 0 {
+            let shard = shards.trailing_zeros() as usize;
+            let lock = &self.0[shard];
+            let guard = match lock.try_write() {
+                Ok(g) => g,
+                Err(_) => lock.write().unwrap_or_else(|e| e.into_inner()),
+            };
+            return HeldShards::One { shard, guard };
+        }
+        let mut guards = [const { None }; SHARDS];
         let mut m = shards;
         while m != 0 {
             let shard = m.trailing_zeros() as usize;
@@ -241,9 +313,9 @@ impl Notes {
                 Ok(g) => g,
                 Err(_) => lock.write().unwrap_or_else(|e| e.into_inner()),
             };
-            held.write.push(guard);
+            guards[shard] = Some(guard);
         }
-        held
+        HeldShards::Many { guards }
     }
 }
 
@@ -261,6 +333,7 @@ impl Journal {
         self.notes.note(page, parts, now, self.sync_epochs)
     }
 
+    #[cfg(test)]
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         self.notes.parts_since(page, taken)
     }
@@ -273,8 +346,10 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     if pages.is_empty() {
         return Vec::new();
     }
-    let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    if !parts_on() {
+        return vec![WHOLE; pages.len()];
+    }
+    journal().notes.parts_written(pages)
 }
 
 /// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
@@ -416,11 +491,53 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     }
 }
 
+enum SeenPages {
+    Dense { base: usize, epochs: Vec<u64> },
+    Sparse(BTreeMap<usize, u64>),
+}
+
+impl SeenPages {
+    /// Up to 4 GiB (65,536 × 64 KiB pages) uses O(1) dense indexing.
+    const DENSE_MAX_PAGES: usize = 1 << 16;
+
+    fn for_range(start: usize, end: usize) -> Self {
+        let base = start / PAGE;
+        let count = end.div_ceil(PAGE).saturating_sub(base);
+        if count <= Self::DENSE_MAX_PAGES {
+            Self::Dense { base, epochs: vec![0; count] }
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+
+    #[inline]
+    fn get(&self, page: usize) -> u64 {
+        match self {
+            Self::Dense { base, epochs } => page.checked_sub(*base).and_then(|i| epochs.get(i)).copied().unwrap_or(0),
+            Self::Sparse(map) => map.get(&page).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, page: usize, epoch: u64) {
+        match self {
+            Self::Dense { base, epochs } => {
+                if let Some(slot) = page.checked_sub(*base).and_then(|i| epochs.get_mut(i)) {
+                    *slot = epoch;
+                }
+            }
+            Self::Sparse(map) => {
+                map.insert(page, epoch);
+            }
+        }
+    }
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<SeenPages>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -433,7 +550,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(SeenPages::for_range(start, end)),
     })
 }
 
@@ -470,11 +587,19 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
-struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
+struct PageEpochs(
+    [std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN],
+    /// Highest write epoch ever published across the entire table, for O(1)
+    /// global clean-epoch short-circuiting in [`PageEpochs::all_within`],
+    /// [`PageEpochs::collect_after`], and [`PageEpochs::any_after`].
+    std::sync::atomic::AtomicU64,
+);
 
 struct EpochLeaf {
     epochs: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN],
     present: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN / 64],
+    /// Highest epoch published in this 64 MiB leaf for O(1) clean-leaf skipping.
+    max_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl EpochLeaf {
@@ -482,6 +607,7 @@ impl EpochLeaf {
         Box::new(Self {
             epochs: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN],
             present: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN / 64],
+            max_epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -497,7 +623,10 @@ impl PageEpochs {
     const MAX_PAGES: usize = Self::L0_LEN * Self::L1_LEN * Self::L2_LEN;
 
     const fn new() -> Self {
-        Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
+        Self(
+            [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN],
+            std::sync::atomic::AtomicU64::new(0),
+        )
     }
 
     fn set(&self, page: usize, now: u64) {
@@ -541,6 +670,10 @@ impl PageEpochs {
         leaf.epochs[slot].fetch_max(now, AcqRel);
         if now != 0 {
             leaf.present[slot / 64].fetch_or(1u64 << (slot % 64), Release);
+            leaf.max_epoch.fetch_max(now, Release);
+            if now > self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                self.1.fetch_max(now, Release);
+            }
         }
     }
 
@@ -549,11 +682,18 @@ impl PageEpochs {
         if last > Self::MAX_PAGES {
             return false;
         }
+        let global_max = self.1.load(Acquire);
+        if ranged != 0 && global_max <= ranged {
+            return true;
+        }
         // Ultra-common fast path (~95% of buffers): single 64 KiB page.
         if last == first + 1 {
             let t = taken[0].load(Acquire).max(ranged);
             if t == 0 {
                 return false;
+            }
+            if global_max <= t {
+                return true;
             }
             let l0 = first >> Self::L0_SHIFT;
             let mid_ptr = self.0[l0].load(Acquire);
@@ -571,8 +711,22 @@ impl PageEpochs {
             let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
             return w <= t;
         }
-        if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
-            return false;
+        let mut floor = ranged;
+        if floor == 0 {
+            let mut oldest = u64::MAX;
+            for at in taken {
+                let v = at.load(Acquire);
+                if v == 0 {
+                    return false;
+                }
+                oldest = oldest.min(v);
+            }
+            if oldest != u64::MAX {
+                floor = oldest;
+                if global_max <= floor {
+                    return true;
+                }
+            }
         }
         let mut page = first;
         while page < last {
@@ -595,6 +749,10 @@ impl PageEpochs {
                 }
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
+                if floor != 0 && leaf.max_epoch.load(Acquire) <= floor {
+                    page = l1_end;
+                    continue;
+                }
                 while page < l1_end {
                     let word_base = (page / 64) * 64;
                     let w_idx = (page & (Self::L2_LEN - 1)) / 64;
@@ -623,7 +781,7 @@ impl PageEpochs {
     /// Collects only newer writes so a clean range needs no result allocation.
     fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         use std::sync::atomic::Ordering::Acquire;
-        if first >= last || last > Self::MAX_PAGES {
+        if first >= last || last > Self::MAX_PAGES || self.1.load(Acquire) <= since {
             return Vec::new();
         }
         if last == first + 1 {
@@ -665,6 +823,10 @@ impl PageEpochs {
                 }
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
+                if since != 0 && leaf.max_epoch.load(Acquire) <= since {
+                    page = l1_end;
+                    continue;
+                }
                 while page < l1_end {
                     let word_base = (page / 64) * 64;
                     let w_idx = (page & (Self::L2_LEN - 1)) / 64;
@@ -685,7 +847,7 @@ impl PageEpochs {
 
     fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
         use std::sync::atomic::Ordering::Acquire;
-        if first >= last || last > Self::MAX_PAGES {
+        if first >= last || last > Self::MAX_PAGES || self.1.load(Acquire) <= since {
             return false;
         }
         if last == first + 1 {
@@ -725,6 +887,10 @@ impl PageEpochs {
                 }
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
+                if leaf.max_epoch.load(Acquire) <= since {
+                    page = l1_end;
+                    continue;
+                }
                 while page < l1_end {
                     let word_base = (page / 64) * 64;
                     let w_idx = (page & (Self::L2_LEN - 1)) / 64;
@@ -740,6 +906,73 @@ impl PageEpochs {
             }
         }
         false
+    }
+
+    fn for_each_in_range(&self, first: usize, last: usize, mut f: impl FnMut(usize, u64)) {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return;
+        }
+        if last == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
+            if w != 0 {
+                f(first, w);
+            }
+            return;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                if leaf.max_epoch.load(Acquire) == 0 {
+                    page = l1_end;
+                    continue;
+                }
+                while page < l1_end {
+                    let word_base = (page / 64) * 64;
+                    let w_idx = (page & (Self::L2_LEN - 1)) / 64;
+                    let bits = leaf.present[w_idx].load(Acquire) & in_word(word_base, page, l1_end);
+                    for bit in BitsOf(bits) {
+                        let p = word_base + bit;
+                        let w = leaf.epochs[p & (Self::L2_LEN - 1)].load(Acquire);
+                        if w != 0 {
+                            f(p, w);
+                        }
+                    }
+                    page = (word_base + 64).min(l1_end);
+                }
+            }
+        }
     }
 }
 
@@ -943,6 +1176,33 @@ fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable scratch buffer for per-query `(page, part_mask)` results.
+    static SCRATCH_PAGES: std::cell::RefCell<Vec<(usize, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Re-entrancy-safe reusable scratch `Vec<(usize, u16)>` backed by [`SCRATCH_PAGES`].
+struct ScratchPages(Vec<(usize, u16)>);
+
+impl ScratchPages {
+    fn take() -> Self {
+        let mut v = SCRATCH_PAGES.with(|s| s.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default());
+        v.clear();
+        Self(v)
+    }
+}
+
+impl Drop for ScratchPages {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() <= 65_536 {
+            let v = std::mem::take(&mut self.0);
+            let _ = SCRATCH_PAGES.try_with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() && v.capacity() > g.capacity() {
+                    *g = v;
+                }
+            });
+        }
+    }
 }
 
 thread_local! {
@@ -1060,14 +1320,15 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
-/// The pages of `[first, last)` the kernel says were written since it was
-/// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
-/// memory of one reservation. The caller holds the range ([`Asking`]).
-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+/// Appends the pages of `[first, last)` the kernel says were written since it
+/// was last asked, in order, each once, with their written parts, into `out`.
+/// Returns `false` if the range is not write-watched memory of one reservation.
+/// The caller holds the range ([`Asking`]).
+fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
-        return None;
+        return false;
     }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -1106,7 +1367,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 });
                 refusals(|r| r.insert((first, last)));
             }
-            return None;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -1118,16 +1379,60 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
+        if count > 0 {
+            out.reserve((count / PARTS).max(1));
+        }
+        let start_len = out.len();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
+            match out[start_len..].last_mut() {
                 Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
+                _ => out.push((page, part)),
             }
         }
-        Some(pages)
+        true
     })
+}
+
+/// Records a batch of `written` pages from an ahead/once/rest asking and installs
+/// `ahead` on [`JOURNAL`]. Under `VICTORY_PORT_JOURNAL=1`, notes pages under the
+/// shared journal lock + per-shard write locks so concurrent readers are not blocked
+/// during page noting, taking the exclusive journal lock only to swap `ahead`/`kept`.
+fn note_ahead_batch(ahead: Vec<(usize, usize)>, written: &[(usize, u16)], set_kept: bool) {
+    if port_journal() {
+        let now = if written.is_empty() {
+            next_asking()
+        } else {
+            let j = journal();
+            let shards = shards_of_pages(written.iter().map(|p| p.0));
+            let mut held = j.notes.hold(shards);
+            let now = next_asking();
+            for &(page, parts) in written {
+                held.note(page, parts, now, j.sync_epochs);
+            }
+            drop(held);
+            now
+        };
+        let mut j = journal_mut();
+        j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        if set_kept {
+            j.kept = !ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        }
+        j.ahead = ahead;
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
+    for &(page, parts) in written {
+        j.note(page, parts, now);
+    }
+    if set_kept {
+        j.kept = !ahead.is_empty();
+        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    }
+    j.ahead = ahead;
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -1199,6 +1504,124 @@ fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
+/// Converts byte `ranges` to sorted, deduplicated 64 KiB page intervals
+/// `(first, last)` and filters out already-published, owned, or known
+/// non-write-watched intervals before querying the kernel. Deduplicating page
+/// intervals first avoids repeating bitmap/lock checks when many buffers share
+/// the same 64 KiB pages. Returns `(pieces, raw_non_empty)`.
+fn prepare_watch_pieces(
+    ranges: &[(usize, usize)],
+    owned_ranges: &[(usize, usize)],
+    already_ahead: Option<&[(usize, usize)]>,
+) -> (Vec<(usize, usize)>, usize) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    let raw = pieces.len();
+    if raw == 0 {
+        return (pieces, 0);
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    pieces.retain(|&(first, last)| {
+        if let Some(ahead) = already_ahead
+            && ahead_contains(ahead, first, last)
+        {
+            return false;
+        }
+        !published_after_tell(first * PAGE, last * PAGE)
+            && !owned_in(owned_ranges, first, last)
+            && !not_write_watched(first, last)
+    });
+    (pieces, raw)
+}
+
+/// Inserts `[first, last)` into a sorted, non-overlapping `asked` list,
+/// merging overlapping or touching intervals in place.
+fn push_merged_range(asked: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    if let Some(tail) = asked.last_mut()
+        && first <= tail.1
+        && first >= tail.0
+    {
+        tail.1 = tail.1.max(last);
+        return;
+    }
+    asked.push((first, last));
+    if asked.len() >= 2 && asked[asked.len() - 2].1 >= asked[asked.len() - 1].0 {
+        *asked = merged(std::mem::take(asked));
+    }
+}
+
+/// Returns the end page `covered` if `asked` already covers `[first, covered)`
+/// with `covered > first`, or `first` otherwise.
+#[inline]
+fn covered_prefix_end(asked: &[(usize, usize)], first: usize) -> usize {
+    if let Some(&(a, b)) = asked.last()
+        && a <= first
+        && first < b
+    {
+        return b;
+    }
+    let i = asked.partition_point(|&(a, _)| a <= first);
+    if i > 0 && asked[i - 1].1 > first {
+        asked[i - 1].1
+    } else {
+        first
+    }
+}
+
+/// Queries a sorted slice of page `pieces` using `query(first, last) -> bool`,
+/// skipping ranges already covered by `asked`, trimming already-covered
+/// prefixes of overlapping ranges, and binary-splitting on failure so
+/// touching unwatched neighbors never prevent caching watched pieces.
+fn query_run_coalesced(
+    pieces: &[(usize, usize)],
+    allow_single: bool,
+    asked: &mut Vec<(usize, usize)>,
+    query: &mut impl FnMut(usize, usize) -> bool,
+) {
+    if pieces.is_empty() || (!allow_single && pieces.len() < 2) {
+        return;
+    }
+    let raw_first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(raw_first);
+    let first = covered_prefix_end(asked, raw_first);
+    if first >= last {
+        return;
+    }
+    if query(first, last) {
+        push_merged_range(asked, first, last);
+        return;
+    }
+    if pieces.len() == 1 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    query_run_coalesced(a, allow_single, asked, query);
+    query_run_coalesced(b, allow_single, asked, query);
+}
+
+/// Coalesces sorted `pieces` into runs within `gap` pages (up to `AHEAD_MAX`)
+/// and queries each run via [`query_run_coalesced`], appending merged
+/// successful page ranges to `asked`.
+#[cfg(test)]
+fn query_coalesced_pieces(
+    pieces: &[(usize, usize)],
+    gap: usize,
+    allow_single: bool,
+    asked: &mut Vec<(usize, usize)>,
+    query: &mut impl FnMut(usize, usize) -> bool,
+) {
+    for (i, k, ..) in ahead_runs(pieces, gap) {
+        query_run_coalesced(&pieces[i..k], allow_single, asked, query);
+    }
+}
+
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // The submission's one asking stands ([`ask_once`]): skip work before
     // checking bits, allocating, or touching the journal lock.
@@ -1207,37 +1630,24 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        // Nor memory whose owner tells its writes, or known view/placeholder
-        // memory that `GetWriteWatch` would always refuse.
-        .filter(|&(first, last)| !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last))
-        .collect();
-    if pieces.len() < 2 {
+    let (pieces, raw) = prepare_watch_pieces(ranges, &owned_ranges, None);
+    if raw < 2 || pieces.is_empty() {
         return;
     }
-    pieces.sort_unstable();
-    // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
+    // If multiple raw ranges collapsed onto one page interval, query it once
+    // here so callers don't each hit `GetWriteWatch` separately in `writes`.
+    let allow_single = pieces.len() == 1 && raw >= 2;
     let runs = ahead_runs(&pieces, ahead_gap());
-    // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        query_run_coalesced(&pieces[i..k], allow_single, &mut asked, &mut |f, l| {
+            kernel_written_into(f, l, &mut written)
+        });
     }
+    let ahead = merged(asked);
     note_hot(&written);
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
-    j.ahead = merged(asked);
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
+    note_ahead_batch(ahead, &written, false);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1421,50 +1831,22 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !owned_in(&owned_ranges, first, last))
-        .collect();
+    let (pieces, _) = prepare_watch_pieces(ranges, &owned_ranges, None);
     if pieces.is_empty() {
         return;
     }
-    pieces.sort_unstable();
-    pieces.dedup();
     let gap = crate::askcost::gap(once_gap());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + gap
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = ahead_runs(&pieces, gap);
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
-        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+        query_run_coalesced(&pieces[i..k], true, &mut asked, &mut |f, l| {
+            kernel_written_into(f, l, &mut written)
+        });
     }
     let ahead = merged(asked);
     note_hot(&written);
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
-    j.kept = !ahead.is_empty();
-    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+    note_ahead_batch(ahead, &written, true);
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -1563,92 +1945,54 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         ask_once(ranges);
         return true;
     };
-    // (Outside the journal's lock: `published` has locks of its own.)
-    let all_held = ranges.iter().all(|&(start, end)| {
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end
-            || published(start, end)
-            || owned(first, last)
-            || not_write_watched(first, last)
-            || ahead_contains(&held, first, last)
-    });
-    if all_held {
+    // Filter missing pieces once outside the journal lock using a single
+    // `tell_watch()` and `owned_snapshot()`.
+    crate::heap_hooks::tell_watch();
+    let owned_ranges = owned_snapshot();
+    let (pieces, _) = prepare_watch_pieces(ranges, &owned_ranges, Some(&held));
+    if pieces.is_empty() {
         return false;
     }
-    ask_rest(ranges);
+    ask_rest_pieces(held, &pieces);
     true
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+#[cfg_attr(not(test), allow(dead_code))]
 fn ask_rest(ranges: &[(usize, usize)]) {
-    // (Read, not taken: holding only its own pages ([`hold_pages`]), this
-    // asking lets other threads ask meanwhile, and the journal goes on
-    // answering them for what `ask_ahead` asked.)
-    let mut ahead = journal().ahead.clone();
-    // The ranges it asks about: those `ask_ahead` left, held until the
-    // answers are in the journal.
+    let ahead = journal().ahead.clone();
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|&&(start, end)| start < end && !published_after_tell(start, end))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| {
-            !ahead_contains(&ahead, first, last) && !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last)
-        })
-        .collect();
-    pieces.sort_unstable();
-    pieces.dedup();
-    let alone = merged(pieces.clone());
-    let _held = Askings::hold_or_all(alone.clone());
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    // (Those held, and no others: a range's bits found since are no reason
-    // to ask about a range not held.)
+    let (pieces, _) = prepare_watch_pieces(ranges, &owned_ranges, Some(&ahead));
+    ask_rest_pieces(ahead, &pieces);
+}
+
+fn ask_rest_pieces(mut ahead: Vec<(usize, usize)>, pieces: &[(usize, usize)]) {
+    if pieces.is_empty() {
+        note_ahead_batch(ahead, &[], true);
+        return;
+    }
+    let gap = crate::askcost::gap(once_gap());
+    let runs = ahead_runs(pieces, gap);
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let mut written = Vec::new();
     let mut added = Vec::new();
-    for (first, last) in alone {
-        if let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            added.push((first, last));
-            continue;
-        }
-        // Pieces are sorted by start and the merged groups are disjoint.
-        // Within this group, an earlier successful probe covers a piece
-        // exactly when its end reaches the end of that piece.
-        let begin = pieces.partition_point(|&(a, _)| a < first);
-        let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
-        let mut covered_to = first;
-        for &(a, b) in &pieces[begin..end] {
-            if covered_to < b && let Some(pages) = kernel_written(a, b) {
-                written.extend(pages);
-                added.push((a, b));
-                covered_to = b;
-            }
-        }
+    for &(i, k, ..) in &runs {
+        query_run_coalesced(&pieces[i..k], true, &mut added, &mut |f, l| {
+            kernel_written_into(f, l, &mut written)
+        });
     }
     if !added.is_empty() {
         ahead.extend(added);
         ahead = merged(ahead);
     }
     note_hot(&written);
-    let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
-    let now = next_asking();
-    j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
-    j.kept = !ahead.is_empty();
-    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+    note_ahead_batch(ahead, &written, true);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1669,17 +2013,28 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    if len == 0 || !is_kept() {
-        return;
+    let _ = wrote_aliased(at, len);
+}
+
+/// Like [`wrote`], returning `true` if any aliased view pages (`elsewhere`)
+/// were also dirtied or if no kept asking stands (so callers should clear
+/// their entire clean-span cache rather than only `[at, at + len)`).
+pub(crate) fn wrote_aliased(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !is_kept() {
+        return true;
     }
     if port_journal() {
         let j = journal();
         if !j.kept {
-            return;
+            return true;
         }
         let first = at / PAGE;
         let last = at.saturating_add(len).div_ceil(PAGE);
         let elsewhere = elsewhere(at, len);
+        let aliased = !elsewhere.is_empty();
         let shards = shards_of(first, last)
             | shards_of_pages(elsewhere.iter().flat_map(|(_, others)| others.iter().map(|&o| o / PAGE)));
         let mut held = j.notes.hold(shards);
@@ -1696,17 +2051,19 @@ pub(crate) fn wrote(at: usize, len: usize) {
         // What is copied from now on counts as copied after these writes (fork
         // PR 410): updated after noting the pages with Release ordering.
         j.ahead_asked.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
-        return;
+        return aliased;
     }
     let mut j = journal_mut();
     if !j.kept {
-        return;
+        return true;
     }
     let now = next_asking();
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.note(page, WHOLE, now);
     }
-    for (_, others) in elsewhere(at, len) {
+    let elsewhere = elsewhere(at, len);
+    let aliased = !elsewhere.is_empty();
+    for (_, others) in elsewhere {
         for other in others {
             j.note(other / PAGE, WHOLE, now);
         }
@@ -1715,6 +2072,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked.store(now, std::sync::atomic::Ordering::Release);
+    aliased
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1737,49 +2095,7 @@ fn elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, 
     crate::inplace::shown_elsewhere_in(spans)
 }
 
-/// One kernel asking for `pieces` (page ranges in order); by halves if it
-/// fails, as a run across two reservations or into memory that is not
-/// write-watched does. A piece alone is left to [`writes`]. Adds what was
-/// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
-    if pieces.len() < 2 {
-        return;
-    }
-    let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
-        asked.push((first, last));
-        return;
-    }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
-}
 
-/// As [`ask_run`], but also asks single write-watched pieces directly when
-/// `pieces.len() == 1` (used by single-pass [`ask_once`]).
-fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
-    if pieces.is_empty() {
-        return;
-    }
-    let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if asked.iter().rev().take(4).any(|&(x, y)| x <= first && last <= y) {
-        return;
-    }
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
-        asked.push((first, last));
-        return;
-    }
-    if pieces.len() == 1 {
-        return;
-    }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run_all(a, asked, written);
-    ask_run_all(b, asked, written);
-}
 
 /// Whether `[first, last)` lies inside a sorted, non-touching `ahead` slice.
 #[inline]
@@ -1927,30 +2243,31 @@ fn writes_with<T>(
     // (View memory read-only by our hand, or known view/placeholder memory:
     // the kernel `GetWriteWatch` would refuse.)
     let refused = guarded && not_write_watched(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
-        None => {
-            guards_asked = true;
-            if !guarded {
-                return None;
-            }
-            #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                let us = guarding.elapsed().as_micros() as u64;
-                add(C::GuardUs, us);
-                if written.is_some() {
-                    add(C::Watches, 1);
-                    add(C::WatchUs, us);
-                    slow(us);
-                }
-            }
-            written?
+    let mut scratch = ScratchPages::take();
+    let got_kernel = !refused && kernel_written_into(first, last, &mut scratch.0);
+    if !got_kernel {
+        guards_asked = true;
+        if !guarded {
+            return None;
         }
-    };
+        #[cfg(feature = "diagnostics")]
+        let guarding = std::time::Instant::now();
+        let written = guard(first * PAGE, last * PAGE);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            let us = guarding.elapsed().as_micros() as u64;
+            add(C::GuardUs, us);
+            if written.is_some() {
+                add(C::Watches, 1);
+                add(C::WatchUs, us);
+                slow(us);
+            }
+        }
+        let written = written?;
+        scratch.0.extend(written.into_iter().map(|p| (p, WHOLE)));
+    }
+    let pages = &scratch.0;
     if pages.is_empty() {
         // Nothing to note: the others may go on reading. Still publish clean
         // and known-hole blocks so subsequent refreshes take the lock-free
@@ -1963,10 +2280,10 @@ fn writes_with<T>(
     }
     let answer = if port_journal() {
         let j = journal();
-        let shards = shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0));
+        let shards = shards_of_pages(pages.iter().map(|p| p.0));
         let mut held = j.notes.hold(shards);
         let now = next_asking();
-        for &(page, parts) in &pages {
+        for &(page, parts) in pages {
             held.note(page, parts, now, j.sync_epochs);
         }
         drop(held);
@@ -1977,7 +2294,7 @@ fn writes_with<T>(
     } else {
         let mut j = journal_mut();
         let now = next_asking();
-        for &(page, parts) in &pages {
+        for &(page, parts) in pages {
             j.note(page, parts, now);
         }
         if j.kept {
@@ -2010,13 +2327,19 @@ pub(crate) fn nothing_new_with(
     ranged: u64,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let known = known || owned(first, last);
-    if !known && !ahead_contains(ahead, first, last) {
+    let known = if cfg!(feature = "diagnostics") {
+        let pub_known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if pub_known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        pub_known || ahead_contains(ahead, first, last) || owned(first, last)
+    } else {
+        // Check the pre-snapshotted `ahead` slice first (zero locks, zero
+        // atomics, zero `tell_watch()` or `OWNED` RwLock contention).
+        ahead_contains(ahead, first, last) || published(start, end) || owned(first, last)
+    };
+    if !known {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -2102,27 +2425,42 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let take_parts = crate::toggled!("VICTORY_TAKE_PARTS");
+        let Some((_, (new, parts))) = writes_with(from, to, true, |j, first, last| {
+            let mut new: Vec<(usize, u64)> = Vec::new();
+            {
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                let visit = |page: usize, write: u64| {
+                    let prev = seen.get(page);
+                    if prev >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+                        return;
+                    }
+                    // Keep partial pages dirty: the caller has not taken the rest.
+                    if (page * PAGE).max(self.start) >= from && ((page + 1) * PAGE).min(self.end) <= to {
+                        seen.set(page, write);
+                    }
+                    new.push((page, prev));
+                };
+                if j.sync_epochs {
+                    WRITTEN_EPOCHS.for_each_in_range(first, last, visit);
+                } else {
+                    j.notes.for_each_in_range(first, last, visit);
+                }
+            }
+            if new.is_empty() {
+                return (new, Vec::new());
+            }
+            // Of a page taken before, the parts written since, where they are
+            // known (`VICTORY_TAKE_PARTS=0`: the page). Reuse the already-held
+            // shared journal lock instead of re-acquiring `JOURNAL`.
+            let parts = if take_parts { j.notes.parts_written(&new) } else { vec![WHOLE; new.len()] };
+            (new, parts)
+        }) else {
             return Vec::new();
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<(usize, u64)> = Vec::new();
-        for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
-                continue;
-            }
-            // Keep partial pages dirty: the caller has not taken the rest.
-            if (page * PAGE).max(self.start) >= from
-                && ((page + 1) * PAGE).min(self.end) <= to
-            {
-                seen.insert(page, write);
-            }
-            new.push((page, last.unwrap_or(0)));
+        if new.is_empty() {
+            return Vec::new();
         }
-        // Of a page taken before, the parts written since, where they are
-        // known (`VICTORY_TAKE_PARTS=0`: the page).
-        let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (&(page, last), &parts) in new.iter().zip(&parts) {
             for (first, past) in part_runs(if last == 0 { WHOLE } else { parts }) {
@@ -5053,7 +5391,65 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// end at once (`crate::descriptor::host::remapped_gathered`). Everything
 /// else they do is done at once, as without it.
 pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
     crate::descriptor::host::remapped_gathered(f)
+}
+
+/// Runs `f`, a page-mapping copy of the runtime's (`CopyPageMappingsBatchX`,
+/// with or without `VICTORY_MAP_ONCE`): the ranges [`title_memory_unmapping`]
+/// is told in it leave the ray tracing's tables once, at its end, before the
+/// call returns to the title (`crate::hwrt::freed_gathered`).
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
+    f()
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While [`title_memory_freed_gathered`] or [`title_memory_notes_gathered`]
+    /// runs on this thread (how deep), the ranges [`title_memory_unmapping`]
+    /// was told, for the ray tracing's tables at its end at once
+    /// (`crate::hwrt::freed_gathered`).
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// [`FREED`] for the time it lives; the outermost hands the ranges to the
+/// ray tracing as it goes, after the copy's changes and before its call
+/// returns to the title.
+#[cfg(windows)]
+struct FreedGathered(bool);
+
+#[cfg(windows)]
+impl FreedGathered {
+    fn begin() -> Self {
+        Self::begin_with(crate::hwrt::freed_gathered())
+    }
+
+    fn begin_with(on: bool) -> Self {
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let freed = FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+        });
+        if !freed.is_empty() {
+            crate::hwrt::title_memory_freed_many(&freed);
+        }
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -5063,8 +5459,20 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Inside a page-mapping copy: at its end, with the rest of its ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    if len != 0
+        && !FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            let inside = f.0 > 0;
+            if inside {
+                f.1.push((at as u64, len as u64));
+            }
+            inside
+        })
+    {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -5302,11 +5710,20 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let _fault = crate::timeline::span("a fault looked at");
+        thread_local! {
+            static IN_VEH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        struct VehGuard;
+        impl Drop for VehGuard {
+            fn drop(&mut self) {
+                IN_VEH.with(|in_veh| in_veh.set(false));
+            }
+        }
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
-        const READ: usize = 0;
-        const WRITE: usize = 1;
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -5317,6 +5734,19 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Reentrancy guard: if a nested fault occurs while this thread is
+        // already inside `on_write`, redirect `safecopy` faults immediately or
+        // decline to handle so we never deadlock on `GUARDS` or allocator locks.
+        if IN_VEH.with(|in_veh| in_veh.replace(true)) {
+            return match ours {
+                Some(exit) => fail(exit),
+                None => EXCEPTION_CONTINUE_SEARCH,
+            };
+        }
+        let _veh_guard = VehGuard;
+        let _fault = crate::timeline::span("a fault looked at");
+        const READ: usize = 0;
+        const WRITE: usize = 1;
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -8021,6 +8451,30 @@ mod many_askers_tests {
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_freed_gathered_drains_ranges_only_when_outermost_scope_ends() {
+        let outer = super::FreedGathered::begin_with(true);
+        super::FREED.with(|f| f.borrow_mut().1.push((0x1000, 0x1000)));
+        {
+            let inner = super::FreedGathered::begin_with(true);
+            super::FREED.with(|f| {
+                assert_eq!(f.borrow().0, 2);
+                f.borrow_mut().1.push((0x2000, 0x1000));
+            });
+            drop(inner);
+            super::FREED.with(|f| {
+                assert_eq!(f.borrow().0, 1);
+                assert_eq!(f.borrow().1, vec![(0x1000, 0x1000), (0x2000, 0x1000)]);
+            });
+        }
+        drop(outer);
+        super::FREED.with(|f| {
+            assert_eq!(f.borrow().0, 0);
+            assert!(f.borrow().1.is_empty());
+        });
+    }
 }
 
 #[cfg(test)]
@@ -8370,6 +8824,96 @@ mod blocks_all_tests {
     }
 
     #[test]
+    fn held_shards_handles_empty_single_and_multi_shard_batches() {
+        let notes = super::Notes::new();
+        // Empty shard mask is a no-op.
+        let empty = notes.hold(0);
+        assert!(matches!(empty, super::HeldShards::Empty));
+        drop(empty);
+
+        // Single-shard fast path (`HeldShards::One`).
+        let p0 = 42usize;
+        let single_mask = super::shards_of_pages([p0]);
+        assert_eq!(single_mask.count_ones(), 1);
+        let mut one = notes.hold(single_mask);
+        assert!(matches!(one, super::HeldShards::One { .. }));
+        assert_eq!(one.note(p0, 0b0101, 10, false), 0);
+        assert_eq!(one.note(p0, 0b1000, 12, false), 10);
+        drop(one);
+        assert_eq!(notes.get(p0), Some(12));
+        assert_eq!(notes.parts_written(&[(p0, 9), (p0, 10), (p0, 12)]), vec![0b1101, 0b1000, 0]);
+
+        // Multi-shard path (`HeldShards::Many`) and cross-shard cached `parts_written`.
+        let p1 = p0 + (1 << super::SHARD_SHIFT);
+        let p2 = p1 + (1 << super::SHARD_SHIFT);
+        let multi_mask = super::shards_of_pages([p0, p1, p2]);
+        assert_eq!(multi_mask.count_ones(), 3);
+        let mut many = notes.hold(multi_mask);
+        assert!(matches!(many, super::HeldShards::Many { .. }));
+        assert_eq!(many.note(p1, 0b11, 20, false), 0);
+        assert_eq!(many.note(p2, super::WHOLE, 25, false), 0);
+        drop(many);
+        assert_eq!(
+            notes.parts_written(&[(p0, 10), (p1, 19), (p2, 24), (p1, 20)]),
+            vec![0b1000, 0b11, super::WHOLE, 0]
+        );
+    }
+
+    #[test]
+    fn page_epochs_max_epoch_leaf_skip_and_for_each_in_range() {
+        let table = super::PageEpochs::new();
+        let leaf_size = super::PageEpochs::L2_LEN;
+        let leaf0 = 2 * leaf_size;
+        let leaf1 = 3 * leaf_size;
+        table.set(leaf0 + 5, 10);
+        table.set(leaf0 + 99, 15);
+        table.set(leaf1 + 3, 30);
+
+        // Leaf 0 has max_epoch == 15, so cutoff 15 skips it whole and only returns leaf 1's write.
+        assert_eq!(table.collect_after(leaf0, leaf1 + 10, 15), vec![(leaf1 + 3, 30)]);
+        assert!(!table.any_after(leaf0, leaf1, 15));
+        assert!(table.any_after(leaf0, leaf1 + 10, 15));
+        assert!(!table.any_after(leaf0, leaf1 + 10, 30));
+
+        // `all_within` skips leaf 0 via `max_epoch <= ranged`.
+        let taken: Vec<_> = (0..leaf_size).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        assert!(table.all_within(leaf0, leaf1, &taken, 15));
+        assert!(!table.all_within(leaf0, leaf1, &taken, 14));
+
+        // `for_each_in_range` visits all non-zero entries in ascending page order.
+        let mut visited = Vec::new();
+        table.for_each_in_range(leaf0, leaf1 + 10, |p, w| visited.push((p, w)));
+        assert_eq!(visited, vec![(leaf0 + 5, 10), (leaf0 + 99, 15), (leaf1 + 3, 30)]);
+    }
+
+    #[test]
+    fn seen_pages_dense_and_sparse_and_scratch_pages_reuse() {
+        let mut dense = super::SeenPages::for_range(0x10_0000, 0x20_0000);
+        assert!(matches!(dense, super::SeenPages::Dense { .. }));
+        let p = 0x10_0000 / super::PAGE;
+        assert_eq!(dense.get(p), 0);
+        dense.set(p, 77);
+        assert_eq!(dense.get(p), 77);
+        assert_eq!(dense.get(p + 1), 0);
+
+        let huge_end = 0x10_0000 + (super::SeenPages::DENSE_MAX_PAGES + 2) * super::PAGE;
+        let mut sparse = super::SeenPages::for_range(0x10_0000, huge_end);
+        assert!(matches!(sparse, super::SeenPages::Sparse(_)));
+        assert_eq!(sparse.get(p), 0);
+        sparse.set(p, 88);
+        assert_eq!(sparse.get(p), 88);
+
+        // ScratchPages reuses its backing allocation across takes without panic.
+        {
+            let mut s = super::ScratchPages::take();
+            s.0.extend([(1, 0b1), (2, 0b10), (3, 0b100)]);
+        }
+        let s2 = super::ScratchPages::take();
+        assert!(s2.0.is_empty());
+        assert!(s2.0.capacity() >= 3);
+    }
+
+    #[test]
     fn unguard_preserves_adjacent_non_rw_block_protection() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
@@ -8424,5 +8968,78 @@ mod blocks_all_tests {
 
         // SAFETY: frees our entire test reservation.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn page_epochs_global_max_epoch_short_circuits_clean_ranges() {
+        let table = super::PageEpochs::new();
+        let base = 8192;
+        table.set(base + 1, 10);
+        table.set(base + 200, 20);
+        assert_eq!(table.1.load(std::sync::atomic::Ordering::Acquire), 20);
+
+        // Single-page and multi-page clean short-circuit via global max_epoch.
+        let single_clean = [std::sync::atomic::AtomicU64::new(20)];
+        assert!(table.all_within(base + 1, base + 2, &single_clean, 0));
+        let single_stale = [std::sync::atomic::AtomicU64::new(9)];
+        assert!(!table.all_within(base + 1, base + 2, &single_stale, 0));
+
+        // Multi-page with ranged >= max_epoch skips traversal even with zeroed taken[].
+        let zeroed: Vec<_> = (0..256).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        assert!(table.all_within(base, base + 256, &zeroed, 20));
+        assert!(!table.all_within(base, base + 256, &zeroed, 19));
+
+        // Multi-page with ranged == 0 computes floor = min(taken) and short-circuits.
+        let all_20: Vec<_> = (0..256).map(|_| std::sync::atomic::AtomicU64::new(20)).collect();
+        assert!(table.all_within(base, base + 256, &all_20, 0));
+        all_20[200].store(19, std::sync::atomic::Ordering::Relaxed);
+        assert!(!table.all_within(base, base + 256, &all_20, 0));
+
+        // collect_after / any_after short-circuit cleanly at global max_epoch.
+        assert!(!table.any_after(base, base + 256, 20));
+        assert!(table.collect_after(base, base + 256, 20).is_empty());
+        assert!(table.any_after(base, base + 256, 19));
+    }
+
+    #[test]
+    fn query_coalesced_pieces_merges_overlaps_gaps_and_splits_on_boundary() {
+        // Overlapping, adjacent, and within-gap ranges coalesce into one query.
+        let mut pieces = vec![(10, 14), (12, 18), (18, 20), (24, 26), (100, 105)];
+        pieces.sort_unstable();
+        pieces.dedup();
+        let mut calls = Vec::new();
+        let mut asked = Vec::new();
+        super::query_coalesced_pieces(&pieces, 8, true, &mut asked, &mut |f, l| {
+            calls.push((f, l));
+            true
+        });
+        assert_eq!(calls, vec![(10, 26), (100, 105)]);
+        assert_eq!(asked, vec![(10, 26), (100, 105)]);
+
+        // Touching unwatched reservation [20, 25): binary split isolates watched
+        // [10, 20) and trims overlapping sub-range [15, 22) without re-querying [10, 20).
+        let pieces = vec![(10, 20), (15, 22), (20, 25)];
+        let mut calls = Vec::new();
+        let mut asked = Vec::new();
+        super::query_coalesced_pieces(&pieces, 8, true, &mut asked, &mut |f, l| {
+            calls.push((f, l));
+            l <= 20
+        });
+        assert_eq!(asked, vec![(10, 20)]);
+        // After [10, 20) succeeds, (15, 22) trims to (20, 22) instead of re-querying 15..20.
+        assert!(calls.contains(&(10, 20)));
+        assert!(calls.contains(&(20, 22)));
+        assert!(!calls.contains(&(15, 22)));
+
+        // allow_single == false skips lone pieces while querying clustered runs.
+        let pieces = vec![(10, 12), (14, 16), (200, 202)];
+        let mut calls = Vec::new();
+        let mut asked = Vec::new();
+        super::query_coalesced_pieces(&pieces, 4, false, &mut asked, &mut |f, l| {
+            calls.push((f, l));
+            true
+        });
+        assert_eq!(calls, vec![(10, 16)]);
+        assert_eq!(asked, vec![(10, 16)]);
     }
 }

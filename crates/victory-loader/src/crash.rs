@@ -835,15 +835,15 @@ pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &m
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            // SAFETY: `rsp` is inside this thread's stack with 8 bytes available.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             // A function that keeps a frame register is unwound through it:
@@ -855,10 +855,18 @@ pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &m
             // SAFETY: `entry` is the table entry the lookup gave for `image`;
             // its unwind information lies in that image, the frame register
             // in the low four bits of its fourth byte.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
+            let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress };
+            let Some(frame_reg_addr) = image
+                .checked_add(u64::from(unwind_rva))
+                .and_then(|info| info.checked_add(3))
+            else {
+                break;
             };
+            let mut byte = [0u8; 1];
+            if !read_memory(frame_reg_addr, &mut byte) {
+                break;
+            }
+            let frame_register = byte[0] & 0x0F;
             if frame_register != 0 {
                 let value = match frame_register {
                     1 => context.Rcx,

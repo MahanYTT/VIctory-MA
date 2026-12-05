@@ -13,7 +13,7 @@ if not exist "%PS1%" (
   exit /b 1
 )
 if /i not "%~1"=="check" goto :menu
-%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
+"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
 set "RC=%errorlevel%"
 pause
 rem The check's answer is what callers read: a failed check says so.
@@ -39,8 +39,18 @@ if errorlevel 7 goto :end
 if errorlevel 6 (set "PICK=6") else if errorlevel 5 (set "PICK=5") else if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
 
 :run
+setlocal EnableDelayedExpansion
+set "PICK_OK="
+for %%M in (1 2 3 4 5 6) do if "!PICK!"=="%%M" set "PICK_OK=1"
+if not defined PICK_OK (
+  endlocal
+  echo Invalid mode: expected 1-6.
+  pause
+  exit /b 1
+)
+endlocal
 echo.
-%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %PICK%
+"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode "%PICK%"
 
 :end
 echo.

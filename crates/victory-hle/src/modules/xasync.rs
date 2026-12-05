@@ -811,6 +811,21 @@ pub fn XTaskQueueTerminate(
         let _running = lock(&queue.running);
         queue.terminated.store(true, Ordering::Release);
     }
+    #[cfg(windows)]
+    {
+        let target = Arc::as_ptr(&queue) as usize;
+        let tokens: Vec<u64> = lock(&WAITERS)
+            .iter()
+            .filter_map(|(&id, &(_, raw))| {
+                // SAFETY: `raw` is owned by `WAITERS` while we hold its lock.
+                let w = unsafe { &*(raw as *const Waiter) };
+                (Arc::as_ptr(&w.queue) as usize == target).then_some(id)
+            })
+            .collect();
+        for id in tokens {
+            XTaskQueueUnregisterWaiter(handle, id);
+        }
+    }
     let mut pending = Vec::new();
     for port in &queue.ports {
         pending.extend(take_tasks(&mut lock(&port.tasks), &queue));
@@ -861,16 +876,47 @@ struct Waiter {
     callback: Callback,
 }
 
-/// Waiters by token: the system's wait and the boxed [`Waiter`] it calls
-/// back with, kept until the waiter is unregistered.
+/// Waiters by token: the system's wait and the `Arc<Waiter>` raw pointer it
+/// calls back with, kept until the waiter is unregistered.
 #[cfg(windows)]
 static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, usize)>>> = LazyLock::new(Default::default);
+
+#[cfg(windows)]
+thread_local! {
+    /// Raw `Waiter` pointers currently executing `waiter_signaled` on this
+    /// thread. A re-entrant `XTaskQueueUnregisterWaiter` (e.g. from an
+    /// `Immediate`-mode callback) passes `NULL` to `UnregisterWaitEx` instead
+    /// of `INVALID_HANDLE_VALUE` to avoid self-deadlocking the wait thread.
+    static ACTIVE_WAITERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+struct ActiveWaiterGuard;
+
+#[cfg(windows)]
+impl Drop for ActiveWaiterGuard {
+    fn drop(&mut self) {
+        ACTIVE_WAITERS.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
 
 /// Submits a waiter's callback to its port once its handle is signaled.
 #[cfg(windows)]
 unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool) {
-    // SAFETY: the boxed waiter, alive until unregistering has waited for us.
-    let w = unsafe { &*waiter.cast::<Waiter>() };
+    let raw = waiter.cast::<Waiter>();
+    // SAFETY: the registration in `WAITERS` owns a strong `Arc<Waiter>` count
+    // until `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` completes on another
+    // thread (or after we record `raw` in `ACTIVE_WAITERS` on this thread).
+    // Cloning an independent `Arc<Waiter>` keeps `w` alive even if an
+    // `Immediate`-mode callback unregisters itself re-entrantly.
+    let w = unsafe {
+        Arc::increment_strong_count(raw);
+        Arc::from_raw(raw)
+    };
+    ACTIVE_WAITERS.with(|active| active.borrow_mut().push(waiter as usize));
+    let _guard = ActiveWaiterGuard;
     let hr = w
         .queue
         .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
@@ -909,27 +955,28 @@ pub fn XTaskQueueRegisterWaiter(
         use windows_sys::Win32::System::Threading::{
             INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
         };
-        let waiter = Box::into_raw(Box::new(Waiter {
+        let waiter = Arc::into_raw(Arc::new(Waiter {
             queue,
             port,
             context: context as usize,
             callback,
         }));
         let mut wait = std::ptr::null_mut();
-        // SAFETY: the title's handle; the waiter outlives the wait.
+        // SAFETY: the title's handle; the `Arc<Waiter>` stays alive until
+        // unregistered and any in-flight `waiter_signaled` returns.
         let ok = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
                 wait_on,
                 Some(waiter_signaled),
-                waiter.cast(),
+                waiter.cast_mut().cast(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
         };
         if ok == 0 {
             // SAFETY: never handed to the system.
-            drop(unsafe { Box::from_raw(waiter) });
+            drop(unsafe { Arc::from_raw(waiter) });
             return E_INVALIDARG;
         }
         let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -954,11 +1001,19 @@ pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
         let Some((wait, waiter)) = lock(&WAITERS).remove(&token) else {
             return;
         };
-        // SAFETY: our wait; INVALID_HANDLE_VALUE waits out a running
-        // callback, after which the waiter is ours alone.
+        let on_wait_thread = ACTIVE_WAITERS.with(|active| active.borrow().contains(&waiter));
+        let completion = if on_wait_thread {
+            std::ptr::null_mut()
+        } else {
+            INVALID_HANDLE_VALUE
+        };
+        // SAFETY: our wait; off the wait thread `INVALID_HANDLE_VALUE` waits
+        // out any running callback before we drop the registration's `Arc`,
+        // while on the wait thread `NULL` avoids self-deadlock and
+        // `waiter_signaled` holds its own `Arc<Waiter>` until it returns.
         unsafe {
-            UnregisterWaitEx(wait as *mut c_void, INVALID_HANDLE_VALUE);
-            drop(Box::from_raw(waiter as *mut Waiter));
+            UnregisterWaitEx(wait as *mut c_void, completion);
+            drop(Arc::from_raw(waiter as *const Waiter));
         }
     }
     #[cfg(not(windows))]
@@ -1427,11 +1482,13 @@ pub fn XAsyncGetResult(
     let Some(hr) = call.run(OP_GET_RESULT, block, buffer_size, buffer) else {
         return E_ILLEGAL_METHOD_CALL;
     };
-    if !used.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { used.write(size) };
+    if hr >= 0 {
+        if !used.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { used.write(size) };
+        }
+        release_call(&call, block);
     }
-    release_call(&call, block);
     hr
 }
 
@@ -2350,6 +2407,64 @@ mod tests {
             CloseHandle(event);
             CloseHandle(other);
         }
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn immediate_waiter_can_unregister_itself_without_deadlocking() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+        struct Ctx {
+            queue: *const Queue,
+            token: AtomicU64,
+            done: AtomicBool,
+        }
+        extern "system" fn unregister_self(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: `Ctx` outlives the waiter callback in this test.
+            let ctx = unsafe { &*ctx.cast::<Ctx>() };
+            let token = loop {
+                let t = ctx.token.load(Ordering::Acquire);
+                if t != 0 {
+                    break t;
+                }
+                std::thread::yield_now();
+            };
+            XTaskQueueUnregisterWaiter(ctx.queue, token);
+            ctx.done.store(true, Ordering::Release);
+        }
+
+        let mut q = std::ptr::null();
+        // Immediate work and completion ports.
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        // SAFETY: plain auto-reset event, closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let ctx = Ctx {
+            queue: q,
+            token: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+        };
+        let mut token = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(
+                q,
+                WORK,
+                event,
+                (&raw const ctx).cast_mut().cast(),
+                Some(unregister_self),
+                &mut token,
+            ),
+            S_OK
+        );
+        ctx.token.store(token, Ordering::Release);
+        // SAFETY: our event.
+        unsafe { SetEvent(event) };
+        assert!(eventually(|| ctx.done.load(Ordering::Acquire)));
+        // SAFETY: our event, no longer waited on.
+        unsafe { CloseHandle(event) };
         XTaskQueueCloseHandle(q);
     }
 

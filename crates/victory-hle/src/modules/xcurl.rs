@@ -246,10 +246,10 @@ fn unescape(bytes: &[u8]) -> Vec<u8> {
 
 /// The title's `len` bytes at `s`, or up to the NUL when `len` is 0.
 fn input<'a>(s: *const c_char, len: c_int) -> Option<&'a [u8]> {
-    if s.is_null() {
+    if s.is_null() || len < 0 {
         return None;
     }
-    Some(match usize::try_from(len).unwrap_or(0) {
+    Some(match len as usize {
         0 => text(s)?.to_bytes(),
         // SAFETY: the title passes `len` bytes.
         n => unsafe { std::slice::from_raw_parts(s.cast(), n) },

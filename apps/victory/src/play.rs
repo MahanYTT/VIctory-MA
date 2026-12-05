@@ -55,6 +55,14 @@ const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 /// `--fsr`: auto (quality on cards without DLSS, off on RTX), off, or a scale mode.
 const FSR_MODES: [&str; 7] = ["auto", "off", "native", "quality", "balanced", "performance", "ultraperformance"];
 
+/// `VICTORY_EXACT64` without ray tracing: the two programs #267 found right with it off.
+const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
+/// `VICTORY_EXACT64` with ray tracing (software or hardware): all three. Left out,
+/// 34992f2b65a789a5 (CS_TemporalResolve1_Alpha) takes the ray-traced reflections off
+/// windows and other see-through surfaces (RTX 2080 Ti, hardware ray tracing, 2026-12-03:
+/// none on the house's windows without it, there again with it).
+const EXACT64_RT: &str = "1";
+
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
@@ -98,11 +106,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
-    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
-    // The device losses that kept this off are where the switch is read.
-    // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("VICTORY_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in blocks of their own with a discrete NVIDIA card: about
+    // 2.4 GB less on the card at the bench, twice as many textures kept while driving.
+    // Other cards keep 64 KiB steps until tested ("1" puts them on any card, "0" off).
+    ("VICTORY_POOL_SMALL", "auto"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     ("VICTORY_DUE_INDEX", "1"),
@@ -130,7 +137,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Submitting thread: big card copies compared only where written lately, table entries a list
     // brought up to date left as they are. Split sending (`VICTORY_SUBMIT_SPLIT=1`) is left off by
-    // default: Darner `ebfbb7dc` measured intermittent distant-tree flicker with it enabled.
+    // default: upstream `ebfbb7dc` measured intermittent distant-tree flicker with it enabled.
     ("VICTORY_LAZY_COMPARE_MB", "64"),
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
@@ -143,11 +150,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory. SAMPLED_MARKS=0 removes atomic writes
     // from 839/1,231 shaders (~10.7 ms/frame GPU savings) since SAMPLED_EVICT is already 0;
-    // KEEP_SHOWN=2 eliminates neutral-gray stand-in flashes (77,554/min -> 0).
+    // KEEP_SHOWN=checked keeps shown textures while preventing unchecked stale slot reuse.
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "0"),
     ("VICTORY_SAMPLED_EVICT", "0"),
-    ("VICTORY_KEEP_SHOWN", "2"),
+    ("VICTORY_KEEP_SHOWN", "checked"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,
@@ -155,12 +162,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     // (`VICTORY_COMPILE_MEMORY` is kept off/default 1 GB+4 GB guard in `memguard` so 32 GB/system-managed pagefiles do not crash.)
     // (`VICTORY_UAV_FOLD=1` is left off by default: caused host command-list close failures 0x80070057, issue #4081.)
-    ("VICTORY_CARD_ALL", "1"),
+    ("VICTORY_CARD_ALL", "auto"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_CARD_CPU_FILE", "1"),
-    // Phase 2 CPU/GPU ports (Darner 58a9c07a/ea36ba94/48dab5c9/5f72767b/79548f7e):
+    // Phase 2 CPU/GPU ports (upstream 58a9c07a/ea36ba94/48dab5c9/5f72767b/79548f7e):
     // cost-fitted write-watch joining gap, free thread affinity (scheduler), noncoherent
     // graphics memory without copy-back, graphics heap twin, 256-byte constant buffers at
     // level 1 (level 2 stays off: exhausts material heap), and auto write-site pre-check.
@@ -172,17 +179,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HEAP_TWIN", "1"),
     ("VICTORY_CBV_ALIGN", "1"),
     ("VICTORY_WRITE_SITES", "auto"),
-    // Page buffers mode 3 (Darner 60574ec9): windows' CPU side only reserved and their shader side
+    // Page buffers mode 3 (upstream 60574ec9): windows' CPU side only reserved and their shader side
     // held page by page, cutting 2.7-2.9 GB commit and 1.9-2.3 GB shared GPU memory.
     ("VICTORY_PAGE_BUFFERS", "3"),
-    // Capped texture park (`Darner 3390c88d`/`0537154e`/`463abe47`): cuts commit ~3.5 GB while
+    // Capped texture park (upstream `3390c88d`/`0537154e`/`463abe47`): cuts commit ~3.5 GB while
     // respecting DXGI shared GPU reserve, 1 GiB RAM floor, and 2 GiB instant commit floor.
     ("VICTORY_TEX_PARK", "1"),
-    // Fold only the two temporal-resolve skip-list programs (`Darner c8973968`): folding the
-    // SSR pre-pass (34992f2b65a789a5) washed out phone screens and glass (#267). Keyed in shader_cache.
-    ("VICTORY_EXACT64", "71883e40620a567a+7168dd781ca7efb9"),
+    // Without ray tracing 34992f2b65a789a5 is left out (upstream `c8973968`): folded, it washed
+    // out phone screens and glass (#267). With ray tracing it stays ([`EXACT64_RT`]). Keyed in shader_cache.
+    ("VICTORY_EXACT64", EXACT64_NO_RT),
     // Hold the title's [4 GiB, 128 GiB) address window while DLSS/CUDA load so NGX reservations
-    // do not split it and starve the title's heap (Darner 0509cad9/c8973968).
+    // do not split it and starve the title's heap (upstream 0509cad9/c8973968).
     ("VICTORY_DLSS_WINDOW_HOLD", "1"),
     // Hold highest / above-normal title thread priorities at normal (time-critical kept).
     ("VICTORY_TITLE_PRIORITY_MAX", "0"),
@@ -204,6 +211,9 @@ const SETTINGS: &[(&str, &str)] = &[
 /// card the host device is made on. Cleared, the caches and saves went to
 /// `%LOCALAPPDATA%` with `VICTORY_HOME` set (#472), and a named card was
 /// passed over for the one with the most memory.
+/// `VICTORY_PRELOAD_KEEP_MARKS=1` (off by default): a translator change keeps `warm-done.txt`.
+const KEEP_MARKS: &str = "VICTORY_PRELOAD_KEEP_MARKS";
+
 const KEPT: &[&str] = &[
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
@@ -211,6 +221,7 @@ const KEPT: &[&str] = &[
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
     "VICTORY_KEEP_OLD_SHADERS",
+    KEEP_MARKS,
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
@@ -275,11 +286,8 @@ pub(crate) fn linux_tmpfs_mirrors() -> Option<PathBuf> {
     }
     let folder = shm.join("victory-cpu-mirrors");
     std::fs::create_dir_all(&folder).ok()?;
-    // Files of a run that crashed stay in RAM until removed; the previous process is gone
-    // (`lifecycle::wait_for_previous` ran before this).
-    for entry in std::fs::read_dir(&folder).ok()?.flatten() {
-        let _ = std::fs::remove_file(entry.path());
-    }
+    // Files of a run that crashed stay in RAM until removed: `cpu_mirror_files` removes them,
+    // here and in the cache folder.
     println!(
         "cpu mirrors    on tmpfs (/dev/shm, {room_gb} GB free): no disk file system locks (VICTORY_MIRRORS_TMPFS=0 for the cache folder)"
     );
@@ -461,7 +469,8 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
     let Some(id) = victory_hle::modules::d3d12x::shader_translator_id() else { return };
     let Ok(cfg) = victory_core::Config::load() else { return };
-    match clear_stale_in(&cfg.cache_dir, &id) {
+    let env_is_1 = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    match clear_stale_in(&cfg.cache_dir, &id, keeps_marks(env_is_1(KEEP_MARKS), env_is_1("VICTORY_WARM_SHARED"))) {
         Ok(Some(freed)) => println!(
             "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
             freed as f64 / 1e6
@@ -471,10 +480,19 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
 }
 
+/// Whether a translator change keeps the done marks (`VICTORY_PRELOAD_KEEP_MARKS=1`). The marks are
+/// named by the translated code (`known::names`) under a fingerprint without the translator, so a
+/// pipeline whose translation changed has a new name and is made again; one that did not keeps its
+/// mark, and the driver's cache (by content) answers for it. Not with `VICTORY_WARM_SHARED=1`: those
+/// marks mean "stored in the host pipeline library", which this change deletes.
+fn keeps_marks(switch: bool, shared: bool) -> bool {
+    switch && !shared
+}
+
 /// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
 /// artifacts of another translator than `id` (or had no mark) and they were
 /// deleted; the mark then names `id`.
-fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+fn clear_stale_in(cache: &Path, id: &str, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
     let old = match std::fs::read(&mark) {
         Ok(bytes) => String::from_utf8(bytes).ok(),
@@ -484,7 +502,7 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let freed = clear_stale_artifacts_in(cache)?;
+    let freed = clear_stale_artifacts_in(cache, keep_marks)?;
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
@@ -492,9 +510,9 @@ fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
 
 /// Whether a direct entry in `cache/pipelines` is a translator-dependent host
 /// build artifact rather than part of the title's recorded pipeline book.
-fn is_stale_pipeline_entry(name: &str) -> bool {
+fn is_stale_pipeline_entry(name: &str, keep_marks: bool) -> bool {
     name == "adapters"
-        || name == "warm-done.txt"
+        || (name == "warm-done.txt" && !keep_marks)
         || name == "warm-bad.txt"
         || name.starts_with("host-pipelines.")
 }
@@ -504,7 +522,7 @@ fn is_stale_pipeline_entry(name: &str) -> bool {
 /// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
 /// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
 /// present and removed.
-fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+fn clear_stale_artifacts_in(cache: &Path, keep_marks: bool) -> std::io::Result<Option<u64>> {
     let mut removed = false;
     let mut freed = 0u64;
     let shaders = cache.join("shaders");
@@ -519,7 +537,7 @@ fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !is_stale_pipeline_entry(name) {
+            if !is_stale_pipeline_entry(name, keep_marks) {
                 continue;
             }
             let path = entry.path();
@@ -573,6 +591,7 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
         Ok(crate::preload_ui::Outcome::PlayNow) => {
+            keep_progress(warmup_mark);
             println!(
                 "The preload was stopped to play after {:.1} min; what it made is kept, and the next preload goes on from there. Starting the game.",
                 began.elapsed().as_secs_f64() / 60.0
@@ -580,18 +599,39 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
             return;
         }
         Ok(crate::preload_ui::Outcome::Quit) => {
+            keep_progress(warmup_mark);
             println!("The preload was stopped; what it made is kept. Not starting the game.");
             std::process::exit(0);
         }
         Err(e) => Err(e),
     };
+    if !matches!(&done, Ok(s) if s.success()) {
+        keep_progress(warmup_mark);
+    }
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+/// `VICTORY_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
+/// (`preload_resume`), for the next start to say how much is left. A record that cannot be
+/// written is said and costs nothing: the next start asks as it always did.
+fn keep_progress(mark: Option<&Path>) {
+    let Some(mark) = mark.filter(|_| crate::preload_resume::on()) else { return };
+    let partial = crate::preload_ui::partial();
+    if let Err(e) = crate::preload_resume::write(mark, &partial) {
+        println!(
+            "VICTORY_PRELOAD_RESUME: could not write {}: {e}",
+            crate::preload_resume::path_for(mark).display()
+        );
+    }
 }
 
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
     match done {
         Ok(s) if s.success() => {
             if let Some(mark) = warmup_mark {
+                if crate::preload_resume::on() {
+                    crate::preload_resume::clear(mark);
+                }
                 // The marker records a completed preload. Its presence alone matters.
                 let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
                     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
@@ -621,7 +661,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     victory_core::config::default_home()
 }
 
@@ -934,6 +974,12 @@ fn settings_for_gpu(
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // The default exact programs follow ray tracing; any other value set by hand stays.
+    let rt_on = s.get("VICTORY_HW_RT").is_some_and(|v| v == "1")
+        || s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    if rt_on && s.get("VICTORY_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
+        s.insert("VICTORY_EXACT64".to_owned(), EXACT64_RT.to_owned());
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     let pc_s = pc_fsr && !fsr4;
@@ -993,7 +1039,7 @@ fn s_output_switches(saved: Option<&str>) -> Option<&'static [(&'static str, &'s
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
-fn stamp(seconds: u64) -> String {
+pub(crate) fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     // (Howard Hinnant's civil-from-days.)
     let z = days as i64 + 719_468;
@@ -1083,6 +1129,14 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether the player can be asked a question here: what they type comes from a console, and
+/// what we print goes straight to one. A launcher that reads our output line by line shows a
+/// question that ends without a new line only when something else ends the line, so the start
+/// would wait, unseen, for an answer. Not asked, each question's own no-console path runs.
+fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
 /// `picked`: DLSS was turned on in the F1 menu, which says they are fetched at
 /// the next start: they are, without asking, also after an earlier "no"
@@ -1100,7 +1154,7 @@ fn offer_dlss(picked: bool) {
         return;
     }
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
         return;
     }
@@ -1173,7 +1227,7 @@ fn fsr_auto(here: &Path, caps: &victory_hle::streamline::GpuCaps) -> &'static st
 fn offer_fsr(card: &str, upscaler: bool, auto: bool) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         if upscaler {
             println!("No AMD upscaler file: the title's own upscaling runs, without frame generation (`victory get-fsr` fetches AMD's files).");
         } else {
@@ -1260,7 +1314,7 @@ pub(crate) fn get_mfg() -> Result<()> {
 fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     let Ok(to) = mfg_home() else { return false };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !can_ask() {
         return false;
     }
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
@@ -1476,7 +1530,7 @@ fn check_shader_model() -> Result<()> {
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
-        let yes = if std::io::stdin().is_terminal() {
+        let yes = if can_ask() {
             print!("Download it now? [Y/n] ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
@@ -1696,6 +1750,48 @@ fn has_legacy_warmed_mark(warmed_dir: &Path) -> bool {
     has_legacy
 }
 
+/// `VICTORY_WARM_SHARED` in this start's settings (default on unless `0`): the preload's
+/// marks leave the program out (see `warm::run`, "Warm once per translator"). Settings only:
+/// `prepare` clears every `VICTORY_*` variable of the environment and sets these, so
+/// `warm::shared_on` (environment) reads the same value afterwards.
+fn shared_marks(s: &BTreeMap<String, String>) -> bool {
+    s.get("VICTORY_WARM_SHARED").is_none_or(|v| v != "0")
+}
+
+/// The file that says a preload finished for this translator, card and driver,
+/// whatever victory.exe made it: `<home>\warmed\shared-<hash>`. `None`: no translator id.
+fn shared_mark(home: &Path) -> Option<PathBuf> {
+    let id = victory_hle::modules::d3d12x::shader_translator_id()?;
+    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    Some(shared_mark_in(home, &id, &card, victory_shader::emit::host::adapter_driver()))
+}
+
+fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"shared-library");
+    h.update(translator.as_bytes());
+    h.update(&[0]);
+    h.update(card.as_bytes());
+    h.update(&driver.to_le_bytes());
+    home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
+}
+
+/// The warmed mark for this exe's bytes, there or not.
+fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(program).ok()?;
+    let hash = blake3::hash(&bytes).to_hex();
+    Some(home.join("warmed").join(&hash.as_str()[..16]))
+}
+
+/// The mark the window waits for: the content mark (`by_content`) when there is
+/// one and it is not there yet, else this exe's ([`mark_path`]).
+fn window_mark(home: &Path, program: &Path, by_content: Option<&Path>) -> Option<PathBuf> {
+    match by_content {
+        Some(mark) => (!mark.is_file()).then(|| mark.to_path_buf()),
+        None => mark_path(home, program).filter(|mark| !mark.is_file()),
+    }
+}
+
 /// Keep paths as environment values when PowerShell starts the launcher again.
 fn set_restart(
     settings: &mut BTreeMap<String, String>,
@@ -1738,8 +1834,18 @@ pub(crate) struct Ready {
 /// whose pipeline book has no host pipelines made from it (deleted by hand,
 /// or of an earlier translator).
 pub(crate) fn preload_needed(ready: &Ready, clearing: bool) -> Option<PathBuf> {
-    if ready.warmup_mark.is_some() {
-        return ready.warmup_mark.clone();
+    if let Some(mark) = &ready.warmup_mark {
+        // `VICTORY_PRELOAD_RESUME=1`: an earlier preload stopped and left a record.
+        // It says nothing is left (the library was saved): the mark is written and no window opens.
+        // Otherwise the window opens and says how much was left. No record: as before.
+        match resumed(mark) {
+            Some(crate::preload_resume::Resume::Finished) => {}
+            Some(crate::preload_resume::Resume::Open(left)) => {
+                crate::preload_ui::set_resume(left);
+                return ready.warmup_mark.clone();
+            }
+            None => return ready.warmup_mark.clone(),
+        }
     }
     if clearing || ready.preload_mark.is_none() {
         return None;
@@ -1751,6 +1857,42 @@ pub(crate) fn preload_needed(ready: &Ready, clearing: bool) -> Option<PathBuf> {
         println!("This can take a while.");
     }
     empty.then(|| ready.preload_mark.clone()).flatten()
+}
+
+/// What the progress record beside `mark` decides, with the switch on and a whole record there.
+/// `Finished` writes the mark (and drops the record): the start then goes on to the checks that follow.
+fn resumed(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    if crate::preload_resume::on() { resumed_from_record(mark) } else { None }
+}
+
+/// Whether the start says "not fully preloaded": always, except with `VICTORY_PRELOAD_RESUME` on and a
+/// record that saw the end (`preload_needed` then writes the mark and says the preload had finished).
+/// Reads the record only; nothing is written here.
+fn says_not_preloaded(mark: &Path, resume_on: bool) -> bool {
+    !(resume_on
+        && crate::preload_resume::read(mark).is_some_and(|p| p.decide() == crate::preload_resume::Resume::Finished))
+}
+
+/// [`resumed`], whatever the switch says.
+fn resumed_from_record(mark: &Path) -> Option<crate::preload_resume::Resume> {
+    let decision = crate::preload_resume::read(mark)?.decide();
+    if decision == crate::preload_resume::Resume::Finished {
+        let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark).map(drop)
+        });
+        match written {
+            Ok(()) => {
+                crate::preload_resume::clear(mark);
+                println!("VICTORY_PRELOAD_RESUME: the earlier preload had finished; not asking again");
+            }
+            // Not written: the window opens as it always did.
+            Err(e) => {
+                println!("Could not record the completed preload ({}): {e}", mark.display());
+                return None;
+            }
+        }
+    }
+    Some(decision)
 }
 
 /// The title's pipeline book is there (what a preload makes from) but no host
@@ -1905,29 +2047,40 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let clearing = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
     let restart = s.contains_key("VICTORY_WARMUP_RESTART");
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
-    let mark = warmup_mark(&home, &s);
-    let preload_mark = (!restart).then(|| mark.clone());
+    // `VICTORY_WARM_SHARED` (default on unless `0`): the preload's "done" mark is by content
+    // (translator, card, driver), not by this exe's bytes: the pipelines are in the host library,
+    // which any build of the same translator reads.
+    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
     let warmup_mark = if !clearing && !restart && !named_cache {
-        let has_lib = has_warm_pipeline_library(&home, &s);
-        let warm_dir = home.join("warmed");
-        let already_warm = (mark.exists() && has_lib)
-            || (has_lib && has_legacy_warmed_mark(&warm_dir));
-        if !already_warm {
-            println!("First start with this shader translator: preloading shaders and pipelines before the game starts,");
-            println!("once (updates that do not change the shader translator skip this step automatically).");
-            Some(mark)
-        } else {
-            if !mark.exists() {
-                if let Some(dir) = mark.parent() {
-                    let _ = std::fs::create_dir_all(dir);
+        match window_mark(&home, &program, by_content.as_deref()) {
+            Some(mark) => {
+                let warm_dir = home.join("warmed");
+                let translator_mark = warmup_mark(&home, &s);
+                let migrated = by_content.is_some()
+                    && has_warm_pipeline_library(&home, &s)
+                    && (translator_mark.is_file() || has_legacy_warmed_mark(&warm_dir));
+                if migrated {
+                    if let Some(dir) = mark.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(&mark, "migrated from warm host-pipelines.bin\r\n");
+                    None
+                } else {
+                    Some(mark)
                 }
-                let _ = std::fs::write(&mark, "migrated from warm host-pipelines.bin\r\n");
             }
-            None
+            None => None,
         }
     } else {
         None
     };
+    if let Some(mark) = &warmup_mark
+        && says_not_preloaded(mark, crate::preload_resume::on())
+    {
+        println!("First start with this shader translator: preloading shaders and pipelines before the game starts,");
+        println!("once (updates that do not change the shader translator skip this step automatically).");
+    }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     set_restart(&mut s, &program, &exe, o);
@@ -2149,7 +2302,7 @@ pub(crate) fn restore_console() {
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
-    if std::io::stdin().is_terminal() {
+    if can_ask() {
         print!("Press Enter to close this window.");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -2209,7 +2362,7 @@ mod tests {
             put(file, 9);
         }
         put("images/title.dll", 7);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), Some(29));
         assert!(!cache.join("shaders").exists());
         for gone in [
             "pipelines/host-pipelines.bin",
@@ -2229,27 +2382,60 @@ mod tests {
         // The same translator: what it made is kept.
         put("shaders/00/b.bin", 4);
         put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join("shaders/00/b.bin").is_file());
         assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
         // Another one: deleted again, the pipeline book still kept, and the mark names it.
-        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        assert_eq!(clear_stale_in(&cache, "newer 1", false).unwrap(), Some(12));
         for kept in book {
             assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
         }
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
         // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
         let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
-        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "newest 1", false).unwrap(), None);
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
         for kept in book {
             assert!(cache.join(kept).is_file());
         }
         // No cache yet: nothing to delete, the mark is written.
         let _ = std::fs::remove_dir_all(&cache);
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert_eq!(clear_stale_in(&cache, "new 1", false).unwrap(), None);
         assert!(cache.join(TRANSLATOR_MARK).is_file());
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn done_marks_survive_a_translator_change_only_when_asked() {
+        let cache = std::env::temp_dir().join(format!("victory-keep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"0123456789abcdef name\n").unwrap();
+        };
+        let all = ["shaders/00/a.bin", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt", "pipelines/warm-done.txt"];
+        for file in all {
+            put(file);
+        }
+        // Kept: the mark. Everything else of another translator goes as before.
+        assert!(clear_stale_in(&cache, "new 1", true).unwrap().is_some());
+        assert!(cache.join("pipelines/warm-done.txt").is_file());
+        for gone in ["shaders", "pipelines/host-pipelines.bin", "pipelines/warm-bad.txt"] {
+            assert!(!cache.join(gone).exists(), "{gone}");
+        }
+        // Off: deleted, as before.
+        for file in all {
+            put(file);
+        }
+        assert!(clear_stale_in(&cache, "newer 1", false).unwrap().is_some());
+        assert!(!cache.join("pipelines/warm-done.txt").exists());
+        let _ = std::fs::remove_dir_all(&cache);
+        // The switch is off by default and never with shared marks.
+        assert!(!keeps_marks(false, false));
+        assert!(keeps_marks(true, false));
+        assert!(!keeps_marks(true, true));
+        assert!(stale_switch("VICTORY_PRELOAD") && !stale_switch(KEEP_MARKS));
     }
 
     #[test]
@@ -2283,6 +2469,105 @@ mod tests {
 
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
+    }
+
+    #[test]
+    fn a_record_that_saw_the_end_writes_the_mark_and_another_opens_the_window() {
+        use crate::preload_resume::{Left, Partial, Resume, path_for, read, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert_eq!(resumed_from_record(&mark), None);
+
+        let stopped = Partial { step: 2, done: 100, total: 400, finished: false };
+        write(&mark, &stopped).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Open(Some(Left { count: 300, files: false }))));
+        assert!(!mark.exists());
+        assert_eq!(read(&mark), Some(stopped));
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert_eq!(resumed_from_record(&mark), Some(Resume::Finished));
+        assert!(mark.is_file());
+        assert!(!path_for(&mark).exists());
+    }
+
+    #[test]
+    fn the_not_preloaded_warning_is_not_said_for_a_finished_record() {
+        use crate::preload_resume::{Partial, write};
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("warmed").join("0123456789abcdef");
+        assert!(says_not_preloaded(&mark, true), "no record");
+        assert!(says_not_preloaded(&mark, false));
+
+        write(&mark, &Partial { step: 2, done: 100, total: 400, finished: false }).unwrap();
+        assert!(says_not_preloaded(&mark, true), "unfinished record");
+
+        write(&mark, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert!(!says_not_preloaded(&mark, true), "finished record");
+        assert!(says_not_preloaded(&mark, false), "switch off: as before");
+        assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
+    }
+
+    #[test]
+    fn shared_preload_mark_is_by_content_not_by_exe() {
+        let home = Path::new("h");
+        let a = shared_mark_in(home, "t1", "card", 7);
+        assert_eq!(a, shared_mark_in(home, "t1", "card", 7));
+        assert_ne!(a, shared_mark_in(home, "t2", "card", 7), "translator");
+        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7), "card");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 8), "driver");
+        assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+    }
+
+    #[test]
+    fn two_exes_share_the_window_mark_only_when_asked() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
+        std::fs::write(&one, b"build one").unwrap();
+        std::fs::write(&two, b"build two").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        // Off: each exe has its own mark.
+        assert_ne!(window_mark(dir.path(), &one, None), window_mark(dir.path(), &two, None));
+        // On: both wait for the same mark; once one preload wrote it, neither opens the window.
+        assert_eq!(window_mark(dir.path(), &one, Some(&shared)), Some(shared.clone()));
+        assert_eq!(window_mark(dir.path(), &two, Some(&shared)), Some(shared.clone()));
+        finish_preload(Ok(std::process::ExitStatus::from_raw(0)), Some(&shared), 0.0);
+        assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
+        assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+        // Off again: the exe's own mark is still missing.
+        assert!(window_mark(dir.path(), &two, None).is_some());
+    }
+
+    #[test]
+    fn shared_marks_follow_the_setting() {
+        let on = BTreeMap::from([("VICTORY_WARM_SHARED".to_owned(), "1".to_owned())]);
+        let off = BTreeMap::from([("VICTORY_WARM_SHARED".to_owned(), "0".to_owned())]);
+        assert!(shared_marks(&on));
+        assert!(!shared_marks(&off));
+        // Unset defaults to on in VIctory-MA (matching `warm::shared_on`).
+        assert!(shared_marks(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn exact_programs_follow_ray_tracing() {
+        let run = |text: &str, more: &[&str]| {
+            let mut o = options();
+            o.more = more.iter().map(|m| (*m).to_owned()).collect();
+            settings(&o, &parse_menu(text), Some(Path::new("sdk"))).0
+        };
+        let exact = |s: &BTreeMap<String, String>| s.get("VICTORY_EXACT64").cloned();
+        assert_eq!(exact(&run("", &[])).as_deref(), Some(EXACT64_NO_RT));
+        assert_eq!(exact(&run("VICTORY_BVH_BUILDER=0\r\n", &[])).as_deref(), Some(EXACT64_NO_RT));
+        assert_eq!(exact(&run("VICTORY_BVH_BUILDER=1\r\n", &[])).as_deref(), Some(EXACT64_RT));
+        assert_eq!(exact(&run("VICTORY_HW_RT=1\r\n", &[])).as_deref(), Some(EXACT64_RT));
+        assert_eq!(exact(&run("", &["VICTORY_HW_RT=1"])).as_deref(), Some(EXACT64_RT));
+        assert_eq!(exact(&run("", &["VICTORY_BVH_BUILDER=1"])).as_deref(), Some(EXACT64_RT));
+        // Set by hand, it stays.
+        assert_eq!(
+            exact(&run("VICTORY_HW_RT=1\r\n", &["VICTORY_EXACT64=71883e40"])).as_deref(),
+            Some("71883e40")
+        );
+        assert_eq!(exact(&run("", &["VICTORY_EXACT64=1"])).as_deref(), Some("1"));
     }
 
     /// The default bindings are written where there is no file, and a file that is there is

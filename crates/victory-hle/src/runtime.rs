@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static MAIN_IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Records where the title's main image is mapped. The title expects
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
 pub fn set_main_image(base: usize) {
+    MAIN_IMAGE_SIZE.store(pe_image_size(base), Ordering::Release);
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::image_watch::start(base);
 }
@@ -21,8 +23,82 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+#[cfg(windows)]
+fn is_readable_range(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        // SAFETY: plain POD struct populated by `VirtualQuery`.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` accepts any address and writes at most `size_of_val(&mbi)`.
+        let queried = unsafe {
+            VirtualQuery(
+                cur as *const std::ffi::c_void,
+                &mut mbi,
+                std::mem::size_of_val(&mbi),
+            )
+        };
+        if queried == 0
+            || mbi.State != MEM_COMMIT
+            || mbi.Protect == 0
+            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+        {
+            return false;
+        }
+        let Some(region_end) = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) else {
+            return false;
+        };
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+/// Reads a mapped PE image's `SizeOfImage` once at registration time, returning
+/// `0` if `base` is not a readable mapped image (e.g. synthetic test addresses).
+fn pe_image_size(base: usize) -> usize {
+    if base == 0 {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let Some(lfanew_addr) = base.checked_add(0x3c) else {
+            return 0;
+        };
+        if !is_readable_range(lfanew_addr, 4) {
+            return 0;
+        }
+        // SAFETY: `is_readable_range` verified `[lfanew_addr, lfanew_addr + 4)` is committed and readable.
+        let e_lfanew = unsafe { (lfanew_addr as *const u32).read_unaligned() } as usize;
+        let Some(nt) = base.checked_add(e_lfanew) else {
+            return 0;
+        };
+        let Some(size_addr) = nt.checked_add(0x50) else {
+            return 0;
+        };
+        if !is_readable_range(size_addr, 4) {
+            return 0;
+        }
+        // SAFETY: `is_readable_range` verified `[size_addr, size_addr + 4)` is committed and readable.
+        unsafe { (size_addr as *const u32).read_unaligned() as usize }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        0
+    }
+}
+
 struct ImagePath {
     base: usize,
+    size: usize,
     path: PathBuf,
     /// `Some(thread)` while a late-loaded title DLL is still initialising on
     /// `thread`: visible there (for `GetModuleFileName`, `GetModuleHandle`,
@@ -42,10 +118,12 @@ static IMAGE_PATHS: Mutex<Vec<ImagePath>> = Mutex::new(Vec::new());
 
 fn insert_image_path(base: usize, path: &Path, pending_on: Option<ThreadId>) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let size = pe_image_size(base);
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
     paths.push(ImagePath {
         base,
+        size,
         path,
         pending_on,
     });
@@ -95,30 +173,22 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 }
 
 /// The title image (main image or a title DLL we mapped) that `address`
-/// lies in, by each image's `SizeOfImage`. The host loader does not know
-/// these images, so it cannot answer this itself.
+/// lies in, by each image's cached `SizeOfImage`. The host loader does not
+/// know these images, so it cannot answer this itself.
 pub fn image_containing(address: usize) -> Option<usize> {
     let me = std::thread::current().id();
-    let size = |base: usize| -> usize {
-        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
-        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-        unsafe {
-            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-            ((nt + 0x50) as *const u32).read_unaligned() as usize
-        }
-    };
-    let bases: Vec<usize> = {
+    {
         let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        paths
+        if let Some(entry) = paths
             .iter()
-            .filter(|e| e.visible_to(me))
-            .map(|e| e.base)
-            .chain(main_image())
-            .collect()
-    };
-    bases
-        .into_iter()
-        .find(|&base| address >= base && address - base < size(base))
+            .find(|e| e.visible_to(me) && address >= e.base && address - e.base < e.size)
+        {
+            return Some(entry.base);
+        }
+    }
+    let main = main_image()?;
+    let main_size = MAIN_IMAGE_SIZE.load(Ordering::Acquire);
+    (address >= main && address - main < main_size).then_some(main)
 }
 
 /// The folder of the title's executable, where its DLLs are; none before

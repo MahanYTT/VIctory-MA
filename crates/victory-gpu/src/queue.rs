@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
@@ -39,6 +41,8 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    /// Optional LUT resource pointer stored by `SetHDRToneMapperX` (0 when unset).
+    hdr_tone_mapper: AtomicU64,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
@@ -78,7 +82,7 @@ unsafe impl Send for Held {}
 #[cfg(windows)]
 #[derive(Default)]
 struct QueueLine {
-    commands: Mutex<Vec<Held>>,
+    commands: Mutex<VecDeque<Held>>,
     retired: AtomicBool,
 }
 
@@ -212,12 +216,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
+            crate::streamline::render_submit_begin();
+            host.execute_late(taken, order);
+        });
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -243,7 +251,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held.commands);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order));
+                held.push_back(Held::Run(taken, order));
             }
         }
         register(this);
@@ -290,6 +298,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // in `submit_cut` (which does this after the same call, for the
@@ -349,7 +358,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -442,20 +451,51 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
             let all = force(q);
             // The line is ours to read whatever the title does meanwhile; a
             // queue it has released is retired and is not run.
-            let mut held = lock(&line.commands);
-            while !line.retired.load(Ordering::Acquire) {
-                match held.first() {
-                    None => break,
+            loop {
+                if line.retired.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut held = lock(&line.commands);
+                if line.retired.load(Ordering::Acquire) {
+                    break;
+                }
+                let item = match held.front() {
+                    None => {
+                        drop(held);
+                        unregister(&line);
+                        break;
+                    }
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
-                    Some(_) => {}
-                }
+                    Some(_) => match held.pop_front() {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
-                match held.remove(0) {
+                // Diagnostics: the part behind this one stands at
+                // waits that are met already, so the two could have
+                // been one host submission (one wait for the card,
+                // each range shaders write compared once).
+                #[cfg(feature = "diagnostics")]
+                if matches!(item, Held::Run(..)) {
+                    let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                    if waits > 0
+                        && matches!(held.get(waits), Some(Held::Run(..)))
+                        && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
+                    {
+                        crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                    }
+                }
+                // Drop `line.commands` before running host GPU work or recycling
+                // lists so title threads on this queue are not stalled across
+                // blocking GPU waits.
+                drop(held);
+                match item {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
@@ -479,32 +519,22 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            crate::host::two_queues::for_title(kind_of(q), 0, || {
+                                crate::streamline::render_submit_begin();
+                                host.execute_late(lists, order);
+                            });
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        crate::streamline::render_submit_begin();
                                         host.execute(&runs);
                                         true
                                     }
@@ -536,10 +566,6 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                     }
                 }
                 moved = true;
-            }
-            if held.is_empty() {
-                drop(held);
-                unregister(&line);
             }
         }
         if !moved {
@@ -697,6 +723,7 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        hdr_tone_mapper: AtomicU64::new(0),
         #[cfg(windows)]
         held: Default::default(),
     });
@@ -852,6 +879,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -1050,7 +1078,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held.commands);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1323,7 +1351,10 @@ extern "system" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
-    crate::texture::ahead::presented();
+    {
+        crate::streamline::simulation_end(frame as u32);
+        crate::texture::ahead::presented();
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]
@@ -1391,13 +1422,18 @@ extern "system" fn present(
         } else {
             None
         };
+        let thin = crate::list::thin::wanted();
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                let state = if thin {
+                    u32::MAX
+                } else {
+                    let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                    crate::resource::host_transition(resource, state);
+                    state
+                };
                 (resource as usize, copy, state)
             })
         };
@@ -1572,6 +1608,8 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
+    // Diagnostics: `VICTORY_DIAG_SUBMIT_DELAY_US` spins here, once per shown frame.
+    crate::copystat::submit_delay();
     let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
@@ -1698,6 +1736,10 @@ fn apply_page_ranges(
     let mut ok = true;
     let mut at = destination;
     for r in ranges {
+        if r.kind == 3 {
+            // SKIP_RANGE: leave destination cursor unchanged.
+            continue;
+        }
         let len = u64::from(r.count) * PAGE;
         let Some(next_at) = at.checked_add(len) else {
             return false;
@@ -1715,7 +1757,6 @@ fn apply_page_ranges(
                 _ => false,
             },
             2 => map(at, 0, len),
-            3 => true,
             _ => false,
         };
         at = next_at;
@@ -1731,6 +1772,10 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
     let mut at = destination;
     for r in ranges {
+        if r.kind == 3 {
+            // SKIP_RANGE: leave destination cursor unchanged.
+            continue;
+        }
         let len = u64::from(r.count) * PAGE;
         if r.kind <= 2 && len > 0 {
             match out.last_mut() {
@@ -1821,8 +1866,8 @@ extern "system" fn copy_page_mappings(
         before_sync();
     }
     let synced = started.map(|_| std::time::Instant::now());
-    let batches = (count > 0).then(|| {
-        // SAFETY: the title passes `count` batches.
+    let batches = (count > 0 && !batches.is_null()).then(|| {
+        // SAFETY: the title passes `count` batches and `batches` is non-null.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     // And what that work's shaders write must land in the pages mapped
@@ -1883,17 +1928,48 @@ extern "system" fn copy_page_mappings(
     S_OK
 }
 
-extern "system" fn desc(this: This, out: *mut QueueDesc) {
+extern "system" fn desc(this: This, out: *mut QueueDesc) -> *mut QueueDesc {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };
     }
+    out
+}
+
+/// `SetHDRToneMapperX(lut_resource, flags)`: records the optional HDR tone
+/// mapper LUT resource on this queue (`null` clears it) and returns `S_OK`.
+extern "system" fn set_hdr_tone_mapper_x(this: This, lut_resource: This, _flags: u32) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let lut = lut_resource as u64;
+    queue(this).hdr_tone_mapper.store(lut, Ordering::Release);
+    if lut != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::debug!(
+                lut = format_args!("{lut:#x}"),
+                "SetHDRToneMapperX: stored optional LUT resource"
+            );
+        });
+    }
+    S_OK
+}
+
+/// The LUT resource pointer currently stored by `SetHDRToneMapperX` on `this`
+/// (`0` if unset or `this` is null).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hdr_tone_mapper(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    queue(this).hdr_tone_mapper.load(Ordering::Acquire)
 }
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 18] = [
+const METHODS: [(usize, *const ()); 19] = [
     (17, clock_calibration as *const ()), // 0x88 (newer 0x98)
     (21, suspend_x as *const ()),         // 0xa8 (newer 0xb8)
     (22, resume_x as *const ()),          // 0xb0 (newer 0xc0)
@@ -1910,6 +1986,7 @@ const METHODS: [(usize, *const ()); 18] = [
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
+    (31, set_hdr_tone_mapper_x as *const ()), // 0xf8 (newer 0x108)
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
 ];
@@ -2015,6 +2092,7 @@ mod tests {
             (0xe0, desc as *const (), "GetDesc"),
             (0xf8, copy_page_mappings as *const (), "CopyPageMappingsBatchX"),
             (0x100, present as *const (), "PresentX"),
+            (0x108, set_hdr_tone_mapper_x as *const (), "SetHDRToneMapperX"),
             (0x110, signal2_x as *const (), "Signal2X"),
             (0x118, execute_x as *const (), "ExecuteCommandLists2X"),
             (0x128, wait_x as *const (), "WaitX"),
@@ -2232,7 +2310,7 @@ mod tests {
     #[test]
     fn a_line_in_hand_outlives_its_queue_and_is_retired() {
         let q = new_queue();
-        lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
+        lock(&queue(q).held.commands).push_back(Held::Run(vec![], vec![]));
         register(q);
         register(q);
         let worker = {
@@ -2246,7 +2324,10 @@ mod tests {
         assert_eq!(title_release(q), 0);
         assert!(worker.retired.load(Ordering::Acquire));
         assert!(!lock(&WAITING).iter().any(|(_, line)| Arc::ptr_eq(line, &worker)));
-        assert!(matches!(&lock(&worker.commands)[..], [Held::Run(..)]), "what it held is still there to read");
+        assert!(
+            lock(&worker.commands).len() == 1 && matches!(lock(&worker.commands).front(), Some(Held::Run(..))),
+            "what it held is still there to read"
+        );
     }
 
     /// A retired line is not run: what a thread that took the line before the
@@ -2259,8 +2340,8 @@ mod tests {
         wait(q, gate, 1);
         let line = queue(q).held.clone();
         assert_eq!(lock(&line.commands).len(), 1);
-        crate::fence::set(gate, 1);
         line.retired.store(true, Ordering::Release);
+        crate::fence::set(gate, 1);
         // The line is on the list still (the queue is not released): the wait
         // is met, but a retired line is not looked at.
         release_held(false);
@@ -2338,13 +2419,62 @@ mod tests {
             PageRange { kind: 3, start: 0, count: 500 },
             PageRange { kind: 2, start: 0, count: 4 },
         ];
+        // SKIP_RANGE (kind == 3) does not advance the destination cursor.
+        assert_eq!(remapped_spans(base, &ranges), vec![(base, 9 * PAGE)]);
+    }
+
+    #[test]
+    fn apply_page_ranges_skip_range_does_not_advance_destination() {
+        let base = 0x6_0000_0000;
+        let pool = 0x1_0000_0000;
+        let ranges = [
+            PageRange { kind: 3, start: 0, count: 100 },
+            PageRange { kind: 0, start: 2, count: 2 },
+            PageRange { kind: 3, start: 0, count: 50 },
+            PageRange { kind: 2, start: 0, count: 1 },
+        ];
+        let mut mapped = Vec::new();
+        assert!(apply_page_ranges(base, &ranges, pool, 16, &mut |to, from, len| {
+            mapped.push((to, from, len));
+            true
+        }));
         assert_eq!(
-            remapped_spans(base, &ranges),
+            mapped,
             vec![
-                (base + 1024 * PAGE, 5 * PAGE),
-                (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
+                (base, pool + 2 * PAGE, 2 * PAGE),
+                (base + 2 * PAGE, 0, PAGE),
             ]
         );
+    }
+
+    #[test]
+    fn get_desc_returns_out_pointer_in_sret() {
+        let expected = QueueDesc { kind: 2, priority: 100, flags: 1, nodes: 1 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &expected, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut out = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let ret = desc(q, &mut out);
+        assert_eq!(ret, &raw mut out);
+        assert_eq!(out.kind, expected.kind);
+        assert_eq!(out.priority, expected.priority);
+        assert_eq!(out.flags, expected.flags);
+        assert_eq!(out.nodes, expected.nodes);
+        release(q);
+    }
+
+    #[test]
+    fn set_hdr_tone_mapper_x_stores_and_clears_lut() {
+        let expected = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &expected, &QUEUE_IIDS[0], &mut q), S_OK);
+        assert_eq!(set_hdr_tone_mapper_x(std::ptr::null(), std::ptr::null(), 0), E_INVALIDARG);
+        assert_eq!(hdr_tone_mapper(q), 0);
+        let fake_lut = 0x1234_5678usize as This;
+        assert_eq!(set_hdr_tone_mapper_x(q, fake_lut, 0), S_OK);
+        assert_eq!(hdr_tone_mapper(q), fake_lut as u64);
+        assert_eq!(set_hdr_tone_mapper_x(q, std::ptr::null(), 0), S_OK);
+        assert_eq!(hdr_tone_mapper(q), 0);
+        release(q);
     }
 
     #[test]

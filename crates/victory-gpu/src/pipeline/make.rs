@@ -824,15 +824,19 @@ fn wait_all() -> bool {
 /// Skinned pipelines seen ([`character_wait`]).
 static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
-/// when the title creates it, not only once a draw asks for it, so it is not
-/// queued behind the slow list or behind the requests of other draws. Screen
-/// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
-/// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
-/// it. Off by default.
+/// `VICTORY_SCREEN_EARLY=0` disables: a pass over the screen goes in the screen
+/// list when the title creates it (default on), not only once a draw asks for
+/// it, so it is not queued behind the slow list or behind the requests of other
+/// draws. Screen passes had sat 104 s in the queue behind about 2,100 slow-list
+/// creates, their waits ran out 10 s at a time, and the title's 30 s watchdog
+/// killed it.
+fn screen_early_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 fn screen_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| screen_early_from(std::env::var_os("VICTORY_SCREEN_EARLY").as_deref()))
 }
 
 /// Pipelines queued and not made yet.
@@ -1118,6 +1122,56 @@ pub(super) fn adopt_with_early_masked(
     (host, Some(masked))
 }
 
+/// Batch size for streaming prefetched recipes into `PREFETCHED` and `QUEUE`.
+/// Small enough that workers begin compiling within milliseconds of startup,
+/// large enough to amortize `PREFETCHED`/`QUEUE` locks and condvar broadcasts.
+const PREFETCH_BATCH: usize = 32;
+
+fn flush_prefetch_batch(batch: &mut Vec<Pending>, started: &mut usize) {
+    if batch.is_empty() {
+        return;
+    }
+    let adopted: Vec<Arc<Pending>> = {
+        let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_default();
+        batch
+            .drain(..)
+            .map(|p| map.entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone())
+            .collect()
+    };
+    let mut eligible = Vec::with_capacity(adopted.len());
+    for p in adopted {
+        if p.left_out.is_some() || p.shaders.is_empty() {
+            continue;
+        }
+        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+            *started += 1;
+        }
+        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        eligible.push(p);
+    }
+    if eligible.is_empty() {
+        return;
+    }
+    if !workers() {
+        for p in &eligible {
+            if !p.retry_waits() && p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+                p.make();
+            }
+        }
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let (added, changed) = queue.push_prefetch_batch(&eligible);
+    if added > 0 {
+        let prev = WAITING.fetch_add(added as u64, Ordering::Relaxed);
+        PEAK.fetch_max(prev + added as u64, Ordering::Relaxed);
+    }
+    if changed {
+        AVAILABLE.notify_all();
+    }
+}
+
 /// At the title's first pipeline: the early list's pipelines are described
 /// from the book and started (once, on a thread of their own).
 fn prefetch() {
@@ -1130,16 +1184,18 @@ fn prefetch() {
         let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
-            let recipes = super::known::recipes(&dir, &wanted);
-            let described = recipes.len();
-            let mut started = 0;
-            for (shaders, graphics) in recipes {
-                let p = adopt(Pending::new(shaders, graphics));
-                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
-                    started += 1;
+            let dead_rt = DeadRtPolicy::current();
+            let mut described = 0usize;
+            let mut started = 0usize;
+            let mut batch = Vec::with_capacity(PREFETCH_BATCH);
+            super::known::for_each_recipe(&dir, &wanted, |shaders, graphics| {
+                described += 1;
+                batch.push(Pending::new_with(shaders, graphics, dead_rt));
+                if batch.len() >= PREFETCH_BATCH {
+                    flush_prefetch_batch(&mut batch, &mut started);
                 }
-                early_start(&p);
-            }
+            });
+            flush_prefetch_batch(&mut batch, &mut started);
             tracing::info!(
                 wanted = wanted.len(),
                 described,
@@ -1704,6 +1760,29 @@ impl Queue {
             && super::library::slow(&p.key)
             && !(p.screen && screen_early());
         self.push_as(p, priority, slow)
+    }
+
+    /// Pushes a batch of prefetched early pipelines under a single queue lock.
+    /// Returns `(newly_queued, any_changed)`.
+    fn push_prefetch_batch(&mut self, batch: &[Arc<Pending>]) -> (usize, bool) {
+        let mut added = 0usize;
+        let mut changed = false;
+        let check_slow = slow_limit() != usize::MAX;
+        let screen_early_on = screen_early();
+        for p in batch {
+            let priority = if p.scene_input { REQUESTED } else { EARLY };
+            if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
+                continue;
+            }
+            let slow = check_slow && super::library::slow(&p.key) && !(p.screen && screen_early_on);
+            if let Some(new) = self.push_as(p, priority, slow) {
+                changed = true;
+                if new {
+                    added += 1;
+                }
+            }
+        }
+        (added, changed)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -2774,6 +2853,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
+                full_hash: [0; 32],
                 container: Vec::new(),
                 #[cfg(windows)]
                 ambient: None,
@@ -3175,6 +3255,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
+                full_hash: *blake3::hash(name).as_bytes(),
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
@@ -3427,5 +3508,51 @@ mod tests {
         assert_eq!((queue.slow_now, queue.early_compute_now), (1, 1));
         assert!(queue.release_claimed(&second));
         assert_eq!((queue.slow_now, queue.early_compute_now), (0, 0));
+    }
+
+    #[test]
+    fn push_prefetch_batch_deduplicates_and_promotes_scene_inputs() {
+        let mut queue = Queue::new();
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let mut b_raw = Pending::new(Vec::new(), None);
+        b_raw.scene_input = true;
+        let b = Arc::new(b_raw);
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        // Pre-queue `c` as REQUESTED so the batch does not downgrade or double-count it.
+        assert_eq!(queue.push_as(&c, REQUESTED, false), Some(true));
+
+        let (added, changed) = queue.push_prefetch_batch(&[a.clone(), a.clone(), b.clone(), c.clone()]);
+        assert_eq!(added, 2, "only `a` and `b` are new to the queue");
+        assert!(changed);
+        assert_eq!(a.queue_state.load(Ordering::Relaxed), EARLY);
+        assert_eq!(b.queue_state.load(Ordering::Relaxed), REQUESTED);
+        assert_eq!(c.queue_state.load(Ordering::Relaxed), REQUESTED);
+        // Repeating the same batch is a no-op.
+        assert_eq!(queue.push_prefetch_batch(&[a, b, c]), (0, false));
+    }
+
+    #[test]
+    fn screen_early_is_on_by_default_and_promotes_without_duplicating() {
+        use std::ffi::OsStr;
+        assert!(screen_early_from(None));
+        assert!(screen_early_from(Some(OsStr::new("1"))));
+        assert!(screen_early_from(Some(OsStr::new("auto"))));
+        assert!(!screen_early_from(Some(OsStr::new("0"))));
+
+        if !screens_first() || !screen_early() {
+            return;
+        }
+        let mut queue = Queue::new();
+        let mut p_raw = Pending::new(Vec::new(), None);
+        p_raw.screen = true;
+        let p = Arc::new(p_raw);
+        // Queued at creation into `screen`, then promoted to REQUESTED without duplicating.
+        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        assert_eq!(queue.screen.len(), 1);
+        assert!(queue.slow.is_empty());
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+        assert_eq!(queue.screen.len(), 1, "promoting an early screen pass must not push a second copy");
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &p));
+        assert!(queue.pop(true, 1).is_none());
     }
 }

@@ -746,7 +746,10 @@ unsafe fn try_clzero_loop2(ctx: &mut CONTEXT, rip: usize) -> Option<Result<usize
 /// on view memory opens as it does any write, and which is a crash otherwise (as the
 /// unchecked single-line emulation behind this one already is).
 fn writable_to(va: usize, end: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS,
+        PAGE_READWRITE, VirtualQuery,
+    };
     let remember = remembers();
     if remember {
         let (regions, answers) = WRITABLE.with(Cell::get);
@@ -761,7 +764,11 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
+    if !found
+        || m.State != MEM_COMMIT
+        || m.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+        || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0
+    {
         return None;
     }
     let (from, to) = (m.BaseAddress as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize));

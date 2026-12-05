@@ -17,10 +17,10 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -29,9 +29,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
 const GROWTH_BACKOFF_MS: u64 = 500;
-/// Blocks with nothing in them that are kept.
+/// Blocks with nothing in them that are kept when the card is tight.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// Default empty texture blocks kept per pool while the card has room (256 MiB).
+const SPARE_DEFAULT: usize = 4;
+/// Maximum empty texture blocks configurable via `VICTORY_SPARE_BLOCKS` (4 GiB).
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
@@ -50,18 +52,20 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let critical = crate::residency::critical_commit();
+    let limit = if critical || pressure {
+        0
+    } else if host_low {
+        SPARE.min(1)
+    } else {
+        spares(memory, crate::host::keep_freed())
+    };
     let texture_limit = texture_spares_for(
         memory,
         limit,
         spare_scale().then(ahead),
         crate::streamline::framegen_vram_paused(),
     );
-    SPARES.store(texture_limit, Ordering::Relaxed);
-    let critical = crate::residency::critical_commit();
-    let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
-    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
-    BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     // `VICTORY_POOL_TRIM`: no empty texture block is kept while the card is
     // over its target; the textures waiting for room get its bytes. So too
     // with `VICTORY_TEXTURE_QUALITY` below full: the blocks its smaller
@@ -72,9 +76,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // they empty.
     let park_trim = park_on() && card_over(memory, park_card_target());
     let texture_limit = if texture_trim && card_over_target(memory) || park_trim { 0 } else { texture_limit };
-    if texture_trim || park_trim {
-        SPARES.store(texture_limit, Ordering::Relaxed);
-    }
+    SPARES.store(texture_limit, Ordering::Relaxed);
+    let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
+    BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -117,17 +122,47 @@ fn quality_trim() -> bool {
     false
 }
 
-fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
+fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> usize {
     let retired = match pool.try_lock() {
         Ok(mut pool) => pool.reclaim(tick, limit, true),
         Err(_) => {
             // Passed by when busy: counted on the sweep's thread's line.
-            return;
+            return 0;
         }
     };
+    let count = retired.len();
     // D3D12 Release may enter the driver for milliseconds. The allocator
     // lock has gone, so other threads can allocate/return pieces meanwhile.
     drop(retired);
+    count
+}
+
+/// Immediately lowers all spare-block budgets to zero and releases idle empty
+/// blocks across texture, parked, staging, and CPU-buffer pools outside their
+/// locks. Safe to call from memory-pressure, low-commit, and OOM paths because
+/// every pool acquisition uses `try_lock`.
+pub(crate) fn release_spares_under_pressure() -> usize {
+    SPARES.store(0, Ordering::Relaxed);
+    PARK_SPARES.store(0, Ordering::Relaxed);
+    STAGING_SPARES.store(0, Ordering::Relaxed);
+    BUFFER_SPARES.store(0, Ordering::Relaxed);
+    let tick = now();
+    let mut freed = 0;
+    for textures in [&TEXTURES, &SMALL, &PARKED, &PARKED_SMALL] {
+        freed += reclaim_outside_lock(textures, tick, 0);
+    }
+    freed += reclaim_outside_lock(&STAGING, tick, 0);
+    for buffers in [&UPLOADS, &SHARED] {
+        freed += reclaim_outside_lock(buffers, tick, 0);
+    }
+    if freed > 0 {
+        tracing::info!(
+            blocks = freed,
+            mib = (freed as u64 * BLOCK) >> 20,
+            "released idle spare pool blocks under commit/memory pressure"
+        );
+    }
+    freed
 }
 
 // Pools that only grew give memory back (`VICTORY_POOL_TRIM=1`; off by default).
@@ -308,18 +343,19 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
-/// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
-/// empty blocks of textures kept while the card has room. They are the
-/// card's memory, which the system counts against the PC's commit: 64 of
-/// them are 4 GiB.
+/// Pure parser for `VICTORY_SPARE_BLOCKS`: defaults to [`SPARE_DEFAULT`]
+/// (4 blocks = 256 MiB per pool) and clamps explicit values to `0..=SPARE_KEPT`.
+fn spare_kept_of(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(SPARE_DEFAULT, |n| n.min(SPARE_KEPT))
+}
+
+/// [`SPARE_DEFAULT`], or `VICTORY_SPARE_BLOCKS` (from `0` to [`SPARE_KEPT`]):
+/// the empty blocks of textures kept while the card has room. They are the
+/// card's memory, which the system counts against the PC's commit.
 fn spare_kept() -> usize {
     static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| {
-        std::env::var("VICTORY_SPARE_BLOCKS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, SPARE_KEPT))
-    })
+    *KEPT.get_or_init(|| spare_kept_of(std::env::var("VICTORY_SPARE_BLOCKS").ok().as_deref()))
 }
 
 /// How many empty blocks of textures are kept now, for the log.
@@ -410,29 +446,63 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// Indexed both by `start` (for coalescing in [`Ranges::give`]) and by
+/// `(size, start)` (for O(log H) tightest-fit search and O(1) largest-hole checks).
+struct Ranges {
+    by_start: BTreeMap<u64, u64>,
+    by_size: BTreeSet<(u64, u64)>,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges {
+            by_start: BTreeMap::from([(0, size)]),
+            by_size: BTreeSet::from([(size, 0)]),
+        }
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn insert(&mut self, start: u64, size: u64) {
+        self.by_start.insert(start, size);
+        self.by_size.insert((size, start));
+    }
+
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let size = self.by_start.remove(&start)?;
+        self.by_size.remove(&(size, start));
+        Some(size)
+    }
+
+    /// Size of the largest free range in this block (`0` if full).
+    fn largest(&self) -> u64 {
+        self.by_size.last().map_or(0, |&(size, _)| size)
+    }
+
     /// Finds the tightest `(start, size, aligned_at)` for `len` bytes at a
-    /// multiple of `align` (lowest start on a tie; exact fit returns immediately).
+    /// multiple of `align` (lowest start on a tie).
     fn find(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if self.largest() < len {
+            return None;
+        }
         let mut best: Option<(u64, u64, u64, u64)> = None;
-        for (&start, &size) in &self.0 {
+        for &(size, start) in self.by_size.range((len, 0)..) {
+            if let Some((best_left, ..)) = best
+                && size.saturating_sub(len) >= best_left.saturating_add(align)
+            {
+                break;
+            }
             let at = start.next_multiple_of(align);
-            if at + len > start + size {
+            let end = start.saturating_add(size);
+            if at.saturating_add(len) > end {
                 continue;
             }
-            let leftover = start + size - at - len;
-            if leftover == 0 {
-                return Some((start, size, at));
-            }
-            if best.is_none_or(|(left, ..)| leftover < left) {
+            let leftover = end - at - len;
+            if best.is_none_or(|(left, best_start, ..)| {
+                leftover < left || (leftover == left && start < best_start)
+            }) {
                 best = Some((leftover, start, size, at));
+                if leftover == 0 && align <= 1 {
+                    break;
+                }
             }
         }
         best.map(|(_, start, size, at)| (start, size, at))
@@ -450,57 +520,53 @@ impl Ranges {
     /// The free range that holds `len` bytes at a multiple of `align` with
     /// the least left over: where it begins, and what it leaves.
     fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64)> {
-        let mut best: Option<(u64, u64)> = None;
-        for (&start, &size) in &self.0 {
+        if self.largest() < len {
+            return None;
+        }
+        for &(size, start) in self.by_size.range((len, 0)..) {
             let at = start.next_multiple_of(align);
-            if at + len <= start + size {
-                let left = size - len;
-                if best.is_none_or(|(_, b)| left < b) {
-                    best = Some((start, left));
-                    if left == 0 {
-                        break;
-                    }
-                }
+            if at.saturating_add(len) <= start.saturating_add(size) {
+                return Some((start, size - len));
             }
         }
-        best
+        None
     }
 
     /// `len` bytes at a multiple of `align` from the free range that begins
     /// at `start`: where they are; `None` if they do not fit there.
     fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
-        let size = *self.0.get(&start)?;
+        let size = *self.by_start.get(&start)?;
         let at = start.next_multiple_of(align);
-        (at + len <= start + size).then(|| self.split(start, size, at, len))
+        (at.saturating_add(len) <= start.saturating_add(size)).then(|| self.split(start, size, at, len))
     }
 
     /// Takes `len` bytes at `at` out of the free range `start`, `size`.
     fn split(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
-        self.0.remove(&start);
+        self.remove(start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.insert(at + len, start + size - at - len);
         }
         at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        if let Some((&before, &size)) = self.by_start.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.remove(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.remove(start + len) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.by_start.get(&0) == Some(&size)
     }
 }
 
@@ -642,9 +708,12 @@ impl<B: Clone> Pool<B> {
     /// same, the fuller block. The block and the place, cut; `None`: no
     /// ripe block has room.
     fn best_fit(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        if self.free_bytes < len {
+            return None;
+        }
         let mut best: Option<(bool, u64, std::cmp::Reverse<u64>, usize, u64)> = None;
         for (i, block) in self.blocks.iter().enumerate() {
-            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
+            let Some(block) = block.as_ref().filter(|b| ripe.is(b) && b.free.largest() >= len) else { continue };
             let Some((start, left)) = block.free.tightest(len, align) else { continue };
             let key = (block.held * 4 < block.size, left, std::cmp::Reverse(block.held), i, start);
             if best.is_none_or(|b| key < b) {
@@ -728,6 +797,9 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         *retired = self.rested(now);
+        if self.free_bytes < len {
+            return Some(None);
+        }
         let found = if self.best_fits() {
             self.best_fit(len, align, ripe)
         } else {
@@ -736,6 +808,9 @@ impl<B: Clone> Pool<B> {
             let mut best_unripe: Option<(usize, u64, (u64, u64, u64))> = None;
             for (i, slot) in self.blocks.iter().enumerate() {
                 let Some(block) = slot.as_ref() else { continue };
+                if block.free.largest() < len {
+                    continue;
+                }
                 if ripe.is(block) {
                     if best_ripe.is_none_or(|(_, best_held, _)| fullest && block.held > best_held)
                         && let Some(place) = block.free.find(len, align)
@@ -753,10 +828,10 @@ impl<B: Clone> Pool<B> {
                     best_unripe = Some((i, block.made, place));
                 }
             }
-            best_ripe.or(best_unripe).map(|(i, _, (start, size, at))| {
-                let block = self.blocks[i].as_mut().expect("block present");
+            best_ripe.or(best_unripe).and_then(|(i, _, (start, size, at))| {
+                let block = self.blocks.get_mut(i)?.as_mut()?;
                 let offset = block.free.take_found(start, size, at, len);
-                (i, offset)
+                Some((i, offset))
             })
         };
         if found.is_some() {
@@ -882,7 +957,7 @@ impl<B: Clone> Pool<B> {
             let empty = block.free.whole(block.size);
             c.empty += u64::from(empty);
             let mut free = 0;
-            for &len in block.free.0.values() {
+            for &len in block.free.by_start.values() {
                 free += len;
                 c.ranges += 1;
                 c.largest = c.largest.max(len);
@@ -1260,10 +1335,23 @@ pub(crate) fn default_park_shared_keep_free(shared_budget: u64) -> u64 {
         .min(shared_budget / 2)
 }
 
+/// Maximum empty parked blocks configurable via `VICTORY_PARK_SPARE_BLOCKS`.
+const PARK_SPARE_MAX: usize = 4;
+
+fn park_spare_cap_of(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(PARK_SPARE, |n| n.min(PARK_SPARE_MAX))
+}
+
+fn park_spare_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| park_spare_cap_of(std::env::var("VICTORY_PARK_SPARE_BLOCKS").ok().as_deref()))
+}
+
 /// Empty parked blocks kept per parked pool (`0` under host or shared-GPU
-/// pressure, else [`PARK_SPARE`]).
+/// pressure, else `park_spare_cap()`, default [`PARK_SPARE`]).
 fn park_spares(pressure: bool, host_low: bool, critical: bool, shared_room: bool) -> usize {
-    if critical || pressure || host_low || !shared_room { 0 } else { PARK_SPARE }
+    if critical || pressure || host_low || !shared_room { 0 } else { park_spare_cap() }
 }
 
 /// Bytes new parked blocks may take given DXGI `memory`, current parked-block
@@ -1376,7 +1464,7 @@ pub(crate) fn parked_room() -> u64 {
 
 /// Widest free range a parked texture of `bytes` can take without a new block.
 fn parked_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().map(|b| b.free.largest()).max().unwrap_or(0);
     let small = (small_apart() && small_placement()).then(|| widest(&lock(&PARKED_SMALL)));
     widest_for(bytes, widest(&lock(&PARKED)), small)
 }
@@ -1405,10 +1493,10 @@ static PARK_SPARES: AtomicUsize = AtomicUsize::new(PARK_SPARE);
 /// Blocks of parked textures made ahead at most ([`Ripe`]).
 const PARK_AHEAD: usize = 1;
 
-static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE_MAX, &PARK_SPARES));
 /// The parked textures placed at multiples of 4 KiB, apart as on the card
 /// ([`small_apart`]).
-static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE_MAX, &PARK_SPARES));
 
 /// The parked pool for a texture of `alignment`.
 fn parked_pool_for(alignment: u64, apart: bool) -> &'static Mutex<Pool<ID3D12Heap>> {
@@ -1682,17 +1770,16 @@ fn take_from_with_growth<B: Clone + 'static>(
             drop(p);
             // Return the memory before asking the driver for a new block.
             drop(std::mem::take(&mut retired));
-            let made = make();
-            let mark = ripe().started;
-            p = lock(pool);
-            let (memory, size) = match made {
+            let (memory, size) = match make() {
                 BlockGrowth::Deferred => return None,
                 BlockGrowth::Attempted(Some(memory)) => memory,
                 BlockGrowth::Attempted(None) => {
-                    p.failed_growth(now());
+                    lock(pool).failed_growth(now());
                     return None;
                 }
             };
+            let mark = ripe().started;
+            p = lock(pool);
             p.add_and_cut(memory, size, mark, len, align)?
         }
     };
@@ -1759,7 +1846,7 @@ pub(crate) fn texture_growth_restricted() -> bool {
 
 /// Returns the widest free range in the large and optional small card texture pools.
 pub(crate) fn texture_widest_pools() -> (u64, Option<u64>) {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().map(|b| b.free.largest()).max().unwrap_or(0);
     let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
     (widest(&lock(&TEXTURES)), small)
 }
@@ -1952,7 +2039,14 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        let tick = now();
+        let retired = {
+            let mut p = lock(&STAGING);
+            p.give(self.0, tick);
+            let budget = p.budget.load(Ordering::Relaxed);
+            p.reclaim(tick, budget, false)
+        };
+        drop(retired);
     }
 }
 
@@ -2104,7 +2198,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 PARK[PARK_GONE].fetch_add(1, Ordering::Relaxed);
                 PARK[PARK_GONE_BYTES].fetch_add(gone.piece.len, Ordering::Relaxed);
             }
-            lock(gone.to).give(gone.piece, now());
+            let tick = now();
+            let retired = {
+                let mut p = lock(gone.to);
+                p.give(gone.piece, tick);
+                let budget = p.budget.load(Ordering::Relaxed);
+                p.reclaim(tick, budget, false)
+            };
+            drop(retired);
         }
         left
     }
@@ -2132,17 +2233,50 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// No device loss. The texture queue was still just over its line (5,044
 /// against 4,579). Logs victory-play-20261128-202800 and
 /// victory-play-20261128-194556.
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `VICTORY_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed.
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// What a value of `VICTORY_POOL_SMALL` asks for, in the environment and in
+/// the `VICTORY_HOT_AB` file alike: `0` off, `auto` (or nothing) by the card,
+/// anything else on.
+fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
+    match set.trim() {
+        "0" => false,
+        "" | "auto" => discrete_nvidia,
+        _ => true,
+    }
+}
+
 fn small_placement() -> bool {
     // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
-        return v != "0";
+        return small_wanted(&v, NVIDIA_CARD.load(Ordering::Relaxed));
     }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("VICTORY_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = small_wanted(set, NVIDIA_CARD.load(Ordering::Relaxed));
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (VICTORY_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -2427,6 +2561,60 @@ fn with_rested<B: Clone + 'static, R>(pool: &'static Mutex<Pool<B>>, select: imp
     selected
 }
 
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// Whether `device` places resources with tight alignment
+/// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, a tier of 1 or more).
+fn tight(device: &ID3D12Device) -> bool {
+    static TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier, written in place.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tier).cast(), std::mem::size_of::<i32>() as u32)
+        };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        tracing::info!(tier, "pool: the host's tight alignment tier");
+        tier
+    }) >= 1
+}
+
+/// Resolves the resource description and allocation info for a pooled texture:
+/// - `!small_placement()`: `Alignment = 0` without `TIGHT` (64 KiB placement).
+/// - `small_placement() && tight(device)`: `Alignment = 0` with `Flags |= TIGHT`
+///   (single `GetResourceAllocationInfo` call; avoids pre-1.619.4 `E_INVALIDARG`
+///   when combining `TIGHT` with non-zero `Alignment`), routing `< 64 KiB`
+///   alignments to `SMALL` / `PARKED_SMALL`.
+/// - `small_placement() && !tight(device)`: asks 4 KiB placement with fallback to `0`.
+fn texture_allocation(
+    device: &ID3D12Device,
+    mut d: D3D12_RESOURCE_DESC,
+) -> Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO)> {
+    if !small_placement() {
+        d.Alignment = 0;
+        // SAFETY: plain query.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        return (info.SizeInBytes != u64::MAX).then_some((d, info));
+    }
+    if tight(device) {
+        d.Alignment = 0;
+        d.Flags |= TIGHT;
+        // SAFETY: plain query; `TIGHT` is never refused when the tier is supported.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        return (info.SizeInBytes != u64::MAX).then_some((d, info));
+    }
+    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    // SAFETY: plain queries.
+    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+        d.Alignment = 0;
+        // SAFETY: plain query.
+        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    }
+    (info.SizeInBytes != u64::MAX).then_some((d, info))
+}
+
 /// A texture of `desc` for one that lies in block `from` ([`block_of`]):
 /// placed in another block of the same pool that holds more than `from`
 /// does, in the free range that fits it closest; never in a new or an empty
@@ -2445,18 +2633,8 @@ pub(crate) unsafe fn texture_moved(
         return None;
     }
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        // SAFETY: plain query.
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX {
-        return None;
-    }
+    let raw = unsafe { *desc };
+    let (d, info) = texture_allocation(device, raw)?;
     let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
     let (pool, _) = pool_for(align, small_apart());
     if std::ptr::from_ref(pool) as usize != from.0 {
@@ -2548,22 +2726,14 @@ pub(crate) unsafe fn texture(
     if !on() {
         return Pooled::Unpooled;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    // Asked with tight alignment where the host has it and [`small_placement`]
+    // is enabled: small textures then take 4 KiB multiples (less than 64 KiB)
+    // without combining `TIGHT` with a non-zero `Alignment`.
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        // SAFETY: plain query.
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX {
+    let raw = unsafe { *desc };
+    let Some((d, info)) = texture_allocation(device, raw) else {
         return Pooled::Unpooled;
-    }
+    };
     // For the census ([`stats_on`]): what its piece would be at multiples of
     // 4 KiB, if it does not lie at those and the host would have it there.
     let small = if stats_on() && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
@@ -2597,6 +2767,10 @@ pub(crate) unsafe fn texture(
         None
     } else {
         take_from_with_growth(card, len, align, Ripe::now, || {
+            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) {
+                PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
+                return BlockGrowth::Deferred;
+            }
             let growth = crate::resource::FirstUploadBudget::lock_growth();
             if growth.is_some()
                 && !crate::resource::first_upload_growth_fits(crate::host::host().and_then(|h| h.video_memory()), BLOCK)
@@ -3175,6 +3349,25 @@ mod tests {
         }
     }
 
+    /// `VICTORY_POOL_SMALL` as the environment and the `VICTORY_HOT_AB` file
+    /// both read it: only `auto` (or nothing) follows the card.
+    #[test]
+    fn pool_small_auto_follows_the_card_and_other_values_do_not() {
+        // The value, what it gives with a discrete NVIDIA card, and with another card.
+        let cases = [
+            ("0", false, false),
+            ("auto", true, false),
+            ("", true, false),
+            (" auto ", true, false),
+            ("1", true, true),
+            ("on", true, true),
+        ];
+        for (set, nvidia, other) in cases {
+            assert_eq!(small_wanted(set, true), nvidia, "{set:?} with a discrete NVIDIA card");
+            assert_eq!(small_wanted(set, false), other, "{set:?} with another card");
+        }
+    }
+
     /// Acceptance: buffers of 64 KiB, the size most are, cut from a block
     /// against made each as an allocation of its own (what the threads that
     /// translate and submit lists made 60 to 90 a second of, each kind, in
@@ -3521,7 +3714,7 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_DEFAULT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
@@ -3540,7 +3733,7 @@ mod tests {
             (256, SPARE_KEPT, SPARE_KEPT),
         ] {
             let budget = gib << 30;
-            for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+            for (percent, legacy) in [(84, SPARE_DEFAULT), (85, SPARE), (86, SPARE)] {
                 let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
                 let limit = spares(memory, true);
                 for (ripe_ahead, expected) in [
@@ -3577,7 +3770,7 @@ mod tests {
                 pool.add(i, BLOCK, 0);
             }
             pool.reclaim(0, limit, true);
-            assert_eq!(pool.blocks(), most);
+            assert_eq!(pool.blocks(), most.min(limit));
             // The per-allocation rested() path passes the shared limit to reclaim.
             pool.reclaim(0, scaled, false);
             assert_eq!(pool.blocks(), expected);
@@ -3773,7 +3966,8 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        static TEST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE, &TEST_SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -4122,7 +4316,7 @@ mod tests {
         for (i, block) in pool.blocks.iter().enumerate() {
             let Some(block) = block else { continue };
             let mut at = 0;
-            for (&start, &len) in &block.free.0 {
+            for (&start, &len) in &block.free.by_start {
                 if start > at {
                     taken.push((i, at, start));
                 }
@@ -4452,5 +4646,529 @@ mod tests {
         let unripe = Ripe { started: 10, finished: 5, ahead: 1 };
         let (u_idx, _) = unripe_pool.cut(512, 1, 0, unripe, &mut retired).unwrap().unwrap();
         assert_eq!(u_idx, 1);
+    }
+
+    #[test]
+    fn ranges_by_size_tracks_largest_and_matches_tightest_alignment_tiebreak() {
+        let mut r = Ranges::new(1024);
+        assert_eq!(r.largest(), 1024);
+        // Allocate the whole block, then free separated holes so they do not coalesce.
+        assert_eq!(r.take(1024, 64), Some(0));
+        assert_eq!(r.largest(), 0);
+        r.give(512, 128);
+        r.give(0, 128);
+        r.give(768, 256);
+        assert_eq!(r.largest(), 256);
+        // Lowest start wins on a tie for both tightest() and take().
+        assert_eq!(r.tightest(128, 64), Some((0, 0)));
+        assert_eq!(r.take(128, 64), Some(0));
+        assert_eq!(r.take_in(512, 128, 64), Some(512));
+        // Coalescing everything back restores the full block.
+        r.give(0, 512);
+        r.give(512, 256);
+        assert!(r.whole(1024));
+        assert_eq!(r.largest(), 1024);
+    }
+
+    #[test]
+    fn ranges_find_handles_unaligned_larger_hole_with_smaller_leftover() {
+        let mut r = Ranges::new(1024);
+        assert_eq!(r.take(1024, 1), Some(0));
+        // 64..320 (256 bytes, aligned to 64) and 400..640 (240 bytes, next_multiple_of(64) = 448 -> 192 usable).
+        r.give(64, 256);
+        r.give(400, 240);
+        // Request 192 bytes aligned to 64:
+        // - 400..640 (size 240): aligned at 448, end 640, leftover 0.
+        // - 64..320 (size 256): aligned at 64, end 320, leftover 64.
+        assert_eq!(r.find(192, 64), Some((400, 240, 448)));
+        assert_eq!(r.take(192, 64), Some(448));
+        // Remaining fragments: 400..448 (48 bytes) and 64..320 (256 bytes).
+        assert_eq!(r.largest(), 256);
+    }
+
+    #[test]
+    fn cut_fast_rejects_full_pool_and_skips_blocks_without_fitting_hole() {
+        let mut pool = Pool::<()>::new(8);
+        let mut full = Ranges::new(BLOCK);
+        assert_eq!(full.take(BLOCK, 1), Some(0));
+        assert_eq!(full.largest(), 0);
+        pool.blocks = vec![Some(Block {
+            memory: (),
+            free: full,
+            size: BLOCK,
+            used_to: BLOCK,
+            made: 0,
+            since: 0,
+            held: BLOCK,
+        })];
+        pool.free_bytes = 0;
+        let mut retired = Vec::new();
+        assert_eq!(pool.cut(64 << 10, 64 << 10, 0, Ripe::ALL, &mut retired), Some(None));
+    }
+
+    #[test]
+    fn deferred_growth_returns_none_without_starting_growth_backoff() {
+        static TEST_POOL: Mutex<Pool<u32>> = Mutex::new(Pool::new(2));
+        let mut calls = 0usize;
+        let res = take_from_with_growth(&TEST_POOL, 64 << 10, 64 << 10, || Ripe::ALL, || {
+            calls += 1;
+            BlockGrowth::Deferred
+        });
+        assert!(res.is_none());
+        assert_eq!(calls, 1);
+        assert!(lock(&TEST_POOL).may_grow(now()), "deferred growth must not trigger retry backoff");
+    }
+
+    #[test]
+    fn spare_block_caps_parse_env_and_default_to_bounded_small_values() {
+        assert_eq!(spare_kept_of(None), SPARE_DEFAULT);
+        assert_eq!(spare_kept_of(Some("bad")), SPARE_DEFAULT);
+        assert_eq!(spare_kept_of(Some("0")), 0);
+        assert_eq!(spare_kept_of(Some(" 6 ")), 6);
+        assert_eq!(spare_kept_of(Some("999")), SPARE_KEPT);
+
+        assert_eq!(park_spare_cap_of(None), PARK_SPARE);
+        assert_eq!(park_spare_cap_of(Some("bad")), PARK_SPARE);
+        assert_eq!(park_spare_cap_of(Some("0")), 0);
+        assert_eq!(park_spare_cap_of(Some("2")), 2);
+        assert_eq!(park_spare_cap_of(Some("99")), PARK_SPARE_MAX);
+    }
+
+    #[test]
+    fn spare_blocks_evict_above_cap_and_drop_to_zero_under_pressure() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(SPARE_DEFAULT);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE_KEPT, &BUDGET);
+        for i in 0..10u32 {
+            pool.add(i, BLOCK, 0);
+        }
+        assert_eq!(pool.blocks(), 10);
+        // Reclaim enforces the bounded default cap (SPARE_DEFAULT = 4), releasing 6 blocks.
+        let retired = pool.reclaim(0, SPARE_DEFAULT, true);
+        assert_eq!(retired.len(), 10 - SPARE_DEFAULT);
+        assert_eq!(pool.blocks(), SPARE_DEFAULT);
+        assert_eq!(pool.free_bytes, SPARE_DEFAULT as u64 * BLOCK);
+
+        // Under commit/memory pressure, budget drops to 0 and all remaining idle spares are evicted.
+        BUDGET.store(0, Ordering::Relaxed);
+        let retired_pressure = pool.reclaim(0, 0, false);
+        assert_eq!(retired_pressure.len(), SPARE_DEFAULT);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.free_bytes, 0);
+    }
+
+    #[test]
+    fn returning_rested_pieces_evicts_excess_empty_blocks_immediately() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(1);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE_KEPT, &BUDGET);
+        let mut next_id = 0u32;
+        let mut pieces = Vec::new();
+        for _ in 0..4 {
+            let (p, ..) = pool.take(BLOCK / 2, 1, 0, || {
+                next_id += 1;
+                Some(next_id)
+            }).unwrap();
+            pieces.push(p);
+        }
+        // 4 half-block pieces span 2 full blocks.
+        assert_eq!(pool.blocks(), 2);
+        // Return all pieces at t=0 (rest expires at t=REST).
+        for p in pieces {
+            pool.give(p, 0);
+        }
+        // At t=REST, reclaiming with budget=1 frees 1 empty block and keeps 1 spare.
+        let retired = pool.reclaim(REST, BUDGET.load(Ordering::Relaxed), false);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(pool.blocks(), 1);
+        // Lowering budget to 0 under pressure frees the final idle block immediately.
+        BUDGET.store(0, Ordering::Relaxed);
+        let retired_all = pool.reclaim(REST, BUDGET.load(Ordering::Relaxed), false);
+        assert_eq!(retired_all.len(), 1);
+        assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn small_textures_placed_back_to_back_keep_their_own_bytes() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let device = &host.device;
+        let tex = |format, side: u32, levels: u16, layers: u16| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(side),
+            Height: side,
+            DepthOrArraySize: layers,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let kinds = [
+            ("BC1 256 7 levels", tex(DXGI_FORMAT_BC1_UNORM, 256, 7, 1)),
+            ("BC3 256 7 levels", tex(DXGI_FORMAT_BC3_UNORM, 256, 7, 1)),
+            ("BC7 256 9 levels", tex(DXGI_FORMAT_BC7_UNORM, 256, 9, 1)),
+            ("BC7 128 8 levels", tex(DXGI_FORMAT_BC7_UNORM, 128, 8, 1)),
+            ("BC1 64 7 levels", tex(DXGI_FORMAT_BC1_UNORM, 64, 7, 1)),
+            ("BC3 4 1 level", tex(DXGI_FORMAT_BC3_UNORM, 4, 1, 1)),
+            ("RGBA8 64 1 level", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 1, 1)),
+            ("RGBA8 64 7 levels", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 7, 1)),
+            ("RGBA8 128 1 level", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 1, 1)),
+            ("BC1 256 1 level, 4 layers", tex(DXGI_FORMAT_BC1_UNORM, 256, 1, 4)),
+            ("BC7 512 10 levels", tex(DXGI_FORMAT_BC7_UNORM, 512, 10, 1)),
+        ];
+        let modes = [
+            ("alignment 0", 0u64, D3D12_RESOURCE_FLAG_NONE),
+            ("alignment 4 KiB", 4096, D3D12_RESOURCE_FLAG_NONE),
+            ("the tight flag", 0, TIGHT),
+        ];
+        const READ: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), RootConstants(num32BitConstants=4, b0), UAV(u0)"
+Texture2DArray<float4> tex : register(t0);
+cbuffer C : register(b0) { uint level; uint layer; uint slot; uint side; };
+RWStructuredBuffer<float4> seen : register(u0);
+[RootSignature(RS)] [numthreads(1, 1, 1)]
+void main() {
+    seen[slot * 2] = tex.Load(int4(0, 0, layer, level));
+    seen[slot * 2 + 1] = tex.Load(int4(side / 2, side / 2, layer, level));
+}
+"#;
+        let mut reference: std::collections::HashMap<(usize, bool, usize), [u32; 8]> = std::collections::HashMap::new();
+        let mut compared = 0usize;
+        let byte = |t: usize, s: usize, r: usize, b: usize| {
+            (t.wrapping_mul(131) ^ s.wrapping_mul(31) ^ r.wrapping_mul(7) ^ b.wrapping_mul(3)).wrapping_add(t + s) as u8
+        };
+        let has_tight = tight(device);
+        // SAFETY: plain creations and calls on a live device throughout; the
+        // mappings are of buffers this test owns and are written and read
+        // inside their sizes.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut signalled = 0u64;
+            let (root, pso) = {
+                use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+                let mut code = None;
+                let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                let compiled = D3DCompile(
+                    READ.as_ptr().cast(),
+                    READ.len(),
+                    windows::core::s!("read"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                );
+                if let Some(errors) = errors {
+                    let text = std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize());
+                    println!("{}", String::from_utf8_lossy(text));
+                }
+                compiled.unwrap();
+                let code = code.unwrap();
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                (root, pso)
+            };
+            let turn = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(resource),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let buffer = |bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS| {
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+                made.unwrap()
+            };
+            let mut failures: Vec<String> = Vec::new();
+            for (mode, alignment, flags) in modes {
+                if flags == TIGHT && !has_tight {
+                    continue;
+                }
+                let heap = {
+                    let mut heap: Option<ID3D12Heap> = None;
+                    device
+                        .CreateHeap(
+                            &D3D12_HEAP_DESC {
+                                SizeInBytes: 16 << 20,
+                                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                                Alignment: 0,
+                                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                            },
+                            &mut heap,
+                        )
+                        .unwrap();
+                    heap.unwrap()
+                };
+                struct Placed {
+                    name: &'static str,
+                    key: usize,
+                    desc: D3D12_RESOURCE_DESC,
+                    texture: ID3D12Resource,
+                    layouts: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+                    rows: Vec<u32>,
+                    row_bytes: Vec<u64>,
+                    base: u64,
+                    at: u64,
+                    len: u64,
+                }
+                let mut placed: Vec<Placed> = Vec::new();
+                let mut cursor = 0x6000u64;
+                let mut total = 0u64;
+                for round in 0..3 {
+                    for (i, (name, desc)) in kinds.iter().enumerate() {
+                        let (name, mut d) = (*name, *desc);
+                        if (i + round) % 3 == 2 && round != 0 {
+                            continue;
+                        }
+                        d.Alignment = alignment;
+                        d.Flags = flags;
+                        let info = device.GetResourceAllocationInfo(0, &[d]);
+                        if info.SizeInBytes == u64::MAX {
+                            continue;
+                        }
+                        let at = cursor.next_multiple_of(info.Alignment.max(1));
+                        let mut made: Option<ID3D12Resource> = None;
+                        if device.CreatePlacedResource(&heap, at, &d, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made).is_err() {
+                            continue;
+                        }
+                        cursor = at + info.SizeInBytes;
+                        let subs = usize::from(d.MipLevels) * usize::from(d.DepthOrArraySize);
+                        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs];
+                        let (mut rows, mut row_bytes, mut bytes) = (vec![0u32; subs], vec![0u64; subs], 0u64);
+                        device.GetCopyableFootprints(
+                            &d,
+                            0,
+                            subs as u32,
+                            0,
+                            Some(layouts.as_mut_ptr()),
+                            Some(rows.as_mut_ptr()),
+                            Some(row_bytes.as_mut_ptr()),
+                            Some(&raw mut bytes),
+                        );
+                        placed.push(Placed { name, key: i * 3 + round, desc: d, texture: made.unwrap(), layouts, rows, row_bytes, base: total, at, len: info.SizeInBytes });
+                        total += bytes.next_multiple_of(512);
+                    }
+                }
+                if placed.is_empty() {
+                    continue;
+                }
+                let none = D3D12_RESOURCE_FLAG_NONE;
+                let up = buffer(total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, none);
+                let back = buffer(total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, none);
+                let reads: usize = placed.iter().map(|p| p.layouts.len() * 2).sum();
+                let seen = buffer(
+                    reads as u64 * 32,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                let seen_back = buffer(reads as u64 * 32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, none);
+                let views: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: reads as u32,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let mut data = std::ptr::null_mut();
+                up.Map(0, None, Some(&raw mut data)).unwrap();
+                let bytes = std::slice::from_raw_parts_mut(data.cast::<u8>(), total as usize);
+                for p in &placed {
+                    let t = p.key;
+                    for (s, layout) in p.layouts.iter().enumerate() {
+                        for r in 0..p.rows[s] as usize {
+                            let row = (p.base + layout.Offset) as usize + r * layout.Footprint.RowPitch as usize;
+                            for b in 0..p.row_bytes[s] as usize {
+                                bytes[row + b] = byte(t, s, r, b);
+                            }
+                        }
+                    }
+                }
+                up.Unmap(0, None);
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+                };
+                let rows_of = |buffer: &ID3D12Resource, p: &Placed, s: usize| {
+                    let mut footprint = p.layouts[s];
+                    footprint.Offset += p.base;
+                    D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    }
+                };
+                for p in &placed {
+                    for s in 0..p.layouts.len() {
+                        list.CopyTextureRegion(&part(&p.texture, s), 0, 0, 0, &rows_of(&up, p, s), None);
+                    }
+                }
+                for p in &placed {
+                    list.ResourceBarrier(&[turn(&p.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                for p in &placed {
+                    for s in 0..p.layouts.len() {
+                        list.CopyTextureRegion(&rows_of(&back, p, s), 0, 0, 0, &part(&p.texture, s), None);
+                    }
+                }
+                for p in &placed {
+                    list.ResourceBarrier(&[turn(
+                        &p.texture,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(2, seen.GetGPUVirtualAddress());
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let (cpu, gpu) = (views.GetCPUDescriptorHandleForHeapStart(), views.GetGPUDescriptorHandleForHeapStart());
+                let mut slots: Vec<(usize, bool, usize)> = Vec::new();
+                for p in &placed {
+                    let (levels, layers) = (u32::from(p.desc.MipLevels), u32::from(p.desc.DepthOrArraySize));
+                    for s in 0..p.layouts.len() {
+                        let (level, layer) = (s as u32 % levels, s as u32 / levels);
+                        let side = (p.desc.Width as u32 >> level).max(1);
+                        for whole in [true, false] {
+                            let slot = slots.len();
+                            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: p.desc.Format,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: if whole { 0 } else { level },
+                                        MipLevels: if whole { levels } else { 1 },
+                                        FirstArraySlice: 0,
+                                        ArraySize: layers,
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            };
+                            device.CreateShaderResourceView(
+                                &p.texture,
+                                Some(&view),
+                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step },
+                            );
+                            list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (slot * step) as u64 });
+                            let constants = [if whole { level } else { 0 }, layer, slot as u32, side];
+                            list.SetComputeRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
+                            list.Dispatch(1, 1, 1);
+                            slots.push((p.key, whole, s));
+                        }
+                    }
+                }
+                list.ResourceBarrier(&[turn(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(&seen_back, &seen);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                signalled += 1;
+                queue.Signal(&fence, signalled).unwrap();
+                fence.SetEventOnCompletion(signalled, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    failures.push(format!("{mode}: the device was removed: {e}"));
+                    break;
+                }
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&raw mut data)).unwrap();
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+                for (t, p) in placed.iter().enumerate() {
+                    let wrong = p.layouts.iter().enumerate().find(|&(s, layout)| {
+                        (0..p.rows[s] as usize).any(|r| {
+                            let row = (p.base + layout.Offset) as usize + r * layout.Footprint.RowPitch as usize;
+                            (0..p.row_bytes[s] as usize).any(|b| bytes[row + b] != byte(p.key, s, r, b))
+                        })
+                    });
+                    if let Some((s, _)) = wrong {
+                        failures.push(format!(
+                            "{mode}: texture {t} ({}) at {:#x}, {} bytes: subresource {s} does not hold its bytes",
+                            p.name, p.at, p.len
+                        ));
+                    }
+                }
+                back.Unmap(0, None);
+                let mut data = std::ptr::null_mut();
+                seen_back.Map(0, None, Some(&raw mut data)).unwrap();
+                let texels = std::slice::from_raw_parts(data.cast::<[u32; 8]>(), reads);
+                let first = reference.is_empty();
+                let mut differ = 0usize;
+                for (slot, at) in slots.iter().enumerate() {
+                    if first {
+                        reference.insert(*at, texels[slot]);
+                    } else if let Some(there) = reference.get(at) {
+                        compared += 1;
+                        if *there != texels[slot] {
+                            differ += 1;
+                            if differ <= 8 {
+                                let name = placed.iter().find(|p| p.key == at.0).map_or("", |p| p.name);
+                                failures.push(format!(
+                                    "{mode}: {name} (key {}), {} view, subresource {}: the shader read {:x?}, on a 64 KiB multiple {:x?}",
+                                    at.0,
+                                    if at.1 { "whole" } else { "one level" },
+                                    at.2,
+                                    texels[slot],
+                                    there
+                                ));
+                            }
+                        }
+                    }
+                }
+                seen_back.Unmap(0, None);
+            }
+            let distinct: std::collections::HashSet<[u32; 8]> = reference.values().copied().collect();
+            assert!(distinct.len() > reference.len() / 4, "the shader's reads say nothing");
+            if compared > 0 {
+                assert!(compared > 100);
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
     }
 }

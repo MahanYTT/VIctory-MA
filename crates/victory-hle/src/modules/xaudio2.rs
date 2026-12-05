@@ -49,6 +49,19 @@ macro_rules! once {
 
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_XMA2: u16 = 0x166;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_PCM`: `{00000001-0000-0010-8000-00aa00389b71}`.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+    0x10, 0x00,
+    0x80, 0x00,
+    0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+/// `XAUDIO2_END_OF_STREAM`.
+const XAUDIO2_END_OF_STREAM: u32 = 0x0040;
+/// Maximum buffered partial-frame tail carried across XMA2 submissions per stream.
+const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// The console's own flags.
 const XBOX_FLAGS: u32 = 0x0400 | 0x0800 | 0x4000;
 /// `XAUDIO2_VOICE_NOSAMPLESPLAYED`.
@@ -68,6 +81,16 @@ struct WaveFormat {
     block_align: u16,
     bits: u16,
     extra: u16,
+}
+
+/// `WAVEFORMATEXTENSIBLE` (packed, 40 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+struct WaveFormatExtensible {
+    wfx: WaveFormat,
+    valid_bits_per_sample: u16,
+    channel_mask: u32,
+    sub_format: [u8; 16],
 }
 
 /// `XMA2WAVEFORMATEX`: the format, then the XMA2 fields.
@@ -180,23 +203,37 @@ extern "system" fn create_source_voice(
         unsafe { original(this, ENGINE_METHODS, CREATE_SOURCE_VOICE) };
     let flags = flags & !XBOX_FLAGS;
     // SAFETY: the title's format, if any: at least a `WAVEFORMATEX`.
-    let tag = (!format.is_null()).then(|| unsafe { format.read_unaligned() }.tag);
-    if tag != Some(WAVE_FORMAT_XMA2) {
+    let wfx = (!format.is_null()).then(|| unsafe { format.read_unaligned() });
+    if wfx.map(|w| w.tag) != Some(WAVE_FORMAT_XMA2) {
         return create(this, voice, format, flags, max_ratio, callback, sends, effects);
     }
-    // SAFETY: an XMA2 format is an `XMA2WAVEFORMATEX`.
+    let extra = wfx.unwrap().extra;
+    if usize::from(extra) < size_of::<Xma2Format>() - size_of::<WaveFormat>() {
+        tracing::warn!(extra, "XAudio2: XMA2 format cbSize smaller than 34 bytes");
+        return E_INVALIDARG;
+    }
+    // SAFETY: `tag == WAVE_FORMAT_XMA2` and `wfx.extra >= 34`, so the caller
+    // provided a full `XMA2WAVEFORMATEX`.
     let xma2 = unsafe { format.cast::<Xma2Format>().read_unaligned() };
     let Some(streams) = streams(xma2.wfx.channels, xma2.streams) else {
         let (channels, streams) = (xma2.wfx.channels, xma2.streams);
         tracing::warn!(channels, streams, "XAudio2: an XMA2 format with channels and streams that do not fit");
         return E_INVALIDARG;
     };
-    let (channels, rate) = (xma2.wfx.channels, xma2.wfx.rate);
-    let Some(pcm) = pcm_wave_format(channels, rate) else {
-        tracing::warn!(channels, rate, "XAudio2: invalid or overflowing PCM wave format");
-        return E_INVALIDARG;
+    let (channels, rate, channel_mask) = (xma2.wfx.channels, xma2.wfx.rate, xma2.channel_mask);
+    let hr = if channels > 2 {
+        let Some(ext) = pcm_wave_format_extensible(channels, rate, channel_mask) else {
+            tracing::warn!(channels, rate, "XAudio2: invalid or overflowing extensible PCM wave format");
+            return E_INVALIDARG;
+        };
+        create(this, voice, (&raw const ext).cast(), flags, max_ratio, callback, sends, effects)
+    } else {
+        let Some(pcm) = pcm_wave_format(channels, rate) else {
+            tracing::warn!(channels, rate, "XAudio2: invalid or overflowing PCM wave format");
+            return E_INVALIDARG;
+        };
+        create(this, voice, &pcm, flags, max_ratio, callback, sends, effects)
     };
-    let hr = create(this, voice, &pcm, flags, max_ratio, callback, sends, effects);
     if hr < 0 || voice.is_null() {
         return hr;
     }
@@ -214,8 +251,22 @@ extern "system" fn create_source_voice(
             (FLUSH_SOURCE_BUFFERS, flush_source_buffers as *const () as usize),
         ],
     );
-    let decoders = streams.iter().map(|&c| (xma::Decoder::new(c, rate), c)).collect();
-    voices().insert(made as usize, Arc::new(Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new(), in_flight: 0 })));
+    let decoders = streams
+        .iter()
+        .map(|&c| XmaStream {
+            decoder: xma::Decoder::new(c, rate),
+            channels: c,
+            pending: Vec::new(),
+            pending_at: None,
+        })
+        .collect();
+    voices().insert(
+        made as usize,
+        Arc::new(Voice {
+            submit_lock: Mutex::new(()),
+            state: Mutex::new(Xma { decoders, channels: channels.into(), kept: VecDeque::new(), in_flight: 0 }),
+        }),
+    );
     once!(info, channels, rate, "XAudio2: an XMA2 source voice, decoded here into a PCM voice");
     hr
 }
@@ -270,6 +321,19 @@ fn pcm_wave_format(channels: u16, rate: u32) -> Option<WaveFormat> {
     })
 }
 
+/// Builds a 16-bit PCM `WaveFormatExtensible` for >2-channel formats with a speaker mask.
+fn pcm_wave_format_extensible(channels: u16, rate: u32, channel_mask: u32) -> Option<WaveFormatExtensible> {
+    let mut wfx = pcm_wave_format(channels, rate)?;
+    wfx.tag = WAVE_FORMAT_EXTENSIBLE;
+    wfx.extra = (size_of::<WaveFormatExtensible>() - size_of::<WaveFormat>()) as u16;
+    Some(WaveFormatExtensible {
+        wfx,
+        valid_bits_per_sample: 16,
+        channel_mask,
+        sub_format: KSDATAFORMAT_SUBTYPE_PCM,
+    })
+}
+
 /// The channels of each stream of an XMA2 format: one each when there are
 /// as many streams as channels, else pairs and a last one of what is left.
 fn streams(channels: u16, streams: u16) -> Option<Vec<usize>> {
@@ -286,62 +350,192 @@ fn streams(channels: u16, streams: u16) -> Option<Vec<usize>> {
 
 // XMA2 source voices.
 
+struct XmaStream {
+    decoder: xma::Decoder,
+    channels: usize,
+    /// Tail packets of a prior buffer when a frame spanned the end of it.
+    pending: Vec<u8>,
+    /// Bit offset inside `pending` where the carried frame begins.
+    pending_at: Option<usize>,
+}
+
+struct KeptBuffer {
+    pcm: Box<[i16]>,
+    context: usize,
+}
+
 struct Xma {
     /// A decoder per stream and its channels.
-    decoders: Vec<(xma::Decoder, usize)>,
+    decoders: Vec<XmaStream>,
     channels: usize,
     /// PCM submitted and maybe not read yet, oldest first.
-    kept: VecDeque<Box<[i16]>>,
+    kept: VecDeque<KeptBuffer>,
     /// Submissions currently inside the host `SubmitSourceBuffer` call.
     in_flight: usize,
 }
 
-type Voices = HashMap<usize, Arc<Mutex<Xma>>>;
+struct Voice {
+    /// Serializes `kept.push_back` with the host `SubmitSourceBuffer` call so
+    /// concurrent submitters cannot invert FIFO order between `kept` and the
+    /// host queue. Lock order: `submit_lock` is always acquired before `state`
+    /// and never while `VOICES` is held.
+    submit_lock: Mutex<()>,
+    state: Mutex<Xma>,
+}
+
+type Voices = HashMap<usize, Arc<Voice>>;
 
 fn voices() -> std::sync::MutexGuard<'static, Voices> {
     static VOICES: std::sync::LazyLock<Mutex<Voices>> = std::sync::LazyLock::new(Default::default);
     VOICES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn voice(this: Ptr) -> Option<Arc<Mutex<Xma>>> {
+fn voice(this: Ptr) -> Option<Arc<Voice>> {
     voices().get(&(this as usize)).cloned()
 }
 
-fn lock(v: &Mutex<Xma>) -> std::sync::MutexGuard<'_, Xma> {
-    v.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(v: &Voice) -> std::sync::MutexGuard<'_, Xma> {
+    v.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Finds the bit offset of the first frame starting in stream `start_packet`,
+/// skipping continuation/empty packets whose `frames == 0`.
+fn first_frame_bit(data: &[u8], start_packet: usize) -> Option<usize> {
+    let mut idx = start_packet;
+    loop {
+        let packet = xma::packet(data, idx)?;
+        if packet.frames > 0 {
+            let offset = packet.first_frame_bit as usize;
+            if offset + 15 > xma::PACKET_BYTES * 8 - 32 {
+                return None;
+            }
+            return Some(idx * xma::PACKET_BYTES * 8 + 32 + offset);
+        }
+        idx = idx.checked_add(1 + packet.skip as usize)?;
+    }
 }
 
 /// Decodes a buffer of whole XMA2 packets: each stream from its first
 /// packet (stream `s` starts at packet `s`, and its packets name how many
-/// of the others' follow), interleaved in stream order.
-fn decode(voice: &mut Xma, data: &[u8]) -> Vec<i16> {
+/// of the others' follow), interleaved in stream order. Carries partial frames
+/// across buffers when `end_of_stream` is false, and flushes/resets on EOS.
+fn decode(voice: &mut Xma, data: &[u8], end_of_stream: bool) -> Vec<i16> {
+    let packet_bits = xma::PACKET_BYTES * 8;
     let mut outs = Vec::with_capacity(voice.decoders.len());
     let mut bad = 0;
-    for (s, (decoder, _)) in voice.decoders.iter_mut().enumerate() {
+    for (s, stream) in voice.decoders.iter_mut().enumerate() {
         let mut out = Vec::new();
-        if let Some(packet) = xma::packet(data, s) {
-            let mut at = s * xma::PACKET_BYTES * 8 + 32 + packet.first_frame_bit as usize;
-            while let Some(frame) = xma::read_frame(data, at) {
-                bad += usize::from(decoder.decode(&frame.data, frame.bits, &mut out).is_err());
-                match frame.next {
-                    Some(next) if next > at => at = next,
-                    _ => break,
+        let mut start_in_data: Option<usize> = None;
+        let mut handled_pending = false;
+
+        if let Some(mut at) = stream.pending_at {
+            handled_pending = true;
+            let pending_len = (stream.pending.len() / xma::PACKET_BYTES) * xma::PACKET_BYTES;
+            let pending_bits = pending_len * 8;
+            if !data.is_empty() && pending_bits > 0 {
+                let mut completed_any = false;
+                while let Some(frame) = xma::read_frame_split(&stream.pending[..pending_len], data, at) {
+                    completed_any = true;
+                    bad += usize::from(stream.decoder.decode(&frame.data, frame.bits, &mut out).is_err());
+                    match frame.next {
+                        Some(next) if next > at && next < pending_bits => at = next,
+                        Some(next) if next >= pending_bits => {
+                            start_in_data = Some(next - pending_bits);
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
+                if completed_any {
+                    stream.pending.clear();
+                    stream.pending_at = None;
+                } else if !end_of_stream && stream.pending.len() + data.len() <= MAX_PENDING_BYTES {
+                    let whole = (data.len() / xma::PACKET_BYTES) * xma::PACKET_BYTES;
+                    stream.pending.truncate(pending_len);
+                    stream.pending.extend_from_slice(&data[..whole]);
+                } else {
+                    stream.pending.clear();
+                    stream.pending_at = None;
+                }
+            } else if end_of_stream {
+                stream.pending.clear();
+                stream.pending_at = None;
             }
+        }
+
+        let mut at = if handled_pending {
+            start_in_data
+        } else {
+            first_frame_bit(data, s)
+        };
+
+        while let Some(pos) = at {
+            if let Some(frame) = xma::read_frame(data, pos) {
+                bad += usize::from(stream.decoder.decode(&frame.data, frame.bits, &mut out).is_err());
+                at = frame.next.filter(|&next| next > pos);
+            } else {
+                if !end_of_stream && xma::frame_truncated(data, pos) {
+                    let pkt = pos / packet_bits;
+                    let tail = &data[pkt * xma::PACKET_BYTES..];
+                    let whole = (tail.len() / xma::PACKET_BYTES) * xma::PACKET_BYTES;
+                    if whole > 0 && whole <= MAX_PENDING_BYTES {
+                        stream.pending = tail[..whole].to_vec();
+                        stream.pending_at = Some(pos - pkt * packet_bits);
+                    }
+                }
+                break;
+            }
+        }
+
+        if end_of_stream {
+            stream.pending.clear();
+            stream.pending_at = None;
+            stream.decoder.flush(&mut out);
+            stream.decoder.reset();
         }
         outs.push(out);
     }
     if bad > 0 {
         once!(warn, bad, "XAudio2: XMA2 frames that did not decode (silence in their place)");
     }
-    let frames = outs.iter().zip(&voice.decoders).map(|(o, (_, c))| o.len() / c).min().unwrap_or(0);
+    let frames = outs.iter().zip(&voice.decoders).map(|(o, s)| o.len() / s.channels).min().unwrap_or(0);
     let mut pcm = Vec::with_capacity(frames * voice.channels);
     for f in 0..frames {
-        for (out, (_, c)) in outs.iter().zip(&voice.decoders) {
+        for (out, s) in outs.iter().zip(&voice.decoders) {
+            let c = s.channels;
             pcm.extend_from_slice(&out[f * c..f * c + c]);
         }
     }
     pcm
+}
+
+/// Drops only the flushed queued tail buffers after `FlushSourceBuffers`,
+/// retaining the currently playing buffer when `after_queued > 0`.
+fn retain_after_flush(
+    kept: &mut VecDeque<KeptBuffer>,
+    before_queued: u32,
+    after_queued: u32,
+    after_context: usize,
+) {
+    if after_queued == 0 {
+        kept.clear();
+        return;
+    }
+    if after_queued == 1 && after_context != 0 {
+        let mut matches = kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.context == after_context).then_some(i));
+        if let (Some(idx), None) = (matches.next(), matches.next()) {
+            kept.truncate(idx + 1);
+            return;
+        }
+    }
+    let flushed = before_queued.saturating_sub(after_queued) as usize;
+    let drop_tail = flushed.min(kept.len().saturating_sub(after_queued as usize));
+    for _ in 0..drop_tail {
+        kept.pop_back();
+    }
 }
 
 /// The title's play and loop region, made to fit `frames` samples (XAudio2
@@ -381,9 +575,10 @@ extern "system" fn submit_source_buffer(this: Ptr, buffer: *const Buffer, wma: P
         // SAFETY: the title's `bytes` of packets.
         unsafe { std::slice::from_raw_parts(asked.data, asked.bytes as usize) }
     };
+    let end_of_stream = asked.flags & XAUDIO2_END_OF_STREAM != 0;
     let (pcm, channels) = {
         let mut v = lock(&voice);
-        let mut pcm = decode(&mut v, data);
+        let mut pcm = decode(&mut v, data, end_of_stream);
         if pcm.is_empty() {
             // Nothing decoded: a moment of silence, so the title still sees
             // the buffer start and end with its context.
@@ -399,22 +594,28 @@ extern "system" fn submit_source_buffer(this: Ptr, buffer: *const Buffer, wma: P
     shown.bytes = bytes;
     let data_ptr = pcm.as_ptr();
     shown.data = data_ptr.cast();
-    // Push before calling the host so a recursive callback submitting another
-    // buffer keeps `kept` in the same FIFO order as the host voice's queue.
-    {
-        let mut v = lock(&voice);
-        v.kept.push_back(pcm);
-        v.in_flight += 1;
-    }
-    // Not under our lock: the host may be calling the title back, which
-    // submits again.
-    let hr = submit(this, &shown, std::ptr::null_mut());
-    if hr < 0 {
-        let mut v = lock(&voice);
-        v.in_flight = v.in_flight.saturating_sub(1);
-        if let Some(pos) = v.kept.iter().rposition(|b| b.as_ptr() == data_ptr) {
-            v.kept.remove(pos);
+    let context = shown.context as usize;
+    // Serialize `kept.push_back` with the host `SubmitSourceBuffer` call via
+    // `submit_lock` so two threads cannot invert FIFO order between `kept` and
+    // the host voice queue. `voice.state` is released before calling the host.
+    let hr = {
+        let _submit = voice.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut v = lock(&voice);
+            v.kept.push_back(KeptBuffer { pcm, context });
+            v.in_flight += 1;
         }
+        let hr = submit(this, &shown, std::ptr::null_mut());
+        if hr < 0 {
+            let mut v = lock(&voice);
+            v.in_flight = v.in_flight.saturating_sub(1);
+            if let Some(pos) = v.kept.iter().rposition(|b| b.pcm.as_ptr() == data_ptr) {
+                v.kept.remove(pos);
+            }
+        }
+        hr
+    };
+    if hr < 0 {
         return hr;
     }
     // SAFETY: the host's `GetState`.
@@ -436,12 +637,27 @@ extern "system" fn submit_source_buffer(this: Ptr, buffer: *const Buffer, wma: P
 extern "system" fn flush_source_buffers(this: Ptr) -> HRESULT {
     // SAFETY: the host's `FlushSourceBuffers`.
     let flush: extern "system" fn(Ptr) -> HRESULT = unsafe { original(this, SOURCE_METHODS, FLUSH_SOURCE_BUFFERS) };
+    let Some(voice) = voice(this) else {
+        return flush(this);
+    };
+    // SAFETY: the host's `GetState`.
+    let get_state: extern "system" fn(Ptr, *mut VoiceState, u32) =
+        unsafe { original(this, SOURCE_METHODS, GET_STATE) };
+    let _submit = voice.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut before = VoiceState { context: std::ptr::null_mut(), queued: 0, samples_played: 0 };
+    get_state(this, &mut before, NO_SAMPLES_PLAYED);
     let hr = flush(this);
-    if let Some(voice) = voice(this) {
-        // What is submitted next starts a new stream.
-        for (decoder, _) in &mut lock(&voice).decoders {
-            decoder.reset();
-        }
+    let mut after = VoiceState { context: std::ptr::null_mut(), queued: 0, samples_played: 0 };
+    get_state(this, &mut after, NO_SAMPLES_PLAYED);
+    let mut v = lock(&voice);
+    // What is submitted next starts a new stream.
+    for stream in &mut v.decoders {
+        stream.decoder.reset();
+        stream.pending.clear();
+        stream.pending_at = None;
+    }
+    if hr >= 0 {
+        retain_after_flush(&mut v.kept, before.queued, after.queued, after.context as usize);
     }
     hr
 }
@@ -698,6 +914,106 @@ mod tests {
         let f = fit(&b, 500);
         assert_eq!((f.play_begin, f.play_length), (100, 200));
         assert_eq!((f.loop_begin, f.loop_length, f.loop_count), (0, 0, 0));
+    }
+
+    #[test]
+    fn retain_after_flush_drops_only_flushed_tail_and_preserves_playing_buffer() {
+        let mk = |id: i16, ctx: usize| KeptBuffer { pcm: vec![id; 4].into_boxed_slice(), context: ctx };
+
+        // Playing buffer (B0) + 2 queued tail buffers (B1, B2) -> Flush leaves B0 playing (`after_queued == 1`).
+        let mut kept = VecDeque::from([mk(0, 0x10), mk(1, 0x20), mk(2, 0x30)]);
+        retain_after_flush(&mut kept, 3, 1, 0x10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pcm[0], 0);
+
+        // With 1 slack buffer at front (B_old) + B0 playing + B1, B2 queued, null contexts:
+        // drops only the 2 flushed tail buffers, retaining B0.
+        let mut kept = VecDeque::from([mk(-1, 0), mk(0, 0), mk(1, 0), mk(2, 0)]);
+        retain_after_flush(&mut kept, 3, 1, 0);
+        assert_eq!(kept.iter().map(|b| b.pcm[0]).collect::<Vec<_>>(), vec![-1, 0]);
+
+        // Voice stopped (`after_queued == 0`): all buffers are dropped.
+        retain_after_flush(&mut kept, 1, 0, 0);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn decode_skips_zero_frame_packets_carries_partial_frames_and_flushes_eos() {
+        let put = |buf: &mut [u8], at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                buf[p / 8] = (buf[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        let packet_bits = xma::PACKET_BYTES * 8;
+
+        // Buffer 0: packet 0 has `frames == 0` (must be skipped), packet 1 has 1 complete silent frame
+        // plus a second silent frame spanning the end of buffer 0 (20 bits in buf0, 11 bits in buf1).
+        let mut buf0 = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        put(&mut buf0, 0, 0, 32); // packet 0: frames == 0, skip == 0
+        let p1 = packet_bits;
+        let span_start_rel = packet_bits - 32 - 20;
+        let frame1_rel = span_start_rel - 31;
+        put(&mut buf0, p1, (2 << 26) | ((frame1_rel as u32) << 11), 32);
+        // Complete silent frame 1
+        put(&mut buf0, p1 + 32 + frame1_rel, 31, 15);
+        put(&mut buf0, p1 + 32 + frame1_rel + 15, 0b10, 2);
+        put(&mut buf0, p1 + 32 + frame1_rel + 17, 0, 14);
+        // Spanning silent frame 2 (first 20 bits)
+        put(&mut buf0, p1 + 32 + span_start_rel, 31, 15);
+        put(&mut buf0, p1 + 32 + span_start_rel + 15, 0b10, 2);
+        put(&mut buf0, p1 + 32 + span_start_rel + 17, 0, 3);
+
+        // Buffer 1: remaining 11 bits of frame 2, then complete silent frame 3.
+        let mut buf1 = vec![0xffu8; xma::PACKET_BYTES];
+        put(&mut buf1, 0, (1 << 26) | (11 << 11), 32);
+        put(&mut buf1, 32, 0, 11);
+        put(&mut buf1, 32 + 11, 31, 15);
+        put(&mut buf1, 32 + 11 + 15, 0b10, 2);
+        put(&mut buf1, 32 + 11 + 17, 0, 14);
+
+        let mut voice = Xma {
+            decoders: vec![XmaStream {
+                decoder: xma::Decoder::new(1, 48_000),
+                channels: 1,
+                pending: Vec::new(),
+                pending_at: None,
+            }],
+            channels: 1,
+            kept: VecDeque::new(),
+            in_flight: 0,
+        };
+
+        // First buffer without EOS: decodes frame 1 and carries partial frame 2.
+        let out0 = decode(&mut voice, &buf0, false);
+        assert_eq!(out0.len(), xma::FRAME_SAMPLES);
+        assert!(voice.decoders[0].pending_at.is_some());
+
+        // Second buffer with EOS: completes frame 2, decodes frame 3, and flushes half-frame overlap.
+        let out1 = decode(&mut voice, &buf1, true);
+        assert_eq!(out1.len(), 2 * xma::FRAME_SAMPLES + xma::FRAME_SAMPLES / 2);
+        assert!(voice.decoders[0].pending_at.is_none());
+        assert!(voice.decoders[0].pending.is_empty());
+    }
+
+    #[test]
+    fn wave_format_extensible_layout_and_extra_validation() {
+        assert_eq!(size_of::<WaveFormatExtensible>(), 40);
+        assert_eq!(std::mem::offset_of!(WaveFormatExtensible, valid_bits_per_sample), 18);
+        assert_eq!(std::mem::offset_of!(WaveFormatExtensible, channel_mask), 20);
+        assert_eq!(std::mem::offset_of!(WaveFormatExtensible, sub_format), 24);
+
+        let ext = pcm_wave_format_extensible(6, 48_000, 0x3F).expect("5.1 extensible format");
+        let (tag, channels, extra, valid_bits, mask, sub) = (
+            ext.wfx.tag,
+            ext.wfx.channels,
+            ext.wfx.extra,
+            ext.valid_bits_per_sample,
+            ext.channel_mask,
+            ext.sub_format,
+        );
+        assert_eq!((tag, channels, extra, valid_bits, mask), (WAVE_FORMAT_EXTENSIBLE, 6, 22, 16, 0x3F));
+        assert_eq!(sub, KSDATAFORMAT_SUBTYPE_PCM);
     }
 
     fn release(object: Ptr) {

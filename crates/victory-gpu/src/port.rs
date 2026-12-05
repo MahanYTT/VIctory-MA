@@ -70,7 +70,7 @@
 //! half off, so the heap stayed scattered and nothing was placed: both now
 //! ask [`on`] (`crate::constants_port_on`).
 
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -155,10 +155,12 @@ struct Region {
     view: std::sync::Arc<crate::inplace::SectionView>,
 }
 
-// SAFETY: D3D12 heaps are free-threaded.
+// SAFETY: D3D12 heaps are free-threaded and `Region` is read-only after creation.
 unsafe impl Send for Region {}
+// SAFETY: D3D12 heaps are free-threaded and `Region` is read-only after creation.
+unsafe impl Sync for Region {}
 
-static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -176,7 +178,10 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// memory, or in the graphics heap's twin (`crate::heap_twin`, whether or not
 /// the port is on).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || len > 0 && crate::heap_twin::contains(at, len)
+    if len == 0 {
+        return false;
+    }
+    on() && at.checked_add(len).is_some_and(|end| end <= LOW) || crate::heap_twin::contains(at, len)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -228,25 +233,38 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     if crate::heap_twin::contains(at, end - at) {
         return crate::heap_twin::place(device, at, end, start).map_err(|e| (6, format!("no buffer placed in the heap's twin: {e}")));
     }
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
-        Some(i) => i,
+    let hit = {
+        let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        regions
+            .iter()
+            .find(|r| r.start <= at && end <= r.end)
+            .map(|r| (r.start, r.heap.clone(), r.view.clone()))
+    };
+    let (region_start, heap, view) = match hit {
+        Some(found) => found,
         None => {
-            let region = open_region(device, at, end)?;
-            regions.push(region);
-            let n = regions.len() - 1;
-            let r = &regions[n];
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
-            bounds(&regions);
-            n
+            let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+            let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
+                Some(i) => i,
+                None => {
+                    let region = open_region(device, at, end)?;
+                    regions.push(region);
+                    let n = regions.len() - 1;
+                    let r = &regions[n];
+                    STATS[0].fetch_add(1, Ordering::Relaxed);
+                    STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
+                    bounds(&regions);
+                    n
+                }
+            };
+            let r = &regions[i];
+            (r.start, r.heap.clone(), r.view.clone())
         }
     };
-    let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    let buffer = crate::inplace::place(device, &heap, at - region_start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: Some(region.view.clone()) })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view) })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -305,18 +323,19 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
 fn bounds(regions: &[Region]) {
     let lo = regions.iter().map(|r| r.start).min().unwrap_or(0);
     let hi = regions.iter().map(|r| r.end).max().unwrap_or(0);
-    BOUNDS[0].store(lo, Ordering::Relaxed);
-    BOUNDS[1].store(hi, Ordering::Relaxed);
+    BOUNDS[0].store(lo, Ordering::Release);
+    BOUNDS[1].store(hi, Ordering::Release);
 }
 
 /// The title maps other pages at `[at, at + len)`: the regions over it are
 /// forgotten (what is placed in them is let go by the caller).
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
-    if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
+    let hi = BOUNDS[1].load(Ordering::Acquire);
+    if hi <= at || BOUNDS[0].load(Ordering::Acquire) >= end {
         return;
     }
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
     regions.retain(|r| r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
@@ -325,23 +344,27 @@ pub(crate) fn forget(at: usize, len: usize) {
 
 /// Whether any region is ported at all (a quick look).
 pub(crate) fn holds_any() -> bool {
-    BOUNDS[1].load(Ordering::Relaxed) != 0
+    BOUNDS[1].load(Ordering::Acquire) != 0
 }
 
 /// The runtime let go of `section`: the regions over it are forgotten, so no heap or view of
 /// ours outlives the section it came from. What is placed there is let go by the caller
 /// (`crate::inplace::title_memory_section_gone`).
 pub(crate) fn section_gone(section: usize) {
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if BOUNDS[1].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
     regions.retain(|r| r.section != section);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }
+
 /// Whether `[at, at + len)` touches ported memory (a quick look).
 fn touches(at: usize, len: usize) -> bool {
-    let hi = BOUNDS[1].load(Ordering::Relaxed);
-    hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
+    let hi = BOUNDS[1].load(Ordering::Acquire);
+    hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Acquire)
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
@@ -462,9 +485,9 @@ mod tests {
             rig.store(&placed.buffer, placed.bias + 3 * K as u64, &[0x5a; 256]).unwrap();
             assert!(std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
             // Another buffer in the same stretch: the same region.
-            let regions = REGIONS.lock().unwrap().len();
+            let regions = REGIONS.read().unwrap().len();
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
+            assert_eq!(REGIONS.read().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
             // The title's own views may change under the heap: ours is a view of the section,
             // not of their placeholders. Protect one read-only and unmap the other; the placed
@@ -526,5 +549,17 @@ mod tests {
         assert!(resolve_port_mode(Some("1"), Some(NVIDIA)));
         assert!(resolve_port_mode(Some("on"), None));
         assert!(!resolve_port_mode(Some("0"), Some(AMD)));
+    }
+
+    #[test]
+    fn wanted_rejects_zero_length_and_empty_bounds_skip_locks() {
+        assert!(!wanted(0x3431_0000, 0));
+        assert!(!wanted(0, 0));
+        // When no regions are open, `section_gone` and `forget` take the lock-free fast path.
+        if !holds_any() {
+            assert!(!touches(0x3431_0000, 0x1000));
+            section_gone(0xdead_beef);
+            forget(0x3431_0000, 0x1000);
+        }
     }
 }

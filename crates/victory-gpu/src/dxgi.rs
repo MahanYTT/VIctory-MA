@@ -139,12 +139,26 @@ struct AdapterDescription {
 }
 const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
+#[repr(C)]
+struct AdapterDescription1 {
+    base: AdapterDescription,
+    flags: u32,
+}
+const _: () = assert!(size_of::<AdapterDescription1>() == 0x138);
+
+#[repr(C)]
+struct AdapterDescription2 {
+    base: AdapterDescription,
+    flags: u32,
+    graphics_preemption: u32,
+    compute_preemption: u32,
+}
+const _: () = assert!(size_of::<AdapterDescription2>() == 0x140);
+const _: () = assert!(std::mem::offset_of!(AdapterDescription2, graphics_preemption) == 0x134);
+
 const AMD: u32 = 0x1002;
 
-extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
+fn make_adapter_description() -> AdapterDescription {
     let mut name = [0; 128];
     for (slot, unit) in name.iter_mut().zip("VIctory console GPU".encode_utf16()) {
         *slot = unit;
@@ -152,7 +166,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
     // not measured; revisit once memory is emulated.
     let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let description = AdapterDescription {
+    AdapterDescription {
         name,
         vendor: AMD,
         device: 0,
@@ -162,6 +176,41 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         dedicated_system_memory: 0,
         shared_system_memory: standard,
         luid: [1, 0],
+    }
+}
+
+extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = make_adapter_description();
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(description) };
+    S_OK
+}
+
+extern "system" fn adapter_description1(_: This, out: *mut AdapterDescription1) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = AdapterDescription1 {
+        base: make_adapter_description(),
+        flags: 0,
+    };
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(description) };
+    S_OK
+}
+
+extern "system" fn adapter_description2(_: This, out: *mut AdapterDescription2) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = AdapterDescription2 {
+        base: make_adapter_description(),
+        flags: 0,
+        graphics_preemption: 0,
+        compute_preemption: 0,
     };
     // SAFETY: checked non-null; the title passes room for the description.
     unsafe { out.write(description) };
@@ -202,6 +251,8 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[6] = adapter_parent as *const (); // 0x30
     f[7] = adapter_outputs as *const (); // 0x38
     f[8] = adapter_description as *const (); // 0x40
+    f[10] = adapter_description1 as *const (); // 0x50
+    f[11] = adapter_description2 as *const (); // 0x58
     Table(f)
 };
 const _: () = assert!(object::slots(&ADAPTER_FUNCTIONS) >= object::console_slots::ADAPTER);
@@ -216,8 +267,22 @@ static FACTORY_FUNCTIONS: Table<40> = {
 };
 const _: () = assert!(object::slots(&FACTORY_FUNCTIONS) >= object::console_slots::FACTORY);
 
+/// A display mode as `IDXGIOutput::GetDisplayModeList` lists it (28 bytes).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct ModeDesc {
+    width: u32,
+    height: u32,
+    refresh: [u32; 2],
+    format: u32,
+    scanlines: u32,
+    scaling: u32,
+}
+const _: () = assert!(size_of::<ModeDesc>() == 28);
+
 /// A display mode as the console lists it: size, refresh rate (numerator,
-/// denominator), format, scanline order, scaling, flags.
+/// denominator), format, scanline order, scaling, flags (32 bytes).
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Mode {
     width: u32,
@@ -229,6 +294,9 @@ struct Mode {
     flags: u32,
 }
 const _: () = assert!(size_of::<Mode>() == 32);
+
+/// Default `DXGI_FORMAT_R8G8B8A8_UNORM` when a caller passes format 0.
+const DEFAULT_DISPLAY_FORMAT: u32 = 28;
 
 /// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
 /// if set (as a console reports the television it is plugged into: a
@@ -275,9 +343,52 @@ fn refresh_rates() -> &'static [u32] {
 /// [`refresh_rates`] (by default one mode at 60 Hz).
 /// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
+extern "system" fn display_mode_list(
+    _: This,
+    format: u32,
+    _flags: u32,
+    count: *mut u32,
+    out: *mut ModeDesc,
+) -> HRESULT {
+    // SAFETY: the title passes its count (null is tolerated).
+    let Some(count) = (unsafe { count.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let rates = refresh_rates();
+    let n = rates.len() as u32;
+    if out.is_null() {
+        *count = n;
+        return S_OK;
+    }
+    let fits = (*count).min(n) as usize;
+    let (width, height) = display_size();
+    let resolved_format = if format == 0 {
+        DEFAULT_DISPLAY_FORMAT
+    } else {
+        format
+    };
+    for (i, &hz) in rates.iter().take(fits).enumerate() {
+        let mode = ModeDesc {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: resolved_format,
+            scanlines: 1, // progressive
+            scaling: 0,
+        };
+        // SAFETY: checked non-null; `i` < the title's `count`.
+        unsafe { out.add(i).write(mode) };
+    }
+    if *count < n {
+        return MORE_DATA;
+    }
+    *count = n;
+    S_OK
+}
+
 extern "system" fn modes(
     _: This,
-    _format: u32,
+    format: u32,
     _flags: u32,
     count: *mut u32,
     out: *mut Mode,
@@ -295,12 +406,17 @@ extern "system" fn modes(
     // As DXGI: what fits is written; a short buffer says so and keeps its count.
     let fits = (*count).min(n) as usize;
     let (width, height) = display_size();
+    let resolved_format = if format == 0 {
+        DEFAULT_DISPLAY_FORMAT
+    } else {
+        format
+    };
     for (i, &hz) in rates.iter().take(fits).enumerate() {
         let mode = Mode {
             width,
             height,
             refresh: [hz, 1],
-            format: 0,
+            format: resolved_format,
             scanlines: 1, // progressive
             scaling: 0,
             flags: 0,
@@ -320,6 +436,7 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     let mut f = object::missing_table::<OUTPUT, 32>();
     f[0] = output_query as *const ();
     f[6] = output_parent as *const (); // 0x30
+    f[8] = display_mode_list as *const (); // 0x40
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
@@ -394,5 +511,74 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    #[test]
+    fn adapter_desc1_desc2_and_output_display_modes() {
+        type Describe1 = extern "system" fn(This, *mut AdapterDescription1) -> HRESULT;
+        type Describe2 = extern "system" fn(This, *mut AdapterDescription2) -> HRESULT;
+        type GetModes = extern "system" fn(This, u32, u32, *mut u32, *mut ModeDesc) -> HRESULT;
+        type GetModesX = extern "system" fn(This, u32, u32, *mut u32, *mut Mode) -> HRESULT;
+
+        let adapter: This = &ADAPTER_OBJECT;
+        let mut desc1 = std::mem::MaybeUninit::<AdapterDescription1>::uninit();
+        assert_eq!(slot::<Describe1>(adapter, 0x50)(adapter, desc1.as_mut_ptr()), S_OK);
+        // SAFETY: written above.
+        let desc1 = unsafe { desc1.assume_init() };
+        assert_eq!(desc1.base.vendor, AMD);
+        assert_eq!(desc1.flags, 0);
+        assert_eq!(slot::<Describe1>(adapter, 0x50)(adapter, std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut desc2 = std::mem::MaybeUninit::<AdapterDescription2>::uninit();
+        assert_eq!(slot::<Describe2>(adapter, 0x58)(adapter, desc2.as_mut_ptr()), S_OK);
+        // SAFETY: written above.
+        let desc2 = unsafe { desc2.assume_init() };
+        assert_eq!(desc2.base.vendor, AMD);
+        assert_eq!((desc2.flags, desc2.graphics_preemption, desc2.compute_preemption), (0, 0, 0));
+        assert_eq!(slot::<Describe2>(adapter, 0x58)(adapter, std::ptr::null_mut()), E_INVALIDARG);
+
+        let output: This = &OUTPUT_OBJECT;
+        let get_modes = slot::<GetModes>(output, 0x40);
+        let mut count = 0u32;
+        assert_eq!(get_modes(output, 0, 0, &mut count, std::ptr::null_mut()), S_OK);
+        assert!(count >= 1);
+        let mut list = vec![
+            ModeDesc {
+                width: 0,
+                height: 0,
+                refresh: [0, 0],
+                format: 0,
+                scanlines: 0,
+                scaling: 0,
+            };
+            count as usize
+        ];
+        // Format 0 defaults to DXGI_FORMAT_R8G8B8A8_UNORM (28).
+        assert_eq!(get_modes(output, 0, 0, &mut count, list.as_mut_ptr()), S_OK);
+        assert_eq!(list[0].format, DEFAULT_DISPLAY_FORMAT);
+        assert_eq!(list[0].refresh, [60, 1]);
+        // Non-zero requested format is echoed back.
+        assert_eq!(get_modes(output, 24, 0, &mut count, list.as_mut_ptr()), S_OK);
+        assert_eq!(list[0].format, 24);
+
+        // Console 32-byte mode list at 0xa8 also populates non-zero format.
+        let get_modes_x = slot::<GetModesX>(output, 0xa8);
+        let mut count_x = count;
+        let mut list_x = vec![
+            Mode {
+                width: 0,
+                height: 0,
+                refresh: [0, 0],
+                format: 0,
+                scanlines: 0,
+                scaling: 0,
+                flags: 0,
+            };
+            count_x as usize
+        ];
+        assert_eq!(get_modes_x(output, 0, 0, &mut count_x, list_x.as_mut_ptr()), S_OK);
+        assert_eq!(list_x[0].format, DEFAULT_DISPLAY_FORMAT);
+        assert_eq!(get_modes_x(output, 87, 0, &mut count_x, list_x.as_mut_ptr()), S_OK);
+        assert_eq!(list_x[0].format, 87);
     }
 }

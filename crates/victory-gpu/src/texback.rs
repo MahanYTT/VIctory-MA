@@ -79,42 +79,92 @@ impl Drop for RawReadBack {
     }
 }
 
+/// Number of power-of-two size buckets starting at `POOL_MIN` (4 KiB .. 512 GiB).
+const POOL_BUCKETS: usize = 28;
+
+fn bucket_index(capacity: u64) -> Option<usize> {
+    if capacity < POOL_MIN || !capacity.is_power_of_two() {
+        return None;
+    }
+    let idx = (capacity.trailing_zeros() - POOL_MIN.trailing_zeros()) as usize;
+    (idx < POOL_BUCKETS).then_some(idx)
+}
+
 /// Idle persistently mapped read-back buffers, bucketed by power-of-two
-/// capacity and ordered oldest-first so watermark trims evict untouched buffers.
+/// capacity for O(1) LIFO `take` and stamped oldest-first for watermark and
+/// cap-pressure eviction.
 struct ReadBackPool {
-    kept: Vec<RawReadBack>,
+    buckets: [Vec<(RawReadBack, u64)>; POOL_BUCKETS],
+    next_stamp: u64,
     bytes: u64,
     low: u64,
 }
 
 impl ReadBackPool {
     const fn new() -> Self {
-        Self { kept: Vec::new(), bytes: 0, low: 0 }
+        Self {
+            buckets: [const { Vec::new() }; POOL_BUCKETS],
+            next_stamp: 0,
+            bytes: 0,
+            low: 0,
+        }
     }
 
     fn take(&mut self, capacity: u64) -> Option<RawReadBack> {
-        let at = self.kept.iter().rposition(|b| b.capacity == capacity)?;
+        let idx = bucket_index(capacity)?;
+        let (raw, _) = self.buckets[idx].pop()?;
         self.bytes -= capacity;
         self.low = self.low.min(self.bytes);
-        Some(self.kept.remove(at))
+        Some(raw)
     }
 
-    fn give(&mut self, raw: RawReadBack, most: u64) -> Option<RawReadBack> {
-        if self.bytes.saturating_add(raw.capacity) > most {
-            return Some(raw);
+    fn pop_oldest_matching(&mut self, max_capacity: u64) -> Option<RawReadBack> {
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            let Some((raw, stamp)) = bucket.first() else {
+                continue;
+            };
+            if raw.capacity <= max_capacity && best.is_none_or(|(_, s)| *stamp < s) {
+                best = Some((idx, *stamp));
+            }
+        }
+        let (idx, _) = best?;
+        let (raw, _) = self.buckets[idx].remove(0);
+        self.bytes -= raw.capacity;
+        self.low = self.low.min(self.bytes);
+        Some(raw)
+    }
+
+    fn give(&mut self, raw: RawReadBack, most: u64) -> Vec<RawReadBack> {
+        if most == 0 || raw.capacity > most {
+            return vec![raw];
+        }
+        let Some(idx) = bucket_index(raw.capacity) else {
+            return vec![raw];
+        };
+        let mut evicted = Vec::new();
+        while self.bytes.saturating_add(raw.capacity) > most {
+            let Some(old) = self.pop_oldest_matching(u64::MAX) else {
+                evicted.push(raw);
+                return evicted;
+            };
+            evicted.push(old);
         }
         self.bytes += raw.capacity;
-        self.kept.push(raw);
-        None
+        let stamp = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        self.buckets[idx].push((raw, stamp));
+        evicted
     }
 
     fn trim_window(&mut self) -> Vec<RawReadBack> {
         let mut out = Vec::new();
         let mut left = self.low;
-        while let Some(at) = self.kept.iter().position(|b| b.capacity <= left) {
-            let raw = self.kept.remove(at);
+        while left >= POOL_MIN {
+            let Some(raw) = self.pop_oldest_matching(left) else {
+                break;
+            };
             left -= raw.capacity;
-            self.bytes -= raw.capacity;
             out.push(raw);
         }
         self.low = self.bytes;
@@ -124,7 +174,11 @@ impl ReadBackPool {
     fn clear(&mut self) -> Vec<RawReadBack> {
         self.bytes = 0;
         self.low = 0;
-        std::mem::take(&mut self.kept)
+        let mut out = Vec::new();
+        for bucket in &mut self.buckets {
+            out.extend(bucket.drain(..).map(|(raw, _)| raw));
+        }
+        out
     }
 }
 
@@ -224,10 +278,12 @@ fn give_read_back(raw: RawReadBack) {
         crate::residency::critical_commit(),
         crate::residency::limited_host_ram(),
     );
-    let mut freed = Vec::new();
-    if let Some(rejected) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most) {
-        freed.push(rejected);
+    if most == 0 {
+        // Pool disabled or commit critical: drop directly without locking `READBACK_POOL`.
+        drop(raw);
+        return;
     }
+    let mut freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most);
     if crate::host::allocator_trim().is_some() {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
@@ -251,6 +307,7 @@ pub(crate) fn trim_read_backs() {
 /// window unless commit is critical, so active per-frame read-back buffers
 /// are not destroyed and recreated every second.
 pub(crate) fn sweep_read_backs() {
+    crate::fileback::sweep_pressure();
     if crate::residency::critical_commit() {
         trim_read_backs();
     } else {
@@ -317,34 +374,42 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
-    TRACKING.store(true, Ordering::Relaxed);
+    TRACKING.store(true, Ordering::Release);
     ticket
 }
 
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
+    if !TRACKING.load(Ordering::Acquire) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    tickets.retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            return false;
         }
         true
     });
+    if tickets.is_empty() {
+        TRACKING.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_owner(owner);
 }
 
 pub(crate) fn replaced(at: usize) {
     invalidate(|ticket| ticket.at == at);
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_at(at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).invalidate_range(at, end);
 }
 
 pub(crate) struct Target {
@@ -446,12 +511,265 @@ fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Ar
     Some(cache.entry(key).or_insert_with(|| built).clone())
 }
 
+/// Per-frame non-urgent readback byte budget under normal headroom (4 MiB).
+const FRAME_BUDGET_BYTES: u64 = 4 << 20;
+/// Per-frame non-urgent readback byte budget under memory pressure (2 MiB).
+const FRAME_BUDGET_BYTES_PRESSURED: u64 = 2 << 20;
+/// Per-frame non-urgent readback byte budget under critical commit (1 MiB).
+const FRAME_BUDGET_BYTES_CRITICAL: u64 = 1 << 20;
+/// Per-frame non-urgent readback op budget under normal headroom.
+const FRAME_BUDGET_OPS: u32 = 8;
+/// Per-frame non-urgent readback op budget under memory pressure.
+const FRAME_BUDGET_OPS_PRESSURED: u32 = 4;
+/// Per-frame non-urgent readback op budget under critical commit.
+const FRAME_BUDGET_OPS_CRITICAL: u32 = 2;
+/// Maximum deferred ranges remembered for next-frame fairness.
+const DEFERRED_RANGES_CAP: usize = 64;
+
+fn budget_override_mib() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_TEXBACK_BUDGET_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+/// Returns `(max_bytes, max_ops)` for non-urgent readbacks in one frame.
+/// `(0, 0)` disables pacing (unlimited, while still coalescing duplicates).
+fn frame_budget_for(override_mib: Option<u64>, pressured: bool, critical: bool) -> (u64, u32) {
+    if let Some(mib) = override_mib {
+        if mib == 0 {
+            return (0, 0);
+        }
+        let base = mib.saturating_mul(1 << 20);
+        return if critical {
+            ((base / 4).max(256 << 10), FRAME_BUDGET_OPS_CRITICAL)
+        } else if pressured {
+            ((base / 2).max(512 << 10), FRAME_BUDGET_OPS_PRESSURED)
+        } else {
+            (base, FRAME_BUDGET_OPS)
+        };
+    }
+    if critical {
+        (FRAME_BUDGET_BYTES_CRITICAL, FRAME_BUDGET_OPS_CRITICAL)
+    } else if pressured {
+        (FRAME_BUDGET_BYTES_PRESSURED, FRAME_BUDGET_OPS_PRESSURED)
+    } else {
+        (FRAME_BUDGET_BYTES, FRAME_BUDGET_OPS)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admit {
+    Allow(u64),
+    Coalesced,
+    Paced,
+}
+
+struct PendingReadback {
+    id: u64,
+    owner: usize,
+    at: usize,
+    end: usize,
+    frame: u64,
+    superseded_by: Option<u64>,
+    landed: bool,
+}
+
+/// Coalesces duplicate/overlapping pending texture readbacks and paces
+/// non-urgent readbacks within a bounded per-frame budget while allowing
+/// urgent CPU-sync readbacks to bypass pacing immediately.
+struct ReadbackPacer {
+    next_id: u64,
+    frame: u64,
+    frame_bytes: u64,
+    frame_ops: u32,
+    pending: Vec<PendingReadback>,
+    deferred_ranges: Vec<(usize, usize)>,
+}
+
+impl ReadbackPacer {
+    const fn new() -> Self {
+        Self {
+            next_id: 1,
+            frame: 0,
+            frame_bytes: 0,
+            frame_ops: 0,
+            pending: Vec::new(),
+            deferred_ranges: Vec::new(),
+        }
+    }
+
+    fn advance_frame(&mut self, frame: u64) {
+        if frame != self.frame {
+            self.frame = frame;
+            self.frame_bytes = 0;
+            self.frame_ops = 0;
+            self.prune_landed();
+        }
+    }
+
+    fn prune_landed(&mut self) {
+        let keep_targets: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|p| !p.landed)
+            .filter_map(|p| p.superseded_by)
+            .collect();
+        self.pending
+            .retain(|p| !p.landed || keep_targets.contains(&p.id));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit(
+        &mut self,
+        owner: usize,
+        at: usize,
+        end: usize,
+        bytes: u64,
+        frame: u64,
+        urgent: bool,
+        max_bytes: u64,
+        max_ops: u32,
+    ) -> Admit {
+        self.advance_frame(frame);
+
+        if !urgent {
+            // Coalesce duplicate or fully covered pending readbacks already in flight for this frame.
+            let covered = self.pending.iter().any(|p| {
+                !p.landed
+                    && p.frame == frame
+                    && ((p.owner == owner && p.at == at && p.end == end)
+                        || (p.at <= at && end <= p.end))
+            });
+            if covered {
+                return Admit::Coalesced;
+            }
+
+            let was_deferred = if let Some(pos) = self.deferred_ranges.iter().position(|&(a, e)| a == at && e == end) {
+                self.deferred_ranges.swap_remove(pos);
+                true
+            } else {
+                false
+            };
+
+            let over_budget = max_ops > 0
+                && self.frame_ops > 0
+                && (self.frame_ops >= max_ops
+                    || (max_bytes > 0 && self.frame_bytes.saturating_add(bytes) > max_bytes));
+            if over_budget && !was_deferred {
+                if self.deferred_ranges.len() < DEFERRED_RANGES_CAP
+                    && !self.deferred_ranges.iter().any(|&(a, e)| a == at && e == end)
+                {
+                    self.deferred_ranges.push((at, end));
+                }
+                return Admit::Paced;
+            }
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        for old in &mut self.pending {
+            if !old.landed && at <= old.at && old.end <= end {
+                old.superseded_by = Some(id);
+            }
+        }
+        self.pending.push(PendingReadback {
+            id,
+            owner,
+            at,
+            end,
+            frame,
+            superseded_by: None,
+            landed: false,
+        });
+        self.frame_ops = self.frame_ops.saturating_add(1);
+        self.frame_bytes = self.frame_bytes.saturating_add(bytes);
+        Admit::Allow(id)
+    }
+
+    fn should_land(&mut self, id: u64, urgent: bool) -> bool {
+        if id == 0 {
+            return true;
+        }
+        let superseded_by = match self.pending.iter().find(|p| p.id == id) {
+            Some(p) => p.superseded_by,
+            None => return true,
+        };
+        if !urgent
+            && let Some(newer_id) = superseded_by
+            && self.pending.iter().any(|p| p.id == newer_id && p.landed)
+        {
+            if let Some(entry) = self.pending.iter_mut().find(|p| p.id == id) {
+                entry.landed = true;
+            }
+            self.prune_landed();
+            return false;
+        }
+        true
+    }
+
+    fn mark_landed(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(entry) = self.pending.iter_mut().find(|p| p.id == id) {
+            entry.landed = true;
+        }
+        self.prune_landed();
+    }
+
+    fn finish(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let referenced_landed = self.pending.iter().any(|p| p.id == id && p.landed)
+            && self.pending.iter().any(|p| !p.landed && p.superseded_by == Some(id));
+        if !referenced_landed {
+            self.pending.retain(|p| p.id != id);
+            // Clear stale superseding links to an aborted/unlanded readback so older ones still land.
+            for p in &mut self.pending {
+                if p.superseded_by == Some(id) {
+                    p.superseded_by = None;
+                }
+            }
+        }
+    }
+
+    fn invalidate_owner(&mut self, owner: usize) {
+        self.pending.retain(|p| p.owner != owner);
+    }
+
+    fn invalidate_at(&mut self, at: usize) {
+        self.pending.retain(|p| p.at != at);
+        self.deferred_ranges.retain(|&(a, _)| a != at);
+    }
+
+    fn invalidate_range(&mut self, at: usize, end: usize) {
+        self.pending.retain(|p| !(at < p.end && p.at < end));
+        self.deferred_ranges.retain(|&(a, e)| !(at < e && a < end));
+    }
+}
+
+static PACER: Mutex<ReadbackPacer> = Mutex::new(ReadbackPacer::new());
+static COALESCED_RECORDS: AtomicU64 = AtomicU64::new(0);
+static PACED_RECORDS: AtomicU64 = AtomicU64::new(0);
+static COALESCED_LANDS: AtomicU64 = AtomicU64::new(0);
+
+fn pacer_finish(id: u64) {
+    if id != 0 {
+        PACER.lock().unwrap_or_else(|e| e.into_inner()).finish(id);
+    }
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ReadBack,
+    buffer: Option<ReadBack>,
     footprints: Arc<Footprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    pacer_id: u64,
 }
 
 impl Back {
@@ -459,8 +777,11 @@ impl Back {
         (self.ticket.at, self.ticket.end)
     }
 
-    pub(crate) fn recycle(self) {
-        self.buffer.recycle();
+    pub(crate) fn recycle(mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            buffer.recycle();
+        }
+        pacer_finish(std::mem::take(&mut self.pacer_id));
     }
 
     #[cfg(test)]
@@ -478,24 +799,30 @@ impl Back {
         })
         .expect("1x1 test layout");
         Self {
-            buffer: ReadBack(None),
+            buffer: Some(ReadBack(None)),
             footprints: Arc::new(Footprints { subresources: Vec::new(), mips: 1, total: 0 }),
             layout: tex.planes.into_iter().next().expect("single plane").layout,
             ticket: track(0, at, end),
+            pacer_id: 0,
         }
     }
 }
 
-fn record_texture(
+impl Drop for Back {
+    fn drop(&mut self) {
+        pacer_finish(std::mem::take(&mut self.pacer_id));
+    }
+}
+
+fn record_texture_with_footprints(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
+    footprints: Arc<Footprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    pacer_id: u64,
 ) -> Option<Back> {
-    // SAFETY: a live texture kept through the command list's state tracking.
-    let desc = unsafe { texture.GetDesc() };
-    let footprints = footprints_of(&host.device, &desc)?;
     let buffer = host.read_back(footprints.total)?;
     let raw_dst = buffer.resource();
     for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
@@ -514,24 +841,100 @@ fn record_texture(
         // SAFETY: an open list; the texture is in the copy-source state.
         { let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
-    Some(Back { buffer, footprints, layout, ticket })
+    Some(Back { buffer: Some(buffer), footprints, layout, ticket, pacer_id })
 }
 
-/// Records a host copy from a texture already in COPY_SOURCE.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+#[cfg(test)]
+fn record_texture(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    layout: victory_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+) -> Option<Back> {
+    // SAFETY: a live texture kept through the command list's state tracking.
+    let desc = unsafe { texture.GetDesc() };
+    let footprints = footprints_of(&host.device, &desc)?;
+    record_texture_with_footprints(host, list, texture, footprints, layout, ticket, 0)
+}
+
+fn record_with_urgency(list: &ID3D12GraphicsCommandList, target: Target, urgent: bool) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
     let host = crate::host::host()?;
-    record_texture(host, list, &target.copy.texture, target.layout, target.ticket)
+    // SAFETY: a live texture kept through the command list's state tracking.
+    let desc = unsafe { target.copy.texture.GetDesc() };
+    let footprints = footprints_of(&host.device, &desc)?;
+    let critical = crate::residency::critical_commit();
+    let pressured = critical || crate::residency::pressured() || crate::residency::host_room_low();
+    let (max_bytes, max_ops) = frame_budget_for(budget_override_mib(), pressured, critical);
+    let frame = crate::frame::current();
+    let pacer_id = match PACER.lock().unwrap_or_else(|e| e.into_inner()).admit(
+        target.ticket.owner,
+        target.ticket.at,
+        target.ticket.end,
+        footprints.total,
+        frame,
+        urgent,
+        max_bytes,
+        max_ops,
+    ) {
+        Admit::Allow(id) => id,
+        Admit::Coalesced => {
+            let n = COALESCED_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::debug!(coalesced = n, "coalesced duplicate pending texture readback");
+            }
+            return None;
+        }
+        Admit::Paced => {
+            let n = PACED_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::debug!(paced = n, frame, "paced non-urgent texture readback past frame budget");
+            }
+            return None;
+        }
+    };
+    let Some(back) = record_texture_with_footprints(
+        host,
+        list,
+        &target.copy.texture,
+        footprints,
+        target.layout,
+        target.ticket,
+        pacer_id,
+    ) else {
+        pacer_finish(pacer_id);
+        return None;
+    };
+    Some(back)
+}
+
+/// Records a host copy from a texture already in COPY_SOURCE (subject to
+/// pending-readback coalescing and per-frame non-urgent pacing).
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+    record_with_urgency(list, target, false)
+}
+
+/// Records an urgent host copy when a CPU read forces a sync, bypassing
+/// non-urgent coalescing and per-frame pacing.
+#[allow(dead_code)]
+pub(crate) fn record_urgent(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+    record_with_urgency(list, target, true)
 }
 
 std::thread_local! {
     static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TILED_PREV: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    TILED.with(|cell| {
+fn with_scratch<R>(
+    tls: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    tls.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
             if scratch.len() < size {
                 scratch.resize(size, 0);
@@ -548,12 +951,18 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    with_scratch(&TILED, size, f)
+}
+
 const PAGE_BYTES: usize = 4096;
 
-/// VICTORY_TEXBACK_FULL_OVERWRITE=1 skips the old title bytes only when
-/// a single addressable subresource covers the whole allocation.
+/// Skips reading the old title bytes when a single addressable subresource
+/// covers the whole allocation (`VICTORY_TEXBACK_FULL_OVERWRITE`, on by
+/// default; `0` restores the full read-before-write path).
 fn skip_old_pixels() -> bool {
-    crate::asked_for!("VICTORY_TEXBACK_FULL_OVERWRITE")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_FULL_OVERWRITE").is_none_or(|v| v != "0"))
 }
 
 fn full_overwrite(layout: &victory_formats::texture::Layout, subresources: usize, size: usize) -> bool {
@@ -575,10 +984,9 @@ fn full_overwrite(layout: &victory_formats::texture::Layout, subresources: usize
 /// Under the mapping guard, use the existing full read for partial layouts
 /// and software views. A full native overwrite only needs one safe read
 /// per page to retain the previous mapping check.
-fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> {
-    let size = tiled.len();
-    if !overwrite || size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
-        return crate::host::read_into(at as *const u8, tiled).then_some(0);
+fn probe_readable_pages(at: usize, size: usize) -> Option<usize> {
+    if size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
+        return None;
     }
     let end = at.checked_add(size)?;
     if crate::watch::soft().is_none() {
@@ -595,14 +1003,151 @@ fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> 
     readable.then_some(size - probes)
 }
 
+fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> {
+    let size = tiled.len();
+    if !overwrite || size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
+        return crate::host::read_into(at as *const u8, tiled).then_some(0);
+    }
+    probe_readable_pages(at, size)
+}
+
+/// Returns `(from, to)` byte bounds of the differing range between equal-length
+/// slices `a` and `b`, or `(0, 0)` when all bytes match.
+fn diff_bytes_range(a: &[u8], b: &[u8]) -> (usize, usize) {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let first = first_diff_byte(a, b);
+    let Some(from) = first else {
+        return (0, 0);
+    };
+    let to = last_diff_byte_end(a, b, from);
+    (from, to)
+}
+
+fn first_diff_byte(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { first_diff_byte_avx2(a, b) };
+    }
+    let mut i = 0;
+    while i + 8 <= a.len() {
+        let x = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap_or([0; 8]));
+        let y = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap_or([0; 8]));
+        if x != y {
+            return (i..i + 8).find(|&k| a[k] != b[k]);
+        }
+        i += 8;
+    }
+    (i..a.len()).find(|&k| a[k] != b[k])
+}
+
+fn last_diff_byte_end(a: &[u8], b: &[u8], from: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { last_diff_byte_end_avx2(a, b, from) };
+    }
+    let mut end = a.len();
+    while end >= from + 8 {
+        let i = end - 8;
+        let x = u64::from_ne_bytes(a[i..end].try_into().unwrap_or([0; 8]));
+        let y = u64::from_ne_bytes(b[i..end].try_into().unwrap_or([0; 8]));
+        if x != y {
+            return (i..end).rev().find(|&k| a[k] != b[k]).map_or(from + 1, |k| k + 1);
+        }
+        end = i;
+    }
+    (from..end).rev().find(|&k| a[k] != b[k]).map_or(from + 1, |k| k + 1)
+}
+
+#[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn first_diff_byte_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let len = a.len();
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let eq = unsafe {
+            let x = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+            let y = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32
+        };
+        let diff = !eq;
+        if diff != 0 {
+            return Some(i + diff.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    (i..len).find(|&k| a[k] != b[k])
+}
+
+#[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn last_diff_byte_end_avx2(a: &[u8], b: &[u8], from: usize) -> usize {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut end = a.len();
+    while end >= from + 32 {
+        let i = end - 32;
+        // SAFETY: `i + 32 <= a.len()`.
+        let eq = unsafe {
+            let x = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+            let y = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32
+        };
+        let diff = !eq;
+        if diff != 0 {
+            return i + (32 - diff.leading_zeros() as usize);
+        }
+        end = i;
+    }
+    (from..end).rev().find(|&k| a[k] != b[k]).map_or(from + 1, |k| k + 1)
+}
+
 static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn tile_subresources(
+    back: &Back,
+    data: *const u8,
+    capacity: usize,
+    dst: &mut [u8],
+) -> bool {
+    for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
+        let mips = back.footprints.mips;
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * (*rows as usize) * (f.Depth as usize);
+        let offset = footprint.Offset as usize;
+        if offset.saturating_add(len) > capacity {
+            return false;
+        }
+        // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+        // `capacity` bytes, written by the GPU list whose fence has completed.
+        let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
+        if let Err(e) = back.layout.tile(dst, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            return false;
+        }
+    }
+    true
+}
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -610,58 +1155,139 @@ pub(crate) fn land(back: &Back) {
         }
         return;
     }
+    if back.pacer_id != 0
+        && !PACER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_land(back.pacer_id, false)
+    {
+        COALESCED_LANDS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     let (at, end) = back.range();
     let size = end - at;
-    let data = back.buffer.data();
-    let capacity = back.buffer.capacity() as usize;
+    let data = buffer.data();
+    let capacity = buffer.capacity() as usize;
     let compare = same();
     let overwrite = !compare && skip_old_pixels() && full_overwrite(&back.layout, back.footprints.subresources.len(), size);
-    let landed = with_tiled_scratch(size, |tiled| {
-        // Keep bytes outside the copied subresource or needed for comparison.
-        let Some(saved) = read_previous(at, tiled, overwrite) else { return false };
-        let title = compare.then(|| tiled.to_vec());
-        for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
-            let mips = back.footprints.mips;
-            let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+    // Zero-scratch fast path for tightly packed linear 2D full overwrites.
+    let direct_linear = overwrite
+        && back.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+        && back.footprints.subresources.len() == 1
+        && back.layout.mips.first().is_some_and(|mip| {
+            let (footprint, rows) = &back.footprints.subresources[0];
             let f = footprint.Footprint;
+            let row_bytes = (mip.width as usize).saturating_mul(back.layout.desc.element_bytes as usize);
             let pitch = f.RowPitch as usize;
-            let len = pitch * (*rows as usize) * (f.Depth as usize);
             let offset = footprint.Offset as usize;
-            if offset.saturating_add(len) > capacity {
+            pitch == row_bytes
+                && *rows == mip.height
+                && f.Depth == 1
+                && pitch.saturating_mul(*rows as usize) == size
+                && offset.saturating_add(size) <= capacity
+        });
+    let landed = if overwrite && !direct_linear {
+        // Tile into thread-local scratch outside `TICKETS.lock()` to avoid stalling
+        // concurrent ticket invalidations and registrations during CPU swizzling.
+        with_tiled_scratch(size, |tiled| {
+            if !tile_subresources(back, data, capacity, tiled) {
                 return false;
             }
-            // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
-            // `capacity` bytes, written by the GPU list whose fence has completed.
-            let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
-            if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+                if skipped.is_power_of_two() {
+                    tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+                }
                 return false;
             }
+            let saved = if let Some(saved) = probe_readable_pages(at, size) {
+                saved
+            } else if size > 0 {
+                // Fallback page readability check when safecopy is off or soft views exist.
+                let mut probe = vec![0u8; size];
+                if !crate::host::read_into(at as *const u8, &mut probe) {
+                    return false;
+                }
+                0
+            } else {
+                0
+            };
+            if size > 0 {
+                crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+            }
+            if saved != 0 {
+                OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
+            }
+            PUT.fetch_add(size as u64, Ordering::Relaxed);
+            true
+        })
+    } else {
+        let _mapping = crate::watch::title_memory_reading();
+        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if !back.ticket.valid.load(Ordering::Acquire) {
+            let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped.is_power_of_two() {
+                tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+            }
+            return;
         }
-        // With `same`: only from the first to the last byte that differs from
-        // title memory, and nothing when none does.
-        let (from, to) = match &title {
-            Some(title) => match tiled.iter().zip(title).position(|(a, b)| a != b) {
-                Some(first) => (first, size - tiled.iter().zip(title).rev().position(|(a, b)| a != b).unwrap_or(0)),
-                None => (0, 0),
-            },
-            None => (0, size),
-        };
-        if to > from {
-            crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+        if direct_linear {
+            if let Some(saved) = probe_readable_pages(at, size) {
+                let offset = back.footprints.subresources[0].0.Offset as usize;
+                // SAFETY: `offset + size <= capacity` checked above; persistently mapped readback buffer.
+                crate::host::copy_mapped(at as *mut u8, unsafe { data.add(offset) }, size, true);
+                if saved != 0 {
+                    OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
+                }
+                PUT.fetch_add(size as u64, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            with_tiled_scratch(size, |tiled| {
+                // Keep bytes outside the copied subresource or needed for comparison.
+                let Some(saved) = read_previous(at, tiled, overwrite) else { return false };
+                let range = if compare {
+                    with_scratch(&TILED_PREV, size, |prev| {
+                        prev.copy_from_slice(tiled);
+                        if !tile_subresources(back, data, capacity, tiled) {
+                            return None;
+                        }
+                        Some(diff_bytes_range(tiled, prev))
+                    })
+                } else if tile_subresources(back, data, capacity, tiled) {
+                    Some((0, size))
+                } else {
+                    None
+                };
+                let Some((from, to)) = range else {
+                    return false;
+                };
+                if to > from {
+                    crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+                }
+                if saved != 0 {
+                    OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
+                }
+                PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
+                if to == from {
+                    SAME.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            })
         }
-        if saved != 0 {
-            OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
-        }
-        PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
-        if to == from {
-            SAME.fetch_add(1, Ordering::Relaxed);
-        }
-        true
-    });
+    };
     if !landed {
         return;
+    }
+    if back.pacer_id != 0 {
+        PACER.lock().unwrap_or_else(|e| e.into_inner()).mark_landed(back.pacer_id);
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
@@ -784,6 +1410,7 @@ mod tests {
         let desc = Desc {
             dimension: Dimension::Tex2d, width: 256, height: 256,
             depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S,
+            pitch_override: 0,
         };
         let full = Layout::new(&desc).unwrap();
         let padded = Layout::new(&Desc { width: 255, ..desc }).unwrap();
@@ -1178,5 +1805,147 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn diff_bytes_range_matches_bytewise_across_sizes_and_offsets() {
+        let reference = |a: &[u8], b: &[u8]| -> (usize, usize) {
+            match a.iter().zip(b).position(|(x, y)| x != y) {
+                Some(first) => (first, a.len() - a.iter().zip(b).rev().position(|(x, y)| x != y).unwrap_or(0)),
+                None => (0, 0),
+            }
+        };
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 64, 127, 128, 4096] {
+            let a: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(29) ^ 0xa5) as u8).collect();
+            let mut b = a.clone();
+            assert_eq!(diff_bytes_range(&a, &b), (0, 0));
+            if len == 0 {
+                continue;
+            }
+            for &(lo, hi) in &[(0, 0), (len / 2, len / 2), (len - 1, len - 1), (0, len - 1), (len / 4, (len * 3) / 4)] {
+                b[lo] ^= 0x55;
+                b[hi] ^= 0xaa;
+                assert_eq!(diff_bytes_range(&a, &b), reference(&a, &b), "len={len} lo={lo} hi={hi}");
+                b[lo] = a[lo];
+                b[hi] = a[hi];
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_index_and_ticket_pruning_behave_cleanly() {
+        assert_eq!(bucket_index(0), None);
+        assert_eq!(bucket_index(2048), None);
+        assert_eq!(bucket_index(4095), None);
+        assert_eq!(bucket_index(4096), Some(0));
+        assert_eq!(bucket_index(8192), Some(1));
+        assert_eq!(bucket_index(4097), None);
+        assert_eq!(bucket_index(512 << 10), Some(7));
+        assert_eq!(bucket_index(64 << 20), Some(14));
+
+        // Verify invalidated tickets are immediately pruned and TRACKING resets when none remain.
+        let t = track(0x1234_5678, 0x9000_0000, 0x9001_0000);
+        assert!(t.valid.load(Ordering::Acquire));
+        released(0x1234_5678);
+        assert!(!t.valid.load(Ordering::Acquire));
+        let still_present = TICKETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|cand| cand.owner == 0x1234_5678);
+        assert!(!still_present, "invalidated ticket should be pruned immediately");
+    }
+
+    #[test]
+    fn pacer_coalesces_duplicate_and_covered_pending_readbacks() {
+        let mut pacer = ReadbackPacer::new();
+        let (max_b, max_ops) = frame_budget_for(None, false, false);
+
+        // First readback for [0x1000, 0x3000) in frame 10 is admitted.
+        let Admit::Allow(id1) = pacer.admit(1, 0x1000, 0x3000, 512 << 10, 10, false, max_b, max_ops) else {
+            panic!("first readback must be admitted");
+        };
+        // Exact duplicate in the same frame is coalesced.
+        assert_eq!(
+            pacer.admit(1, 0x1000, 0x3000, 512 << 10, 10, false, max_b, max_ops),
+            Admit::Coalesced
+        );
+        // Sub-range covered by the pending readback in the same frame is also coalesced.
+        assert_eq!(
+            pacer.admit(2, 0x1400, 0x2000, 256 << 10, 10, false, max_b, max_ops),
+            Admit::Coalesced
+        );
+        // Urgent CPU-sync readback bypasses coalescing and supersedes the older pending entry.
+        let Admit::Allow(id2) = pacer.admit(1, 0x1000, 0x3000, 512 << 10, 10, true, max_b, max_ops) else {
+            panic!("urgent readback must bypass coalescing");
+        };
+        assert_ne!(id1, id2);
+
+        // If the newer urgent readback lands first, the superseded older one is skipped on land.
+        assert!(pacer.should_land(id2, false));
+        pacer.mark_landed(id2);
+        assert!(!pacer.should_land(id1, false), "superseded older readback must not overwrite newer landed pixels");
+        pacer.finish(id1);
+        pacer.finish(id2);
+
+        // Once finished/invalidated, a new readback for the same range is admitted again.
+        assert!(matches!(
+            pacer.admit(1, 0x1000, 0x3000, 512 << 10, 10, false, max_b, max_ops),
+            Admit::Allow(_)
+        ));
+    }
+
+    #[test]
+    fn pacer_enforces_frame_budget_preserves_urgent_and_fairly_admits_deferred() {
+        let mut pacer = ReadbackPacer::new();
+        let (max_b, max_ops) = frame_budget_for(None, true, false);
+        assert_eq!((max_b, max_ops), (FRAME_BUDGET_BYTES_PRESSURED, FRAME_BUDGET_OPS_PRESSURED));
+
+        // Admit up to the 2 MiB pressured budget (4 x 512 KiB).
+        for i in 0..4usize {
+            let base = 0x10000 + i * 0x1000;
+            assert!(matches!(
+                pacer.admit(i + 1, base, base + 0x1000, 512 << 10, 20, false, max_b, max_ops),
+                Admit::Allow(_)
+            ));
+        }
+        // 5th non-urgent readback in the same frame is paced.
+        assert_eq!(
+            pacer.admit(99, 0x90000, 0x91000, 512 << 10, 20, false, max_b, max_ops),
+            Admit::Paced
+        );
+        // Urgent readback still bypasses the frame budget when CPU forces a sync.
+        assert!(matches!(
+            pacer.admit(100, 0xa0000, 0xa1000, 512 << 10, 20, true, max_b, max_ops),
+            Admit::Allow(_)
+        ));
+
+        // On the next frame, budget resets and the previously deferred range is admitted even after filling budget.
+        for i in 0..4usize {
+            let base = 0x20000 + i * 0x1000;
+            assert!(matches!(
+                pacer.admit(i + 10, base, base + 0x1000, 512 << 10, 21, false, max_b, max_ops),
+                Admit::Allow(_)
+            ));
+        }
+        assert!(
+            matches!(
+                pacer.admit(99, 0x90000, 0x91000, 512 << 10, 21, false, max_b, max_ops),
+                Admit::Allow(_)
+            ),
+            "previously paced range must be admitted on the next frame without starvation"
+        );
+    }
+
+    #[test]
+    fn frame_budget_tightens_under_pressure_and_honors_override() {
+        assert_eq!(frame_budget_for(None, false, false), (FRAME_BUDGET_BYTES, FRAME_BUDGET_OPS));
+        assert_eq!(frame_budget_for(None, true, false), (FRAME_BUDGET_BYTES_PRESSURED, FRAME_BUDGET_OPS_PRESSURED));
+        assert_eq!(frame_budget_for(None, true, true), (FRAME_BUDGET_BYTES_CRITICAL, FRAME_BUDGET_OPS_CRITICAL));
+        assert_eq!(frame_budget_for(Some(0), true, true), (0, 0));
+        assert_eq!(frame_budget_for(Some(8), false, false), (8 << 20, FRAME_BUDGET_OPS));
+        assert_eq!(frame_budget_for(Some(8), true, false), (4 << 20, FRAME_BUDGET_OPS_PRESSURED));
+        assert_eq!(frame_budget_for(Some(8), true, true), (2 << 20, FRAME_BUDGET_OPS_CRITICAL));
     }
 }

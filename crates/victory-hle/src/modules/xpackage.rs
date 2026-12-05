@@ -58,10 +58,11 @@ fn package_bytes() -> u64 {
         };
         entries
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
+            .map(|e| match e.file_type() {
+                Ok(ft) if ft.is_symlink() => 0,
+                Ok(ft) if ft.is_dir() => size(&e.path()),
+                Ok(ft) if ft.is_file() => e.metadata().map_or(0, |m| m.len()),
+                _ => 0,
             })
             .sum()
     }
@@ -263,10 +264,27 @@ extern "system" fn estimate_download(
 extern "system" fn uninstall_chunks(
     _: This,
     id: *const c_char,
-    _count: u32,
-    _selectors: *const c_void,
+    count: u32,
+    selectors: *const c_void,
 ) -> HRESULT {
-    if is_ours(id) { S_OK } else { NO_PACKAGE }
+    if !is_ours(id) {
+        return NO_PACKAGE;
+    }
+    if count > 0 {
+        if selectors.is_null() {
+            return xasync::E_INVALIDARG;
+        }
+        // Each `XPackageChunkSelector` starts with a `u32` type tag (3 = Id, disallowed for uninstall)
+        // in a 16-byte struct (type: u32, pad: u32, union: 8 bytes).
+        for i in 0..count as usize {
+            // SAFETY: `selectors` is non-null and holds `count` 16-byte selectors.
+            let kind = unsafe { selectors.cast::<u8>().add(i * 16).cast::<u32>().read_unaligned() };
+            if kind == 3 {
+                return xasync::E_INVALIDARG;
+            }
+        }
+    }
+    S_OK
 }
 
 /// Mount handles only come from mounting another package, and there is
@@ -335,7 +353,10 @@ extern "system" fn enumerate(
     context: *mut c_void,
     callback: *const c_void,
 ) -> HRESULT {
-    if kind != 0 || callback.is_null() {
+    if callback.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    if kind != 0 {
         tracing::debug!(kind, "packages enumerated: none");
         return S_OK;
     }
@@ -435,7 +456,7 @@ pub struct WriteStats {
 /// Writes are not metered here: nothing written, a budget nothing reaches,
 /// over an interval that is not zero (titles divide by it).
 extern "system" fn write_stats(_: This, out: *mut WriteStats) -> HRESULT {
-    put(out, WriteStats { interval: 300, budget: 1 << 40, elapsed: 0, bytes_written: 0 })
+    put(out, WriteStats { interval: 300_000, budget: 1 << 40, elapsed: 0, bytes_written: 0 })
 }
 
 /// No UWP app is installed beside the game.
@@ -449,8 +470,11 @@ extern "system" fn enumerate_features(
     _: This,
     id: *const c_char,
     _context: *mut c_void,
-    _callback: *const c_void,
+    callback: *const c_void,
 ) -> HRESULT {
+    if callback.is_null() {
+        return xasync::E_INVALIDARG;
+    }
     if is_ours(id) { S_OK } else { NO_PACKAGE }
 }
 

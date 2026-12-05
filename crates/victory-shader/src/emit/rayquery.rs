@@ -1255,13 +1255,21 @@ fn analyze_bvh64_structure(
         .iter()
         .map(|&r| bvh_inst.read(Reg::V(r)).ok_or_else(|| format!("missing v{r} read")))
         .collect::<Result<_, _>>()?;
-    let bvh_res: [Value; 4] = [0, 1, 2, 3]
-        .map(|k| bvh_inst.write(Reg::V(bvh_dst_reg + k)).ok_or("missing bvh dst"))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|s| s.to_owned())?
-        .try_into()
-        .unwrap();
+    let bvh_res: [Value; 4] = [
+        bvh_inst.write(Reg::V(bvh_dst_reg)).ok_or("missing bvh dst")?,
+        bvh_dst_reg
+            .checked_add(1)
+            .and_then(|r| bvh_inst.write(Reg::V(r)))
+            .ok_or("missing bvh dst")?,
+        bvh_dst_reg
+            .checked_add(2)
+            .and_then(|r| bvh_inst.write(Reg::V(r)))
+            .ok_or("missing bvh dst")?,
+        bvh_dst_reg
+            .checked_add(3)
+            .and_then(|r| bvh_inst.write(Reg::V(r)))
+            .ok_or("missing bvh dst")?,
+    ];
 
     // Trace `tmax`, `origin`, `dir` back to `header` PHIs (or pre-loop invariants).
     let (tmax_val, tmax_is_phi) = ir
@@ -1460,7 +1468,7 @@ fn analyze_bvh32_structure(
         .iter()
         .map(|&(b, _)| b)
         .max_by_key(|&b| ir.rpo[b])
-        .unwrap();
+        .ok_or("outer bvh32 loop has no exit edge")?;
 
     // 3. Extract outer (11 addr VGPRs + 4 rsrc SGPRs) and inner `image_bvh_intersect_ray` operands.
     let outer_inst = ir.inst(outer_bvh);
@@ -1490,13 +1498,21 @@ fn analyze_bvh32_structure(
     let Operand::Vector { reg: inner_dst_reg, .. } = *inner_data else {
         return Err("inner bvh32 result is not vector".to_owned());
     };
-    let inner_bvh_res: [Value; 4] = [0, 1, 2, 3]
-        .map(|k| inner_inst.write(Reg::V(inner_dst_reg + k)).ok_or("missing inner bvh32 dst"))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|s| s.to_owned())?
-        .try_into()
-        .unwrap();
+    let inner_bvh_res: [Value; 4] = [
+        inner_inst.write(Reg::V(inner_dst_reg)).ok_or("missing inner bvh32 dst")?,
+        inner_dst_reg
+            .checked_add(1)
+            .and_then(|r| inner_inst.write(Reg::V(r)))
+            .ok_or("missing inner bvh32 dst")?,
+        inner_dst_reg
+            .checked_add(2)
+            .and_then(|r| inner_inst.write(Reg::V(r)))
+            .ok_or("missing inner bvh32 dst")?,
+        inner_dst_reg
+            .checked_add(3)
+            .and_then(|r| inner_inst.write(Reg::V(r)))
+            .ok_or("missing inner bvh32 dst")?,
+    ];
     let mut inner_addr_regs = Vec::new();
     for a in inner_addr_ops {
         if let Operand::Vector { reg, dwords } = *a {
@@ -2314,13 +2330,18 @@ fn find_leaf_fetch_info(
     let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = load_inst.fields else {
         return Err("leaf global_load_dwordx4 has non-vector dst".to_owned());
     };
-    let inst_dwords: [Value; 4] = [0, 1, 2, 3]
-        .map(|k| load_inst.write(Reg::V(reg + k)).ok_or("missing dwordx4 dst"))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|s| s.to_owned())?
-        .try_into()
-        .unwrap();
+    let inst_dwords: [Value; 4] = [
+        load_inst.write(Reg::V(reg)).ok_or("missing dwordx4 dst")?,
+        reg.checked_add(1)
+            .and_then(|r| load_inst.write(Reg::V(r)))
+            .ok_or("missing dwordx4 dst")?,
+        reg.checked_add(2)
+            .and_then(|r| load_inst.write(Reg::V(r)))
+            .ok_or("missing dwordx4 dst")?,
+        reg.checked_add(3)
+            .and_then(|r| load_inst.write(Reg::V(r)))
+            .ok_or("missing dwordx4 dst")?,
+    ];
 
     // In the same block as `load_site`, find `v_cmp_eq_u32 is_inst, 6, v_kind`
     // and the two `v_cndmask_b32` writing `cur_inst` (when true) and `cur_tri` (when false)!
@@ -2573,32 +2594,31 @@ fn find_instance_block_info_bvh32(
                     break 'mask_search;
                 }
                 // `s_lshr_b32 dst, dw0, shift` where `shift in 24..=31` (e.g. `s_lshr_b32 s0, s0, 30; s_and_b32 s0, 1, s0`)!
-                "s_lshr_b32"
-                    if src.len() >= 2
-                        && read_op(inst, &src[0]) == Some(dw0)
-                        && const_u32(&src[1]).is_some_and(|s| (24..=31).contains(&s)) =>
-                {
-                    let shift = const_u32(&src[1]).unwrap();
-                    let mut m = 1u32 << (shift - 24);
-                    // Check if shifted value is masked by a multi-bit constant (e.g. `s_and_b32 ..., k`)!
-                    if let Some(w) = primary_write(inst)
-                        && let Some(wuses) = ir.inst_uses.get(&w)
+                "s_lshr_b32" if src.len() >= 2 && read_op(inst, &src[0]) == Some(dw0) => {
+                    if let Some(shift) = const_u32(&src[1])
+                        && (24..=31).contains(&shift)
                     {
-                        for &wu in wuses {
-                            let wui = ir.inst(wu);
-                            if wui.name() == "s_and_b32"
-                                && let Fields::Sop { src: ws, .. } = &wui.fields
-                                && ws.len() >= 2
-                                && let Some(k) = const_u32(&ws[0]).or_else(|| const_u32(&ws[1]))
-                            {
-                                m = (k << (shift - 24)) & 0xff;
-                                break;
+                        let mut m = 1u32 << (shift - 24);
+                        // Check if shifted value is masked by a multi-bit constant (e.g. `s_and_b32 ..., k`)!
+                        if let Some(w) = primary_write(inst)
+                            && let Some(wuses) = ir.inst_uses.get(&w)
+                        {
+                            for &wu in wuses {
+                                let wui = ir.inst(wu);
+                                if wui.name() == "s_and_b32"
+                                    && let Fields::Sop { src: ws, .. } = &wui.fields
+                                    && ws.len() >= 2
+                                    && let Some(k) = const_u32(&ws[0]).or_else(|| const_u32(&ws[1]))
+                                {
+                                    m = (k << (shift - 24)) & 0xff;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if m != 0 {
-                        mask = Some(InstanceMask::Const(m as u8));
-                        break 'mask_search;
+                        if m != 0 {
+                            mask = Some(InstanceMask::Const(m as u8));
+                            break 'mask_search;
+                        }
                     }
                 }
                 "s_bfe_u32" if src.len() >= 2 && read_op(inst, &src[0]) == Some(dw0) => {
@@ -2689,19 +2709,27 @@ fn extract_cull_opacity_from_bfi60(
     let bfi_site = bfi_site.ok_or("cannot find v_bfi_b32(..., 60, ...) in instance block")?;
     let bfi_inst = ir.inst(bfi_site);
     let Fields::Valu(bfi_v) = &bfi_inst.fields else {
-        unreachable!()
+        return Err("v_bfi_b32 has non-VALU fields".to_owned());
     };
     let flags_bfi_val = primary_write(bfi_inst).ok_or("missing bfi dst")?;
-    let shl2_val = read_op(bfi_inst, &bfi_v.src[1]).ok_or("missing bfi src1")?;
+    let shl2_val = bfi_v
+        .src
+        .get(1)
+        .and_then(|op| read_op(bfi_inst, op))
+        .ok_or("missing bfi src1")?;
     let shl2_site = *ir.def_inst.get(&shl2_val).ok_or("no def for bfi src1")?;
     let shl2_inst = ir.inst(shl2_site);
     if shl2_inst.name() != "v_lshlrev_b32" {
         return Err(format!("expected v_lshlrev_b32 feeding bfi 60, got {}", shl2_inst.name()));
     }
     let Fields::Valu(shl2_v) = &shl2_inst.fields else {
-        unreachable!()
+        return Err("v_lshlrev_b32 has non-VALU fields".to_owned());
     };
-    let packed_val = read_op(shl2_inst, &shl2_v.src[1]).ok_or("missing shl2 src1")?;
+    let packed_val = shl2_v
+        .src
+        .get(1)
+        .and_then(|op| read_op(shl2_inst, op))
+        .ok_or("missing shl2 src1")?;
     let packed_site = *ir.def_inst.get(&packed_val).ok_or("no def for packed flags")?;
     let packed_inst = ir.inst(packed_site);
 
@@ -2793,8 +2821,11 @@ fn extract_cull_opacity_from_bfi60(
         return Err(format!("expected v_mul_i32_i24 for cull, got {}", cull_inst.name()));
     }
     let Fields::Valu(cv) = &cull_inst.fields else {
-        unreachable!()
+        return Err("v_mul_i32_i24 has non-VALU fields".to_owned());
     };
+    if cv.src.len() < 2 {
+        return Err("v_mul_i32_i24 has fewer than 2 sources".to_owned());
+    }
     let cull_flags = if let Some(k) = const_u32(&cv.src[0]).or_else(|| const_u32(&cv.src[1])) {
         match k as i32 {
             0 => ray_flag::NONE,
@@ -3125,7 +3156,7 @@ fn find_triangle_hit_info(
     //     Detect `RAY_FLAG_CULL_NON_OPAQUE` / `CULL_OPAQUE` (when `tri_block` is
     //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1` as in
     //     `CS_ComputeClosestDepth`), and trace which header PHIs are updated!
-    if nonop_idx.is_none() {
+    let Some(ni) = nonop_idx else {
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
         let check_blks: Vec<usize> = std::iter::once(tri_block)
@@ -3220,10 +3251,9 @@ fn find_triangle_hit_info(
             flags_phi,
             hit_and_cb_blocks,
         });
-    }
+    };
 
     // 7e. Non-opaque callback exists at `(search_blk, ni)`!
-    let ni = nonop_idx.unwrap();
     let (cb_kind, tri_merge_block, cb_inst_sites) =
         extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
 

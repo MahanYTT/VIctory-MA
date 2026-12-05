@@ -143,6 +143,8 @@ pub struct Desc {
     pub block: u32,
     pub samples: u32,
     pub swizzle: Swizzle,
+    /// Optional row pitch override in bytes for single-mip linear layouts (0 = default).
+    pub pitch_override: u32,
 }
 
 /// Elements along one side of mip `mip`, as data and copies see it: texels
@@ -710,7 +712,19 @@ impl Layout {
             && (d.dimension != Dimension::Tex1d || (d.height == 1 && d.block == 1))
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
-        if !valid {
+        let pitch_ok = if d.pitch_override == 0 {
+            true
+        } else {
+            let align = 256 / d.element_bytes;
+            let min_pitch_bytes = padded_dim(d.width, 0, d.block)
+                .next_multiple_of(align)
+                .saturating_mul(d.element_bytes);
+            d.swizzle == Swizzle::LINEAR
+                && d.mips == 1
+                && d.pitch_override.is_multiple_of(256)
+                && d.pitch_override >= min_pitch_bytes
+        };
+        if !valid || !pitch_ok {
             return Err(Error::Invalid);
         }
         if block_log2 == 0 {
@@ -730,7 +744,11 @@ impl Layout {
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
-            let pitch = padded_dim(d.width, i, d.block).next_multiple_of(align);
+            let pitch = if i == 0 && d.pitch_override != 0 {
+                d.pitch_override / d.element_bytes
+            } else {
+                padded_dim(d.width, i, d.block).next_multiple_of(align)
+            };
             mips.push(Mip {
                 width: dim(d.width, i, d.block),
                 height: dim(d.height, i, d.block),
@@ -846,7 +864,11 @@ impl Layout {
                 }
                 let pitch = w.next_multiple_of(block[0]);
                 let rows = h.next_multiple_of(block[1]);
-                let depth = mip_depth(i).next_multiple_of(block[2]);
+                let depth = if thick {
+                    mip_depth(i).next_multiple_of(block[2])
+                } else {
+                    slices
+                };
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
                 sizes[i as usize] = one * u64::from(block[2]);
@@ -899,6 +921,8 @@ impl Layout {
                     rows,
                     depth_pitch: if thick {
                         mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
+                    } else if three_d {
+                        slices
                     } else {
                         1
                     },
@@ -1067,7 +1091,11 @@ impl Layout {
         } else {
             slice
         };
-        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+        if first >= self.slices
+            || !self.addressable()
+            || self.xor.is_some()
+            || self.size > u64::from(u32::MAX >> 1)
+        {
             return None;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1590,6 +1618,8 @@ pub fn format(dxgi: u32) -> Option<Format> {
 pub const ALLOW_RENDER_TARGET: u32 = 1;
 /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` (`XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL`).
 pub const ALLOW_DEPTH_STENCIL: u32 = 2;
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (`XG12_RESOURCE_MISC_ALLOW_UNORDERED_ACCESS`).
+pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// `XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`: 64 KiB tiles in a swizzle of
 /// the driver's choosing, how a reserved (tiled) resource is described
@@ -1621,9 +1651,14 @@ pub fn layout_swizzle(dimension: Dimension, layout: u32, flags: u32) -> Option<S
     Some(match layout {
         0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
         0 if flags & ALLOW_DEPTH_STENCIL != 0 => Swizzle::SW_64KB_Z_X,
-        0 if flags & ALLOW_RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        0 if flags & (ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS) != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
+        LAYOUT_64KB_UNDEFINED
+            if dimension == Dimension::Tex2d && flags & ALLOW_DEPTH_STENCIL != 0 =>
+        {
+            Swizzle::SW_64KB_Z_X
+        }
         LAYOUT_64KB_UNDEFINED | LAYOUT_64KB_STANDARD
             if dimension != Dimension::Tex1d && flags & ALLOW_DEPTH_STENCIL == 0 =>
         {
@@ -1677,7 +1712,14 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
+        Self::new_with_pitch(desc, 0)
+    }
+
+    pub fn new_with_pitch(desc: &TextureDesc, pitch_override: u32) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
+        if f.stencil && pitch_override != 0 {
+            return Err(Error::Invalid);
+        }
         let depth3d = if desc.dimension == Dimension::Tex3d {
             desc.depth_or_array
         } else {
@@ -1687,7 +1729,7 @@ impl Texture {
             0 => 32 - desc.width.max(desc.height).max(depth3d).max(1).leading_zeros(),
             n => n,
         };
-        let plane = |bytes| Desc {
+        let plane = |bytes, pitch_override| Desc {
             dimension: desc.dimension,
             width: desc.width,
             height: desc.height,
@@ -1697,14 +1739,15 @@ impl Texture {
             block: f.block,
             samples: desc.samples.max(1),
             swizzle: desc.swizzle,
+            pitch_override,
         };
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: Layout::new(&plane(f.bytes, pitch_override))?,
         }];
         if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+            let layout = Layout::new(&plane(1, 0))?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,
@@ -1766,6 +1809,7 @@ mod tests {
                     block: 1,
                     samples: 1,
                     swizzle,
+                    pitch_override: 0,
                 };
                 let mut layout = Layout::new(&desc).unwrap();
                 assert!(!layout.addressable());
@@ -1831,7 +1875,7 @@ mod tests {
         // independent GFX10 tiler. Each texel stores its own linear index.
         let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
             depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X };
+            swizzle: Swizzle::SW_64KB_R_X, pitch_override: 0 };
         let pitch = 1040;
         let mut linear = vec![0xfe; 255 * pitch + 1024];
         for y in 0..256usize {
@@ -1912,10 +1956,16 @@ mod tests {
         assert_eq!(s(Dimension::Tex2d, 0, ALLOW_DEPTH_STENCIL), Some(Swizzle::SW_64KB_Z_X));
         assert_eq!(s(Dimension::Tex1d, 0, 0), Some(Swizzle::LINEAR));
         assert_eq!(s(Dimension::Tex2d, 1, 0), Some(Swizzle::LINEAR));
+        assert_eq!(s(Dimension::Tex2d, 0, ALLOW_UNORDERED_ACCESS), Some(Swizzle::SW_64KB_R_X));
+        assert_eq!(
+            s(Dimension::Tex2d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL),
+            Some(Swizzle::SW_64KB_Z_X)
+        );
+        assert_eq!(s(Dimension::Tex3d, LAYOUT_64KB_UNDEFINED, ALLOW_DEPTH_STENCIL), None);
+        assert_eq!(s(Dimension::Tex2d, LAYOUT_64KB_STANDARD, ALLOW_DEPTH_STENCIL), None);
         for layout in [LAYOUT_64KB_UNDEFINED, LAYOUT_64KB_STANDARD] {
             assert_eq!(s(Dimension::Tex2d, layout, 0), Some(Swizzle::SW_64KB_S));
             assert_eq!(s(Dimension::Tex3d, layout, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_S));
-            assert_eq!(s(Dimension::Tex2d, layout, ALLOW_DEPTH_STENCIL), None);
             assert_eq!(s(Dimension::Tex1d, layout, 0), None);
         }
         assert_eq!(s(Dimension::Tex2d, 0x11a, 0), Some(Swizzle::SW_64KB_D_X));
@@ -1986,6 +2036,7 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+            pitch_override: 0,
         }
     }
 
@@ -2580,6 +2631,7 @@ mod tests {
                 block,
                 samples: 1,
                 swizzle,
+                pitch_override: 0,
             };
             let l = Layout::new(&d).unwrap();
             let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -2841,5 +2893,57 @@ mod tests {
         }
         let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    #[test]
+    fn detile_params_rejects_configured_xor_layouts() {
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            let mut xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+            xor.configure_xor(config);
+            assert!(xor.addressable());
+            assert_eq!(xor.detile_params(0, 0), None);
+        }
+    }
+
+    #[test]
+    fn thin_3d_depth_pitch_tracks_depth_across_mips() {
+        let d = Desc {
+            dimension: Dimension::Tex3d,
+            depth: 12,
+            ..desc(256, 256, 6, 4, Swizzle::SW_64KB_R_X)
+        };
+        let l = Layout::new(&d).unwrap();
+        assert!(!l.thick);
+        assert_eq!(l.slices, 12);
+        assert!(l.first_tail_mip > 0 && l.first_tail_mip < 6);
+        for (i, m) in l.mips.iter().enumerate() {
+            assert_eq!(m.depth_pitch, 12, "thin 3D mip {i} depth_pitch");
+        }
+    }
+
+    #[test]
+    fn linear_pitch_override_adjusts_layout_and_rejects_invalid() {
+        let base = desc(100, 32, 1, 4, Swizzle::LINEAR);
+        let natural = Layout::new(&base).unwrap();
+        assert_eq!(natural.mips[0].pitch * 4, 512);
+
+        let custom = Layout::new(&Desc { pitch_override: 1024, ..base }).unwrap();
+        assert_eq!(custom.mips[0].pitch, 256);
+        assert_eq!(custom.size, 1024 * 32);
+        assert_eq!(custom.offset(0, 5, 3, 0), Ok(3 * 1024 + 5 * 4));
+        assert_eq!(custom.coordinate(3 * 1024 + 5 * 4 + 2), Some((0, 5, 3, 0)));
+        assert_eq!(custom.coordinate(3 * 1024 + 100 * 4), None);
+
+        // Unaligned, too small, multi-mip, and non-linear overrides fail.
+        assert_eq!(Layout::new(&Desc { pitch_override: 600, ..base }), Err(Error::Invalid));
+        assert_eq!(Layout::new(&Desc { pitch_override: 256, ..base }), Err(Error::Invalid));
+        assert_eq!(
+            Layout::new(&Desc { mips: 2, pitch_override: 1024, ..base }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            Layout::new(&Desc { swizzle: Swizzle::SW_4KB_S, pitch_override: 1024, ..base }),
+            Err(Error::Invalid)
+        );
     }
 }

@@ -20,8 +20,23 @@ struct ThreadQueue {
         if (completion) CloseHandle(completion);
     }
 };
-static ComPtr<IDStorageFactory> factory() { static ComPtr<IDStorageFactory> singleton = [](){ ComPtr<IDStorageFactory> f; if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&f)))) f.Reset(); return f; }(); return singleton; }
-static thread_local std::unique_ptr<ThreadQueue> existing;
+// Intentionally leaked process-lifetime factory so IDStorageFactory::Release()
+// never runs inside a static destructor under the Windows OS loader lock.
+static IDStorageFactory* factory() {
+    static IDStorageFactory* const singleton = []() -> IDStorageFactory* {
+        ComPtr<IDStorageFactory> f;
+        if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&f)))) return nullptr;
+        return f.Detach();
+    }();
+    return singleton;
+}
+// Bounded queue pool (at most 16 entries, matching slot_limit()'s max) with
+// trivial static storage: avoids thread_local destructors calling COM Release()
+// during DLL_THREAD_DETACH / DLL_PROCESS_DETACH under the OS loader lock.
+static constexpr unsigned MAX_POOLED_QUEUES = 16;
+static SRWLOCK queue_pool_lock = SRWLOCK_INIT;
+static ThreadQueue* queue_pool[MAX_POOLED_QUEUES]{};
+static unsigned queue_pool_count = 0;
 static std::atomic<bool> native_disabled{false};
 static std::atomic<unsigned> active_reads{0};
 static std::atomic<unsigned long long> active_bytes{0};
@@ -88,20 +103,52 @@ struct Slot {
         active_reads.fetch_sub(1, std::memory_order_release);
     }
 };
-static ThreadQueue* thread_queue() {
-    if (existing) return existing.get();
-    auto f=factory(); if (!f) return nullptr;
-    auto q=std::make_unique<ThreadQueue>();
-    DSTORAGE_QUEUE_DESC desc{}; desc.SourceType=DSTORAGE_REQUEST_SOURCE_FILE;
-    desc.Capacity=DSTORAGE_MIN_QUEUE_CAPACITY; desc.Priority=DSTORAGE_PRIORITY_NORMAL;
-    desc.Name="victory-native-read";
-    if (FAILED(f->CreateQueue(&desc,IID_PPV_ARGS(&q->queue)))) return nullptr;
-    if (FAILED(f->CreateStatusArray(1,"victory-native-status",IID_PPV_ARGS(&q->status)))) return nullptr;
+static ThreadQueue* acquire_queue() {
+    AcquireSRWLockExclusive(&queue_pool_lock);
+    if (queue_pool_count > 0) {
+        ThreadQueue* q = queue_pool[--queue_pool_count];
+        queue_pool[queue_pool_count] = nullptr;
+        ReleaseSRWLockExclusive(&queue_pool_lock);
+        return q;
+    }
+    ReleaseSRWLockExclusive(&queue_pool_lock);
+
+    auto* f = factory();
+    if (!f) return nullptr;
+    auto q = std::make_unique<ThreadQueue>();
+    DSTORAGE_QUEUE_DESC desc{};
+    desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+    desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+    desc.Name = "victory-native-read";
+    if (FAILED(f->CreateQueue(&desc, IID_PPV_ARGS(&q->queue)))) return nullptr;
+    if (FAILED(f->CreateStatusArray(1, "victory-native-status", IID_PPV_ARGS(&q->status)))) return nullptr;
     q->completion = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!q->completion) return nullptr;
-
-    existing=std::move(q); return existing.get();
+    return q.release();
 }
+
+static void release_queue(ThreadQueue* q) noexcept {
+    if (!q) return;
+    AcquireSRWLockExclusive(&queue_pool_lock);
+    if (queue_pool_count < MAX_POOLED_QUEUES) {
+        queue_pool[queue_pool_count++] = q;
+        ReleaseSRWLockExclusive(&queue_pool_lock);
+        return;
+    }
+    ReleaseSRWLockExclusive(&queue_pool_lock);
+    delete q;
+}
+
+struct QueueLease {
+    ThreadQueue* q = nullptr;
+    ~QueueLease() { release_queue(q); }
+    ThreadQueue* detach() noexcept {
+        ThreadQueue* out = q;
+        q = nullptr;
+        return out;
+    }
+};
 static bool same_file(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_INFORMATION& b) {
     return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber && a.nFileIndexHigh==b.nFileIndexHigh && a.nFileIndexLow==b.nFileIndexLow;
 }
@@ -161,10 +208,12 @@ extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context
     }
     Slot slot{size};
     if (native_disabled.load(std::memory_order_acquire)) return E_ABORT;
+    QueueLease lease;
     ThreadQueue* t = nullptr;
     std::unique_ptr<Pending> pending;
     try {
-        t = thread_queue();
+        lease.q = acquire_queue();
+        t = lease.q;
         if (!t) return E_FAIL;
         pending = std::make_unique<Pending>();
         pending->bytes.resize(size);
@@ -197,7 +246,7 @@ extern "C" __declspec(dllexport) HRESULT __stdcall victory_ds_read(void* context
     // Retain the event as well as the queue and data if native completion was
     // not verified. A timeout or failed wait cannot cancel a pending write.
     native_disabled.store(true, std::memory_order_release);
-    pending->queue = std::move(existing);
+    pending->queue.reset(lease.detach());
     (void)pending.release();
     return hr;
 }

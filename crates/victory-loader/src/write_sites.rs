@@ -268,7 +268,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut room: Option<(usize, usize)> = None;
-    let mut done = 0;
+    let mut patches: Vec<(usize, usize, [u8; 5])> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for line in list.lines() {
         let mut words = line.split_whitespace();
@@ -309,11 +309,44 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         if *used + body.len() > crate::console_insn::STUBS_LEN {
             break;
         }
-        let mut old = 0;
-        // SAFETY: our own writable stub memory, which nothing runs yet; then the instruction,
-        // whose page is made writable for it and put back, and which nothing runs either.
+        // SAFETY: our own writable stub memory, which nothing jumps to yet.
         unsafe {
             std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+        }
+        *used += body.len().next_multiple_of(16);
+        patches.push((at, len, jump));
+    }
+    let Some((place, used)) = room else {
+        return 0;
+    };
+    if patches.is_empty() {
+        // SAFETY: unused allocation made above.
+        unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
+        return 0;
+    }
+    let mut old = 0;
+    // SAFETY: sealing our own stub allocation from RW to RX before patching any title site.
+    let sealed = unsafe {
+        VirtualProtect(
+            place as *const _,
+            crate::console_insn::STUBS_LEN,
+            PAGE_EXECUTE_READ,
+            &mut old,
+        )
+    } != 0;
+    if !sealed {
+        // SAFETY: allocation made above; nothing jumps to it because no title site was patched.
+        unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
+        return 0;
+    }
+    // SAFETY: `place` is a live executable allocation covering `used` bytes.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), place as *const _, used) };
+    let mut done = 0;
+    for (at, len, jump) in patches {
+        let mut old = 0;
+        // SAFETY: stubs are already sealed RX and flushed; the title site is made writable
+        // for the jump and restored before any title thread runs.
+        unsafe {
             if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                 continue;
             }
@@ -322,26 +355,11 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
             VirtualProtect(at as *const _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
-        *used += body.len().next_multiple_of(16);
         done += 1;
     }
-    if let Some((place, used)) = room {
-        if used == 0 {
-            // SAFETY: unused allocation made above.
-            unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
-        } else {
-            let mut old = 0;
-            // SAFETY: sealing our own stub allocation from RW to RX before any title code runs.
-            unsafe {
-                VirtualProtect(
-                    place as *const _,
-                    crate::console_insn::STUBS_LEN,
-                    PAGE_EXECUTE_READ,
-                    &mut old,
-                );
-                FlushInstructionCache(GetCurrentProcess(), place as *const _, used);
-            }
-        }
+    if done == 0 {
+        // SAFETY: no title site was patched, so nothing jumps to `place`.
+        unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
     }
     done
 }

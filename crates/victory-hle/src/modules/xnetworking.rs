@@ -160,7 +160,11 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
 /// `XNetworkingConfigurationSetting`: the largest TCP receive queues of
 /// the title, the system and the tools. What the title sets is kept and
 /// read back; 0 until it sets one (the console's defaults are not known).
-static SETTINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static SETTINGS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(32 << 20),
+    std::sync::atomic::AtomicU64::new(4 << 20),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+];
 
 extern "system" fn query_setting(_: This, setting: u32, out: *mut u64) -> HRESULT {
     match SETTINGS.get(setting as usize) {

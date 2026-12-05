@@ -9,6 +9,8 @@ use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod schedule;
+
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
@@ -202,8 +204,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
     let bad = bad_keys(&listed_bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
-    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let slow_text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let slow: HashSet<&str> = slow_text.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     // `--waited` (Neo #52): compute pipelines and passes over the screen, which
     // a run waits for, and no earlier run drew with (those are `--used`'s).
     let waiting = if waited { known::waited(&dir) } else { HashSet::new() };
@@ -217,6 +219,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if schedule::on() {
+        // `VICTORY_PRELOAD_SCHEDULE=1`: within the early ones and within the rest, the pipelines
+        // an earlier pass found slow go first, the longest first.
+        let ms = schedule::recorded_ms(&slow_text);
+        let split = candidates.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = candidates.split_at_mut(split);
+        let (a, b) = (
+            schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()),
+            schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()),
+        );
+        println!("VICTORY_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
     if waited {
         println!(
             "--waited: {} compute pipelines and passes over the screen known, {} candidates left after --used/bad filtering",
@@ -258,12 +272,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
     let batch = warm_batch_size(used);
     for round in 1..=ROUNDS {
         let chunks: Vec<&[usize]> = todo.chunks(batch).collect();
-        let next = AtomicUsize::new(0);
+        let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let answered = Mutex::new(HashSet::<usize>::new());
+        let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
-            for _ in 0..jobs.min(chunks.len()) {
+            for _ in 0..threads {
                 s.spawn(|| {
-                    while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let slot = slots.fetch_add(1, Ordering::Relaxed);
+                    // Parked here while paused or over the preload's limit (off unless
+                    // VICTORY_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
+                    // the silent-child watchdog has nothing to time.
+                    while let Some(&chunk) = {
+                        crate::preload_gate::wait_turn(slot, threads);
+                        chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                    } {
                         let mut rest = chunk;
                         let mut start_retries = 0usize;
                         while !rest.is_empty() {
@@ -397,7 +419,7 @@ fn has_library_file(library_dir: &Path) -> bool {
 /// `VICTORY_WARM_SHARED=0` disables shared pipeline-library marks; on by default
 /// so `warm` stores compiled pipelines in `host-pipelines.bin` and marks them done
 /// independent of the `.exe` filename.
-fn shared_on() -> bool {
+pub(crate) fn shared_on() -> bool {
     std::env::var_os("VICTORY_WARM_SHARED").is_none_or(|v| v != "0")
 }
 
@@ -415,6 +437,47 @@ fn mark_fingerprint(base: &str, program: &str, card: &str, shared: bool) -> Stri
     }
     h.update(card.as_bytes());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Whether the progress line for `n` finished is due: the first one, then after two
+/// seconds or a hundredth of `total` (at least one) since the last line printed, whichever
+/// comes first. The preload's window reads these lines; every 250 or 500 pipelines left it
+/// with no sign of life through the slow ones.
+fn progress_due(n: usize, last_n: usize, total: usize, since_last: Duration) -> bool {
+    n > last_n && (last_n == 0 || since_last >= Duration::from_secs(2) || n - last_n >= (total / 100).max(1))
+}
+
+/// Decides, across the library workers, when the next `N of M in the library` line is printed.
+struct Throttle {
+    began: Instant,
+    total: usize,
+    title: &'static str,
+    /// The count and the time (ms since `began`) of the last line.
+    last: Mutex<(usize, u64)>,
+}
+
+impl Throttle {
+    fn new(began: Instant, total: usize, title: &'static str) -> Self {
+        Self { began, total, title, last: Mutex::new((0, 0)) }
+    }
+
+    /// Prints the line for `n` if it is due.
+    fn line(&self, n: usize) {
+        let now = self.began.elapsed();
+        let mut last = lock(&self.last);
+        let since = now.saturating_sub(Duration::from_millis(last.1));
+        if progress_due(n, last.0, self.total, since) {
+            *last = (n, now.as_millis() as u64);
+            drop(last);
+            println!("{n} of {} in the library, {:.0} s", self.total, now.as_secs_f64());
+            set_console_title(&format!(
+                "VIctory-MA: {} {n}/{} ({:.0}s)...",
+                self.title,
+                self.total,
+                now.as_secs_f64()
+            ));
+        }
+    }
 }
 
 /// Makes the host pipelines of `made` (the workers' driver cache has them) in this process,
@@ -440,6 +503,7 @@ fn fill_library(
         .unwrap_or(THREADS)
         .clamp(1, 16);
     let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let throttle = Throttle::new(began, made.len(), "Saving pipeline library");
     let pending = Mutex::new(Vec::<usize>::new());
     let flush = || {
         // Taken before the save: everything in the list was stored before it was put there.
@@ -451,36 +515,33 @@ fn fill_library(
         }
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
-    std::thread::scope(|s| {
+    std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
-            let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
-            s.spawn(move || {
+            let (count, stored, pending, flush, throttle) = (&count, &stored, &pending, &flush, &throttle);
+            spawn_library_worker(s, t, move || {
                 let mut last = None;
                 known::make(dir, &these, |n, came| match came {
-                    None => last = Some(n),
+                    None => {
+                        crate::preload_gate::wait_turn(t, threads);
+                        last = Some(n);
+                    }
                     Some((_, there)) => {
                         if there && last == Some(n) {
                             stored.fetch_add(1, Ordering::Relaxed);
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if c.is_multiple_of(250) {
-                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
-                            set_console_title(&format!(
-                                "VIctory-MA: Saving pipeline library {c}/{} ({:.0}s)...",
-                                made.len(),
-                                began.elapsed().as_secs_f64()
-                            ));
-                        }
+                        throttle.line(c);
                         if c.is_multiple_of(SAVE_EVERY) {
                             flush();
                         }
                     }
                 });
-            });
+            })?;
         }
-    });
+        Ok(())
+    })?;
     flush();
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
@@ -494,6 +555,64 @@ fn fill_library(
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
     let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
     requested.max(1).min(pipelines)
+}
+
+/// Name of a thread building pipelines into the host library: matches
+/// `victory_gpu::compilemem`'s `victory-pipelines-*` worker prefix so offline
+/// `warm`/`preload` threads serialize patiently under the soft physical-memory
+/// floor instead of timing out after 1 s with `E_OUTOFMEMORY` (`0x8007000E`)
+/// and leaving pipelines out of `host-pipelines.bin`.
+fn library_worker_name(index: usize) -> String {
+    format!("victory-pipelines-warm-{index}")
+}
+
+fn spawn_library_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    index: usize,
+    work: impl FnOnce() + Send + 'scope,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(library_worker_name(index))
+        .spawn_scoped(scope, work)
+        .with_context(|| format!("spawning pipeline library worker {index}"))?;
+    Ok(())
+}
+
+/// `VICTORY_PRELOAD_SAVE_EVERY=<seconds>` (default: off, saved once at the end): `into_library`
+/// also saves the host pipeline library every that many seconds while it works, so a pass
+/// stopped by Play now, Quit or a crash keeps what it made and the next start loads those
+/// pipelines instead of making them again. Seconds, not a pipeline count: a save writes the
+/// whole file (1 to 2 GB once warm) however few pipelines were added, so a time bounds the
+/// writing, where a count would write the same file more often through the quick pipelines.
+/// Anything that is not a whole number of seconds, and 0, is off; less than 30 is 30.
+pub(crate) fn save_every_from(value: Option<&str>) -> Option<Duration> {
+    const LEAST_S: u64 = 30;
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
+}
+
+/// Counts a library worker out when its thread ends, however it ends.
+struct WorkerGone<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerGone<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Calls `save` every `every` while any worker is alive (`alive` > 0). The workers go on
+/// adding while it writes (the library's own lock holds their stores for the seconds it
+/// takes), and what a save leaves out the final one at the end takes.
+fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) {
+    let tick = Duration::from_millis(500).min(every);
+    let mut last = Instant::now();
+    while alive.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(tick);
+        if alive.load(Ordering::Acquire) > 0 && last.elapsed() >= every {
+            save();
+            last = Instant::now();
+        }
+    }
 }
 
 /// `victory preload`'s last step: the pipelines a run makes while it loads
@@ -528,7 +647,8 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         HashSet::new()
     };
     let early: HashSet<&str> = early.lines().collect();
-    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let slow_text = slow.as_str();
+    let slow: HashSet<&str> = slow_text.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
@@ -542,43 +662,75 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     } else {
         known::names(&dir, &candidates, naming_threads)
     };
-    let (all, _, _) = to_make(&candidates, &names_vec, &done, false);
+    let (mut all, _, _) = to_make(&candidates, &names_vec, &done, false);
     if all.is_empty() {
         println!("into the pipeline library: 0 pipelines (loading and slow ones)");
         println!("0 of 0 in the pipeline library in 0 s");
         return Ok(());
     }
+    // `VICTORY_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
+    // free up, in place of the stripes below.
+    let queue = schedule::on().then(|| {
+        let ms = schedule::recorded_ms(slow_text);
+        let known = schedule::slow_first(&mut all, |&n| ms.get(keys[n].as_str()).copied());
+        println!("VICTORY_PRELOAD_SCHEDULE: {known} pipelines of known time first, longest first; chunks handed out as threads free up");
+        schedule::Queue::new(schedule::chunks(all.len(), known, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
+    });
     let names: std::collections::HashMap<usize, String> =
         candidates.iter().copied().zip(names_vec).filter_map(|(n, name)| Some((n, name?))).collect();
     let threads = library_workers(jobs, all.len());
     set_console_title(&format!("VIctory-MA: Building pipeline library ({} pipelines)...", all.len()));
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    println!("opening the pipeline library");
     let began = Instant::now();
+    let throttle = Throttle::new(began, all.len(), "Building pipeline library");
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let built = Mutex::new(Vec::<usize>::new());
-    std::thread::scope(|s| {
+    let (alive, save_every) = (
+        AtomicUsize::new(0),
+        save_every_from(std::env::var("VICTORY_PRELOAD_SAVE_EVERY").ok().as_deref()),
+    );
+    std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
-            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, built, total, dir) = (&count, &made, &built, all.len(), &dir);
-            s.spawn(move || {
-                known::make(dir, &these, |n, came| {
-                    let Some((_, there)) = came else { return };
+            let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
+            let (count, made, built, dir, alive, throttle, queue, all) =
+                (&count, &made, &built, &dir, &alive, &throttle, &queue, &all);
+            alive.fetch_add(1, Ordering::AcqRel);
+            spawn_library_worker(s, t, move || {
+                let _gone = WorkerGone(alive);
+                let each = |n: usize, came: Option<(f64, bool)>| {
+                    let Some((_, there)) = came else {
+                        // Before the next pipeline (VICTORY_PRELOAD_CONTROLS=1 only).
+                        crate::preload_gate::wait_turn(t, threads);
+                        return;
+                    };
                     if there {
                         made.fetch_add(1, Ordering::Relaxed);
                         lock(built).push(n);
                     }
                     let c = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if c.is_multiple_of(500) {
-                        println!("{c} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
-                        set_console_title(&format!(
-                            "VIctory-MA: Building pipeline library {c}/{total} ({:.0}s)...",
-                            began.elapsed().as_secs_f64()
-                        ));
+                    throttle.line(c);
+                };
+                match queue {
+                    Some(queue) => {
+                        while let Some(range) = queue.take() {
+                            known::make(dir, &all[range], &each);
+                        }
                     }
-                });
-            });
+                    None => known::make(dir, &these, each),
+                }
+            })?;
         }
-    });
+        if let Some(every) = save_every {
+            let alive = &alive;
+            std::thread::Builder::new()
+                .name("victory-pipelines-save".into())
+                .spawn_scoped(s, move || save_in_chunks(alive, every, known::keep_library))
+                .context("spawning the library saver")?;
+        }
+        Ok(())
+    })?;
+    println!("saving the pipeline library");
     known::keep_library();
     if shared_on()
         && let Ok(mut done_out) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-done.txt"))
@@ -789,6 +941,72 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_progress_line_is_due_by_time_or_by_a_hundredth_whichever_comes_first() {
+        use super::progress_due as due;
+        let (quick, slow) = (Duration::from_millis(100), Duration::from_secs(2));
+        // the first one at once
+        assert!(due(1, 0, 5000, Duration::ZERO));
+        // nothing new: nothing to say
+        assert!(!due(10, 10, 5000, slow));
+        // 5000 pipelines: a hundredth is 50
+        assert!(!due(59, 10, 5000, quick));
+        assert!(due(60, 10, 5000, quick));
+        // or two seconds, even for one pipeline
+        assert!(!due(11, 10, 5000, Duration::from_millis(1999)));
+        assert!(due(11, 10, 5000, slow));
+        // a short list: every pipeline
+        assert!(due(4, 3, 40, Duration::ZERO));
+    }
+
+    #[test]
+    fn library_workers_use_the_pipeline_worker_thread_name_prefix() {
+        assert_eq!(library_worker_name(0), "victory-pipelines-warm-0");
+        assert!(library_worker_name(7).starts_with("victory-pipelines-"));
+        let seen = Mutex::new(Vec::new());
+        std::thread::scope(|s| -> Result<()> {
+            for t in 0..2 {
+                let seen = &seen;
+                spawn_library_worker(s, t, move || {
+                    lock(seen).push(std::thread::current().name().unwrap_or_default().to_owned());
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut names = seen.into_inner().unwrap();
+        names.sort();
+        assert_eq!(names, ["victory-pipelines-warm-0", "victory-pipelines-warm-1"]);
+    }
+
+    #[test]
+    fn save_every_is_off_unless_seconds() {
+        use super::save_every_from as f;
+        assert_eq!(f(None), None);
+        assert_eq!(f(Some("")), None);
+        assert_eq!(f(Some("0")), None);
+        assert_eq!(f(Some("soon")), None);
+        assert_eq!(f(Some("-5")), None);
+        assert_eq!(f(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(f(Some("5")), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn chunk_saver_saves_while_workers_live_and_stops_after() {
+        let alive = AtomicUsize::new(1);
+        let saves = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| super::save_in_chunks(&alive, Duration::from_millis(20), || {
+                saves.fetch_add(1, Ordering::Relaxed);
+            }));
+            std::thread::sleep(Duration::from_millis(300));
+            alive.store(0, Ordering::Release);
+        });
+        assert!(saves.load(Ordering::Relaxed) >= 2);
+        let none = AtomicUsize::new(0);
+        super::save_in_chunks(&none, Duration::from_millis(1), || panic!("no workers, no save"));
+    }
 
     /// A pipeline that ended a process stays out under the fingerprint it did
     /// so under, and is tried again under another; lines without one stay out
