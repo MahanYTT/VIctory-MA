@@ -1165,9 +1165,11 @@ fn memory_now(video: Option<[u64; 4]>) {
 
 /// Whether `victory-sweep` should accelerate to 1 s cadence instead of waiting
 /// the normal 5 s pressed interval (covers VRAM over-budget, FG pause, full
-/// shared parked-texture pool, and tight host RAM/commit).
-fn sweep_ahead_urgent(framegen_paused: bool, over_budget: bool, park_blocked: bool, host_low: bool) -> bool {
-    framegen_paused || over_budget || park_blocked || host_low
+/// shared parked-texture pool, and critical Windows commit — not merely low
+/// free physical RAM, which stays permanently true on 32 GB hosts and turns
+/// the sweep into a 1 s thrashing loop).
+fn sweep_ahead_urgent(framegen_paused: bool, over_budget: bool, park_blocked: bool, critical_commit: bool) -> bool {
+    framegen_paused || over_budget || park_blocked || critical_commit
 }
 
 /// Effective cadence for waking the background `victory-sweep` worker thread:
@@ -11472,7 +11474,7 @@ impl Host {
                     crate::streamline::framegen_vram_paused(),
                     over_budget,
                     park_blocked,
-                    crate::residency::host_room_low(),
+                    crate::residency::critical_commit(),
                 );
             let due = sweep_ahead_due_ms(base, has_ready, urgent);
             if now > last + due {

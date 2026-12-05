@@ -4612,7 +4612,18 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         }
         None => (idle_ms, most),
     };
-    let check_idle_ms = park_idle.map_or(idle_ms, |p| idle_ms.min(p));
+    let free_blocks = crate::pool::texture_room();
+    let parked_bytes = if crate::pool::park_on() { crate::pool::parked_now()[1] } else { 0 };
+    let over_card_budget = memory.is_some_and(|[budget, used, ..]| {
+        texture_pool_over_budget(budget, used, free_blocks)
+    });
+    let critical_commit = crate::residency::critical_commit();
+    let emergency_evict = flush != 0 || park_blocked || over_card_budget || critical_commit;
+    let pooled = crate::pool::on();
+    let card_mapped_ms = mapped_evict_idle_ms(idle_ms, false, emergency_evict, pooled, free_blocks, parked_bytes, host_idle.is_some());
+    let park_mapped_ms = mapped_evict_idle_ms(idle_ms, true, emergency_evict, pooled, free_blocks, parked_bytes, host_idle.is_some());
+    let main_check_ms = if unmapped_only { idle_ms } else { card_mapped_ms.min(park_mapped_ms) };
+    let check_idle_ms = park_idle.map_or(main_check_ms, |p| main_check_ms.min(p));
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -4721,7 +4732,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     // Without this floor, an RTX 5070 Ti (32 GB RAM, HW RT) run starved the main walk
     // to 0.017 ms/sweep across 118 consecutive sweeps (10 min), stranding ~205k
     // unreferenced textures in 9.3 GB of parked blocks and halting city streaming.
-    let evict_pressured = park_blocked || host_idle.is_some() || most != u64::MAX;
+    let evict_pressured = park_blocked || over_card_budget || critical_commit;
     let evict_deadline = deadline.at_least(
         began,
         if evict_pressured { time_budget } else { time_budget / 2 },
@@ -4759,7 +4770,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             }
             return None;
         }
-        let matches_main_age = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+        let matches_main_age = crate::host::long_ago(used, main_check_ms, IDLE_FRAMES);
         let matches_park_age = park_idle.is_some_and(|p| crate::host::long_ago(used, p, IDLE_FRAMES));
         let unmapped = if unmapped_only && matches_main_age {
             // All of the placed texture's range, not just its first page:
@@ -4787,18 +4798,27 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
+            let mut warm_unheld = false;
             let idle = made.as_ref().is_some_and(|(host, twin)| {
                 let twin_free = twin.as_ref().is_none_or(|t| {
                     std::sync::Arc::strong_count(&t.colour) == 1
                         && crate::host::references(&t.colour.texture) == 1
                 });
-                let location_ok = mode != EvictMode::ParkedOnly
-                    || crate::pool::is_parked(&host.texture) == Some(true);
-                location_ok
-                    && twin_free
-                    && crate::host::long_ago(r.host.used.load(Relaxed), required_ms, IDLE_FRAMES)
+                let is_parked = crate::pool::is_parked(&host.texture) == Some(true);
+                let location_ok = mode != EvictMode::ParkedOnly || is_parked;
+                let eff_ms = if mode == EvictMode::Any {
+                    if is_parked { park_mapped_ms } else { card_mapped_ms }
+                } else {
+                    required_ms
+                };
+                let age_ok = crate::host::long_ago(r.host.used.load(Relaxed), eff_ms, IDLE_FRAMES);
+                let refs_free = twin_free
                     && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                    && crate::host::references(&host.texture) == 1;
+                if location_ok && !age_ok && refs_free {
+                    warm_unheld = true;
+                }
+                location_ok && age_ok && refs_free
             });
             if idle {
                 let pressure_gone = if mode == EvictMode::UnmappedOnly {
@@ -4831,7 +4851,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                 r.host.used.store(0, Relaxed);
                 pressure_gone.or_else(|| made.take())
             } else {
-                if limited {
+                if limited && !warm_unheld {
                     // Held (a slot, a list) or without a copy: most of
                     // those looked at over the line were, at every sweep
                     // again. Passed by a while; only the look is put off.
@@ -5244,6 +5264,43 @@ enum EvictMode {
 /// parked blocks hit 99.7% full (`pRef = 26,461`, ~50 s texture pop-in).
 fn park_evict_idle_ms(park_blocked: bool, host_idle: Option<u64>) -> Option<u64> {
     park_blocked.then_some(if host_idle.is_some() { 5_000 } else { 10_000 })
+}
+
+/// Minimum idle age before [`let_go_idle`] evicts a still-mapped, unreferenced
+/// texture copy (`EvictMode::Any`). Under genuine pressure (`emergency`: flush,
+/// local VRAM over budget, parked shared memory refused, or critical Windows
+/// commit) returns `base_ms` unchanged. Otherwise avoids 5 s cache thrashing
+/// (brief neutral/white flashes while rotated street slots re-upload):
+/// - Parked PC-memory copies free zero local VRAM, so they stay warm for 45 s
+///   below their soft cap (3 GiB when host RAM is tight, 5 GiB otherwise), and
+///   15 s above it (unmapped streamed-out textures are still swept at 6 s).
+/// - Pooled on-card copies cannot shrink DXGI `used` until a 64 MiB block
+///   empties, so they stay warm for 30 s while `>= 192 MiB` of card-block holes
+///   are already free, and 15 s while `>= 64 MiB` are free.
+#[cfg(any(windows, test))]
+fn mapped_evict_idle_ms(
+    base_ms: u64,
+    is_parked: bool,
+    emergency: bool,
+    pooled: bool,
+    card_free: u64,
+    parked_bytes: u64,
+    host_low: bool,
+) -> u64 {
+    if emergency || !pooled {
+        return base_ms;
+    }
+    if is_parked {
+        let soft_cap = if host_low { 3u64 << 30 } else { 5u64 << 30 };
+        let floor = if parked_bytes >= soft_cap { 15_000 } else { 45_000 };
+        base_ms.max(floor)
+    } else if card_free >= (192 << 20) {
+        base_ms.max(30_000)
+    } else if card_free >= (64 << 20) {
+        base_ms.max(15_000)
+    } else {
+        base_ms
+    }
 }
 
 /// Selects the eviction mode for one candidate in [`let_go_idle`].
@@ -12315,12 +12372,28 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[test]
     fn park_eviction_unlocks_mapped_parked_textures_when_shared_room_runs_out() {
-        use super::{EvictMode, evict_mode, park_evict_idle_ms, slot_need_with_park, superseded_start_index};
+        use super::{EvictMode, evict_mode, mapped_evict_idle_ms, park_evict_idle_ms, slot_need_with_park, superseded_start_index};
 
         assert_eq!(park_evict_idle_ms(false, None), None);
         assert_eq!(park_evict_idle_ms(false, Some(1_000)), None);
         assert_eq!(park_evict_idle_ms(true, None), Some(10_000));
         assert_eq!(park_evict_idle_ms(true, Some(5_000)), Some(5_000));
+
+        // Warm cache floors prevent 5 s street-texture thrashing while reuse room exists,
+        // yet immediately drop to `base_ms` under genuine VRAM/park/commit emergencies.
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 800 * MB, true), 45_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 3 * GB, true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 4 * GB, false), 45_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 5 * GB, false), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, 500 * MB, false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, 0, true), 30_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, 0, true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 32 * MB, 0, true), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, true, true, 512 * MB, 0, false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, false, 512 * MB, 0, false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(600_000, true, false, true, 512 * MB, 0, false), 600_000);
 
         // Under host-only pressure (`unmapped_only = true`), unmapped copies keep
         // the `wholly_unmapped` path while mapped idle parked copies are no longer skipped.
