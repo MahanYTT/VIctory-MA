@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F2, VK_F3, VK_F6, VK_F7};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{Canvas, Rgb, bpp, theme};
+use super::font::{Canvas, Rgb, blend_rgb, bpp, theme};
 use super::{Host, HostList, transition};
 
 const EVERY: Duration = Duration::from_millis(500);
@@ -93,13 +93,13 @@ enum Kind {
 
 fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
     match kind {
-        Kind::Stats => (s(226, pct).max(170), s(409, pct).max(305)),
+        Kind::Stats => (s(236, pct).max(176), s(434, pct).max(324)),
         Kind::Notice(cols, lines) => {
-            let w = s((cols.max(20) * 9 + 28).min(560), pct).max(220);
-            let h = s(lines.max(1) * 20 + 20, pct).max(40);
+            let w = s((cols.max(20) * 9 + 34).min(572), pct).max(228);
+            let h = s(lines.max(1) * 20 + 24, pct).max(44);
             (w, h)
         }
-        Kind::Advisor => (s(610, pct).max(420), s(172, pct).max(124)),
+        Kind::Advisor => (s(620, pct).max(428), s(180, pct).max(130)),
     }
 }
 
@@ -311,20 +311,44 @@ fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_F
     let small_step = s(13, pct) as i32;
 
     c.clear(theme::BG);
+    let hdr_h = s(22, pct);
+    c.fill_rect(border, bar_h, w.saturating_sub(border), bar_h + hdr_h, theme::SURFACE);
+    c.fill_rect(border, bar_h + hdr_h, w.saturating_sub(border), bar_h + hdr_h + border, theme::DIVIDER);
     c.stroke_border(border, theme::BORDER);
     c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
 
-    let mut y = (bar_h + s(7, pct)) as i32;
-    for r in rows {
+    c.text(pad_x, (bar_h + s(5, pct)) as i32, "TELEMETRY", "Segoe UI", s(11, pct) as i32, true, theme::TEXT, shadow);
+    let badge_w = s(24, pct);
+    let badge_h = s(13, pct);
+    let bx1 = w.saturating_sub(pad_x as u32);
+    let bx0 = bx1.saturating_sub(badge_w);
+    let by0 = bar_h + (hdr_h.saturating_sub(badge_h)) / 2;
+    c.fill_pill(bx0, by0, bx1, by0 + badge_h, border, theme::WELL, theme::BORDER_SOFT);
+    c.text_center(((bx0 + bx1) / 2) as i32, (by0 + s(1, pct)) as i32, "F3", "Consolas", s(9, pct) as i32, true, theme::MUTED, 0);
+
+    let mut y = (bar_h + hdr_h + s(5, pct)) as i32;
+    let mut stripe = 0usize;
+    for (idx, r) in rows.iter().enumerate() {
         match r {
             StatRow::Metric { label, value, color, bold, small } => {
+                let step = if *small { small_step } else { row_step };
+                let ry0 = (y - s(1, pct) as i32).max(0) as u32;
+                let ry1 = (y + step - s(2, pct) as i32).max(0) as u32;
+                if idx == 0 {
+                    c.fill_rect(s(6, pct), ry0, w.saturating_sub(s(6, pct)), ry1, theme::SURFACE);
+                    c.fill_rect(s(6, pct), ry0, s(8, pct).max(s(6, pct) + border), ry1, theme::CYAN);
+                } else if stripe % 2 == 1 {
+                    c.fill_rect(s(6, pct), ry0, w.saturating_sub(s(6, pct)), ry1, theme::SURFACE_ALT);
+                }
+                stripe += 1;
                 let fh = if *small { f_small } else { f_main };
-                let lcol = if *small { theme::MUTED } else { theme::LABEL };
-                c.text(pad_x, y, label, "Consolas", fh, false, lcol, shadow);
+                let lcol = if *small { theme::MUTED } else if idx == 0 { theme::TEXT } else { theme::LABEL };
+                c.text(pad_x, y, label, "Consolas", fh, idx == 0, lcol, shadow);
                 c.text_right(right_x, y, value, "Consolas", fh, *bold, *color, shadow);
-                y += if *small { small_step } else { row_step };
+                y += step;
             }
             StatRow::Divider => {
+                stripe = 0;
                 let dy = (y + s(2, pct) as i32).max(0) as u32;
                 c.fill_rect(pad_x as u32, dy, w.saturating_sub(pad_x as u32), dy + border, theme::DIVIDER);
                 y += s(7, pct) as i32;
@@ -332,41 +356,54 @@ fn render_stats(rows: &[StatRow], history: &[Vec<f32>], pct: u32, format: DXGI_F
         }
     }
 
-    // 4 compact 2-minute sparkline graphs (FPS/60, CPU, RAM, VRAM)
+    // 4 compact 2-minute sparkline graphs (FPS/60, CPU, RAM, VRAM) with shaded
+    // area fill, 50% reference grid line, and bright top cap trace.
     let dy = (y + s(2, pct) as i32).max(0) as u32;
     c.fill_rect(pad_x as u32, dy, w.saturating_sub(pad_x as u32), dy + border, theme::DIVIDER);
     let gx0 = pad_x as u32;
     let gx1 = w.saturating_sub(pad_x as u32);
-    let gw = gx1.saturating_sub(gx0);
+    let gw = gx1.saturating_sub(gx0).saturating_sub(border * 2);
     let mut gy = dy + s(6, pct);
-    let gh = s(14, pct).max(10);
+    let gh = s(15, pct).max(11);
     let ggap = s(4, pct).max(2);
     let g_cols = [theme::CYAN, theme::PINK, theme::AMBER, theme::MINT];
     let g_lbls = ["FPS", "CPU", "RAM", "VRAM"];
     let f_glbl = s(9, pct) as i32;
+    let cap_h = s(2, pct).max(1);
 
     for i in 0..GRAPHS {
         if gy + gh >= h.saturating_sub(border) {
             break;
         }
         c.fill_rect(gx0, gy, gx1, gy + gh, theme::GRAPH_BG);
+        let mid_y = gy + gh / 2;
+        c.fill_rect(gx0 + border, mid_y, gx1.saturating_sub(border), mid_y + 1, theme::GRAPH_GRID);
+        let fill_col = blend_rgb(theme::GRAPH_BG, g_cols[i], 42, 100);
         if let Some(samples) = history.get(i) {
             let n = samples.len();
             if n > 0 && gw > 0 {
+                let inner_h = gh.saturating_sub(border * 2).max(1);
                 let cols = gw.min(HISTORY as u32);
                 for dx in 0..cols {
                     let back = (cols - 1 - dx) as usize;
                     if let Some(&val) = n.checked_sub(1 + back).and_then(|k| samples.get(k)) {
-                        let bh = (val.clamp(0.0, 1.0) * (gh - 1) as f32).round() as u32;
+                        let bh = (val.clamp(0.0, 1.0) * inner_h as f32).round() as u32;
                         if bh > 0 {
-                            let x = gx1 - cols + dx;
-                            c.fill_rect(x, gy + gh - bh, x + 1, gy + gh, g_cols[i]);
+                            let x = gx1 - border - cols + dx;
+                            let top = gy + gh - border - bh;
+                            let bot = gy + gh - border;
+                            c.fill_rect(x, top, x + 1, bot, fill_col);
+                            c.fill_rect(x, top, x + 1, (top + cap_h).min(bot), g_cols[i]);
                         }
                     }
                 }
             }
         }
-        c.text(gx0 as i32 + 2, gy as i32 + 1, g_lbls[i], "Consolas", f_glbl, true, theme::TEXT, 1);
+        c.stroke_rect(gx0, gy, gx1, gy + gh, border, theme::BORDER_SOFT);
+        let lbl_w = c.measure_text(g_lbls[i], "Consolas", f_glbl, true).max(0) as u32 + s(6, pct);
+        c.fill_rect(gx0 + border, gy + border, (gx0 + border + lbl_w).min(gx1 - border), gy + gh - border, theme::WELL);
+        c.fill_rect(gx0 + border, gy + border, gx0 + border + s(2, pct).max(1), gy + gh - border, g_cols[i]);
+        c.text((gx0 + border + s(3, pct)) as i32, (gy + s(2, pct)) as i32, g_lbls[i], "Consolas", f_glbl, true, theme::TEXT, 0);
         gy += gh + ggap;
     }
 
@@ -378,12 +415,16 @@ fn render_notice(lines: &[String], kind: Kind, pct: u32, format: DXGI_FORMAT, pi
     let mut c = Canvas::new(w, h)?;
     let border = (pct / 100).max(1);
     let bar_h = s(3, pct).max(2);
-    let pad_x = s(14, pct) as i32;
+    let stripe_w = s(3, pct).max(2);
+    let pad_x = s(16, pct) as i32;
     let shadow = (pct / 110).max(1) as i32;
     let fh = s(13, pct) as i32;
     let step = s(18, pct) as i32;
 
     c.clear(theme::BG);
+    let hdr_bot = (bar_h + s(26, pct)).min(h.saturating_sub(border));
+    c.fill_rect(border, bar_h, w.saturating_sub(border), hdr_bot, theme::SURFACE);
+    c.fill_rect(border, bar_h, border + stripe_w, h.saturating_sub(border), theme::CYAN);
     c.stroke_border(border, theme::BORDER);
     c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
 
@@ -401,25 +442,35 @@ fn render_advisor(lines: &[String], pct: u32, format: DXGI_FORMAT, pitch: usize)
     let mut c = Canvas::new(w, max_h)?;
     let border = (pct / 100).max(1);
     let bar_h = s(3, pct).max(2);
-    let pad_x = s(14, pct) as i32;
+    let stripe_w = s(3, pct).max(2);
+    let pad_x = s(16, pct) as i32;
     let shadow = (pct / 110).max(1) as i32;
     let fh = s(12, pct) as i32;
     let step = s(17, pct) as i32;
     let visible = lines.len().max(1) as u32;
-    let draw_h = (bar_h + s(8, pct) + visible * s(17, pct) + s(6, pct)).min(max_h);
+    let draw_h = (bar_h + s(11, pct) + visible * s(17, pct) + s(7, pct)).min(max_h);
+
+    let accent = if lines.iter().any(|l| l.starts_with("WARNING:") || l.starts_with("LIMIT:")) {
+        theme::CORAL
+    } else if lines.iter().any(|l| l.starts_with("NOTE:")) {
+        theme::AMBER
+    } else {
+        theme::MINT
+    };
 
     c.clear(theme::BG);
-    c.fill_rect(0, 0, w, border, theme::BORDER);
-    c.fill_rect(0, draw_h.saturating_sub(border), w, draw_h, theme::BORDER);
-    c.fill_rect(0, 0, border, draw_h, theme::BORDER);
-    c.fill_rect(w.saturating_sub(border), 0, w, draw_h, theme::BORDER);
+    let hdr_bot = (bar_h + s(24, pct)).min(draw_h.saturating_sub(border));
+    c.fill_rect(border, bar_h, w.saturating_sub(border), hdr_bot, theme::SURFACE);
+    c.fill_rect(border, hdr_bot, w.saturating_sub(border), (hdr_bot + border).min(draw_h), theme::DIVIDER);
+    c.fill_rect(border, bar_h, border + stripe_w, draw_h.saturating_sub(border), accent);
+    c.stroke_rect(0, 0, w, draw_h, border, theme::BORDER);
     c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
 
-    let mut y = (bar_h + s(8, pct)) as i32;
+    let mut y = (bar_h + s(7, pct)) as i32;
     for (idx, line) in lines.iter().enumerate() {
         let (col, bold) = if idx == 0 {
             (theme::CYAN, true)
-        } else if line.starts_with("LIMIT:") || line.starts_with("ALSO:") {
+        } else if line.starts_with("WARNING:") || line.starts_with("LIMIT:") || line.starts_with("ALSO:") {
             (theme::CORAL, true)
         } else if line.starts_with("  TRY:") {
             (theme::MINT, false)
@@ -429,7 +480,7 @@ fn render_advisor(lines: &[String], pct: u32, format: DXGI_FORMAT, pitch: usize)
             (theme::MUTED, false)
         };
         c.text(pad_x, y, line, "Consolas", fh, bold, col, shadow);
-        y += step;
+        y += step + if idx == 0 { s(3, pct) as i32 } else { 0 };
     }
     c.pack(format, pitch).map(|pic| (pic, draw_h))
 }

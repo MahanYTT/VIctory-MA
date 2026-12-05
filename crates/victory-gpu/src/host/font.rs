@@ -8,24 +8,51 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 /// RGB tuple (0..=255).
 pub(super) type Rgb = (u8, u8, u8);
 
-/// Refined Vice City color palette.
+/// Refined Vice City obsidian-plum color palette with layered surfaces and
+/// badge tints for crisp visual hierarchy over bright and dark scenes.
 pub(super) mod theme {
     use super::Rgb;
-    pub const BG: Rgb = (17, 13, 28);         // #110D1C deep twilight plum
-    pub const BORDER: Rgb = (58, 43, 82);     // #3A2B52 subtle card border
-    pub const DIVIDER: Rgb = (42, 32, 61);    // #2A203D section divider
-    pub const ROW_HI: Rgb = (35, 26, 56);     // #231A38 active row highlight
-    pub const GRAPH_BG: Rgb = (24, 18, 40);   // #181228 sparkline track
-    pub const PINK: Rgb = (255, 79, 163);     // #FF4FA3 Vice neon pink
-    pub const CYAN: Rgb = (92, 235, 255);     // #5CEBFF Vice electric cyan
-    pub const MINT: Rgb = (92, 255, 184);     // #5CFFB8 active / ON / FG
-    pub const AMBER: Rgb = (255, 184, 92);    // #FFB85C changed (*) / notice
-    pub const CORAL: Rgb = (255, 110, 140);   // #FF6E8C warning / dropped > 0
-    pub const TEXT: Rgb = (232, 226, 244);    // #E8E2F4 crisp off-white
-    pub const LABEL: Rgb = (198, 190, 218);   // #C6BEDA secondary label
-    pub const MUTED: Rgb = (146, 136, 172);   // #9288AC hints / OFF / footer
-    pub const DISABLED: Rgb = (88, 80, 110);  // #58506E greyed-out unavailable options
-    pub const SHADOW: Rgb = (5, 3, 10);       // #05030A 1px drop shadow
+    pub const BG: Rgb = (14, 11, 23);            // #0E0B17 deep obsidian-plum backdrop
+    pub const SURFACE: Rgb = (21, 16, 34);       // #151022 elevated header / footer surface
+    pub const SURFACE_ALT: Rgb = (18, 14, 29);   // #120E1D subtle alternating row tint
+    pub const WELL: Rgb = (10, 8, 18);           // #0A0812 recessed track / tab strip / pill well
+    pub const BORDER: Rgb = (62, 48, 90);        // #3E305A outer frame border
+    pub const BORDER_SOFT: Rgb = (42, 33, 64);   // #2A2140 inner card / pill stroke
+    pub const DIVIDER: Rgb = (44, 34, 67);       // #2C2243 hairline section divider
+    pub const ROW_HI: Rgb = (38, 27, 63);        // #261B3F active row highlight
+    pub const ROW_HI_BORDER: Rgb = (104, 66, 138); // #68428A active row rim
+    pub const TAB_ACTIVE: Rgb = (44, 30, 68);    // #2C1E44 active category tab fill
+    pub const TAB_HOVER: Rgb = (31, 23, 50);     // #1F1732 hovered category tab fill
+    pub const BADGE_LIVE_BG: Rgb = (15, 46, 38); // #0F2E26 dark mint badge well
+    pub const BADGE_AMBER_BG: Rgb = (52, 36, 16); // #342410 dark amber badge well
+    pub const BADGE_PINK_BG: Rgb = (54, 19, 42); // #36132A dark pink badge well
+    pub const BADGE_CYAN_BG: Rgb = (14, 42, 54); // #0E2A36 dark cyan badge well
+    pub const SCROLL_TRACK: Rgb = (22, 17, 36);  // #161124 scrollbar track
+    pub const SCROLL_THUMB: Rgb = (106, 86, 148); // #6A5694 scrollbar thumb
+    pub const GRAPH_BG: Rgb = (18, 13, 30);      // #120D1E sparkline track
+    pub const GRAPH_GRID: Rgb = (34, 26, 54);    // #221A36 sparkline 50% reference line
+    pub const PINK: Rgb = (255, 79, 163);        // #FF4FA3 Vice neon pink
+    pub const CYAN: Rgb = (92, 235, 255);        // #5CEBFF Vice electric cyan
+    pub const MINT: Rgb = (92, 255, 184);        // #5CFFB8 active / ON / FG
+    pub const AMBER: Rgb = (255, 190, 92);       // #FFBE5C changed (*) / notice
+    pub const CORAL: Rgb = (255, 108, 138);      // #FF6C8A warning / dropped > 0
+    pub const TEXT: Rgb = (238, 233, 248);       // #EEE9F8 crisp off-white
+    pub const LABEL: Rgb = (200, 192, 222);      // #C8C0DE secondary label
+    pub const MUTED: Rgb = (144, 134, 172);      // #9086AC hints / OFF / footer
+    pub const DISABLED: Rgb = (90, 82, 114);     // #5A5272 greyed-out unavailable options
+    pub const SHADOW: Rgb = (5, 3, 10);          // #05030A 1px drop shadow
+}
+
+/// Linearly blends `a` toward `b` by `num / den` (clamped to `0..=den`).
+#[inline]
+pub(super) fn blend_rgb(a: Rgb, b: Rgb, num: u32, den: u32) -> Rgb {
+    if den == 0 {
+        return a;
+    }
+    let n = num.min(den);
+    let inv = den - n;
+    let mix = |x: u8, y: u8| ((u32::from(x) * inv + u32::from(y) * n + den / 2) / den) as u8;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
 #[repr(C)]
@@ -186,31 +213,129 @@ impl Canvas {
         }
     }
 
-    pub(super) fn stroke_border(&mut self, thickness: u32, col: Rgb) {
+    pub(super) fn stroke_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, thickness: u32, col: Rgb) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let t = thickness.max(1);
-        let (w, h) = (self.width, self.height);
-        self.fill_rect(0, 0, w, t, col);
-        self.fill_rect(0, h.saturating_sub(t), w, h, col);
-        self.fill_rect(0, 0, t, h, col);
-        self.fill_rect(w.saturating_sub(t), 0, w, h, col);
+        self.fill_rect(x0, y0, x1, (y0 + t).min(y1), col);
+        self.fill_rect(x0, y1.saturating_sub(t).max(y0), x1, y1, col);
+        self.fill_rect(x0, y0, (x0 + t).min(x1), y1, col);
+        self.fill_rect(x1.saturating_sub(t).max(x0), y0, x1, y1, col);
     }
 
-    pub(super) fn top_gradient_bar(&mut self, bar_h: u32, left: Rgb, right: Rgb) {
-        let h = bar_h.min(self.height);
-        let w = self.width.max(1);
-        let span = (w - 1).max(1) as f32;
+    /// Fills an axis-aligned rectangle with `cut`-pixel chamfered corners for
+    /// compact tabs, status pills, and value boxes.
+    pub(super) fn fill_rect_chamfer(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, cut: u32, col: Rgb) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let c = cut.min(w / 3).min(h / 3);
+        if c == 0 {
+            self.fill_rect(x0, y0, x1, y1, col);
+            return;
+        }
+        self.fill_rect(x0, y0 + c, x1, y1 - c, col);
+        for i in 0..c {
+            let inset = c - i;
+            self.fill_rect(x0 + inset, y0 + i, x1 - inset, y0 + i + 1, col);
+            self.fill_rect(x0 + inset, y1 - 1 - i, x1 - inset, y1 - i, col);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "pill rectangle bounds, border thickness, fill, and rim colors")]
+    pub(super) fn fill_pill(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, border_px: u32, fill: Rgb, rim: Rgb) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let cut = border_px.clamp(1, 2);
+        self.fill_rect_chamfer(x0, y0, x1, y1, cut, rim);
+        let t = border_px.max(1);
+        if x1.saturating_sub(x0) > t * 2 && y1.saturating_sub(y0) > t * 2 {
+            self.fill_rect_chamfer(x0 + t, y0 + t, x1 - t, y1 - t, cut.saturating_sub(1), fill);
+        }
+    }
+
+    pub(super) fn stroke_border(&mut self, thickness: u32, col: Rgb) {
+        self.stroke_rect(0, 0, self.width, self.height, thickness, col);
+    }
+
+    pub(super) fn fill_gradient_h(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, left: Rgb, right: Rgb) {
+        let x0 = x0.min(self.width);
+        let x1 = x1.min(self.width);
+        let y0 = y0.min(self.height);
+        let y1 = y1.min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span = (x1 - x0 - 1).max(1);
+        let stride = self.width as usize;
         let buf = self.pixels_mut();
-        for x in 0..w {
-            let t = x as f32 / span;
-            let r = (f32::from(left.0) + (f32::from(right.0) - f32::from(left.0)) * t).round() as u8;
-            let g = (f32::from(left.1) + (f32::from(right.1) - f32::from(left.1)) * t).round() as u8;
-            let b = (f32::from(left.2) + (f32::from(right.2) - f32::from(left.2)) * t).round() as u8;
+        for x in x0..x1 {
+            let (r, g, b) = blend_rgb(left, right, x - x0, span);
             let px = [b, g, r, 0xFF];
-            for y in 0..h {
-                let at = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            for y in y0..y1 {
+                let at = ((y as usize) * stride + (x as usize)) * 4;
                 buf[at..at + 4].copy_from_slice(&px);
             }
         }
+    }
+
+    pub(super) fn top_gradient_bar(&mut self, bar_h: u32, left: Rgb, right: Rgb) {
+        self.fill_gradient_h(0, 0, self.width, bar_h, left, right);
+    }
+
+    pub(super) fn measure_text(&mut self, text: &str, face: &str, px_height: i32, bold: bool) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let face_w = wide_z(face);
+        // SAFETY: `self.hdc` is a live memory DC and `utf16`/`face_w` remain valid through the GDI calls.
+        unsafe {
+            let font = CreateFontW(
+                -px_height.max(8),
+                0,
+                0,
+                0,
+                if bold { FW_BOLD } else { FW_NORMAL },
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ANTIALIASED_QUALITY,
+                0,
+                face_w.as_ptr(),
+            );
+            let old_font = if !font.is_null() { SelectObject(self.hdc, font) } else { std::ptr::null_mut() };
+            let mut sz = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(self.hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+            if !font.is_null() {
+                SelectObject(self.hdc, old_font);
+                DeleteObject(font);
+            }
+            sz.cx
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "centered position, string, font style, color, and drop shadow")]
+    pub(super) fn text_center(
+        &mut self,
+        center_x: i32,
+        y: i32,
+        text: &str,
+        face: &str,
+        px_height: i32,
+        bold: bool,
+        color: Rgb,
+        shadow_px: i32,
+    ) {
+        let w = self.measure_text(text, face, px_height, bold);
+        self.text(center_x - w / 2, y, text, face, px_height, bold, color, shadow_px);
     }
 
     #[allow(clippy::too_many_arguments, reason = "position, string, font style, color, and drop shadow")]

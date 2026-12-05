@@ -12,11 +12,11 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{Canvas, bpp, glyph, theme};
+use super::font::{Canvas, Rgb, blend_rgb, bpp, glyph, theme};
 use super::{Host, HostList, transition};
 
 const ROWS: usize = 20;
@@ -659,6 +659,135 @@ const ACTIONS: [&str; 10] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTab {
+    All,
+    Display,
+    Controls,
+    Visuals,
+    Engine,
+    Actions,
+}
+
+impl MenuTab {
+    const ALL: [MenuTab; 6] = [
+        MenuTab::All,
+        MenuTab::Display,
+        MenuTab::Controls,
+        MenuTab::Visuals,
+        MenuTab::Engine,
+        MenuTab::Actions,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            MenuTab::All => "ALL",
+            MenuTab::Display => "DISPLAY",
+            MenuTab::Controls => "CONTROLS",
+            MenuTab::Visuals => "VISUALS",
+            MenuTab::Engine => "ENGINE",
+            MenuTab::Actions => "ACTIONS",
+        }
+    }
+
+    fn step(self, dir: isize) -> MenuTab {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
+        let next = (idx + dir).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+
+    fn matches_row(self, row: usize) -> bool {
+        match self {
+            MenuTab::All => true,
+            MenuTab::Actions => row >= ITEMS.len(),
+            other => ITEMS.get(row).is_some_and(|i| item_tab(i.var) == other),
+        }
+    }
+}
+
+fn item_tab(var: &str) -> MenuTab {
+    match var {
+        "VICTORY_ADVISOR"
+        | DLSS
+        | FSR
+        | FRAMEGEN
+        | FG_TYPE
+        | "VICTORY_MOVIE_GATE"
+        | MFG
+        | FORCE_MFG
+        | "VICTORY_MENU_FPS"
+        | REFLEX
+        | "VICTORY_FPS_LINE"
+        | HUD_SIDE
+        | "VICTORY_PANEL"
+        | "VICTORY_FULLSCREEN"
+        | ADAPTER
+        | CONSOLE
+        | X_RES
+        | S_RES
+        | S_OUT
+        | DLSS_PRESET
+        | SHARPEN
+        | SHARPENER => MenuTab::Display,
+        "VICTORY_CONTROLS"
+        | "VICTORY_MOUSE_CAPTURE"
+        | "VICTORY_MNK"
+        | BINDS
+        | "VICTORY_VEHICLE_AUTO_CENTER"
+        | FIRST_PERSON
+        | "VICTORY_KEY_STICK_MENU"
+        | "VICTORY_IME_ENGLISH" => MenuTab::Controls,
+        "VICTORY_AMBIENT"
+        | "VICTORY_SHADOW_LIFT"
+        | "VICTORY_EXPOSURE"
+        | "VICTORY_PROBE_NEUTRAL"
+        | "VICTORY_AMBIENT_SPECULAR"
+        | "VICTORY_AMBIENT_AIR"
+        | RT
+        | "VICTORY_WATER_LIGHT"
+        | "VICTORY_NO_VIGNETTE"
+        | "VICTORY_NO_AIM_VIGNETTE"
+        | "VICTORY_NO_SCREEN_GRADIENT"
+        | "VICTORY_NO_SCREEN_OVERLAY"
+        | "VICTORY_NO_LENS_FLARE"
+        | "VICTORY_NO_DOF" => MenuTab::Visuals,
+        _ => MenuTab::Engine,
+    }
+}
+
+fn tier_badge(caps: crate::streamline::GpuCaps) -> (&'static str, Rgb, Rgb) {
+    use crate::streamline::GpuTier;
+    if caps.unrestricted {
+        return ("UNLOCKED", theme::AMBER, theme::BADGE_AMBER_BG);
+    }
+    match caps.tier {
+        GpuTier::NvidiaRtx50 => ("RTX 50", theme::MINT, theme::BADGE_LIVE_BG),
+        GpuTier::NvidiaRtx40 => ("RTX 40", theme::CYAN, theme::BADGE_CYAN_BG),
+        GpuTier::NvidiaRtx20_30 => ("RTX 20/30", theme::CYAN, theme::BADGE_CYAN_BG),
+        GpuTier::NvidiaGtx => ("GTX", theme::LABEL, theme::WELL),
+        GpuTier::AmdRx9000 => ("RX 9000", theme::PINK, theme::BADGE_PINK_BG),
+        GpuTier::AmdRx5000_7000 => ("RX 5-7K", theme::PINK, theme::BADGE_PINK_BG),
+        GpuTier::AmdRdna35 => ("RDNA 3.5", theme::PINK, theme::BADGE_PINK_BG),
+        GpuTier::AmdRx500 => ("RX 500", theme::LABEL, theme::WELL),
+        GpuTier::Other => ("AUTO GPU", theme::LABEL, theme::WELL),
+    }
+}
+
+fn action_badge(act_idx: usize) -> (&'static str, Rgb, Rgb) {
+    match act_idx {
+        SAVE_RESTART => ("RESTART", theme::PINK, theme::BADGE_PINK_BG),
+        SAVE_QUIT => ("QUIT", theme::PINK, theme::BADGE_PINK_BG),
+        SAVE_NEXT => ("SAVE", theme::CYAN, theme::BADGE_CYAN_BG),
+        PRELOAD => ("BUILD", theme::CYAN, theme::BADGE_CYAN_BG),
+        CLEAR => ("CLEAR", theme::AMBER, theme::BADGE_AMBER_BG),
+        RESET => ("RESET", theme::AMBER, theme::BADGE_AMBER_BG),
+        EXPORT => ("EXPORT", theme::CYAN, theme::BADGE_CYAN_BG),
+        IMPORT => ("IMPORT", theme::CYAN, theme::BADGE_CYAN_BG),
+        LOGS => ("ZIP", theme::CYAN, theme::BADGE_CYAN_BG),
+        _ => ("CLOSE", theme::MUTED, theme::WELL),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Then {
     Play,
     Preload,
@@ -1137,7 +1266,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 8] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB];
             const REPEAT_DELAY: u32 = 30;
             const REPEAT_EVERY: u32 = 6;
             let mut held = [0u32; WATCHED.len()];
@@ -1176,11 +1305,108 @@ fn s(base: u32, pct: u32) -> u32 {
 }
 
 fn menu_size(pct: u32) -> (u32, u32) {
-    (s(676, pct).max(490), s(592, pct).max(416))
+    (s(720, pct).max(516), s(640, pct).max(450))
 }
 
-fn pill_size(pct: u32) -> (u32, u32) {
-    (s(220, pct).max(160), s(30, pct).max(24))
+fn pill_size_for(line: &str, pct: u32) -> (u32, u32) {
+    let has_fg = line.contains("FG:");
+    let w = if has_fg { s(222, pct).max(166) } else { s(112, pct).max(88) };
+    (w, s(31, pct).max(24))
+}
+
+#[inline]
+fn bar_height(pct: u32) -> u32 {
+    s(3, pct).max(2)
+}
+
+#[inline]
+fn header_bottom(pct: u32) -> u32 {
+    bar_height(pct) + s(52, pct)
+}
+
+#[inline]
+fn tab_strip_bottom(pct: u32) -> u32 {
+    header_bottom(pct) + s(30, pct)
+}
+
+#[inline]
+fn list_row_height(pct: u32) -> u32 {
+    s(22, pct).max(1)
+}
+
+#[inline]
+fn list_first_y(pct: u32) -> u32 {
+    tab_strip_bottom(pct) + s(5, pct)
+}
+
+#[inline]
+fn row_bounds_x(panel_w: u32, pct: u32) -> (u32, u32) {
+    (s(12, pct), panel_w.saturating_sub(s(18, pct)))
+}
+
+#[inline]
+fn value_pill_x(panel_w: u32, pct: u32) -> (u32, u32) {
+    let (_, row_r) = row_bounds_x(panel_w, pct);
+    let x0 = s(362, pct);
+    let x1 = row_r.saturating_sub(s(66, pct)).max(x0 + s(90, pct));
+    (x0, x1)
+}
+
+#[inline]
+fn close_button_rect(panel_w: u32, pct: u32) -> (u32, u32, u32, u32) {
+    let pad = s(16, pct);
+    let w = s(22, pct);
+    let h = s(19, pct);
+    let x1 = panel_w.saturating_sub(pad);
+    let x0 = x1.saturating_sub(w);
+    let y0 = bar_height(pct) + s(9, pct);
+    (x0, y0, x1, y0 + h)
+}
+
+fn tab_pill_rect(panel_w: u32, pct: u32, index: usize) -> (u32, u32, u32, u32) {
+    let pad = s(14, pct);
+    let gap = s(6, pct);
+    let count = MenuTab::ALL.len() as u32;
+    let avail = panel_w.saturating_sub(pad * 2 + gap * (count - 1));
+    let tab_w = (avail / count).max(1);
+    let x0 = pad + (index as u32) * (tab_w + gap);
+    let x1 = if index + 1 == MenuTab::ALL.len() {
+        panel_w.saturating_sub(pad)
+    } else {
+        x0 + tab_w
+    };
+    let y0 = header_bottom(pct) + s(4, pct);
+    let y1 = tab_strip_bottom(pct).saturating_sub(s(4, pct));
+    (x0, y0, x1, y1)
+}
+
+#[allow(clippy::too_many_arguments, reason = "canvas geometry and viewport scroll state")]
+fn render_scrollbar(
+    c: &mut Canvas,
+    panel_w: u32,
+    pct: u32,
+    top_y: u32,
+    list_h: u32,
+    first: usize,
+    visible: usize,
+    total: usize,
+) {
+    if total <= visible || visible == 0 || list_h < 8 {
+        return;
+    }
+    let tx0 = panel_w.saturating_sub(s(11, pct));
+    let tx1 = panel_w.saturating_sub(s(6, pct)).max(tx0 + 2);
+    let bot_y = top_y + list_h;
+    c.fill_rect(tx0, top_y, tx1, bot_y, theme::SCROLL_TRACK);
+    let thumb_h = ((list_h as u64 * visible as u64) / total as u64).max(u64::from(s(22, pct))) as u32;
+    let thumb_h = thumb_h.min(list_h);
+    let max_scroll = (total - visible).max(1) as u64;
+    let travel = list_h.saturating_sub(thumb_h) as u64;
+    let thumb_y = top_y + ((travel * (first as u64).min(max_scroll)) / max_scroll) as u32;
+    let thumb_bot = (thumb_y + thumb_h).min(bot_y);
+    c.fill_rect(tx0, thumb_y, tx1, thumb_bot, theme::SCROLL_THUMB);
+    let cap = s(2, pct).max(1);
+    c.fill_rect(tx0, thumb_y, tx1, (thumb_y + cap).min(thumb_bot), theme::CYAN);
 }
 
 struct Buffers {
@@ -1247,6 +1473,50 @@ struct MenuLayout {
     pct: u32,
 }
 
+/// Converts a client-space pointer event to panel-local back-buffer pixels.
+fn pointer_local(layout: MenuLayout, ev: crate::MenuPointerEvent) -> Option<(i64, i64)> {
+    if ev.client_w == 0 || ev.client_h == 0 || layout.frame_w == 0 || layout.frame_h == 0 {
+        return None;
+    }
+    let bx = (i64::from(ev.x) * i64::from(layout.frame_w)) / i64::from(ev.client_w);
+    let by = (i64::from(ev.y) * i64::from(layout.frame_h)) / i64::from(ev.client_h);
+    let lx = bx - i64::from(layout.dst_x);
+    let ly = by - i64::from(layout.dst_y);
+    (lx >= 0 && lx < i64::from(layout.panel_w) && ly >= 0 && ly < i64::from(layout.panel_h)).then_some((lx, ly))
+}
+
+fn hit_test_close(layout: MenuLayout, ev: crate::MenuPointerEvent) -> bool {
+    let Some((lx, ly)) = pointer_local(layout, ev) else { return false };
+    let (x0, y0, x1, y1) = close_button_rect(layout.panel_w, layout.pct);
+    lx >= i64::from(x0) && lx < i64::from(x1) && ly >= i64::from(y0) && ly < i64::from(y1)
+}
+
+fn hit_test_tab(layout: MenuLayout, ev: crate::MenuPointerEvent) -> Option<MenuTab> {
+    let (lx, ly) = pointer_local(layout, ev)?;
+    for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
+        let (x0, y0, x1, y1) = tab_pill_rect(layout.panel_w, layout.pct, idx);
+        if lx >= i64::from(x0) && lx < i64::from(x1) && ly >= i64::from(y0) && ly < i64::from(y1) {
+            return Some(tab);
+        }
+    }
+    None
+}
+
+/// Returns `Some(-1)` when pointing at the left `<` stepper inside the value
+/// pill, `Some(1)` for the right `>` stepper, or `None` elsewhere.
+fn hit_test_stepper(layout: MenuLayout, ev: crate::MenuPointerEvent) -> Option<isize> {
+    let (lx, _) = pointer_local(layout, ev)?;
+    let (x0, x1) = value_pill_x(layout.panel_w, layout.pct);
+    let zone = i64::from(s(28, layout.pct));
+    if lx >= i64::from(x0) && lx < i64::from(x0) + zone {
+        Some(-1)
+    } else if lx >= i64::from(x1) - zone && lx < i64::from(x1) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 /// Maps a client-space pointer event onto the visible row slot `0..visible_rows`
 /// (`row_offset` skips non-selectable header notices such as `PICK_NONE`).
 fn hit_test_row(
@@ -1255,21 +1525,16 @@ fn hit_test_row(
     row_offset: usize,
     visible_rows: usize,
 ) -> Option<usize> {
-    if ev.client_w == 0 || ev.client_h == 0 || layout.frame_w == 0 || layout.frame_h == 0 || visible_rows == 0 {
+    if visible_rows == 0 {
         return None;
     }
-    let bx = (i64::from(ev.x) * i64::from(layout.frame_w)) / i64::from(ev.client_w);
-    let by = (i64::from(ev.y) * i64::from(layout.frame_h)) / i64::from(ev.client_h);
-    let lx = bx - i64::from(layout.dst_x);
-    let ly = by - i64::from(layout.dst_y);
-    let pad_l = i64::from(s(10, layout.pct));
-    if lx < pad_l || lx >= i64::from(layout.panel_w) - pad_l || ly < 0 || ly >= i64::from(layout.panel_h) {
+    let (lx, ly) = pointer_local(layout, ev)?;
+    let (row_l, row_r) = row_bounds_x(layout.panel_w, layout.pct);
+    if lx < i64::from(row_l) || lx >= i64::from(row_r) {
         return None;
     }
-    let bar_h = s(3, layout.pct).max(2);
-    let div1_y = bar_h + s(51, layout.pct);
-    let row_h = i64::from(s(21, layout.pct).max(1));
-    let first_y = i64::from(div1_y + s(8, layout.pct)) - i64::from(s(2, layout.pct)) + (row_offset as i64) * row_h;
+    let row_h = i64::from(list_row_height(layout.pct));
+    let first_y = i64::from(list_first_y(layout.pct)) + (row_offset as i64) * row_h;
     if ly < first_y {
         return None;
     }
@@ -1281,6 +1546,9 @@ pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
     caps: crate::streamline::GpuCaps,
+    tab: MenuTab,
+    hover_tab: Option<MenuTab>,
+    hover_close: bool,
     at: usize,
     scroll: usize,
     note: String,
@@ -1338,6 +1606,9 @@ impl Menu {
             started: values.clone(),
             values,
             caps,
+            tab: MenuTab::All,
+            hover_tab: None,
+            hover_close: false,
             at: 0,
             scroll: 0,
             note: String::new(),
@@ -1478,7 +1749,32 @@ impl Menu {
     }
 
     fn rows(&self) -> Vec<usize> {
-        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+        (0..ITEMS.len() + ACTIONS.len())
+            .filter(|r| !self.hidden(*r) && self.tab.matches_row(*r))
+            .collect()
+    }
+
+    fn set_tab(&mut self, tab: MenuTab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.scroll = 0;
+        let rows = self.rows();
+        if !rows.is_empty() && !rows.contains(&self.at) {
+            self.at = rows[0];
+        }
+        self.changed = true;
+    }
+
+    fn unsaved_count(&self) -> usize {
+        ITEMS
+            .iter()
+            .enumerate()
+            .filter(|&(i, item)| {
+                item.var != NV_HEAP && self.disabled_reason(i).is_none() && self.values[i] != self.started[i]
+            })
+            .count()
     }
 
     fn step(&self, step: isize) -> usize {
@@ -1490,159 +1786,347 @@ impl Menu {
         }
     }
 
+    fn draw_close_button(&self, c: &mut Canvas, width: u32, pct: u32, border: u32) {
+        let (x0, y0, x1, y1) = close_button_rect(width, pct);
+        let (fill, rim, glyph_col) = if self.hover_close {
+            (theme::BADGE_PINK_BG, theme::PINK, theme::PINK)
+        } else {
+            (theme::WELL, theme::BORDER_SOFT, theme::MUTED)
+        };
+        c.fill_pill(x0, y0, x1, y1, border, fill, rim);
+        c.text_center(((x0 + x1) / 2) as i32, (y0 + s(3, pct)) as i32, "X", "Segoe UI", s(11, pct) as i32, true, glyph_col, 0);
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "canvas metrics, description lines, note status, and position label")]
+    fn draw_footer_chrome(
+        c: &mut Canvas,
+        width: u32,
+        height: u32,
+        pct: u32,
+        border: u32,
+        shadow: i32,
+        about: [&str; 3],
+        about_col: Rgb,
+        note_txt: &str,
+        note_col: Rgb,
+        pos_label: &str,
+    ) {
+        let footer_y = height.saturating_sub(s(104, pct));
+        let pad_x = s(14, pct);
+        let f_foot = s(11, pct) as i32;
+        c.fill_rect(border, footer_y, width.saturating_sub(border), height.saturating_sub(border), theme::SURFACE);
+        c.fill_rect(border, footer_y, width.saturating_sub(border), footer_y + border, theme::DIVIDER);
+
+        let card_y0 = footer_y + s(7, pct);
+        let card_y1 = card_y0 + s(52, pct);
+        let card_x1 = width.saturating_sub(pad_x);
+        let stripe_w = s(3, pct).max(2);
+        c.fill_rect(pad_x, card_y0, card_x1, card_y1, theme::WELL);
+        c.stroke_rect(pad_x, card_y0, card_x1, card_y1, border, theme::BORDER_SOFT);
+        c.fill_rect(pad_x, card_y0, pad_x + stripe_w, card_y1, about_col);
+
+        let mut fy = (card_y0 + s(5, pct)) as i32;
+        let text_x = (pad_x + stripe_w + s(8, pct)) as i32;
+        for line in about {
+            if !line.is_empty() {
+                c.text(text_x, fy, line, "Consolas", f_foot, false, about_col, shadow);
+            }
+            fy += s(14, pct) as i32;
+        }
+
+        let note_y = (card_y1 + s(6, pct)) as i32;
+        let dot = s(5, pct).max(3);
+        let dot_y = card_y1 + s(9, pct);
+        c.fill_rect(pad_x, dot_y, pad_x + dot, dot_y + dot, note_col);
+        c.text((pad_x + dot + s(6, pct)) as i32, note_y, note_txt, "Consolas", f_foot, note_col != theme::MUTED, note_col, shadow);
+
+        let meta_y = (card_y1 + s(24, pct)) as i32;
+        let f_meta = s(10, pct) as i32;
+        c.text(pad_x as i32, meta_y, REPO, "Consolas", f_meta, false, theme::DISABLED, 0);
+        if !pos_label.is_empty() {
+            c.text_right(card_x1 as i32, meta_y, pos_label, "Consolas", f_meta, false, theme::MUTED, 0);
+        }
+    }
+
+    fn note_color(note: &str) -> Rgb {
+        if note.is_empty() {
+            theme::MUTED
+        } else if note.starts_with("SAVED")
+            || note.starts_with("SHADER HEAP SET")
+            || note.starts_with("EXPORTED")
+            || note.starts_with("FILE EXPLORER")
+        {
+            theme::MINT
+        } else if note.starts_with("COULD NOT")
+            || note.starts_with("ZIP FAILED")
+            || note.starts_with("EXPORT FAILED")
+            || note.starts_with("IMPORT FAILED")
+        {
+            theme::CORAL
+        } else {
+            theme::AMBER
+        }
+    }
+
     fn render_menu(&self, width: u32, height: u32, pct: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
         let mut c = Canvas::new(width, height)?;
         let border = (pct / 100).max(1);
-        let bar_h = s(3, pct).max(2);
+        let bar_h = bar_height(pct);
+        let hdr_bot = header_bottom(pct);
+        let tab_bot = tab_strip_bottom(pct);
+        let list_y0 = list_first_y(pct);
+        let row_h_u = list_row_height(pct);
+        let row_h = row_h_u as i32;
+        let (row_l, row_r) = row_bounds_x(width, pct);
         let pad_x = s(16, pct) as i32;
         let shadow = (pct / 110).max(1) as i32;
+        let hdr_y = (bar_h + s(9, pct)) as i32;
+        let f_row = s(12, pct) as i32;
+        let f_tag = s(9, pct) as i32;
+        let accent_w = s(3, pct).max(2);
+        let list_h = row_h_u * (ROWS as u32);
 
+        // Layered obsidian-plum frame, elevated header, and recessed tab strip.
         c.clear(theme::BG);
-        c.stroke_border(border, theme::BORDER);
-        c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
-
-        let hdr_y = (bar_h + s(10, pct)) as i32;
-        let div1_y = bar_h + s(51, pct);
-        let row_h = s(21, pct) as i32;
-        let f_row = s(13, pct) as i32;
-        let f_tag = s(11, pct) as i32;
-        let footer_y = height.saturating_sub(s(94, pct));
-        let f_foot = s(11, pct) as i32;
+        c.fill_rect(border, bar_h, width.saturating_sub(border), hdr_bot, theme::SURFACE);
+        c.fill_rect(border, hdr_bot, width.saturating_sub(border), hdr_bot + border, theme::DIVIDER);
+        c.fill_rect(border, hdr_bot + border, width.saturating_sub(border), tab_bot, theme::WELL);
+        c.fill_rect(border, tab_bot, width.saturating_sub(border), tab_bot + border, theme::DIVIDER);
 
         // 1. IMPORT SAVE picker view
         if self.picking {
             let (right_hint, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
-                ("ESC / B: BACK", "UP/DOWN PICK   ENTER OR A TWICE TO IMPORT")
+                ("ESC / B: BACK", "UP/DOWN PICK  |  ENTER OR A TWICE TO IMPORT  |  RIGHT-CLICK BACK")
             } else {
                 ("ESC: BACK", PICK_HELP)
             };
             c.text(pad_x, hdr_y, PICK_TITLE, "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
-            c.text_right(width as i32 - pad_x, hdr_y + s(3, pct) as i32, right_hint, "Consolas", s(12, pct) as i32, false, theme::MUTED, shadow);
-            c.text(pad_x, hdr_y + s(23, pct) as i32, help, "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
-            c.fill_rect(pad_x as u32, div1_y, width.saturating_sub(pad_x as u32), div1_y + border, theme::DIVIDER);
+            let (cx0, _, _, _) = close_button_rect(width, pct);
+            c.text_right((cx0.saturating_sub(s(8, pct))) as i32, hdr_y + s(4, pct) as i32, right_hint, "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
+            c.text(pad_x, (bar_h + s(32, pct)) as i32, help, "Consolas", s(10, pct) as i32, false, theme::MUTED, shadow);
+            self.draw_close_button(&mut c, width, pct, border);
 
-            let mut y = (div1_y + s(8, pct)) as i32;
+            let bc_y = (hdr_bot + s(9, pct)) as i32;
+            c.text(pad_x, bc_y, "SETTINGS", "Consolas", s(10, pct) as i32, true, theme::MUTED, 0);
+            c.text(pad_x + s(58, pct) as i32, bc_y, "/", "Consolas", s(10, pct) as i32, false, theme::DISABLED, 0);
+            c.text(pad_x + s(69, pct) as i32, bc_y, "IMPORT SAVE", "Consolas", s(10, pct) as i32, true, theme::CYAN, 0);
+
+            let mut y = list_y0 as i32;
             let mut avail = ROWS;
             if self.imports.is_empty() {
-                c.text(s(22, pct) as i32, y, PICK_NONE, "Consolas", f_row, false, theme::AMBER, shadow);
+                c.text(s(22, pct) as i32, y + s(4, pct) as i32, PICK_NONE, "Consolas", f_row, false, theme::AMBER, shadow);
                 y += row_h;
                 avail = ROWS.saturating_sub(1);
             }
             let total = self.imports.len() + 1;
             let first = keep_in_view(self.import_scroll, self.import_at, total, avail);
-            for row in first..(first + avail).min(total) {
+            for (slot, row) in (first..(first + avail).min(total)).enumerate() {
                 let selected = row == self.import_at;
+                let ry0 = y as u32;
+                let ry1 = (y + row_h - s(1, pct) as i32).max(y) as u32;
                 if selected {
-                    let ry0 = (y - s(2, pct) as i32).max(0) as u32;
-                    let ry1 = (y + row_h - s(3, pct) as i32).max(0) as u32;
-                    c.fill_rect(s(10, pct), ry0, width.saturating_sub(s(10, pct)), ry1, theme::ROW_HI);
-                    c.fill_rect(s(10, pct), ry0, s(13, pct), ry1, theme::PINK);
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::ROW_HI);
+                    c.stroke_rect(row_l, ry0, row_r, ry1, border, theme::ROW_HI_BORDER);
+                    c.fill_rect(row_l, ry0, row_l + accent_w, ry1, theme::PINK);
+                } else if slot % 2 == 1 {
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::SURFACE_ALT);
                 }
                 let (name, col) = match self.imports.get(row) {
                     Some(n) => (shown_name(n), if selected { theme::CYAN } else { theme::TEXT }),
                     None => (PICK_BACK.to_owned(), theme::PINK),
                 };
-                c.text(s(22, pct) as i32, y, &name, "Consolas", f_row, selected, col, shadow);
+                c.text((row_l + s(10, pct)) as i32, y + s(4, pct) as i32, &name, "Consolas", f_row, selected, col, shadow);
                 y += row_h;
             }
+            render_scrollbar(&mut c, width, pct, list_y0, list_h, first, avail, total);
 
-            c.fill_rect(pad_x as u32, footer_y, width.saturating_sub(pad_x as u32), footer_y + border, theme::DIVIDER);
-            let mut fy = (footer_y + s(7, pct)) as i32;
-            for line in ABOUT_PICK {
-                c.text(pad_x, fy, line, "Consolas", f_foot, false, theme::CYAN, shadow);
-                fy += s(14, pct) as i32;
-            }
             let note_txt = if self.note.is_empty() {
-                format!("{} IN SAVES", self.imports.len())
+                format!("{} SAVE ARCHIVE(S) FOUND", self.imports.len())
             } else {
                 self.note.clone()
             };
-            c.text(pad_x, fy, &note_txt, "Consolas", f_foot, false, theme::AMBER, shadow);
-            c.text(pad_x, fy + s(16, pct) as i32, REPO, "Consolas", f_foot, false, theme::MUTED, shadow);
+            let note_col = if self.note.is_empty() { theme::MUTED } else { Self::note_color(&self.note) };
+            let pos_lbl = format!("{} / {}", self.import_at + 1, total);
+            Self::draw_footer_chrome(&mut c, width, height, pct, border, shadow, ABOUT_PICK, theme::CYAN, &note_txt, note_col, &pos_lbl);
+            c.stroke_border(border, theme::BORDER);
+            c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
             return c.pack(format, pitch);
         }
 
         // 2. KEY BINDINGS sub-menu view
         if let Some(b) = &self.binds {
             c.text(pad_x, hdr_y, BINDS_TITLE, "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
-            c.text_right(width as i32 - pad_x, hdr_y + s(3, pct) as i32, "ESC: BACK", "Consolas", s(12, pct) as i32, false, theme::MUTED, shadow);
-            c.text(pad_x, hdr_y + s(23, pct) as i32, BINDS_HELP, "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
-            c.fill_rect(pad_x as u32, div1_y, width.saturating_sub(pad_x as u32), div1_y + border, theme::DIVIDER);
+            let (cx0, _, _, _) = close_button_rect(width, pct);
+            c.text_right((cx0.saturating_sub(s(8, pct))) as i32, hdr_y + s(4, pct) as i32, "ESC: BACK", "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
+            c.text(pad_x, (bar_h + s(32, pct)) as i32, BINDS_HELP, "Consolas", s(10, pct) as i32, false, theme::MUTED, shadow);
+            self.draw_close_button(&mut c, width, pct, border);
 
-            let val_x = s(366, pct) as i32;
-            let mut y = (div1_y + s(8, pct)) as i32;
+            let bc_y = (hdr_bot + s(9, pct)) as i32;
+            c.text(pad_x, bc_y, "SETTINGS", "Consolas", s(10, pct) as i32, true, theme::MUTED, 0);
+            c.text(pad_x + s(58, pct) as i32, bc_y, "/", "Consolas", s(10, pct) as i32, false, theme::DISABLED, 0);
+            c.text(pad_x + s(69, pct) as i32, bc_y, "CONTROLS", "Consolas", s(10, pct) as i32, true, theme::MUTED, 0);
+            c.text(pad_x + s(127, pct) as i32, bc_y, "/", "Consolas", s(10, pct) as i32, false, theme::DISABLED, 0);
+            c.text(pad_x + s(138, pct) as i32, bc_y, "KEY BINDINGS", "Consolas", s(10, pct) as i32, true, theme::CYAN, 0);
+
+            let (pill_x0, pill_x1) = value_pill_x(width, pct);
+            let mut y = list_y0 as i32;
             let total = binds::ROWS.len() + 1;
             let first = keep_in_view(self.binds_scroll, b.at, total, ROWS);
-            for row in first..(first + ROWS).min(total) {
+            for (slot, row) in (first..(first + ROWS).min(total)).enumerate() {
                 let selected = row == b.at;
+                let ry0 = y as u32;
+                let ry1 = (y + row_h - s(1, pct) as i32).max(y) as u32;
                 if selected {
-                    let ry0 = (y - s(2, pct) as i32).max(0) as u32;
-                    let ry1 = (y + row_h - s(3, pct) as i32).max(0) as u32;
-                    c.fill_rect(s(10, pct), ry0, width.saturating_sub(s(10, pct)), ry1, theme::ROW_HI);
-                    c.fill_rect(s(10, pct), ry0, s(13, pct), ry1, theme::PINK);
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::ROW_HI);
+                    c.stroke_rect(row_l, ry0, row_r, ry1, border, theme::ROW_HI_BORDER);
+                    c.fill_rect(row_l, ry0, row_l + accent_w, ry1, theme::PINK);
+                } else if slot % 2 == 1 {
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::SURFACE_ALT);
                 }
                 match binds::ROWS.get(row) {
                     Some((name, label)) => {
                         let value = b.value(name);
                         let shown = if value.is_empty() { "NONE" } else { &value };
+                        let waiting = selected && b.waiting.is_some();
                         let lbl_col = if selected { theme::TEXT } else { theme::LABEL };
-                        let val_col = if shown == "NONE" { theme::MUTED } else { theme::CYAN };
-                        c.text(s(22, pct) as i32, y, label, "Consolas", f_row, selected, lbl_col, shadow);
-                        c.text(val_x, y, shown, "Consolas", f_row, selected, val_col, shadow);
+                        let (val_col, pill_bg, pill_rim) = if waiting {
+                            (theme::AMBER, theme::BADGE_AMBER_BG, theme::AMBER)
+                        } else if shown == "NONE" {
+                            (theme::MUTED, theme::WELL, theme::BORDER_SOFT)
+                        } else if selected {
+                            (theme::CYAN, theme::WELL, theme::CYAN)
+                        } else {
+                            (theme::CYAN, theme::WELL, theme::BORDER_SOFT)
+                        };
+                        c.text((row_l + s(10, pct)) as i32, y + s(4, pct) as i32, label, "Consolas", f_row, selected, lbl_col, shadow);
+                        let py0 = ry0 + s(2, pct);
+                        let py1 = ry1.saturating_sub(s(2, pct)).max(py0 + 2);
+                        c.fill_pill(pill_x0, py0, pill_x1, py1, border, pill_bg, pill_rim);
+                        let shown_txt = if waiting { "PRESS KEY..." } else { shown };
+                        c.text_center(((pill_x0 + pill_x1) / 2) as i32, (py0 + s(2, pct)) as i32, shown_txt, "Consolas", s(11, pct) as i32, selected || waiting, val_col, shadow);
                     }
                     None => {
-                        c.text(s(22, pct) as i32, y, BINDS_BACK, "Consolas", f_row, true, theme::PINK, shadow);
+                        c.text((row_l + s(10, pct)) as i32, y + s(4, pct) as i32, BINDS_BACK, "Consolas", f_row, true, theme::PINK, shadow);
                     }
                 }
                 y += row_h;
             }
+            render_scrollbar(&mut c, width, pct, list_y0, list_h, first, ROWS, total);
 
-            c.fill_rect(pad_x as u32, footer_y, width.saturating_sub(pad_x as u32), footer_y + border, theme::DIVIDER);
-            let mut fy = (footer_y + s(7, pct)) as i32;
-            for line in ABOUT_BINDS {
-                c.text(pad_x, fy, line, "Consolas", f_foot, false, theme::CYAN, shadow);
-                fy += s(14, pct) as i32;
-            }
             let note_txt = if self.note.is_empty() {
                 "SAVED TO BINDINGS.INI IMMEDIATELY"
             } else {
                 &self.note
             };
-            c.text(pad_x, fy, note_txt, "Consolas", f_foot, false, theme::AMBER, shadow);
-            c.text(pad_x, fy + s(16, pct) as i32, REPO, "Consolas", f_foot, false, theme::MUTED, shadow);
+            let note_col = if self.note.is_empty() { theme::MUTED } else { Self::note_color(&self.note) };
+            let pos_lbl = format!("{} / {}", b.at + 1, total);
+            Self::draw_footer_chrome(&mut c, width, height, pct, border, shadow, ABOUT_BINDS, theme::CYAN, note_txt, note_col, &pos_lbl);
+            c.stroke_border(border, theme::BORDER);
+            c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
             return c.pack(format, pitch);
         }
 
-        // 3. Normal settings menu
+        // 3. Normal settings menu header with brand title, console & GPU tier badges, and close [X].
         let (close_hint, help) = match crate::settings_pad_mode() {
-            crate::SettingsPadMode::StickShortcut => ("F1 / ESC / L3+R3 / B", "D-PAD/ARROWS/CLICK CHANGE   A/ENTER/CLICK APPLY"),
-            crate::SettingsPadMode::MenuOnly => ("F1 / ESC / B: CLOSE", "D-PAD/ARROWS/CLICK CHANGE   A/ENTER/CLICK APPLY"),
-            crate::SettingsPadMode::Off => ("F1 / ESC: CLOSE", "ARROWS/MOUSE PICK   L/R CLICK CHANGE   ENTER/CLICK APPLY"),
+            crate::SettingsPadMode::StickShortcut => ("F1 / ESC / L3+R3", "ARROWS / D-PAD / MOUSE PICK  |  TAB: CATEGORY  |  CLICK < > CHANGE"),
+            crate::SettingsPadMode::MenuOnly => ("F1 / ESC / B", "ARROWS / D-PAD / MOUSE PICK  |  TAB: CATEGORY  |  CLICK < > CHANGE"),
+            crate::SettingsPadMode::Off => ("F1 / ESC", "ARROWS / MOUSE PICK  |  TAB: CATEGORY  |  CLICK < > OR R-CLICK CHANGE"),
         };
-        c.text(pad_x, hdr_y, "VICTORY-MA SETTINGS", "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
-        c.text_right(width as i32 - pad_x, hdr_y + s(3, pct) as i32, close_hint, "Consolas", s(12, pct) as i32, false, theme::MUTED, shadow);
-        c.text(pad_x, hdr_y + s(23, pct) as i32, help, "Consolas", s(11, pct) as i32, false, theme::MUTED, shadow);
-        c.fill_rect(pad_x as u32, div1_y, width.saturating_sub(pad_x as u32), div1_y + border, theme::DIVIDER);
+        let title_main = "VICTORY-MA";
+        let title_f = s(17, pct) as i32;
+        c.text(pad_x, hdr_y, title_main, "Segoe UI", title_f, true, theme::TEXT, shadow);
+        let main_w = c.measure_text(title_main, "Segoe UI", title_f, true);
+        c.text(pad_x + main_w + s(7, pct) as i32, hdr_y + s(3, pct) as i32, "SETTINGS", "Segoe UI", s(12, pct) as i32, true, theme::CYAN, shadow);
 
+        self.draw_close_button(&mut c, width, pct, border);
+        let (close_x0, close_y0, _, close_y1) = close_button_rect(width, pct);
+        let mut rx = close_x0.saturating_sub(s(6, pct));
+        let (tier_lbl, tier_fg, tier_bg) = tier_badge(self.caps);
+        let f_hdr_badge = s(9, pct) as i32;
+        let tw = c.measure_text(tier_lbl, "Consolas", f_hdr_badge, true).max(0) as u32 + s(12, pct);
+        let tx0 = rx.saturating_sub(tw);
+        c.fill_pill(tx0, close_y0, rx, close_y1, border, tier_bg, blend_rgb(tier_bg, tier_fg, 55, 100));
+        c.text_center(((tx0 + rx) / 2) as i32, (close_y0 + s(4, pct)) as i32, tier_lbl, "Consolas", f_hdr_badge, true, tier_fg, 0);
+        rx = tx0.saturating_sub(s(6, pct));
+
+        let console_lbl = if self.value(CONSOLE) == "series-s" { "SERIES S" } else { "SERIES X" };
+        let cw = c.measure_text(console_lbl, "Consolas", f_hdr_badge, true).max(0) as u32 + s(12, pct);
+        let con_x0 = rx.saturating_sub(cw);
+        c.fill_pill(con_x0, close_y0, rx, close_y1, border, theme::WELL, theme::BORDER_SOFT);
+        c.text_center(((con_x0 + rx) / 2) as i32, (close_y0 + s(4, pct)) as i32, console_lbl, "Consolas", f_hdr_badge, true, theme::LABEL, 0);
+        rx = con_x0.saturating_sub(s(6, pct));
+
+        let dirty = self.unsaved_count();
+        if dirty > 0 {
+            let dirty_lbl = format!("{dirty} EDITED");
+            let dw = c.measure_text(&dirty_lbl, "Consolas", f_hdr_badge, true).max(0) as u32 + s(12, pct);
+            let dx0 = rx.saturating_sub(dw);
+            c.fill_pill(dx0, close_y0, rx, close_y1, border, theme::BADGE_AMBER_BG, theme::AMBER);
+            c.text_center(((dx0 + rx) / 2) as i32, (close_y0 + s(4, pct)) as i32, &dirty_lbl, "Consolas", f_hdr_badge, true, theme::AMBER, 0);
+        }
+
+        c.text(pad_x, (bar_h + s(32, pct)) as i32, help, "Consolas", s(10, pct) as i32, false, theme::MUTED, shadow);
+        c.text_right(width as i32 - pad_x, (bar_h + s(32, pct)) as i32, close_hint, "Consolas", s(10, pct) as i32, false, theme::DISABLED, 0);
+
+        // Clickable category filter tabs.
+        let f_tab = s(10, pct) as i32;
+        for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
+            let (x0, y0, x1, y1) = tab_pill_rect(width, pct, idx);
+            let active = tab == self.tab;
+            let hovered = !active && self.hover_tab == Some(tab);
+            let (fill, rim, fg) = if active {
+                (theme::TAB_ACTIVE, theme::PINK, theme::TEXT)
+            } else if hovered {
+                (theme::TAB_HOVER, theme::BORDER, theme::CYAN)
+            } else {
+                (theme::SURFACE, theme::BORDER_SOFT, theme::MUTED)
+            };
+            c.fill_pill(x0, y0, x1, y1, border, fill, rim);
+            if active {
+                let under = s(2, pct).max(1);
+                c.fill_gradient_h(x0 + border, y1.saturating_sub(under), x1.saturating_sub(border), y1, theme::PINK, theme::CYAN);
+            }
+            c.text_center(((x0 + x1) / 2) as i32, (y0 + s(5, pct)) as i32, tab.label(), "Segoe UI", f_tab, active, fg, if active { shadow } else { 0 });
+        }
+
+        // Scrollable settings / actions list.
         let rows = self.rows();
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = keep_in_view(self.scroll, at, total, ROWS);
         let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
-        let val_x = s(366, pct) as i32;
-        let mut y = (div1_y + s(8, pct)) as i32;
+        let (pill_x0, pill_x1) = value_pill_x(width, pct);
+        let badge_x0 = pill_x1 + s(6, pct);
+        let badge_x1 = row_r.saturating_sub(s(4, pct));
+        let mut y = list_y0 as i32;
 
-        for &row in &rows[first..(first + ROWS).min(total)] {
+        for (slot, &row) in rows[first..(first + ROWS).min(total)].iter().enumerate() {
             let selected = row == self.at;
-            if selected {
-                let ry0 = (y - s(2, pct) as i32).max(0) as u32;
-                let ry1 = (y + row_h - s(3, pct) as i32).max(0) as u32;
-                c.fill_rect(s(10, pct), ry0, width.saturating_sub(s(10, pct)), ry1, theme::ROW_HI);
-                c.fill_rect(s(10, pct), ry0, s(13, pct), ry1, theme::PINK);
-            }
+            let ry0 = y as u32;
+            let ry1 = (y + row_h - s(1, pct) as i32).max(y) as u32;
+
             if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let disabled = self.disabled_reason(row);
+                let row_accent = if disabled.is_some() {
+                    theme::AMBER
+                } else if item.var == NV_HEAP {
+                    if value.to_ascii_uppercase().contains("LOW") || value.to_ascii_uppercase().contains("DEFAULT") {
+                        theme::AMBER
+                    } else {
+                        theme::MINT
+                    }
+                } else {
+                    theme::PINK
+                };
+                if selected {
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::ROW_HI);
+                    c.stroke_rect(row_l, ry0, row_r, ry1, border, theme::ROW_HI_BORDER);
+                    c.fill_rect(row_l, ry0, row_l + accent_w, ry1, row_accent);
+                } else if slot % 2 == 1 {
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::SURFACE_ALT);
+                }
+
                 let shown = if disabled.is_some() {
                     if item.var == FG_TYPE { shown_value(item, value) } else { "UNAVAILABLE".to_owned() }
                 } else if item.var == S_RES {
@@ -1674,7 +2158,7 @@ impl Menu {
                 } else {
                     theme::LABEL
                 };
-                c.text(s(22, pct) as i32, y, label_of(item), "Consolas", f_row, selected && disabled.is_none(), lbl_col, shadow);
+                c.text((row_l + s(10, pct)) as i32, y + s(4, pct) as i32, label_of(item), "Consolas", f_row, selected && disabled.is_none(), lbl_col, shadow);
 
                 let val_col = if disabled.is_some() {
                     theme::DISABLED
@@ -1693,46 +2177,103 @@ impl Menu {
                         | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" | "SOFTWARE" => theme::CYAN,
                         _ if item.var == RT => theme::AMBER,
                         _ if item.var == S_RES => theme::CYAN,
+                        _ if item.var == CVV && shown.starts_with("ON") => theme::MINT,
                         _ => theme::TEXT,
                     }
                 };
-                let val_txt = if item.var == NV_HEAP { shown } else { format!("< {shown} >") };
-                c.text(val_x, y, &val_txt, "Consolas", f_row, selected && disabled.is_none(), val_col, shadow);
 
-                let tag = if item.var == NV_HEAP && (val_txt.contains("DEFAULT") || val_txt.contains("LOW")) {
-                    "ADMIN"
-                } else if is_changed {
-                    if is_live { "*LIVE" } else { "*" }
-                } else if is_live {
-                    "LIVE"
+                let py0 = ry0 + s(2, pct);
+                let py1 = ry1.saturating_sub(s(2, pct)).max(py0 + 2);
+                let pill_fill = if selected && disabled.is_none() {
+                    theme::BG
                 } else {
-                    ""
+                    theme::WELL
                 };
-                if !tag.is_empty() {
-                    let tag_col = if is_changed || tag == "ADMIN" { theme::AMBER } else { theme::MINT };
-                    c.text_right(width as i32 - pad_x, y + s(2, pct) as i32, tag, "Consolas", f_tag, true, tag_col, shadow);
+                let pill_rim = if disabled.is_some() {
+                    theme::BORDER_SOFT
+                } else if selected {
+                    blend_rgb(theme::BORDER, val_col, 55, 100)
+                } else {
+                    theme::BORDER_SOFT
+                };
+                c.fill_pill(pill_x0, py0, pill_x1, py1, border, pill_fill, pill_rim);
+
+                let center_x = ((pill_x0 + pill_x1) / 2) as i32;
+                let text_col = val_col;
+                if item.var == NV_HEAP {
+                    let avail_w = (pill_x1.saturating_sub(pill_x0).saturating_sub(s(12, pct))) as i32;
+                    let mut vf = s(11, pct) as i32;
+                    if c.measure_text(&shown, "Consolas", vf, selected) > avail_w {
+                        vf = s(9, pct) as i32;
+                    }
+                    c.text_center(center_x, (py0 + s(2, pct)) as i32, &shown, "Consolas", vf, selected, text_col, shadow);
+                } else if item.var == BINDS {
+                    let lbl = "OPEN KEY BINDINGS  >";
+                    c.text_center(center_x, (py0 + s(2, pct)) as i32, lbl, "Consolas", s(11, pct) as i32, selected, if selected { theme::TEXT } else { theme::CYAN }, shadow);
+                } else {
+                    let arrow_col = if disabled.is_some() {
+                        theme::DISABLED
+                    } else if selected {
+                        theme::CYAN
+                    } else {
+                        theme::MUTED
+                    };
+                    let arrow_pad = s(8, pct) as i32;
+                    let arrow_y = (py0 + s(2, pct)) as i32;
+                    let f_arrow = s(11, pct) as i32;
+                    c.text(pill_x0 as i32 + arrow_pad, arrow_y, "<", "Consolas", f_arrow, selected, arrow_col, 0);
+                    c.text_right(pill_x1 as i32 - arrow_pad, arrow_y, ">", "Consolas", f_arrow, selected, arrow_col, 0);
+                    let avail_w = pill_x1.saturating_sub(pill_x0).saturating_sub(s(36, pct)) as i32;
+                    let bold_val = selected && disabled.is_none();
+                    let mut vf = s(11, pct) as i32;
+                    if c.measure_text(&shown, "Consolas", vf, bold_val) > avail_w {
+                        vf = s(10, pct) as i32;
+                    }
+                    if c.measure_text(&shown, "Consolas", vf, bold_val) > avail_w {
+                        vf = s(9, pct) as i32;
+                    }
+                    let vy_off = if vf < s(11, pct) as i32 { s(3, pct) } else { s(2, pct) };
+                    c.text_center(center_x, (py0 + vy_off) as i32, &shown, "Consolas", vf, bold_val, text_col, shadow);
+                }
+
+                let badge = if item.var == NV_HEAP && (shown.contains("DEFAULT") || shown.contains("LOW")) {
+                    Some(("ADMIN", theme::AMBER, theme::BADGE_AMBER_BG))
+                } else if is_changed {
+                    Some((if is_live { "*LIVE" } else { "*" }, theme::AMBER, theme::BADGE_AMBER_BG))
+                } else if is_live {
+                    Some(("LIVE", theme::MINT, theme::BADGE_LIVE_BG))
+                } else {
+                    None
+                };
+                if let Some((tag, tag_fg, tag_bg)) = badge {
+                    let by0 = ry0 + s(3, pct);
+                    let by1 = ry1.saturating_sub(s(3, pct)).max(by0 + 2);
+                    c.fill_pill(badge_x0, by0, badge_x1, by1, border, tag_bg, blend_rgb(tag_bg, tag_fg, 48, 100));
+                    c.text_center(((badge_x0 + badge_x1) / 2) as i32, (by0 + s(2, pct)) as i32, tag, "Consolas", f_tag, true, tag_fg, 0);
                 }
             } else {
                 let act_idx = row - ITEMS.len();
-                let act_col = if act_idx == SAVE_RESTART || act_idx == SAVE_QUIT {
-                    theme::PINK
-                } else if act_idx == SAVE_NEXT || act_idx == EXPORT || act_idx == IMPORT || act_idx == LOGS {
-                    theme::CYAN
-                } else if act_idx == CLEAR || act_idx == RESET {
-                    theme::AMBER
-                } else if selected {
-                    theme::TEXT
+                let (tag, act_col, tag_bg) = action_badge(act_idx);
+                if selected {
+                    c.fill_rect(row_l, ry0, row_r, ry1, theme::ROW_HI);
+                    c.stroke_rect(row_l, ry0, row_r, ry1, border, blend_rgb(theme::ROW_HI_BORDER, act_col, 45, 100));
+                    c.fill_rect(row_l, ry0, row_l + accent_w, ry1, act_col);
                 } else {
-                    theme::LABEL
-                };
-                c.text(s(22, pct) as i32, y, ACTIONS[act_idx], "Consolas", f_row, true, act_col, shadow);
+                    c.fill_rect(row_l, ry0, row_r, ry1, if slot % 2 == 1 { theme::SURFACE_ALT } else { theme::BG });
+                }
+                c.text((row_l + s(10, pct)) as i32, y + s(4, pct) as i32, ">", "Consolas", f_row, true, act_col, 0);
+                let txt_col = if selected { theme::TEXT } else { act_col };
+                c.text((row_l + s(22, pct)) as i32, y + s(4, pct) as i32, ACTIONS[act_idx], "Consolas", f_row, true, txt_col, shadow);
+                let by0 = ry0 + s(3, pct);
+                let by1 = ry1.saturating_sub(s(3, pct)).max(by0 + 2);
+                c.fill_pill(badge_x0, by0, badge_x1, by1, border, tag_bg, blend_rgb(tag_bg, act_col, 50, 100));
+                c.text_center(((badge_x0 + badge_x1) / 2) as i32, (by0 + s(2, pct)) as i32, tag, "Consolas", f_tag, true, act_col, 0);
             }
             y += row_h;
         }
+        render_scrollbar(&mut c, width, pct, list_y0, list_h, first, ROWS, total);
 
-        // Per-item description + Footer
-        c.fill_rect(pad_x as u32, footer_y, width.saturating_sub(pad_x as u32), footer_y + border, theme::DIVIDER);
-        let mut fy = (footer_y + s(7, pct)) as i32;
+        // Per-item description card + Footer
         let (about, about_col): ([&str; 3], _) = if self.at == ITEMS.len() + PRELOAD {
             (ABOUT_PRELOAD, theme::CYAN)
         } else if self.at == ITEMS.len() + CLEAR {
@@ -1788,45 +2329,77 @@ impl Menu {
         } else {
             (ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var)), theme::CYAN)
         };
-        for line in about {
-            if !line.is_empty() {
-                c.text(pad_x, fy, line, "Consolas", f_foot, false, about_col, shadow);
-            }
-            fy += s(14, pct) as i32;
-        }
         let note_txt = if self.note.is_empty() {
             "* = CHANGED (AUTO-SAVED, APPLIES NEXT START UNLESS LIVE)"
         } else {
             &self.note
         };
-        c.text(pad_x, fy, note_txt, "Consolas", f_foot, false, theme::AMBER, shadow);
-        c.text(pad_x, fy + s(16, pct) as i32, REPO, "Consolas", f_foot, false, theme::MUTED, shadow);
+        let pos_lbl = if total > 0 {
+            format!("{}  |  {} / {}", self.tab.label(), at + 1, total)
+        } else {
+            self.tab.label().to_owned()
+        };
+        Self::draw_footer_chrome(
+            &mut c,
+            width,
+            height,
+            pct,
+            border,
+            shadow,
+            about,
+            about_col,
+            note_txt,
+            Self::note_color(&self.note),
+            &pos_lbl,
+        );
+        c.stroke_border(border, theme::BORDER);
+        c.top_gradient_bar(bar_h, theme::PINK, theme::CYAN);
 
         c.pack(format, pitch)
     }
 
     fn render_pill(line: &str, buf_w: u32, buf_h: u32, pct: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
-        let (pw, ph) = pill_size(pct);
+        let (pw, ph) = pill_size_for(line, pct);
         let mut c = Canvas::new(buf_w, buf_h)?;
         let border = (pct / 100).max(1);
         let bar_h = s(2, pct).max(2);
+        let stripe_w = s(3, pct).max(2);
         let shadow = (pct / 110).max(1) as i32;
+        let has_fg = line.contains("FG:");
 
         c.clear(theme::BG);
-        c.fill_rect(0, 0, pw, ph, theme::BG);
-        c.fill_rect(0, 0, pw, border, theme::BORDER);
-        c.fill_rect(0, ph.saturating_sub(border), pw, ph, theme::BORDER);
-        c.fill_rect(0, 0, border, ph, theme::BORDER);
-        c.fill_rect(pw.saturating_sub(border), 0, pw, ph, theme::BORDER);
-        let span = pw.saturating_sub(1).max(1) as f32;
-        for x in 0..pw {
-            let t = x as f32 / span;
-            let r = (f32::from(theme::PINK.0) + (f32::from(theme::CYAN.0) - f32::from(theme::PINK.0)) * t).round() as u8;
-            let g = (f32::from(theme::PINK.1) + (f32::from(theme::CYAN.1) - f32::from(theme::PINK.1)) * t).round() as u8;
-            let b = (f32::from(theme::PINK.2) + (f32::from(theme::CYAN.2) - f32::from(theme::PINK.2)) * t).round() as u8;
-            c.fill_rect(x, 0, x + 1, bar_h, (r, g, b));
+        c.fill_rect(0, 0, pw, ph, theme::SURFACE);
+        c.fill_rect(border, bar_h, border + stripe_w, ph.saturating_sub(border), if has_fg { theme::MINT } else { theme::CYAN });
+        c.stroke_rect(0, 0, pw, ph, border, theme::BORDER);
+        c.fill_gradient_h(0, 0, pw, bar_h, theme::PINK, theme::CYAN);
+
+        if let Some(rest) = line.strip_prefix("FPS:") {
+            let (fps_part, fg_part) = match rest.split_once("FG:") {
+                Some((l, r)) => (l.trim(), Some(r.trim())),
+                None => (rest.trim(), None),
+            };
+            let mut x = (border + stripe_w + s(8, pct)) as i32;
+            let f_lbl = s(10, pct) as i32;
+            let f_val = s(14, pct) as i32;
+            c.text(x, (bar_h + s(9, pct)) as i32, "FPS", "Segoe UI", f_lbl, true, theme::MUTED, 0);
+            x += c.measure_text("FPS", "Segoe UI", f_lbl, true) + s(6, pct) as i32;
+            c.text(x, (bar_h + s(6, pct)) as i32, fps_part, "Consolas", f_val, true, theme::TEXT, shadow);
+            if let Some(fg_val) = fg_part {
+                x += c.measure_text(fps_part, "Consolas", f_val, true) + s(10, pct) as i32;
+                let dx = x.max(0) as u32;
+                c.fill_rect(dx, bar_h + s(6, pct), dx + border, ph.saturating_sub(s(6, pct)), theme::DIVIDER);
+                let bx0 = dx + border + s(8, pct);
+                let bw = s(23, pct);
+                let by0 = bar_h + s(7, pct);
+                let by1 = ph.saturating_sub(s(6, pct)).max(by0 + 2);
+                c.fill_pill(bx0, by0, bx0 + bw, by1, border, theme::BADGE_LIVE_BG, blend_rgb(theme::BADGE_LIVE_BG, theme::MINT, 55, 100));
+                c.text_center((bx0 + bw / 2) as i32, (by0 + s(2, pct)) as i32, "FG", "Consolas", s(9, pct) as i32, true, theme::MINT, 0);
+                let fx = (bx0 + bw + s(6, pct)) as i32;
+                c.text(fx, (bar_h + s(6, pct)) as i32, fg_val, "Consolas", f_val, true, theme::MINT, shadow);
+            }
+        } else {
+            c.text(s(10, pct) as i32, (bar_h + s(6, pct)) as i32, line, "Consolas", s(14, pct) as i32, true, theme::CYAN, shadow);
         }
-        c.text(s(10, pct) as i32, (bar_h + s(5, pct)) as i32, line, "Consolas", s(14, pct) as i32, true, theme::CYAN, shadow);
         c.pack(format, pitch)
     }
 
@@ -2408,6 +2981,11 @@ impl Menu {
                 continue;
             }
             match vk {
+                VK_TAB => {
+                    // SAFETY: plain virtual-key query for Shift+Tab backward cycling.
+                    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
+                    self.set_tab(self.tab.step(if shift { -1 } else { 1 }));
+                }
                 VK_UP => {
                     self.at = self.step(-1);
                     let rows = self.rows();
@@ -2494,7 +3072,19 @@ impl Menu {
 
     fn handle_pointer(&mut self, layout: MenuLayout, ev: crate::MenuPointerEvent, pressed: &mut Vec<MenuKey>) {
         use crate::MenuPointerKind;
+        let on_close = hit_test_close(layout, ev);
+        if self.hover_close != on_close {
+            self.hover_close = on_close;
+            self.changed = true;
+        }
+        if on_close && ev.kind == MenuPointerKind::LeftDown {
+            pressed.push(MenuKey::Keyboard(VK_ESCAPE));
+            return;
+        }
         if self.picking {
+            if self.hover_tab.take().is_some() {
+                self.changed = true;
+            }
             let empty = self.imports.is_empty();
             let avail = if empty { ROWS.saturating_sub(1) } else { ROWS };
             let total = self.imports.len() + 1;
@@ -2517,6 +3107,9 @@ impl Menu {
             return;
         }
         if let Some(b) = self.binds.as_mut() {
+            if self.hover_tab.take().is_some() {
+                self.changed = true;
+            }
             let total = binds::ROWS.len() + 1;
             let first = keep_in_view(self.binds_scroll, b.at, total, ROWS);
             let visible = (total - first).min(ROWS);
@@ -2530,7 +3123,12 @@ impl Menu {
                 match ev.kind {
                     MenuPointerKind::Move => {}
                     MenuPointerKind::LeftDown => {
-                        pressed.push(MenuKey::Keyboard(if is_sens { VK_RIGHT } else { VK_RETURN }));
+                        let key = if is_sens {
+                            if hit_test_stepper(layout, ev) == Some(-1) { VK_LEFT } else { VK_RIGHT }
+                        } else {
+                            VK_RETURN
+                        };
+                        pressed.push(MenuKey::Keyboard(key));
                     }
                     MenuPointerKind::RightDown => {
                         pressed.push(MenuKey::Keyboard(if is_sens { VK_LEFT } else { VK_ESCAPE }));
@@ -2538,6 +3136,17 @@ impl Menu {
                 }
             } else if ev.kind == MenuPointerKind::RightDown {
                 pressed.push(MenuKey::Keyboard(VK_ESCAPE));
+            }
+            return;
+        }
+        let on_tab = hit_test_tab(layout, ev);
+        if self.hover_tab != on_tab {
+            self.hover_tab = on_tab;
+            self.changed = true;
+        }
+        if let Some(tab) = on_tab {
+            if ev.kind == MenuPointerKind::LeftDown {
+                self.set_tab(tab);
             }
             return;
         }
@@ -2552,9 +3161,16 @@ impl Menu {
                 self.at = target_row;
                 self.changed = true;
             }
+            let cyclable = ITEMS.get(target_row).is_some_and(|i| i.var != NV_HEAP && i.var != BINDS);
             match ev.kind {
                 MenuPointerKind::Move => {}
-                MenuPointerKind::LeftDown => pressed.push(MenuKey::Keyboard(VK_RETURN)),
+                MenuPointerKind::LeftDown => {
+                    if cyclable && hit_test_stepper(layout, ev) == Some(-1) {
+                        pressed.push(MenuKey::Keyboard(VK_LEFT));
+                    } else {
+                        pressed.push(MenuKey::Keyboard(VK_RETURN));
+                    }
+                }
                 MenuPointerKind::RightDown if target_row < ITEMS.len() => {
                     pressed.push(MenuKey::Keyboard(VK_LEFT));
                 }
@@ -2602,7 +3218,7 @@ impl Menu {
             buffers.upload(p);
         }
         let (w, h) = match &line {
-            Some(_) => pill_size(pct),
+            Some(l) => pill_size_for(l, pct),
             None => (buffers.width, buffers.height),
         };
         let (w, h) = (w.min(width), h.min(height));
@@ -2817,6 +3433,9 @@ mod tests {
             started,
             values,
             caps,
+            tab: MenuTab::All,
+            hover_tab: None,
+            hover_close: false,
             at: 0,
             scroll: 0,
             note: String::new(),
@@ -2925,6 +3544,9 @@ mod tests {
             started: values.clone(),
             values,
             caps: crate::streamline::GpuCaps::unrestricted(),
+            tab: MenuTab::All,
+            hover_tab: None,
+            hover_close: false,
             at: row,
             scroll: 0,
             note: String::new(),
@@ -2986,6 +3608,9 @@ mod tests {
             values: started.clone(),
             started,
             caps: crate::streamline::GpuCaps::unrestricted(),
+            tab: MenuTab::All,
+            hover_tab: None,
+            hover_close: false,
             at: 0,
             scroll: 0,
             note: String::new(),
@@ -3337,18 +3962,18 @@ mod tests {
 
     #[test]
     fn pointer_hit_test_maps_scaled_client_clicks_to_menu_rows() {
+        let (pw, ph) = menu_size(100);
         let layout = MenuLayout {
             frame_w: 1920,
             frame_h: 1080,
-            dst_x: 560,
-            dst_y: 140,
-            panel_w: 800,
-            panel_h: 800,
+            dst_x: (1920 - pw) / 2,
+            dst_y: (1080 - ph) / 2,
+            panel_w: pw,
+            panel_h: ph,
             pct: 100,
         };
-        let bar_h = s(3, 100).max(2);
-        let first_y = layout.dst_y + bar_h + s(51, 100) + s(8, 100);
-        let row_h = s(21, 100);
+        let first_y = layout.dst_y + list_first_y(100);
+        let row_h = list_row_height(100);
         let ev = |x, y, cw, ch| crate::MenuPointerEvent {
             kind: crate::MenuPointerKind::LeftDown,
             x,
@@ -3356,18 +3981,76 @@ mod tests {
             client_w: cw,
             client_h: ch,
         };
+        let mid_x = (layout.dst_x + 160) as i32;
         // Exact 1:1 resolution hits row 0 and row 3.
-        assert_eq!(hit_test_row(layout, ev(700, first_y as i32 + 2, 1920, 1080), 0, 12), Some(0));
-        assert_eq!(hit_test_row(layout, ev(700, (first_y + 3 * row_h + 2) as i32, 1920, 1080), 0, 12), Some(3));
+        assert_eq!(hit_test_row(layout, ev(mid_x, first_y as i32 + 2, 1920, 1080), 0, 12), Some(0));
+        assert_eq!(hit_test_row(layout, ev(mid_x, (first_y + 3 * row_h + 2) as i32, 1920, 1080), 0, 12), Some(3));
         // Scaled window (half size) maps into the same back-buffer row.
-        assert_eq!(hit_test_row(layout, ev(350, ((first_y + 2 * row_h + 4) / 2) as i32, 960, 540), 0, 12), Some(2));
+        assert_eq!(hit_test_row(layout, ev(mid_x / 2, ((first_y + 2 * row_h + 4) / 2) as i32, 960, 540), 0, 12), Some(2));
         // Row offset (empty import picker header notice) skips slot 0 cleanly.
-        assert_eq!(hit_test_row(layout, ev(700, first_y as i32 + 2, 1920, 1080), 1, 1), None);
-        assert_eq!(hit_test_row(layout, ev(700, (first_y + row_h + 2) as i32, 1920, 1080), 1, 1), Some(0));
-        // Outside left/right border or above header returns None.
-        assert_eq!(hit_test_row(layout, ev(562, first_y as i32 + 2, 1920, 1080), 0, 12), None);
-        assert_eq!(hit_test_row(layout, ev(700, (layout.dst_y + 10) as i32, 1920, 1080), 0, 12), None);
-        assert_eq!(hit_test_row(layout, ev(700, (first_y + 12 * row_h + 5) as i32, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev(mid_x, first_y as i32 + 2, 1920, 1080), 1, 1), None);
+        assert_eq!(hit_test_row(layout, ev(mid_x, (first_y + row_h + 2) as i32, 1920, 1080), 1, 1), Some(0));
+        // Outside left/right border, inside scrollbar gutter, or above header returns None.
+        assert_eq!(hit_test_row(layout, ev((layout.dst_x + 2) as i32, first_y as i32 + 2, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev((layout.dst_x + pw - 8) as i32, first_y as i32 + 2, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev(mid_x, (layout.dst_y + 10) as i32, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev(mid_x, (first_y + 12 * row_h + 5) as i32, 1920, 1080), 0, 12), None);
+
+        // Clicking a category tab pill switches the active tab cleanly.
+        let mut menu = settings_test_menu();
+        let mut pressed = Vec::new();
+        let (tx0, ty0, tx1, ty1) = tab_pill_rect(pw, 100, 2);
+        let tab_ev = ev((layout.dst_x + (tx0 + tx1) / 2) as i32, (layout.dst_y + (ty0 + ty1) / 2) as i32, 1920, 1080);
+        assert_eq!(hit_test_tab(layout, tab_ev), Some(MenuTab::Controls));
+        menu.handle_pointer(layout, tab_ev, &mut pressed);
+        assert_eq!(menu.tab, MenuTab::Controls);
+        assert!(pressed.is_empty());
+
+        // Clicking the left `<` stepper inside a value pill emits VK_LEFT; right `>` emits VK_RETURN.
+        let (px0, px1) = value_pill_x(pw, 100);
+        let left_arrow = ev((layout.dst_x + px0 + 6) as i32, (first_y + 4) as i32, 1920, 1080);
+        let right_arrow = ev((layout.dst_x + px1 - 6) as i32, (first_y + 4) as i32, 1920, 1080);
+        menu.handle_pointer(layout, left_arrow, &mut pressed);
+        menu.handle_pointer(layout, right_arrow, &mut pressed);
+        assert!(matches!(pressed.as_slice(), [MenuKey::Keyboard(VK_LEFT), MenuKey::Keyboard(VK_RETURN)]));
+
+        // Clicking the header close `[X]` pill emits VK_ESCAPE.
+        pressed.clear();
+        let (cx0, cy0, cx1, cy1) = close_button_rect(pw, 100);
+        let close_ev = ev((layout.dst_x + (cx0 + cx1) / 2) as i32, (layout.dst_y + (cy0 + cy1) / 2) as i32, 1920, 1080);
+        assert!(hit_test_close(layout, close_ev));
+        menu.handle_pointer(layout, close_ev, &mut pressed);
+        assert!(matches!(pressed.as_slice(), [MenuKey::Keyboard(VK_ESCAPE)]));
+    }
+
+    #[test]
+    fn category_tabs_partition_every_item_and_render_smoke() {
+        let mut seen = vec![0usize; ITEMS.len() + ACTIONS.len()];
+        for &tab in &[MenuTab::Display, MenuTab::Controls, MenuTab::Visuals, MenuTab::Engine, MenuTab::Actions] {
+            let mut count = 0usize;
+            for (row, hits) in seen.iter_mut().enumerate() {
+                if tab.matches_row(row) {
+                    *hits += 1;
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "tab {tab:?} should not be empty");
+        }
+        for (row, &hits) in seen.iter().enumerate() {
+            assert_eq!(hits, 1, "row {row} assigned to {hits} tabs");
+        }
+
+        // Render both F1 menu and compact/FG FPS pills cleanly into BGRA8 buffers.
+        let menu = settings_test_menu_for(crate::streamline::GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5080"));
+        let (w, h) = menu_size(100);
+        let pitch = (w * 4).next_multiple_of(256) as usize;
+        let pic = menu.render_menu(w, h, 100, DXGI_FORMAT_B8G8R8A8_UNORM, pitch).unwrap();
+        assert_eq!(pic.len(), pitch * h as usize);
+        let (pw_base, ph_base) = pill_size_for("FPS: 60.0", 100);
+        let (pw_fg, ph_fg) = pill_size_for("FPS: 60.0   FG: 120.0", 100);
+        assert!(pw_base < pw_fg && pw_fg <= w && ph_base == ph_fg && ph_fg <= h);
+        assert!(Menu::render_pill("FPS: 60.0", w, h, 100, DXGI_FORMAT_B8G8R8A8_UNORM, pitch).is_some());
+        assert!(Menu::render_pill("FPS: 60.0   FG: 120.0", w, h, 100, DXGI_FORMAT_B8G8R8A8_UNORM, pitch).is_some());
     }
 
     #[test]
