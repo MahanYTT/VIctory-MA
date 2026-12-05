@@ -4613,7 +4613,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         None => (idle_ms, most),
     };
     let free_blocks = crate::pool::texture_room();
-    let parked_bytes = if crate::pool::park_on() { crate::pool::parked_now()[1] } else { 0 };
+    let parked_bytes = crate::pool::park_on().then(|| crate::pool::parked_now()[1]);
     let over_card_budget = memory.is_some_and(|[budget, used, ..]| {
         texture_pool_over_budget(budget, used, free_blocks)
     });
@@ -5276,7 +5276,10 @@ fn park_evict_idle_ms(park_blocked: bool, host_idle: Option<u64>) -> Option<u64>
 ///   15 s above it (unmapped streamed-out textures are still swept at 6 s).
 /// - Pooled on-card copies cannot shrink DXGI `used` until a 64 MiB block
 ///   empties, so they stay warm for 30 s while `>= 192 MiB` of card-block holes
-///   are already free, and 15 s while `>= 64 MiB` are free.
+///   are already free, 15 s while `>= 64 MiB` are free, and 10 s while texture
+///   parking (`parked_bytes.is_some()`) still has shared spillover room (stops
+///   1.5 s `SHORT_MS` churn on active vehicle/street textures when card holes
+///   hover near 0–49 MiB).
 #[cfg(any(windows, test))]
 fn mapped_evict_idle_ms(
     base_ms: u64,
@@ -5284,7 +5287,7 @@ fn mapped_evict_idle_ms(
     emergency: bool,
     pooled: bool,
     card_free: u64,
-    parked_bytes: u64,
+    parked_bytes: Option<u64>,
     host_low: bool,
 ) -> u64 {
     if emergency || !pooled {
@@ -5292,12 +5295,14 @@ fn mapped_evict_idle_ms(
     }
     if is_parked {
         let soft_cap = if host_low { 3u64 << 30 } else { 5u64 << 30 };
-        let floor = if parked_bytes >= soft_cap { 15_000 } else { 45_000 };
+        let floor = if parked_bytes.unwrap_or(0) >= soft_cap { 15_000 } else { 45_000 };
         base_ms.max(floor)
     } else if card_free >= (192 << 20) {
         base_ms.max(30_000)
     } else if card_free >= (64 << 20) {
         base_ms.max(15_000)
+    } else if parked_bytes.is_some() {
+        base_ms.max(10_000)
     } else {
         base_ms
     }
@@ -12383,17 +12388,19 @@ float4 lit() : SV_Target { return 1.0; }
         // yet immediately drop to `base_ms` under genuine VRAM/park/commit emergencies.
         const MB: u64 = 1 << 20;
         const GB: u64 = 1 << 30;
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 800 * MB, true), 45_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 3 * GB, true), 15_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 4 * GB, false), 45_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, 5 * GB, false), 15_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, 500 * MB, false), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, 0, true), 30_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, 0, true), 15_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 32 * MB, 0, true), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, true, true, 512 * MB, 0, false), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, false, 512 * MB, 0, false), 5_000);
-        assert_eq!(mapped_evict_idle_ms(600_000, true, false, true, 512 * MB, 0, false), 600_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 45_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(4 * GB), false), 45_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(5 * GB), false), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, Some(500 * MB), false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, Some(0), true), 30_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, Some(0), true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(1_500, false, false, true, 32 * MB, Some(3 * GB), false), 10_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 32 * MB, None, true), 5_000);
+        assert_eq!(mapped_evict_idle_ms(1_500, false, true, true, 32 * MB, Some(3 * GB), false), 1_500);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, true, true, 512 * MB, Some(0), false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, false, 512 * MB, Some(0), false), 5_000);
+        assert_eq!(mapped_evict_idle_ms(600_000, true, false, true, 512 * MB, Some(0), false), 600_000);
 
         // Under host-only pressure (`unmapped_only = true`), unmapped copies keep
         // the `wholly_unmapped` path while mapped idle parked copies are no longer skipped.

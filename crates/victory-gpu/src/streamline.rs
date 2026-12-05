@@ -735,9 +735,16 @@ pub fn notice_at_start() -> Vec<String> {
     notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported)
 }
 
-/// Whether either frame-generation backend was actually made available.
+/// Whether any frame-generation backend was actually made available.
+/// Checks live `fsr::loaded()` and `softfg::live()` in addition to `FACTS`, because
+/// AMD PC FidelityFX frame generation is initialized after `load_and_init()` freezes
+/// `FACTS` (`enable_host_framegen`). Without that, AMD stays pinned to the 80% fallback
+/// VRAM room line instead of lifting to 90% (`room_line_for`), pushing `vram_keep_below`
+/// into `SHORT_MS` (1.5 s) eviction thrashing.
 pub(crate) fn framegen_available() -> bool {
     FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
+        || fsr::loaded()
+        || crate::softfg::live()
 }
 
 /// Whether the frame-generation VRAM reserve lifts once frame generation runs
@@ -756,7 +763,7 @@ fn dlssg_resources_made() -> bool {
 /// Whether a running frame-generation backend (DLSS-G or FSR 3/4) already holds
 /// its buffers in the card's memory, so VRAM room is not reserved a second time.
 pub(crate) fn framegen_made() -> bool {
-    framegen_live_room() && (dlssg_resources_made() || fsr::live_swap_chain())
+    framegen_live_room() && (dlssg_resources_made() || fsr::live_swap_chain() || crate::softfg::live())
 }
 
 /// Whether DLSS Frame Generation is currently paused by the VRAM pressure guard.
