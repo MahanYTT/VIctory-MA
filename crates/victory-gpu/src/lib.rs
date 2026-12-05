@@ -195,6 +195,60 @@ pub fn take_settings_menu_wheel_notches() -> i32 {
         }
     }
 }
+/// Pointer event forwarded from the window procedure while [`SETTINGS_MENU_OPEN`] is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuPointerKind {
+    Move,
+    LeftDown,
+    RightDown,
+}
+
+/// Client-space pointer event queued for the F1 settings menu overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuPointerEvent {
+    pub kind: MenuPointerKind,
+    pub x: i32,
+    pub y: i32,
+    pub client_w: u32,
+    pub client_h: u32,
+}
+
+static SETTINGS_MENU_POINTER: std::sync::Mutex<Vec<MenuPointerEvent>> = std::sync::Mutex::new(Vec::new());
+
+/// Queues a mouse move or click event for the F1 settings menu when it is open.
+/// Consecutive moves are coalesced so high-polling mice never build a backlog.
+pub fn push_settings_menu_pointer(kind: MenuPointerKind, x: i32, y: i32, client_w: u32, client_h: u32) {
+    if !SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || client_w == 0 || client_h == 0 {
+        return;
+    }
+    let ev = MenuPointerEvent { kind, x, y, client_w, client_h };
+    let mut q = SETTINGS_MENU_POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    if kind == MenuPointerKind::Move
+        && let Some(last) = q.last_mut()
+        && last.kind == MenuPointerKind::Move
+    {
+        *last = ev;
+        return;
+    }
+    if q.len() < 64 {
+        q.push(ev);
+    }
+}
+
+/// Drains queued mouse events for the F1 settings menu.
+pub fn take_settings_menu_pointer() -> Vec<MenuPointerEvent> {
+    let mut q = SETTINGS_MENU_POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    std::mem::take(&mut *q)
+}
+
+/// Live first-person camera toggle (`VICTORY_FIRST_PERSON`, F1 menu, `F5`).
+pub mod firstperson;
+/// Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) heap fallback (`VICTORY_CVV=1`).
+#[cfg(windows)]
+mod nvapi;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
 /// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
 #[cfg(windows)]

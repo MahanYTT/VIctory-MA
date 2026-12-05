@@ -58,7 +58,7 @@
 
 1. Download `victory.exe` from the **[latest VIctory-MA release](https://github.com/MahanYTT/VIctory-MA/releases/latest)**.
 2. Place `victory.exe` beside `game_scarlett_master.exe` in your game dump folder.
-3. *(NVIDIA users, once)* Raise NVIDIA's shader heap from `512 MB` to `2,048 MB` — either directly inside the game via **F1 → NVIDIA SHADER HEAP** (press **Enter / A** to open the Windows Administrator prompt automatically), or from an Administrator PowerShell prompt:
+3. *(NVIDIA users, once)* Raise NVIDIA's shader heap from `512 MB` to `2,048 MB` — either directly inside the game via **F1 → NVIDIA SHADER HEAP** (**click** it or press **Enter / A** to open the Windows Administrator prompt automatically), or from an Administrator PowerShell prompt:
    ```powershell
    .\victory.exe nv-profile --mb 2048
    ```
@@ -156,7 +156,11 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 - **Zero dropped draws on descriptor pressure**: Unparks `SharedTables` after every in-flight landing and checks `find_same` before waiting.
 - **Clear OOM recovery (`DriverOom`)**: Trims spare chunks on transient `0x8007000e` pipeline creation failures and reports driver OOM accurately instead of blaming the commit floor.
 - **Cleaner logs on all rigs**: `LongFrames` adapts its baseline after 30 consecutive steady slow frames (ignoring `≥ 500 ms` freezes) so slower CPUs stop spamming thousands of `a long frame:` blocks while real hitches remain visible; hot texture-room messages throttle on powers of two.
-- **Polished F1 menu & preload UX**: Scroll clamping, safe PowerShell `-EncodedCommand` deferred restarts, live switches, redesigned preload progress UI, automatic Series X warning on `≤ 18 GiB` RAM, and CalVer `vYYYY.MM.DD-ma.N` build versions embedded into `--version` and F3 without churning `Cargo.lock`.
+- **NVIDIA 32-lane Wave64 lighting fix**: Keeps the strict empty-wave infinite-loop guard while retrying console wave64 compute shaders without the cautious loop guard before falling back to slow wave64 folding — recovers native 32-lane lowering for `CS_CalcRasterClassificationListCounts` and its variants on RTX 20/30/40/50.
+- **Chapter 1 binoculars / boat-mission hang guard (`VICTORY_VIEW_FINISH_GUARD`)**: On verified build `b99f876b...`, filters unmapped objects out of the view finish job's list before its unbounded instance-map hash probe can spin-lock the watchdog (on by default; `=0` disables).
+- **Live First-Person Camera (`F5` / `VICTORY_FIRST_PERSON`)**: Toggle the title's native first-person camera live on foot and in vehicles via **F1 → FIRST PERSON VIEW (F5)** or by pressing **F5** (on verified build `b99f876b...`; restores the previous camera mode cleanly when turned off).
+- **Opt-in NVAPI CPU-Visible VRAM (`VICTORY_CVV=1`)**: Unlocks direct CPU-mapped VRAM via `NvAPI_D3D12_CreateHeap2` (for both `mapped_card_buffer` and `VICTORY_HEAP_TWIN`) on discrete NVIDIA cards with expanded BAR1 / Resizable BAR (`> 256 MiB`) when D3D12 `GPU_UPLOAD` isn't available (RTX 20 Turing and Windows 10 / pre-24H2 RTX 30/40/50). Off by default (`nvapi64.dll` stays unloaded unless enabled in **F1 → NVAPI CPU-VISIBLE VRAM**).
+- **Polished F1 menu & preload UX**: Full mouse hover, left/right-click cycling, one-click UAC admin shader heap setup, scroll clamping, safe PowerShell `-EncodedCommand` deferred restarts, live switches, redesigned preload progress UI, extended keycap labels (`Caps`, `PgUp`/`PgDn`, `Home`/`End`, `Ins`/`Del`, `F1`–`F12`) with Wine/Proton GDI font fallbacks, 64 MiB default pipeline worker stacks under Wine (`VICTORY_WORKER_STACK_MB`), DRED no-in-flight shader-heap hints, automatic Series X warning on `≤ 18 GiB` RAM, and CalVer `vYYYY.MM.DD-ma.N` build versions embedded into `--version` and F3 without churning `Cargo.lock`.
 
 <details>
 <summary><strong>Upstream VIctory-NVIDIA & foxhound foundation included in this tree</strong></summary>
@@ -178,6 +182,7 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 | --- | --- |
 | **F1** | Open/close the settings menu (arrow keys + Enter, or mouse hover/click/scroll; controller nav via `VICTORY_MENU_PAD=menu` or `1` for L3+R3). Configures DLSS/FSR, Frame Gen, Ray Tracing, FPS cap, console profile, Gray Shadow Lift, `VEHICLE AUTO-CENTER`, controls, save export/import, and key bindings. **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
 | **F3** | Toggle the live telemetry overlay (FPS, FG FPS, frame times, draws, GPU/CPU busy %, RAM/VRAM). |
+| **F5** | Toggle the title's native first-person view live (`VICTORY_FIRST_PERSON=1` or **F1 → FIRST PERSON VIEW (F5)**). |
 | **F8** | Toggle vehicle camera auto-center bypass live (`VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 → VEHICLE AUTO-CENTER** re-enables stock centering). |
 | **F9** | Manually toggle mouse cursor capture. |
 | **`[` / `]`** | Decrease / increase mouse sensitivity by 15%. |

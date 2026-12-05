@@ -163,7 +163,11 @@ const REPO: &str = "GITHUB.COM/MAHANYTT/VICTORY-MA";
 const ADAPTER: &str = "VICTORY_ADAPTER";
 /// Unified ray-tracing selector; saved as `VICTORY_HW_RT` / `VICTORY_BVH_BUILDER`.
 const RT: &str = "VICTORY_MENU_RT";
-/// Read-only NVIDIA driver shader-heap (`0x001ABC0F`) status set at startup.
+/// Live native first-person camera toggle (`VICTORY_FIRST_PERSON`, also `F5`).
+const FIRST_PERSON: &str = "VICTORY_FIRST_PERSON";
+/// Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) heap fallback (`VICTORY_CVV=1`).
+const CVV: &str = "VICTORY_CVV";
+/// Read-only / clickable NVIDIA driver shader-heap (`0x001ABC0F`) action row.
 const NV_HEAP: &str = "VICTORY_MENU_NV_HEAP";
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS";
@@ -268,6 +272,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
+    Item { var: FIRST_PERSON, label: "FIRST PERSON VIEW (F5)", values: UNSET_ON, live: true },
     Item { var: "VICTORY_KEY_STICK_MENU", label: "MAP KEY SPEED", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "0.5 (DEFAULT)"), ("0.75", "0.75"), ("1", "1 (FULL)")], live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
@@ -288,6 +293,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: RT, label: "RAY TRACING", values: &[("off", "OFF"), ("software", "SOFTWARE"), ("hardware", "HARDWARE")], live: false },
     Item { var: NV_HEAP, label: "NVIDIA SHADER HEAP", values: &[("", "")], live: false },
+    Item { var: CVV, label: "NVAPI CPU-VISIBLE VRAM", values: UNSET_ON, live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
     // Screen effects: read at startup (`shader_cache`, `victory_loader::vi_patch`).
     Item { var: "VICTORY_NO_VIGNETTE", label: "VIGNETTE", values: EFFECT, live: false },
@@ -403,6 +409,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
             "",
         ],
+        FIRST_PERSON => [
+            "THE GAME'S NATIVE FIRST-PERSON CAMERA (ON FOOT AND IN",
+            "VEHICLES). ALSO TOGGLED LIVE WITH F5.",
+            "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+        ],
         "VICTORY_KEY_STICK_MENU" => [
             "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO",
             "WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED, AS THE",
@@ -467,7 +478,12 @@ fn about_item(var: &str) -> [&'static str; 3] {
         NV_HEAP => [
             "NVIDIA DRIVER SHADER HEAP (0X001ABC0F) FOR VICTORY.EXE.",
             "DEFAULT 512 MB CAN HANG UNDER HEAVY SHADERS OR RT.",
-            "PRESS ENTER / A TO SET 2048 MB (OPENS ADMIN PROMPT).",
+            "CLICK OR PRESS ENTER / A TO SET 2048 MB (ADMIN PROMPT).",
+        ],
+        CVV => [
+            "NVIDIA NVAPI CPU-VISIBLE VRAM FALLBACK WHEN RESIZABLE",
+            "BAR IS ON WITHOUT D3D12 GPU_UPLOAD (RTX 20 / WIN 10).",
+            "OFF BY DEFAULT; APPLIES AT THE NEXT START.",
         ],
         "VICTORY_NO_VIGNETTE" => [
             "OFF: THE PICTURE'S VIGNETTE IS LEFT OUT.",
@@ -1218,6 +1234,49 @@ impl Buffers {
     }
 }
 
+/// Last rendered F1 panel bounds in back-buffer pixels, used to hit-test mouse
+/// hover and click events pushed from the window procedure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuLayout {
+    frame_w: u32,
+    frame_h: u32,
+    dst_x: u32,
+    dst_y: u32,
+    panel_w: u32,
+    panel_h: u32,
+    pct: u32,
+}
+
+/// Maps a client-space pointer event onto the visible row slot `0..visible_rows`
+/// (`row_offset` skips non-selectable header notices such as `PICK_NONE`).
+fn hit_test_row(
+    layout: MenuLayout,
+    ev: crate::MenuPointerEvent,
+    row_offset: usize,
+    visible_rows: usize,
+) -> Option<usize> {
+    if ev.client_w == 0 || ev.client_h == 0 || layout.frame_w == 0 || layout.frame_h == 0 || visible_rows == 0 {
+        return None;
+    }
+    let bx = (i64::from(ev.x) * i64::from(layout.frame_w)) / i64::from(ev.client_w);
+    let by = (i64::from(ev.y) * i64::from(layout.frame_h)) / i64::from(ev.client_h);
+    let lx = bx - i64::from(layout.dst_x);
+    let ly = by - i64::from(layout.dst_y);
+    let pad_l = i64::from(s(10, layout.pct));
+    if lx < pad_l || lx >= i64::from(layout.panel_w) - pad_l || ly < 0 || ly >= i64::from(layout.panel_h) {
+        return None;
+    }
+    let bar_h = s(3, layout.pct).max(2);
+    let div1_y = bar_h + s(51, layout.pct);
+    let row_h = i64::from(s(21, layout.pct).max(1));
+    let first_y = i64::from(div1_y + s(8, layout.pct)) - i64::from(s(2, layout.pct)) + (row_offset as i64) * row_h;
+    if ly < first_y {
+        return None;
+    }
+    let slot = ((ly - first_y) / row_h) as usize;
+    (slot < visible_rows).then_some(slot)
+}
+
 pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
@@ -1239,6 +1298,7 @@ pub(super) struct Menu {
     pending_restart: Option<(Then, bool)>,
     binds: Option<binds::Binds>,
     binds_scroll: usize,
+    last_layout: Option<MenuLayout>,
 }
 
 impl Menu {
@@ -1265,6 +1325,10 @@ impl Menu {
                     }
                 } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
+                } else if i.var == FIRST_PERSON {
+                    if crate::firstperson::on() || v == "1" { "1" } else { "" }.to_owned()
+                } else if i.var == CVV && v != "1" {
+                    String::new()
                 } else {
                     v
                 }
@@ -1288,6 +1352,7 @@ impl Menu {
             pending_restart: None,
             binds: None,
             binds_scroll: 0,
+            last_layout: None,
         };
         menu.clamp_for_caps();
         menu.started = menu.values.clone();
@@ -1550,9 +1615,9 @@ impl Menu {
 
         // 3. Normal settings menu
         let (close_hint, help) = match crate::settings_pad_mode() {
-            crate::SettingsPadMode::StickShortcut => ("F1 / ESC / L3+R3 / B", "D-PAD/ARROWS PICK OR CHANGE   A/ENTER APPLY"),
-            crate::SettingsPadMode::MenuOnly => ("F1 / ESC / B: CLOSE", "D-PAD/ARROWS PICK OR CHANGE   A/ENTER APPLY"),
-            crate::SettingsPadMode::Off => ("F1 / ESC: CLOSE", "UP/DOWN PICK   LEFT/RIGHT CHANGE (AUTO-SAVES)   ENTER APPLY"),
+            crate::SettingsPadMode::StickShortcut => ("F1 / ESC / L3+R3 / B", "D-PAD/ARROWS/CLICK CHANGE   A/ENTER/CLICK APPLY"),
+            crate::SettingsPadMode::MenuOnly => ("F1 / ESC / B: CLOSE", "D-PAD/ARROWS/CLICK CHANGE   A/ENTER/CLICK APPLY"),
+            crate::SettingsPadMode::Off => ("F1 / ESC: CLOSE", "ARROWS/MOUSE PICK   L/R CLICK CHANGE   ENTER/CLICK APPLY"),
         };
         c.text(pad_x, hdr_y, "VICTORY-MA SETTINGS", "Segoe UI", s(17, pct) as i32, true, theme::TEXT, shadow);
         c.text_right(width as i32 - pad_x, hdr_y + s(3, pct) as i32, close_hint, "Consolas", s(12, pct) as i32, false, theme::MUTED, shadow);
@@ -1591,6 +1656,12 @@ impl Menu {
                     .unwrap_or_else(|| shown_value(item, value))
                 } else if item.var == RT {
                     shown_rt_value(item, value, crate::hwrt::active_mode())
+                } else if item.var == CVV {
+                    let base = shown_value(item, value);
+                    match crate::nvapi::status() {
+                        Some(st) => format!("{base} ({st})"),
+                        None => base,
+                    }
                 } else {
                     shown_value(item, value)
                 };
@@ -1858,6 +1929,7 @@ impl Menu {
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
+            FIRST_PERSON => crate::firstperson::set(value == "1"),
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
             _ => {}
@@ -2188,10 +2260,23 @@ impl Menu {
         if let Some(restart) = self.pending_restart.take() {
             return Some(restart);
         }
-        let (pressed, generation) = {
+        let (mut pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
         };
+        if Self::open() {
+            let pointer_events = crate::take_settings_menu_pointer();
+            if !pointer_events.is_empty()
+                && !self.binds.as_ref().is_some_and(|b| b.waiting.is_some())
+                && let Some(layout) = self.last_layout
+            {
+                for ev in pointer_events {
+                    self.handle_pointer(layout, ev, &mut pressed);
+                }
+            }
+        } else {
+            let _ = crate::take_settings_menu_pointer();
+        }
         if pressed.is_empty() {
             if Self::open() {
                 let notches = crate::take_settings_menu_wheel_notches();
@@ -2252,6 +2337,9 @@ impl Menu {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == FIRST_PERSON) {
+                        self.values[i] = if crate::firstperson::on() { "1" } else { "" }.to_owned();
                     }
                 }
                 self.changed = true;
@@ -2404,6 +2492,77 @@ impl Menu {
         self.pending_restart.take()
     }
 
+    fn handle_pointer(&mut self, layout: MenuLayout, ev: crate::MenuPointerEvent, pressed: &mut Vec<MenuKey>) {
+        use crate::MenuPointerKind;
+        if self.picking {
+            let empty = self.imports.is_empty();
+            let avail = if empty { ROWS.saturating_sub(1) } else { ROWS };
+            let total = self.imports.len() + 1;
+            let first = keep_in_view(self.import_scroll, self.import_at, total, avail);
+            let visible = (total - first).min(avail);
+            if ev.kind == MenuPointerKind::RightDown {
+                pressed.push(MenuKey::Keyboard(VK_ESCAPE));
+                return;
+            }
+            if let Some(slot) = hit_test_row(layout, ev, usize::from(empty), visible) {
+                let target = first + slot;
+                if self.import_at != target {
+                    self.import_at = target;
+                    self.changed = true;
+                }
+                if ev.kind == MenuPointerKind::LeftDown {
+                    pressed.push(MenuKey::Keyboard(VK_RETURN));
+                }
+            }
+            return;
+        }
+        if let Some(b) = self.binds.as_mut() {
+            let total = binds::ROWS.len() + 1;
+            let first = keep_in_view(self.binds_scroll, b.at, total, ROWS);
+            let visible = (total - first).min(ROWS);
+            if let Some(slot) = hit_test_row(layout, ev, 0, visible) {
+                let target = first + slot;
+                if b.at != target {
+                    b.at = target;
+                    self.changed = true;
+                }
+                let is_sens = binds::ROWS.get(target).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                match ev.kind {
+                    MenuPointerKind::Move => {}
+                    MenuPointerKind::LeftDown => {
+                        pressed.push(MenuKey::Keyboard(if is_sens { VK_RIGHT } else { VK_RETURN }));
+                    }
+                    MenuPointerKind::RightDown => {
+                        pressed.push(MenuKey::Keyboard(if is_sens { VK_LEFT } else { VK_ESCAPE }));
+                    }
+                }
+            } else if ev.kind == MenuPointerKind::RightDown {
+                pressed.push(MenuKey::Keyboard(VK_ESCAPE));
+            }
+            return;
+        }
+        let rows = self.rows();
+        let total = rows.len();
+        let pos = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+        let first = keep_in_view(self.scroll, pos, total, ROWS);
+        let visible = (total - first).min(ROWS);
+        if let Some(slot) = hit_test_row(layout, ev, 0, visible) {
+            let target_row = rows[first + slot];
+            if self.at != target_row {
+                self.at = target_row;
+                self.changed = true;
+            }
+            match ev.kind {
+                MenuPointerKind::Move => {}
+                MenuPointerKind::LeftDown => pressed.push(MenuKey::Keyboard(VK_RETURN)),
+                MenuPointerKind::RightDown if target_row < ITEMS.len() => {
+                    pressed.push(MenuKey::Keyboard(VK_LEFT));
+                }
+                MenuPointerKind::RightDown => {}
+            }
+        }
+    }
+
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if self.failed {
             return;
@@ -2449,9 +2608,21 @@ impl Menu {
         let (w, h) = (w.min(width), h.min(height));
         let margin = s(10, pct);
         let (x, y) = if line.is_some() {
+            self.last_layout = None;
             (hud_x(hud_right().load(Ordering::Relaxed), w, width, margin), margin.min(height.saturating_sub(h)))
         } else {
-            ((width - w) / 2, (height - h) / 2)
+            let dx = (width - w) / 2;
+            let dy = (height - h) / 2;
+            self.last_layout = Some(MenuLayout {
+                frame_w: width,
+                frame_h: height,
+                dst_x: dx,
+                dst_y: dy,
+                panel_w: w,
+                panel_h: h,
+                pct,
+            });
+            (dx, dy)
         };
         let list = &list.list;
         // SAFETY: open command list and live resources; bounds clamped to `(width, height)`.
@@ -2660,6 +2831,7 @@ mod tests {
             pending_restart: None,
             binds: None,
             binds_scroll: 0,
+            last_layout: None,
         }
     }
 
@@ -2767,6 +2939,7 @@ mod tests {
             pending_restart: None,
             binds: None,
             binds_scroll: 0,
+            last_layout: None,
         };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
@@ -2827,6 +3000,7 @@ mod tests {
             pending_restart: None,
             binds: None,
             binds_scroll: 0,
+            last_layout: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -3159,5 +3333,58 @@ mod tests {
         assert_eq!(scroll_wheel(0, 0, 40, 12, -1), (0, 0));
         assert_eq!(scroll_wheel(5, 2, 40, 12, 1), (6, 3));
         assert_eq!(scroll_wheel(39, 28, 40, 12, 1), (39, 28));
+    }
+
+    #[test]
+    fn pointer_hit_test_maps_scaled_client_clicks_to_menu_rows() {
+        let layout = MenuLayout {
+            frame_w: 1920,
+            frame_h: 1080,
+            dst_x: 560,
+            dst_y: 140,
+            panel_w: 800,
+            panel_h: 800,
+            pct: 100,
+        };
+        let bar_h = s(3, 100).max(2);
+        let first_y = layout.dst_y + bar_h + s(51, 100) + s(8, 100);
+        let row_h = s(21, 100);
+        let ev = |x, y, cw, ch| crate::MenuPointerEvent {
+            kind: crate::MenuPointerKind::LeftDown,
+            x,
+            y,
+            client_w: cw,
+            client_h: ch,
+        };
+        // Exact 1:1 resolution hits row 0 and row 3.
+        assert_eq!(hit_test_row(layout, ev(700, first_y as i32 + 2, 1920, 1080), 0, 12), Some(0));
+        assert_eq!(hit_test_row(layout, ev(700, (first_y + 3 * row_h + 2) as i32, 1920, 1080), 0, 12), Some(3));
+        // Scaled window (half size) maps into the same back-buffer row.
+        assert_eq!(hit_test_row(layout, ev(350, ((first_y + 2 * row_h + 4) / 2) as i32, 960, 540), 0, 12), Some(2));
+        // Row offset (empty import picker header notice) skips slot 0 cleanly.
+        assert_eq!(hit_test_row(layout, ev(700, first_y as i32 + 2, 1920, 1080), 1, 1), None);
+        assert_eq!(hit_test_row(layout, ev(700, (first_y + row_h + 2) as i32, 1920, 1080), 1, 1), Some(0));
+        // Outside left/right border or above header returns None.
+        assert_eq!(hit_test_row(layout, ev(562, first_y as i32 + 2, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev(700, (layout.dst_y + 10) as i32, 1920, 1080), 0, 12), None);
+        assert_eq!(hit_test_row(layout, ev(700, (first_y + 12 * row_h + 5) as i32, 1920, 1080), 0, 12), None);
+    }
+
+    #[test]
+    fn first_person_is_live_and_cvv_defaults_off() {
+        let mut menu = settings_test_menu();
+        let fp_row = ITEMS.iter().position(|i| i.var == FIRST_PERSON).unwrap();
+        assert!(live(&ITEMS[fp_row]));
+        assert_eq!(default_value(&ITEMS[fp_row]), "");
+        assert!(menu.change(fp_row, 1));
+        assert!(crate::firstperson::on());
+        assert!(menu.change(fp_row, 1));
+        assert!(!crate::firstperson::on());
+
+        let cvv_row = ITEMS.iter().position(|i| i.var == CVV).unwrap();
+        assert!(!live(&ITEMS[cvv_row]));
+        assert_eq!(default_value(&ITEMS[cvv_row]), "");
+        assert_eq!(shown_value(&ITEMS[cvv_row], ""), "OFF");
+        assert_eq!(shown_value(&ITEMS[cvv_row], "1"), "ON");
     }
 }

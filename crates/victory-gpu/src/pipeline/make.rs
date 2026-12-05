@@ -2150,6 +2150,34 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// Default pipeline worker stack reservation under Wine/Proton (vkd3d-proton's
+/// DXIL-to-SPIR-V pass can recurse beyond Rust's 2 MiB default). Reserved, not
+/// committed (`gamingwithhomie/larp` PR #135, `c68b138`, GPL-3.0-or-later).
+const WINE_WORKER_STACK_MB: usize = 64;
+
+fn parse_worker_stack_mb(raw: Option<&str>, on_wine: bool) -> Option<usize> {
+    if let Some(s) = raw
+        && let Ok(mb) = s.trim().parse::<usize>()
+    {
+        return (mb > 0).then(|| mb.clamp(1, 1024) << 20);
+    }
+    on_wine.then_some(WINE_WORKER_STACK_MB << 20)
+}
+
+fn worker_stack_bytes() -> Option<usize> {
+    let raw = std::env::var("VICTORY_WORKER_STACK_MB").ok();
+    let on_wine = crate::resource::on_wine();
+    let bytes = parse_worker_stack_mb(raw.as_deref(), on_wine);
+    if let Some(b) = bytes {
+        tracing::info!(
+            stack_mb = b >> 20,
+            on_wine,
+            "pipeline workers reserve larger stack (VICTORY_WORKER_STACK_MB)"
+        );
+    }
+    bytes
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2170,12 +2198,17 @@ fn workers() -> bool {
             tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
+        let stack_bytes = worker_stack_bytes();
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
+            let mut builder = std::thread::Builder::new()
+                .name(format!("victory-pipelines-{i}"));
+            if let Some(bytes) = stack_bytes {
+                builder = builder.stack_size(bytes);
+            }
+            let spawned = builder
                 .spawn(move || {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
@@ -3554,5 +3587,15 @@ mod tests {
         assert_eq!(queue.screen.len(), 1, "promoting an early screen pass must not push a second copy");
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &p));
         assert!(queue.pop(true, 1).is_none());
+    }
+
+    #[test]
+    fn worker_stack_defaults_on_wine_and_honors_override() {
+        assert_eq!(parse_worker_stack_mb(None, false), None);
+        assert_eq!(parse_worker_stack_mb(None, true), Some(64 << 20));
+        assert_eq!(parse_worker_stack_mb(Some("0"), true), None);
+        assert_eq!(parse_worker_stack_mb(Some("32"), false), Some(32 << 20));
+        assert_eq!(parse_worker_stack_mb(Some("4096"), false), Some(1024 << 20));
+        assert_eq!(parse_worker_stack_mb(Some("bad"), true), Some(64 << 20));
     }
 }

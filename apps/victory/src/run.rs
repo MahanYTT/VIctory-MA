@@ -917,6 +917,12 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        // Checked title-function detours (live first-person camera toggle and
+        // view-finish instance-map guard for the chapter 1 binoculars hang).
+        #[cfg(windows)]
+        // SAFETY: `image` matches `build` (verified by BLAKE3), stays mapped
+        // for the process lifetime, and no title thread has started yet.
+        unsafe { crate::hooks::install(build, image.base(), size) };
         // No vignette when aiming or moving fast (VICTORY_NO_AIM_VIGNETTE=1), no
         // lens flare (VICTORY_NO_LENS_FLARE=1).
         {
@@ -1081,7 +1087,7 @@ fn prompt_style(
 ) -> Option<victory_game::prompts::Style> {
     use victory_game::prompts::Style;
     let asked = |family| prompts.is_some_and(|p| p.trim().eq_ignore_ascii_case(family));
-    if !asked("xbox") && keyboard_selected_by(controls, mnk) {
+    if asked("keys") || asked("keyboard") || !asked("xbox") && keyboard_selected_by(controls, mnk) {
         Some(Style::KeyCaps)
     } else if controls.is_some_and(|c| c.eq_ignore_ascii_case("dualsense"))
         || asked("playstation")

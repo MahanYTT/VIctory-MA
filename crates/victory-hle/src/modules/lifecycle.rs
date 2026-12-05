@@ -808,18 +808,23 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
-        && !super::gameinput::native_mouse_enabled()
         // SAFETY: plain Win32 query returning the foreground window handle.
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // Answer for controller play too so the launcher cursor clears.
-        // Show the system arrow only while the settings menu is open.
         let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: loading the standard system arrow cursor or passing null to hide the cursor.
-        unsafe {
-            wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
-        };
-        return 1;
+        if menu || !super::gameinput::native_mouse_enabled() {
+            // Show the system arrow while the F1 settings menu is open so rows
+            // can be hovered and clicked; hide it in controller play otherwise.
+            // SAFETY: loading the standard system arrow cursor or null to hide.
+            unsafe {
+                wm::SetCursor(if menu {
+                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+                } else {
+                    std::ptr::null_mut()
+                })
+            };
+            return 1;
+        }
     }
     if message == wm::WM_SETFOCUS {
         english_input();
@@ -907,36 +912,88 @@ extern "system" fn window_proc(
                 capture_mouse(hwnd, true);
             }
         }
-        wm::WM_MOUSEMOVE if !f1_open => {
+        wm::WM_MOUSEMOVE => {
             let (x, y) = client_xy(lparam);
-            super::gameinput::on_ui_mouse_move(hwnd, x, y, client_size(hwnd));
+            let size = client_size(hwnd);
+            if f1_open {
+                if let Some((cw, ch)) = size
+                    && cw > 0
+                    && ch > 0
+                {
+                    victory_gpu::push_settings_menu_pointer(
+                        victory_gpu::MenuPointerKind::Move,
+                        x,
+                        y,
+                        cw as u32,
+                        ch as u32,
+                    );
+                }
+                return 0;
+            }
+            super::gameinput::on_ui_mouse_move(hwnd, x, y, size);
         }
         wm::WM_LBUTTONDOWN => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            if f1_open {
+                if let Some((cw, ch)) = client_size(hwnd)
+                    && cw > 0
+                    && ch > 0
+                {
+                    let (x, y) = client_xy(lparam);
+                    victory_gpu::push_settings_menu_pointer(
+                        victory_gpu::MenuPointerKind::LeftDown,
+                        x,
+                        y,
+                        cw as u32,
+                        ch as u32,
+                    );
+                }
+                return 0;
+            }
             capture_mouse(hwnd, true);
-            if !f1_open {
-                let (x, y) = client_xy(lparam);
-                let size = client_size(hwnd);
-                if super::gameinput::on_client_lbutton_down(hwnd, x, y, size) {
-                    return 0;
-                }
-                if crate::mousehook::is_map_active() && super::gameinput::menu_mouse_enabled() {
-                    // SAFETY: holds drag mouse events if the cursor leaves client bounds.
-                    unsafe { SetCapture(hwnd) };
-                }
+            let (x, y) = client_xy(lparam);
+            let size = client_size(hwnd);
+            if super::gameinput::on_client_lbutton_down(hwnd, x, y, size) {
+                return 0;
+            }
+            if crate::mousehook::is_map_active() && super::gameinput::menu_mouse_enabled() {
+                // SAFETY: holds drag mouse events if the cursor leaves client bounds.
+                unsafe { SetCapture(hwnd) };
             }
         }
         wm::WM_LBUTTONUP => {
+            if f1_open {
+                return 0;
+            }
             super::gameinput::on_lbutton_up(hwnd);
             if !super::gameinput::is_ui_map_button_held() {
                 release_drag_capture(hwnd);
             }
         }
-        wm::WM_RBUTTONDOWN if !f1_open => {
+        wm::WM_RBUTTONDOWN => {
             let (x, y) = client_xy(lparam);
-            super::gameinput::on_ui_rbutton_down(hwnd, x, y, client_size(hwnd));
+            let size = client_size(hwnd);
+            if f1_open {
+                if let Some((cw, ch)) = size
+                    && cw > 0
+                    && ch > 0
+                {
+                    victory_gpu::push_settings_menu_pointer(
+                        victory_gpu::MenuPointerKind::RightDown,
+                        x,
+                        y,
+                        cw as u32,
+                        ch as u32,
+                    );
+                }
+                return 0;
+            }
+            super::gameinput::on_ui_rbutton_down(hwnd, x, y, size);
         }
         wm::WM_RBUTTONUP => {
+            if f1_open {
+                return 0;
+            }
             super::gameinput::on_rbutton_up();
         }
         wm::WM_MBUTTONDOWN if !f1_open => {
@@ -980,6 +1037,12 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && !f1_open => match wparam as u32 {
+            0x74 if victory_gpu::firstperson::hooked() => {
+                // VK_F5 toggles the native first-person camera live.
+                let on = victory_gpu::firstperson::toggle();
+                tracing::info!(on, "first-person view toggled (F5)");
+                return 0;
+            }
             0x77 if super::gameinput::native_mouse_enabled() => {
                 // VK_F8 toggles vehicle camera auto-center bypass
                 crate::mousehook::toggle_vehicle_auto_center();

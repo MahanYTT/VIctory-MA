@@ -785,6 +785,38 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+thread_local! {
+    /// See [`stall_guard_off`].
+    static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`note_still_wide`].
+    static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`without_skips`] omits the cautious half of its stall guard (skips
+/// kept in front of any region that reads lanes and contains a loop): used only
+/// on retry when a console wave64 compute program stays at 64 lanes on a 32-lane
+/// host (`gamingwithhomie/larp` PR #142, `101e63b` + `5cb4487`, GPL-3.0-or-later).
+/// A skip in front of a loop that provably never exits for an empty wave
+/// (`decided_cycle`) is always kept.
+pub(crate) fn stall_guard_off() -> bool {
+    STALL_GUARD_OFF.get()
+}
+
+/// Runs `f` with [`stall_guard_off`] enabled and reports whether the program
+/// remained at 64 lanes ([`note_still_wide`]).
+pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = STALL_GUARD_OFF.replace(true);
+    let wide = STILL_WIDE.replace(false);
+    let r = f();
+    STALL_GUARD_OFF.set(before);
+    (r, STILL_WIDE.replace(wide))
+}
+
+/// Marks the current [`without_stall_guard`] retry as still requiring 64 lanes.
+pub(crate) fn note_still_wide() {
+    STILL_WIDE.set(true);
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1060,7 +1092,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        // Always guard a loop that provably never terminates for an empty wave.
+        // The second test (reads lanes + any loop) is cautious and also blocks
+        // scalar-counter loops such as `CS_CalcRasterClassificationListCounts`'s
+        // thread-0 wave prefix sum; omit it only under `stall_guard_off()`.
+        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {

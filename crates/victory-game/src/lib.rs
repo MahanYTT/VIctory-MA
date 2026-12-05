@@ -33,6 +33,60 @@ pub struct KnownBuild {
     /// Offsets in the mapped image of flag stores that `VICTORY_WRITE_SITES=auto`
     /// makes look first (`victory_loader::write_sites`).
     pub write_sites: &'static [u32],
+    /// Checked detour target for the title's camera selector (`VICTORY_FIRST_PERSON`,
+    /// F1 menu row `FIRST PERSON`, `F5` live toggle).
+    pub first_person: Option<FirstPerson>,
+    /// Checked detour target and layout for the title's view finish job guard
+    /// (`VICTORY_VIEW_FINISH_GUARD=0` disables), preventing infinite instance-map
+    /// hash probes after the chapter 1 binoculars scene.
+    pub view_finish: Option<ViewFinish>,
+}
+
+/// Entry signature of a title function detoured before execution begins.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionHook {
+    pub rva: usize,
+    pub entry: &'static [u8],
+    pub rip_relative: &'static [usize],
+}
+
+/// Native first-person camera selector hook (`gamingwithhomie/larp` PR #86,
+/// `93042a5`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    pub select: FunctionHook,
+    pub view_state: usize,
+    pub view_mode_at: usize,
+}
+
+/// View finish job guard layout (`gamingwithhomie/larp` PR #103, `cf2ef8f`,
+/// GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFinish {
+    pub func: FunctionHook,
+    pub view_at: usize,
+    pub lists: usize,
+    pub list_stride: usize,
+    pub count_at: usize,
+    pub entries_at: usize,
+    pub entry: usize,
+    pub entry_entity_at: usize,
+    pub skip_at: usize,
+    pub skip_bit: u8,
+    pub item_count_at: usize,
+    pub items_at: usize,
+    pub items_most: usize,
+    pub item_key_at: usize,
+    pub view_shift: u32,
+    pub sub_shift: u32,
+    pub sub_mask: u32,
+    pub map: usize,
+    pub map_group: usize,
+    pub entry_object_at: usize,
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// How the title asks for its graphics heap: one reservation below 4 GiB of
@@ -230,6 +284,47 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // `or byte [r9+9eh], 1` and `or byte [r9+31h], 80h`: "drawn this frame"
     // flags raised again at nearly every use, in memory the card reads.
     write_sites: &[0x4e9_d2ae, 0x4e9_d821],
+    // `push r15, r14, rsi, rdi, rbx` at camera selector (`gamingwithhomie/larp` PR #86, 93042a5).
+    first_person: Some(FirstPerson {
+        select: FunctionHook {
+            rva: 0x83_17A0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
+    // `push r15, r14, r13` at view finish job (`gamingwithhomie/larp` PR #103, cf2ef8f).
+    view_finish: Some(ViewFinish {
+        func: FunctionHook {
+            rva: 0x3_1890,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        view_at: 0x184,
+        lists: 0x856_3F08,
+        list_stride: 16,
+        count_at: 4,
+        entries_at: 8,
+        entry: 24,
+        entry_entity_at: 8,
+        skip_at: 0x33C,
+        skip_bit: 4,
+        item_count_at: 0x2B0,
+        items_at: 0x160,
+        items_most: 23,
+        item_key_at: 0xA0,
+        view_shift: 25,
+        sub_shift: 23,
+        sub_mask: 3,
+        map: 0x876_FC48,
+        map_group: 0x90,
+        entry_object_at: 0,
+        pool_at: 0x30,
+        pools: 0xABB_E7C0,
+        pool_stride_at: 8,
+        pool_generations_at: 0x28,
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and
@@ -295,6 +390,12 @@ mod tests {
                 // Whole 64 KiB pages below 4 GiB, the twin's part not empty.
                 assert!(heap.prefix < heap.total && heap.total <= u32::MAX as usize, "{heap:?}");
                 assert!(heap.total.is_multiple_of(64 << 10) && heap.prefix.is_multiple_of(64 << 10), "{heap:?}");
+            }
+            if let Some(fp) = build.first_person {
+                assert!(fp.select.entry.len() >= 5 && fp.view_state > 0);
+            }
+            if let Some(vf) = build.view_finish {
+                assert!(vf.func.entry.len() >= 5 && vf.entry.is_multiple_of(size_of::<u64>()));
             }
         }
         assert!(identify("00").is_none());

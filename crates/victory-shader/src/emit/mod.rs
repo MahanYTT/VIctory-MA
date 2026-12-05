@@ -1287,6 +1287,28 @@ fn emit_strict(
                 }
             }
         }
+        // Still at 64 lanes before falling back to slow wave64 folding or
+        // refusing the pipeline: retry once without the cautious half of
+        // `ir::without_skips`'s stall guard (`reads_lanes && any_cycle`; a skip
+        // guarding a provably endless empty-wave loop stays). On 32-lane NVIDIA
+        // hosts this recovers native 32-lane lowering for
+        // `CS_CalcRasterClassificationListCounts` (`eae3498e6553afa8`) and its
+        // two variants (`67353810417f6c19`, `4e9b58cc637d9272`) instead of
+        // dropping or folding a lighting dispatch every frame
+        // (`gamingwithhomie/larp` PR #142, `101e63b` + `5cb4487`, GPL-3.0-or-later).
+        if matches!(&original, Ok((_, Some(64)))) {
+            if ir::stall_guard_off() {
+                ir::note_still_wide();
+                return Err(ShaderError::Unsupported { offset: 0, what: NO_WAVE32_LOWERING });
+            }
+            let (again, wide) = ir::without_stall_guard(|| emit_strict(c, native, p, st, io, res));
+            if again.is_ok() && !wide {
+                if why {
+                    eprintln!("WAVE64-RETRY without cautious stall guard: wave Some(32)");
+                }
+                return again;
+            }
+        }
         if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {

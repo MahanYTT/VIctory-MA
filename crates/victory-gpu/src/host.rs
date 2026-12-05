@@ -44,6 +44,13 @@ pub fn set_before_restart(f: fn()) {
 
 const RTV_RING: u32 = 4096;
 
+/// Backing heap strategy for CPU-mapped card memory ([`Host::mapped_card_kind`]).
+#[derive(Clone, Copy)]
+enum MappedCardKind {
+    GpuUpload,
+    Cvv,
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -12082,6 +12089,15 @@ impl Host {
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            // No list in flight and no page fault: the device was removed outside
+            // our command lists (driver reset or NVIDIA shader heap exhaustion;
+            // `gamingwithhomie/larp` PR #126, `dc096f8`, GPL-3.0-or-later).
+            if progress.is_empty() && fault_va.is_none() {
+                text.push_str(
+                    "; no list was in flight and no page fault: removed outside our command \
+                     lists (on NVIDIA check F1 -> NVIDIA SHADER HEAP or `victory nv-profile --mb 2048`)",
+                );
+            }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
@@ -20450,12 +20466,22 @@ impl Host {
         }
     }
 
-    /// Whether buffers can lie in the card's memory and be mapped by the CPU
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
-    pub(crate) fn mapped_card_memory(&self) -> bool {
-        static THERE: OnceLock<bool> = OnceLock::new();
-        *THERE.get_or_init(|| {
+    /// Whether the host adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
+    pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            // SAFETY: `IDXGIAdapter3::GetDesc1` writes a plain descriptor struct.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Which CPU-visible VRAM allocation path this host uses (`GPU_UPLOAD` first,
+    /// else opt-in NVAPI CVV via `VICTORY_CVV=1` on discrete NVIDIA cards with an
+    /// expanded BAR1 aperture > 256 MiB; `gamingwithhomie/larp` PR #104, `5406444`,
+    /// GPL-3.0-or-later). Probed and logged once per process.
+    fn mapped_card_kind(&self) -> Option<MappedCardKind> {
+        static KIND: OnceLock<Option<MappedCardKind>> = OnceLock::new();
+        *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {
@@ -20467,27 +20493,92 @@ impl Host {
                     )
                     .is_ok()
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
-            if !supported {
-                // GPU upload heaps need Windows 11 24H2 (build 26100) as well as Resizable BAR:
-                // on 23H2 the answer is false with Resizable BAR on (#339).
-                let build = crate::resource::windows_build();
-                if !crate::resource::on_wine() && build.is_some_and(|b| b < crate::resource::SHARE_FROM_BUILD) {
-                    tracing::warn!(
-                        build = build.unwrap_or(0),
-                        "the CPU cannot map the card's memory: this Windows is older than Windows 11 24H2 (build 26100), which GPU upload heaps need besides Resizable BAR; slower, and less tested"
+            if ok && options.GPUUploadHeapSupported.as_bool() {
+                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                crate::nvapi::note_status("NATIVE GPU_UPLOAD ACTIVE");
+                return Some(MappedCardKind::GpuUpload);
+            }
+            let discrete_nv = self.is_discrete_nvidia();
+            if discrete_nv
+                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
+            {
+                let mib = total >> 20;
+                if crate::nvapi::has_expanded_bar(total) {
+                    tracing::info!(
+                        supported = true,
+                        way = "NVAPI CVV",
+                        cvv_mib = mib,
+                        "card memory the CPU maps"
                     );
-                    crate::start_notice::add(&["The card's memory is not mapped: this needs Windows 11 24H2", "or newer (and Resizable BAR on) for speed", ""]);
-                } else {
-                    tracing::warn!(
-                        "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or the driver is too old for GPU upload heaps); slower, and less tested"
-                    );
-                    crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed", ""]);
+                    crate::nvapi::note_status(format!("ACTIVE ({mib} MB BAR1)"));
+                    return Some(MappedCardKind::Cvv);
+                }
+                tracing::info!(
+                    supported = false,
+                    cvv_mib = mib,
+                    "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
+                );
+                crate::nvapi::note_status(format!("BAR1 ONLY {mib} MB (NEEDS >256)"));
+            } else {
+                tracing::info!(supported = false, "card memory the CPU maps");
+                if crate::nvapi::cvv_asked() {
+                    crate::nvapi::note_status("UNAVAILABLE");
                 }
             }
-            supported
+            // GPU upload heaps need Windows 11 24H2 (build 26100) as well as Resizable BAR:
+            // on 23H2 the answer is false with Resizable BAR on (#339).
+            let build = crate::resource::windows_build();
+            if !crate::resource::on_wine() && build.is_some_and(|b| b < crate::resource::SHARE_FROM_BUILD) {
+                tracing::warn!(
+                    build = build.unwrap_or(0),
+                    "the CPU cannot map the card's memory: this Windows is older than Windows 11 24H2 (build 26100), which GPU upload heaps need besides Resizable BAR; slower, and less tested (on NVIDIA with ReBAR try VICTORY_CVV=1)"
+                );
+                if discrete_nv && !crate::nvapi::cvv_asked() {
+                    crate::start_notice::add(&[
+                        "Card memory not mapped (pre-24H2 Windows): if ReBAR is on,",
+                        "try F1 -> NVAPI CPU-VISIBLE VRAM (VICTORY_CVV=1) for speed",
+                        "",
+                    ]);
+                } else {
+                    crate::start_notice::add(&["The card's memory is not mapped: this needs Windows 11 24H2", "or newer (and Resizable BAR on) for speed", ""]);
+                }
+            } else {
+                tracing::warn!(
+                    "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or the driver is too old for GPU upload heaps); slower, and less tested"
+                );
+                crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed", ""]);
+            }
+            None
         })
+    }
+
+    /// that offer it); logged once.
+    pub(crate) fn mapped_card_memory(&self) -> bool {
+        self.mapped_card_kind().is_some()
+    }
+
+    /// Allocates a buffer-only heap in CPU-mapped card memory using either native
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` or opt-in NVAPI CVV (`VICTORY_CVV=1`).
+    pub(crate) fn create_mapped_card_heap(&self, size: u64) -> windows::core::Result<ID3D12Heap> {
+        match self.mapped_card_kind() {
+            Some(MappedCardKind::GpuUpload) => {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: size,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain heap creation on a live device.
+                unsafe { self.device.CreateHeap(&desc, &mut heap) }?;
+                heap.ok_or_else(windows::core::Error::empty)
+            }
+            Some(MappedCardKind::Cvv) => crate::nvapi::create_cpu_visible_heap(&self.device, size),
+            None => Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)),
+        }
     }
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
@@ -20495,9 +20586,7 @@ impl Host {
     /// mapping crosses the bus a few bytes at a time.
     #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.mapped_card_memory() {
-            return None;
-        }
+        let kind = self.mapped_card_kind()?;
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -20522,26 +20611,52 @@ impl Host {
             },
             ..Default::default()
         };
+        // Declared before `buffer` so on any early drop `buffer` releases first.
+        let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            let created = match kind {
+                MappedCardKind::GpuUpload => self.device.CreateCommittedResource(
                     &heap,
                     buffer_not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    buffer_resident(&self.device, b)?;
-                    hot(&self.device, b);
-                    buffer_mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+                ),
+                MappedCardKind::Cvv => {
+                    match crate::nvapi::create_cpu_visible_heap(&self.device, size) {
+                        Ok(cvv_heap) => {
+                            let r = self.device.CreatePlacedResource(
+                                &cvv_heap,
+                                0,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut buffer,
+                            );
+                            placed_heap = Some(cvv_heap);
+                            r
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                if let Some(cvv_heap) = &placed_heap {
+                    // Keep the NVAPI CVV heap alive at least as long as its placed resource.
+                    const CVV_HEAP_KEY: windows::core::GUID =
+                        windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
+                    b.SetPrivateDataInterface(&CVV_HEAP_KEY, cvv_heap)?;
+                }
+                buffer_resident(&self.device, b)?;
+                hot(&self.device, b);
+                buffer_mapped(&self.device)?;
+                b.Map(0, None, Some(&mut data))
+            })
         };
         if made.is_ok() {
             crate::census::resource(&self.device, &heap, &desc, buffer.as_ref(), "mapped card buffer");
