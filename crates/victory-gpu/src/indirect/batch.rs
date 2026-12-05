@@ -106,7 +106,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            // HLSL `&&` does not short-circuit in FXC `cs_5_1`, so guard both divisors.
+            if ((g.y != 0 && g.x > GROUPS / max(g.y, 1u)) || (g.z != 0 && g.x * g.y > GROUPS / max(g.z, 1u))) {
                 g = uint3(0, 0, 0);
             }
             cost = g.x * g.y * g.z * 64u;

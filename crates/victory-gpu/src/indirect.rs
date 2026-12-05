@@ -130,7 +130,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+        // HLSL `&&` does not short-circuit in FXC `cs_5_1`, so guard both divisors.
+        if ((g.y != 0 && g.x > GROUPS / max(g.y, 1u)) || (g.z != 0 && g.x * g.y > GROUPS / max(g.z, 1u))) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -2504,6 +2505,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {
+        let _turn = warp_turn();
         if super::host().is_none() {
             return; // no host GPU here
         }
@@ -2920,6 +2922,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// the host device.
     #[test]
     fn host_list_reuses_and_grows_scratch_across_submissions() {
+        let _turn = warp_turn();
         let Some(host) = super::host() else {
             return;
         };
@@ -3103,6 +3106,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// small record still runs.
     #[test]
     fn host_list_budget_starts_empty_at_each_submission() {
+        let _turn = warp_turn();
         let Some(host) = super::host() else {
             return;
         };
@@ -3296,6 +3300,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// diagnostics build) no barrier names a state the buffer is not in.
     #[test]
     fn host_list_window_executions_need_no_barrier_of_their_own() {
+        let _turn = warp_turn();
         let Some(host) = super::host() else {
             return;
         };
@@ -3729,6 +3734,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// the debug layer on no barrier names a state the buffer is not in.
     #[test]
     fn host_list_batches() {
+        let _turn = warp_turn();
         let Some(host) = super::host() else {
             return;
         };
@@ -3795,6 +3801,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// debug layer on, nothing recorded is invalid.
     #[test]
     fn host_list_records_held_runs() {
+        let _turn = warp_turn();
         let Some(host) = super::host() else {
             return;
         };
