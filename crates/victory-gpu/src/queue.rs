@@ -217,7 +217,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
-            crate::streamline::render_submit_begin();
+            crate::streamline::render_submit_begin(presented().wrapping_add(1));
             host.execute_late(taken, order);
         });
     } else if first > 0 {
@@ -225,7 +225,7 @@ fn submit_cut(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        crate::streamline::render_submit_begin();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -298,7 +298,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        crate::streamline::render_submit_begin();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // in `submit_cut` (which does this after the same call, for the
@@ -525,7 +525,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             crate::host::two_queues::for_title(kind_of(q), 0, || {
-                                crate::streamline::render_submit_begin();
+                                crate::streamline::render_submit_begin(presented().wrapping_add(1));
                                 host.execute_late(lists, order);
                             });
                         } else {
@@ -534,7 +534,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        crate::streamline::render_submit_begin();
+                                        crate::streamline::render_submit_begin(presented().wrapping_add(1));
                                         host.execute(&runs);
                                         true
                                     }
@@ -879,7 +879,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        crate::streamline::render_submit_begin();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence

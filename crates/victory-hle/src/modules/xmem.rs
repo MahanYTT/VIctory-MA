@@ -330,10 +330,11 @@ fn region_map_update_protect(
     base: usize,
     size: usize,
     protect: u32,
-) {
+) -> Vec<(usize, usize, u32, u64)> {
     let Some((start, aligned_size)) = page_aligned_range(base, size) else {
-        return;
+        return Vec::new();
     };
+    let mut updated = Vec::new();
     let end = start.saturating_add(aligned_size);
     let first = map
         .range(..=start)
@@ -359,10 +360,12 @@ fn region_map_update_protect(
             } else {
                 (meta.protect & HOST_PROTECTION) | (protect & PAGE_GRAPHICS_ALL_MASK)
             };
+            let ov_len = ov_end - ov_start;
+            updated.push((ov_start, ov_len, new_protect, meta.flags));
             map.insert(
                 ov_start,
                 RegionMeta {
-                    size: ov_end - ov_start,
+                    size: ov_len,
                     protect: new_protect,
                     ..meta
                 },
@@ -372,6 +375,7 @@ fn region_map_update_protect(
             map.insert(ov_end, RegionMeta { size: key_end - ov_end, ..meta });
         }
     }
+    updated
 }
 
 fn region_map_free(
@@ -453,9 +457,9 @@ fn regions_record_alloc(base: usize, size: usize, kind: u32, flags: u64, protect
     apply_bandwidth_delta(gpu_d, std_d);
 }
 
-fn regions_update_protect(base: usize, size: usize, protect: u32) {
+fn regions_update_protect(base: usize, size: usize, protect: u32) -> Vec<(usize, usize, u32, u64)> {
     let mut map = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    region_map_update_protect(&mut map, base, size, protect);
+    region_map_update_protect(&mut map, base, size, protect)
 }
 
 fn regions_free(base: usize, size: usize, kind: u32) {
@@ -917,6 +921,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // One of its parts made: already there (its protection is noted).
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(base as usize, size);
+        }
         note_gpu_protection(base as usize, size, protect);
         noncoherent_no_back(protect as u64, flags, base as usize, size);
         regions_record_alloc(base as usize, size, requested_kind, flags, protect);
@@ -952,6 +959,9 @@ pub extern "system" fn XMemVirtualAlloc(
         // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
         // sub-regions of a shared placed buffer).
         if !base.is_null() {
+            if asked & 0x400 != 0 {
+                victory_gpu::title_memory_write_combined(base as usize, size);
+            }
             note_gpu_protection(base as usize, size, asked);
             // (The 32-bit heap's parts are given their protection here.)
             noncoherent_no_back(asked as u64, flags, base as usize, size);
@@ -1160,13 +1170,23 @@ fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
     if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
         return;
     }
-    tracing::info!(
-        at = format_args!("{at:#x}"),
-        mb = size >> 20,
-        protect = format_args!("{protect:#x}"),
-        flags = format_args!("{flags:#x}"),
-        "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
-    );
+    if size >= (1 << 20) {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            mb = size >> 20,
+            protect = format_args!("{protect:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
+        );
+    } else {
+        tracing::debug!(
+            at = format_args!("{at:#x}"),
+            size,
+            protect = format_args!("{protect:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
+        );
+    }
     victory_gpu::title_memory_write_combined(at, size);
 }
 
@@ -5217,9 +5237,24 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
         1
     };
     // The GPU part stands whether or not the CPU's changed: the console reads
-    // the bits as the memory's GPU protection.
+    // the bits as the memory's GPU protection. Re-apply write-combined and
+    // non-coherent markers for updated slices because `title_memory_freeing`
+    // above cleared `[address, address + size)`.
     if ok != 0 {
-        regions_update_protect(address as usize, size, protect);
+        let updated = regions_update_protect(address as usize, size, protect);
+        if updated.is_empty() {
+            if protect & 0x400 != 0 {
+                victory_gpu::title_memory_write_combined(address as usize, size);
+            }
+        } else {
+            for (ov_start, ov_len, new_protect, flags) in updated {
+                if new_protect & 0x400 != 0 {
+                    victory_gpu::title_memory_write_combined(ov_start, ov_len);
+                } else {
+                    noncoherent_no_back(new_protect as u64, flags, ov_start, ov_len);
+                }
+            }
+        }
     }
     note_gpu_protection(address as usize, size, protect);
     ok

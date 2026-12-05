@@ -331,6 +331,9 @@ impl FrontState {
             return false;
         }
         self.pipeline = Some(pipeline);
+        // Binding a PSO resets `OMSetSampleMaskX` back to the PSO's default mask,
+        // so a subsequent `OMSetSampleMaskX` with the previous mask must not be dropped.
+        self.sample_mask = None;
         true
     }
 
@@ -368,6 +371,11 @@ impl FrontState {
             return false;
         }
         self.sample_mask = Some(mask);
+        // Re-binding the same graphics PSO after a non-default sample mask resets
+        // that mask to the PSO's own sample mask, so never elide the next bind.
+        if mask != u64::MAX {
+            self.pipeline = None;
+        }
         true
     }
 
@@ -2367,7 +2375,11 @@ mod repeat_tests {
         f.put(plain_op::TOPOLOGY, &[4]);
         f.put(plain_op::SAMPLE_MASK, &[0xffff]);
         f.put(plain_op::DRAW_INDEXED, &[36, 1, 0, 0, 0]);
-        // Re-binding the exact same non-adjacent state after a draw is elided.
+        // Re-binding the same non-adjacent state after a draw is elided, except
+        // `SET_PIPELINE` after a non-default `SAMPLE_MASK` (per the console SDK,
+        // `SetPipelineState` resets `OMSetSampleMaskX` to the PSO's own mask, so
+        // neither the re-bind nor the following `SAMPLE_MASK` may be dropped).
+        f.put(plain_op::SAMPLE_MASK, &[0xffff]); // elided: no intervening pipeline bind
         f.put(plain_op::SET_PIPELINE, &[0x1000]);
         f.put(plain_op::GRAPHICS_TABLE, &[0, 0x5000]);
         f.put(plain_op::GRAPHICS_TABLE, &[1, 0x6000]);
@@ -2388,12 +2400,14 @@ mod repeat_tests {
                 plain_op::TOPOLOGY,
                 plain_op::SAMPLE_MASK,
                 plain_op::DRAW_INDEXED,
+                plain_op::SET_PIPELINE,
+                plain_op::SAMPLE_MASK,
                 plain_op::GRAPHICS_TABLE,
                 plain_op::COMPUTE_TABLE,
                 plain_op::DRAW_INDEXED,
             ]
         );
-        assert_eq!(f.repeats, 6);
+        assert_eq!(f.repeats, 5);
     }
 
     #[test]

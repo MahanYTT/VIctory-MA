@@ -59,21 +59,24 @@ groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
-    if (source == 0) return src0.Load(at);
-    if (source == 1) return src1.Load(at);
-    if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+    if (source == 0) {
+        return src0.Load(at);
+    } else if (source == 1) {
+        return src1.Load(at);
+    } else if (source == 2) {
+        return src2.Load(at);
+    } else {
+        return src3.Load(at);
+    }
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
-    // Group-uniform early-out: threadgroups completely past `count` skip LDS
-    // writes and both group barriers.
+    // Keep every threadgroup on the uniform path through both group barriers:
+    // returning early on `id.x - gi >= count` fails built-in FXC (`cs_5_1`)
+    // with error X4026 on PCs that lack `dxcompiler.dll`.
     uint first = id.x - gi;
-    if (first >= count) {
-        return;
-    }
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -132,7 +135,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint n = min(64u, count - first);
+    uint n = first < count ? min(64u, count - first) : 0u;
     if (gi == 0) {
         bool any_cost = false;
         for (uint c_idx = 0; c_idx < n; c_idx++) {

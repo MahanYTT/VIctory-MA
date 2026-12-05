@@ -1027,22 +1027,54 @@ fn sweep(background: bool) {
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     let pressured = crate::residency::pressured();
-    if pressured {
-        if idle_reclaim() {
-            crate::list::trim_idle(now);
+    let critical = crate::residency::critical_commit();
+    use crate::sweeping::{Deadline, Part, took};
+    let light_deadline = if crate::sweeping::bounded() && !critical {
+        Deadline::bounded(began)
+    } else {
+        Deadline::unbounded()
+    };
+    if !crate::sweeping::bounded() || critical {
+        if pressured {
+            if idle_reclaim() {
+                crate::list::trim_idle(now);
+            }
+            trim_spare_uploads();
+            trim_spare_chunks();
+            crate::texback::sweep_read_backs();
+            send::trim();
+            crate::texture::trim_spare_linear();
         }
-        trim_spare_uploads();
-        trim_spare_chunks();
-        crate::texback::sweep_read_backs();
-        send::trim();
-        crate::texture::trim_spare_linear();
+        crate::shadow::trim_snapshot_pool(pressured);
+        uav_pool::sweep_uav_spare();
+        crate::hwrt::trim_leases(pressured);
+    } else {
+        static LIGHT_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let next = crate::sweeping::in_turn(
+            LIGHT_NEXT.load(Ordering::Relaxed),
+            9,
+            || !light_deadline.expired(),
+            |step| match step {
+                0 => pressured && idle_reclaim() && crate::list::trim_idle_bounded(now, light_deadline),
+                1 => pressured && trim_spare_uploads_bounded(light_deadline),
+                2 => pressured && trim_spare_chunks_bounded(light_deadline),
+                3 if pressured => { crate::texback::sweep_read_backs(); true }
+                4 if pressured => { send::trim(); true }
+                5 => pressured && crate::texture::trim_spare_linear_bounded(light_deadline),
+                6 => { crate::shadow::trim_snapshot_pool(pressured); true }
+                7 => { uav_pool::sweep_uav_spare(); true }
+                8 => { crate::hwrt::trim_leases(pressured); true }
+                _ => false,
+            },
+        );
+        LIGHT_NEXT.store(next, Ordering::Relaxed);
+        if light_deadline.expired() {
+            crate::sweeping::hit_budget(Part::Light);
+        }
     }
-    crate::shadow::trim_snapshot_pool(pressured);
-    uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
-    use crate::sweeping::{Part, took};
     took(Part::Light, began);
     let at = std::time::Instant::now();
     crate::pipeline::trim_library();
@@ -4370,9 +4402,9 @@ impl<T> Spare<T> {
 
     /// Release the oldest prefix down to the pressure limit. Preserve the
     /// most recently returned chunks and their order for exact-size reuse.
-    fn trim_to(&mut self, most: u64) -> Vec<(T, u64)> {
-        if self.bytes <= most { return Vec::new(); }
-        if most == 0 {
+    fn trim_to_limit(&mut self, most: u64, limit: usize) -> Vec<(T, u64)> {
+        if self.bytes <= most || limit == 0 { return Vec::new(); }
+        if most == 0 && self.kept.len() <= limit {
             self.bytes = 0;
             self.low = 0;
             return std::mem::take(&mut self.kept);
@@ -4381,10 +4413,14 @@ impl<T> Spare<T> {
         for (_, size) in &self.kept {
             self.bytes -= size;
             count += 1;
-            if self.bytes <= most { break; }
+            if self.bytes <= most || count >= limit { break; }
         }
         self.low = self.low.min(self.bytes);
         self.kept.drain(..count).collect()
+    }
+
+    fn trim_to(&mut self, most: u64) -> Vec<(T, u64)> {
+        self.trim_to_limit(most, usize::MAX)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
@@ -4642,6 +4678,65 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// each kind, the ones given last kept, while plenty of the PC's memory is
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to`]).
+const LIGHT_DROP_CHUNK: usize = 8;
+
+fn trim_spare_uploads_bounded(deadline: crate::sweeping::Deadline) -> bool {
+    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let mut did = false;
+    for spare in &UPLOAD_SPARE {
+        loop {
+            let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to_limit(most, LIGHT_DROP_CHUNK);
+            if freed.is_empty() {
+                break;
+            }
+            did = true;
+            drop(freed); // Release D3D12 objects outside the lock.
+            if deadline.expired() {
+                return true;
+            }
+        }
+    }
+    did
+}
+
+fn trim_spare_chunks_bounded(deadline: crate::sweeping::Deadline) -> bool {
+    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let mut did = false;
+    for pool in [&SPARE, &SPARE_SHARED] {
+        loop {
+            let freed: Vec<(Chunk, u64)> = {
+                let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.bytes <= left || spare.kept.is_empty() {
+                    left = left.saturating_sub(spare.bytes);
+                    break;
+                }
+                let mut count = 0usize;
+                while spare.bytes > left && count < spare.kept.len() && count < LIGHT_DROP_CHUNK {
+                    spare.bytes -= spare.kept[count].1;
+                    count += 1;
+                }
+                spare.low = spare.low.min(spare.bytes);
+                spare.kept.drain(..count).collect()
+            };
+            if freed.is_empty() {
+                break;
+            }
+            did = true;
+            let count = freed.len() as u64;
+            let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+            ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+            drop(freed);
+            if deadline.expired() {
+                return true;
+            }
+        }
+    }
+    did
+}
+
 fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
@@ -14242,6 +14337,12 @@ impl HostList {
         Some(source)
     }
 
+    /// `work` runs as the list is submitted, at this place among its submission-time steps (in
+    /// the order of the lists, on the submitting thread).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
@@ -14825,8 +14926,10 @@ struct Batch {
     forwards: Vec<place::Forward>,
     kept: Vec<((usize, usize), Vec<u8>)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
-    /// range (from, to) ([`Batch::refresh_ahead`]).
-    ahead: ByCopy<(usize, usize)>,
+    /// range (from, to) ([`Batch::refresh_ahead`], [`Batch::refresh_front`]),
+    /// with a 1-entry MRU hit path and O(1) range-targeted invalidation on
+    /// CPU `Step::Copy` writes.
+    ahead: upcheck::CleanSpanCache,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -14837,10 +14940,8 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
-    /// Room for the submission's one asking's ranges, and for
-    /// [`Batch::refresh_front`]'s walk over the steps.
+    /// Room for the submission's one asking's ranges.
     ranges: Vec<(usize, usize)>,
-    touches: Vec<Touch>,
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     /// Reusable `(span_idx, from, to)` work list for [`Batch::refresh_front`]
@@ -14894,6 +14995,21 @@ mod batch_copy_tests {
         let mut batch = Batch { copy: Some((100, 200, 16)), ..Default::default() };
         assert!(!batch.join_copy((120, 220, 16)));
         assert_eq!(batch.copy, Some((100, 200, 16)));
+    }
+
+    #[test]
+    fn title_written_for_copy_keeps_disjoint_ahead_spans() {
+        let page = crate::watch::PAGE;
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, page, page + 256);
+        batch.ahead.insert(2, page * 4, page * 4 + 256);
+        batch.title_written_for_copy();
+        assert!(batch.ahead.contains(1, page, page + 256));
+        assert!(batch.ahead.contains(2, page * 4, page * 4 + 256));
+        // Simulates `flush_copy()` invalidating only the copied page.
+        batch.ahead.invalidate_range(page + 64, 128);
+        assert!(!batch.ahead.contains(1, page, page + 256));
+        assert!(batch.ahead.contains(2, page * 4, page * 4 + 256));
     }
 }
 
@@ -15158,48 +15274,84 @@ fn pack_weighted_bins(
     bins
 }
 
+/// Single-pass coalescer for [`Batch::refresh_front`] and [`front_spans_into`],
+/// avoiding an intermediate `Vec<Touch>` materialisation per submission.
+struct FrontBuilder<'a> {
+    at: &'a mut ByCopy<usize>,
+    spans: &'a mut Vec<(usize, usize, usize)>,
+    given: &'a mut Vec<u32>,
+    part: u32,
+    last: usize,
+}
+
+impl<'a> FrontBuilder<'a> {
+    fn new(
+        at: &'a mut ByCopy<usize>,
+        spans: &'a mut Vec<(usize, usize, usize)>,
+        given: &'a mut Vec<u32>,
+    ) -> Self {
+        at.clear();
+        spans.clear();
+        given.clear();
+        Self { at, spans, given, part: 1, last: usize::MAX }
+    }
+
+    #[inline]
+    fn refresh(&mut self, copy: usize, from: usize, to: usize) {
+        // (Most come several times on end.)
+        let i = if self.spans.get(self.last).is_some_and(|s| s.0 == copy) {
+            self.last
+        } else {
+            *self.at.entry(copy).or_insert_with(|| {
+                self.spans.push((copy, usize::MAX, 0));
+                self.given.push(0);
+                self.spans.len() - 1
+            })
+        };
+        self.last = i;
+        if self.given[i] != self.part {
+            let span = &mut self.spans[i];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, copy: usize) {
+        let i = *self.at.entry(copy).or_insert_with(|| {
+            self.spans.push((copy, usize::MAX, 0));
+            self.given.push(0);
+            self.spans.len() - 1
+        });
+        self.given[i] = self.part;
+    }
+
+    #[inline]
+    fn next_part(&mut self) {
+        self.part += 1;
+    }
+
+    fn finish(self) {
+        self.spans.retain(|s| s.1 < s.2);
+    }
+}
+
+#[cfg(test)]
 fn front_spans_into(
     steps: impl Iterator<Item = Touch>,
     at: &mut ByCopy<usize>,
     spans: &mut Vec<(usize, usize, usize)>,
     given: &mut Vec<u32>,
 ) {
-    at.clear();
-    spans.clear();
-    given.clear();
-    let (mut part, mut last) = (1, usize::MAX);
+    let mut b = FrontBuilder::new(at, spans, given);
     for step in steps {
         match step {
-            Touch::Refresh(copy, from, to) => {
-                // (Most come several times on end.)
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
-                } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
-                        given.push(0);
-                        spans.len() - 1
-                    })
-                };
-                last = i;
-                if given[i] != part {
-                    let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                }
-            }
-            Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
-            }
-            Touch::Part => part += 1,
+            Touch::Refresh(copy, from, to) => b.refresh(copy, from, to),
+            Touch::Write(copy) => b.write(copy),
+            Touch::Part => b.next_part(),
             Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1 < s.2);
+    b.finish();
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -15214,6 +15366,7 @@ enum Touch {
     Title,
     Nothing,
     /// Another part of the submission begins.
+    #[cfg_attr(not(test), allow(dead_code))]
     Part,
 }
 
@@ -15368,7 +15521,6 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
-        self.touches.clear();
         self.front_at.clear();
         self.front_spans.clear();
         self.front_dirty.clear();
@@ -15481,7 +15633,7 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.ahead.contains(key, address, end) {
             return;
         }
         if self.kept_snap {
@@ -15517,7 +15669,7 @@ impl Batch {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
-            self.ahead.remove(&key);
+            self.ahead.remove(key);
         }
         if self.refreshes.is_empty() {
             return;
@@ -15581,11 +15733,11 @@ impl Batch {
         self.textures.clear();
     }
 
-    /// Like [`Batch::title_written`] for `Step::Copy`, deferring clean-span
-    /// invalidation to [`Batch::flush_copy`] so only touched pages are evicted.
+    /// Like [`Batch::title_written`] for `Step::Copy`, deferring `ahead` and
+    /// `clean` span invalidation to [`Batch::flush_copy`] so only touched
+    /// 64 KiB pages are evicted (or everything if the destination is aliased).
     fn title_written_for_copy(&mut self) {
         self.flush();
-        self.ahead.clear();
         self.textures.clear();
     }
 
@@ -15599,21 +15751,21 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
+        let mut front = FrontBuilder::new(&mut self.front_at, &mut self.front_spans, &mut self.front_given);
         let single_part = parts.len() <= 1;
         let mut saw_title_write = false;
         'runs: for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+                front.next_part();
             }
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        front.refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => front.write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Texture(staging) if !saw_title_write && wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize) {
                             due.push(staging.clone());
                         }
                     }
@@ -15633,12 +15785,7 @@ impl Batch {
                 }
             }
         }
-        front_spans_into(
-            self.touches.drain(..),
-            &mut self.front_at,
-            &mut self.front_spans,
-            &mut self.front_given,
-        );
+        front.finish();
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
@@ -15690,7 +15837,7 @@ impl Batch {
                     continue;
                 };
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                self.ahead.insert(key, from, to);
                 if !shadow.nothing_new_with(ahead_snap, from, to - from) {
                     self.front_dirty.push((span_idx, from, to));
                 }
@@ -15708,7 +15855,7 @@ impl Batch {
                     continue;
                 }
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                self.ahead.insert(key, from, to);
                 self.front_dirty.push((span_idx, from, to));
             }
             if parallel_sift {
@@ -15815,7 +15962,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, *from, *to);
         }
         let started = std::time::Instant::now();
         if !due.is_empty() {
@@ -15885,8 +16032,10 @@ impl Batch {
         }
         if crate::watch::wrote_aliased(dst, len) {
             self.clean.clear();
+            self.ahead.clear();
         } else {
             self.clean.invalidate_range(dst, len);
+            self.ahead.invalidate_range(dst, len);
         }
         if send::own() {
             crate::shadow::send_copied(dst, len);
@@ -17788,9 +17937,66 @@ struct LongFrames {
     /// [`SENT`] as the last present found it, and the usual submissions and lists of a frame.
     sent: [u64; 2],
     usual_sent: [f32; 2],
+    /// Consecutive slow-but-steady frames (`< STREAK_SAMPLE_MAX_MS`): after
+    /// `STREAK_RESET_FRAMES` in a row, `usual` and `usual_sent` adopt the new
+    /// steady cadence so moving from a fast menu into 50-90 ms gameplay stops
+    /// logging every frame as long while real hitches still stand out.
+    streak: u32,
+    streak_mean: f32,
+    streak_sent: [f32; 2],
 }
 
 impl LongFrames {
+    const WARMUP_FRAMES: u64 = 120;
+    const MIN_LONG_MS: f32 = 45.0;
+    const LONG_RATIO: f32 = 1.6;
+    const STREAK_RESET_FRAMES: u32 = 30;
+    const STREAK_SAMPLE_MAX_MS: f32 = 500.0;
+
+    fn is_long_for(usual: f32, interval: f32) -> bool {
+        usual > 0.0 && interval >= (usual * Self::LONG_RATIO).max(Self::MIN_LONG_MS)
+    }
+
+    fn record_sample(&mut self, interval: f32, sent: [u64; 2]) -> bool {
+        self.frames += 1;
+        let long = self.frames > Self::WARMUP_FRAMES && Self::is_long_for(self.usual, interval);
+        if !long {
+            self.streak = 0;
+            self.streak_mean = 0.0;
+            self.streak_sent = [0.0; 2];
+            self.usual = if self.usual == 0.0 { interval } else { self.usual * 0.95 + interval * 0.05 };
+            for i in 0..2 {
+                let now = sent[i] as f32;
+                self.usual_sent[i] = if self.usual_sent[i] == 0.0 { now } else { self.usual_sent[i] * 0.95 + now * 0.05 };
+            }
+            return false;
+        }
+        // Only plausible steady-state frame times advance the streak; genuine
+        // freezes (e.g. a 5 s world-load or shader stall) never become "usual".
+        if interval.is_finite() && interval < Self::STREAK_SAMPLE_MAX_MS {
+            self.streak += 1;
+            let sample = if self.streak >= 3 && self.streak_mean > 0.0 {
+                interval.min(self.streak_mean * Self::LONG_RATIO)
+            } else {
+                interval
+            };
+            let n = self.streak as f32;
+            self.streak_mean += (sample - self.streak_mean) / n;
+            for i in 0..2 {
+                self.streak_sent[i] += (sent[i] as f32 - self.streak_sent[i]) / n;
+            }
+            if self.streak >= Self::STREAK_RESET_FRAMES {
+                self.usual = self.streak_mean;
+                self.usual_sent = self.streak_sent;
+                self.streak = 0;
+                self.streak_mean = 0.0;
+                self.streak_sent = [0.0; 2];
+                return Self::is_long_for(self.usual, interval);
+            }
+        }
+        true
+    }
+
     fn present(&mut self, interval: f32, submission: [u64; 2]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let now = [
@@ -17814,12 +18020,11 @@ impl LongFrames {
             }
         });
         self.seen = now;
-        self.frames += 1;
         let sent_now = [SENT[0].load(Ordering::Relaxed), SENT[1].load(Ordering::Relaxed)];
         let sent: [u64; 2] = std::array::from_fn(|i| sent_now[i] - self.sent[i]);
         self.sent = sent_now;
         let big: [u64; 7] = std::array::from_fn(|i| BIG_COPIES[i].swap(0, Ordering::Relaxed));
-        let long = self.frames > 120 && self.usual > 0.0 && interval >= (self.usual * 1.6).max(45.0);
+        let long = self.record_sample(interval, sent);
         let before = self.before;
         self.before = [before[1], interval];
         if std::mem::take(&mut self.after) {
@@ -17835,11 +18040,6 @@ impl LongFrames {
             );
         }
         if !long {
-            self.usual = if self.usual == 0.0 { interval } else { self.usual * 0.95 + interval * 0.05 };
-            for i in 0..2 {
-                let now = sent[i] as f32;
-                self.usual_sent[i] = if self.usual_sent[i] == 0.0 { now } else { self.usual_sent[i] * 0.95 + now * 0.05 };
-            }
             return;
         }
         if self.said >= 40 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LONG_FRAMES").is_none_or(|v| v != "0")) {
@@ -17882,6 +18082,57 @@ impl LongFrames {
             mb(big[5]),
             big[6]
         );
+    }
+}
+
+#[cfg(test)]
+mod long_frames_tests {
+    use super::LongFrames;
+
+    #[test]
+    fn sustained_slow_gameplay_adapts_baseline_without_hiding_hitches() {
+        let mut lf = LongFrames::default();
+        for _ in 0..150 {
+            assert!(!lf.record_sample(11.9, [2, 7]));
+        }
+        // Extreme world-load freeze is reported and never starts a steady streak.
+        assert!(lf.record_sample(5344.4, [36, 254]));
+        assert_eq!(lf.streak, 0);
+        // 29 steady gameplay frames report during transition; the 30th adopts
+        // the new ~70 ms baseline and stops spamming.
+        let mut logged = 0;
+        for _ in 0..200 {
+            if lf.record_sample(70.0, [20, 220]) {
+                logged += 1;
+            }
+        }
+        assert_eq!(logged, 29);
+        assert!((lf.usual - 70.0).abs() < 0.5);
+        assert!((lf.usual_sent[0] - 20.0).abs() < 0.5);
+        assert!((lf.usual_sent[1] - 220.0).abs() < 0.5);
+        // A real hitch still reports against the adapted baseline.
+        assert!(lf.record_sample(208.0, [20, 219]));
+        // Returning to the menu smoothly decays `usual` back down.
+        for _ in 0..100 {
+            assert!(!lf.record_sample(10.0, [2, 6]));
+        }
+        assert!(lf.usual < 12.0);
+    }
+
+    #[test]
+    fn repeated_freezes_and_isolated_spikes_never_raise_baseline() {
+        let mut lf = LongFrames::default();
+        for _ in 0..150 {
+            assert!(!lf.record_sample(16.0, [10, 100]));
+        }
+        for _ in 0..40 {
+            assert!(lf.record_sample(1000.0, [10, 100]));
+        }
+        assert!((lf.usual - 16.0).abs() < 0.5);
+        assert!(lf.record_sample(120.0, [10, 100]));
+        assert_eq!(lf.streak, 1);
+        assert!(!lf.record_sample(16.0, [10, 100]));
+        assert_eq!(lf.streak, 0);
     }
 }
 
@@ -18484,6 +18735,9 @@ impl Meter {
                     crate::resource::CAPPED[0].load(Ordering::Relaxed),
                     crate::resource::CAPPED[1].load(Ordering::Relaxed) >> 20,
                 );
+            }
+            if let Some(line) = crate::resource::superseded_line() {
+                tracing::info!("{line}");
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));

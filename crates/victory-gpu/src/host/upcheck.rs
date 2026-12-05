@@ -62,20 +62,35 @@ impl CleanSpanCache {
     }
 
     #[inline]
+    pub(super) fn insert(&mut self, key: usize, address: usize, end: usize) {
+        self.spans.insert(key, (address, end));
+        self.last = (key, address, end);
+        self.min_addr = self.min_addr.min(address);
+        self.max_addr = self.max_addr.max(end);
+    }
+
+    #[inline]
     pub(super) fn record(&mut self, key: usize, address: usize, end: usize) {
-        let merged = match self.spans.get_mut(&key) {
-            Some(existing) => {
-                *existing = merge_clean_span(*existing, address, end);
-                *existing
+        let merged = match self.spans.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let updated = merge_clean_span(*entry.get(), address, end);
+                entry.insert(updated);
+                updated
             }
-            None => {
-                self.spans.insert(key, (address, end));
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((address, end));
                 (address, end)
             }
         };
         self.last = (key, merged.0, merged.1);
         self.min_addr = self.min_addr.min(merged.0);
         self.max_addr = self.max_addr.max(merged.1);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.spans.len()
     }
 
     #[inline]

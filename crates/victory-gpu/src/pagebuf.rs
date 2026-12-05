@@ -621,8 +621,20 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         match stage {
             0 | 2 => {
                 let card = stage == 0;
-                for at in 0..pool.len() {
-                    if let Some(h) = pool[at].as_mut().filter(|h| h.card == card && (place != Where::Direct || h.cpu != 0)) {
+                let fits: Vec<(usize, u32)> = pool
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, slot)| {
+                        let h = slot.as_ref().filter(|h| h.card == card && (place != Where::Direct || h.cpu != 0))?;
+                        let free: u32 = h.free.iter().map(|&(_, n)| n).sum();
+                        Some((at, free))
+                    })
+                    .collect();
+                for at in heap_order(fits, pack_heaps()) {
+                    if left == 0 {
+                        break;
+                    }
+                    if let Some(h) = pool[at].as_mut() {
                         cut(h, at, &mut left, &mut runs);
                     }
                 }
@@ -662,6 +674,24 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         return None;
     }
     Some(runs)
+}
+
+/// `VICTORY_PAGE_PACK=1` (upstream 538c9e73): tiles are taken from the fullest
+/// heaps first, so emptier heaps drain and return whole ([`give_back`] lets a
+/// 64 MiB heap go only when every tile of it is free). Without it, long drives
+/// spread live tiles across every heap in VRAM and PC memory.
+fn pack_heaps() -> bool {
+    crate::asked_for!("VICTORY_PAGE_PACK")
+}
+
+/// The order heaps `(place, free_tiles)` are taken from: pool order, or with
+/// `pack` the fullest non-full heaps first (fewest free tiles; full skipped).
+fn heap_order(mut fits: Vec<(usize, u32)>, pack: bool) -> Vec<usize> {
+    if pack {
+        fits.retain(|&(_, free)| free > 0);
+        fits.sort_by_key(|&(at, free)| (free, at));
+    }
+    fits.into_iter().map(|(at, _)| at).collect()
 }
 
 /// Gives runs (the heap's place, first tile, tiles) back; runs that touch
@@ -3262,6 +3292,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// 256 MiB each: committed; reserved over PC tiles in order; the same tiles shuffled; reserved
     /// over tiles on the card. The reserved buffer over PC tiles must read at least 0.7 times as
     /// fast as the committed one.
+    /// `VICTORY_PAGE_PACK`: the fullest non-full heaps give tiles first and
+    /// full ones are passed by; without it, pool order is kept.
+    #[test]
+    fn packing_takes_tiles_from_the_fullest_heaps_first() {
+        let fits = vec![(0, 200), (1, 3), (2, 0), (3, 3), (4, 64)];
+        assert_eq!(super::heap_order(fits.clone(), false), vec![0, 1, 2, 3, 4]);
+        assert_eq!(super::heap_order(fits, true), vec![1, 3, 4, 0]);
+    }
+
     #[test]
     #[ignore = "on the card VICTORY_ADAPTER names (not the RTX 5070): run it by name with --ignored --nocapture"]
     fn reads_of_pc_tiles_through_a_reserved_buffer_against_a_committed_buffer() {

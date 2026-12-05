@@ -65,7 +65,7 @@ fn commit_for_admission(status: &MEMORYSTATUSEX) -> u64 {
 /// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles`;
 /// the free space is looked at again every 5 s.
 /// `VICTORY_COMMIT_GROWTH=0`: the limit of the moment alone, as before.
-fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
+pub(crate) fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_some_and(|v| v == "0")) {
         return 0;

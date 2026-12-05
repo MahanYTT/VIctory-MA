@@ -2017,6 +2017,12 @@ struct Hosted {
     creation: std::sync::atomic::AtomicU8,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// A texture of another shape was placed at its address since it was last
+    /// asked for ([`supersede_at`], `VICTORY_TEXTURE_SUPERSEDED`).
+    superseded: std::sync::atomic::AtomicBool,
+    /// When [`let_go_superseded`] last let its host copy go
+    /// (`crate::host::moment`; 0: not since it was made again).
+    superseded_gone: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -3100,6 +3106,15 @@ fn hosted_with(
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+        }
+        // Let go as superseded and made again: clear the mark and record churn.
+        r.host.superseded.store(false, Relaxed);
+        let superseded_gone = r.host.superseded_gone.swap(0, Relaxed);
+        if superseded_gone != 0 {
+            PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(superseded_gone, SUPERSEDED_BACK_MS, 0) {
+                PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
@@ -4578,6 +4593,11 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
+    let park_blocked = flush == 0
+        && crate::toggled!("VICTORY_PARK_EVICT")
+        && crate::pool::park_on()
+        && !crate::pool::park_shared_room();
+    let park_idle = park_evict_idle_ms(park_blocked, host_idle);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
     let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
@@ -4591,6 +4611,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         }
         None => (idle_ms, most),
     };
+    let check_idle_ms = park_idle.map_or(idle_ms, |p| idle_ms.min(p));
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -4672,6 +4693,14 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
         }
     }
+    // Then, whatever the card's use and the PC's: host copies of placed
+    // textures replaced at their address by a texture of another shape, once
+    // idle and unheld (`VICTORY_TEXTURE_SUPERSEDED`, upstream 02e7d721).
+    if superseded_on() && !deadline.expired() {
+        let (gone, gone_bytes) = let_go_superseded(&all, bounded_walks, deadline);
+        went += gone;
+        bytes += gone_bytes;
+    }
     let began = std::time::Instant::now();
     const PART: usize = 8192;
     const IDLE_CLOCK_EVERY: usize = 16;
@@ -4699,28 +4728,34 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, check_idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             if limited && used != 0 {
                 // (Written by the host, mostly: kept, so passed by a while.)
                 r.host.held_until.store(held_until, Relaxed);
             }
             return None;
         }
-        if unmapped_only {
+        let matches_main_age = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+        let matches_park_age = park_idle.is_some_and(|p| crate::host::long_ago(used, p, IDLE_FRAMES));
+        let unmapped = if unmapped_only && matches_main_age {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
             // neither end committed this is two queries and no walk
             // (`texture::mapped_bytes`); a mapped first page answers at
             // once. Portions mapped between the ends make it skip.
-            let unmapped = r.host.placed.load(Relaxed)
+            r.host.placed.load(Relaxed)
                 && footprint(&r.desc).is_some_and(|f| {
                     f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
-                });
-            if !unmapped {
-                // Mapped, hot: the card's rule still decides when it may go.
-                return None;
-            }
+                })
+        } else {
+            false
+        };
+        let mode = evict_mode(unmapped_only, unmapped, matches_main_age, matches_park_age);
+        if mode == EvictMode::Skip {
+            // Mapped, hot: the card's rule still decides when it may go.
+            return None;
         }
+        let required_ms = if mode == EvictMode::ParkedOnly { park_idle.unwrap_or(idle_ms) } else { idle_ms };
         let gone = {
             let mut made = if flush == 0 || unmapped_only {
                 let Ok(made) = r.host.made.try_lock() else { return None };
@@ -4733,13 +4768,16 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                     std::sync::Arc::strong_count(&t.colour) == 1
                         && crate::host::references(&t.colour.texture) == 1
                 });
-                twin_free
-                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                let location_ok = mode != EvictMode::ParkedOnly
+                    || crate::pool::is_parked(&host.texture) == Some(true);
+                location_ok
+                    && twin_free
+                    && crate::host::long_ago(r.host.used.load(Relaxed), required_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if unmapped_only {
+                let pressure_gone = if mode == EvictMode::UnmappedOnly {
                     let Backing::Address(address) = r.backing else { return None };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         return None;
@@ -4793,7 +4831,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         if first_cell.get().is_none() {
             first_cell.set(Some(at));
         }
-        if unmapped_only {
+        if mode == EvictMode::UnmappedOnly {
             HOST_PRESSURE[0].fetch_add(1, Relaxed);
             HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
         }
@@ -4828,7 +4866,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                         if used != 0
                             && fills(&r.desc)
                             && r.host.held_until.load(Relaxed) <= now_coarse
-                            && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                            && crate::host::long_ago(used, check_idle_ms, IDLE_FRAMES)
                         {
                             by_age.push((used & 0xffff_ffff, at));
                         }
@@ -4859,7 +4897,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             // SAFETY: `all` is held.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, check_idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -5165,6 +5203,62 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     }
 }
 
+/// Which host copy [`let_go_idle`] may release for a candidate texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictMode {
+    Skip,
+    UnmappedOnly,
+    ParkedOnly,
+    Any,
+}
+
+/// Idle threshold for releasing unreferenced (`references == 1`) **parked**
+/// texture copies once shared GPU memory / host RAM blocks new parked blocks
+/// (`!pool::park_shared_room()`). Without this, a run whose local VRAM stays
+/// below budget either traps mapped parked copies behind `unmapped_only = true`
+/// under host commit pressure or waits the full 10-minute card idle rule while
+/// parked blocks hit 99.7% full (`pRef = 26,461`, ~50 s texture pop-in).
+fn park_evict_idle_ms(park_blocked: bool, host_idle: Option<u64>) -> Option<u64> {
+    park_blocked.then_some(if host_idle.is_some() { 5_000 } else { 10_000 })
+}
+
+/// Selects the eviction mode for one candidate in [`let_go_idle`].
+fn evict_mode(unmapped_only: bool, unmapped: bool, matches_main_age: bool, matches_park_age: bool) -> EvictMode {
+    if unmapped_only {
+        if unmapped && matches_main_age {
+            EvictMode::UnmappedOnly
+        } else if matches_park_age {
+            EvictMode::ParkedOnly
+        } else {
+            EvictMode::Skip
+        }
+    } else if matches_main_age {
+        EvictMode::Any
+    } else if matches_park_age {
+        EvictMode::ParkedOnly
+    } else {
+        EvictMode::Skip
+    }
+}
+
+/// Fallback byte target when local VRAM has no eviction need (`card_need == 0`)
+/// yet shared GPU memory blocks new parked blocks: wakes [`slot_evict`] to
+/// release only cold parked texture slots (`park_only = true`), never touching
+/// live on-card textures.
+fn slot_need_with_park(card_need: u64, park_blocked: bool, cap: u64) -> (u64, bool) {
+    if card_need > 0 || !park_blocked {
+        (card_need, false)
+    } else {
+        ((256 << 20).min(cap.max(64 << 20)), true)
+    }
+}
+
+/// Fair round-robin start index into sorted `due` addresses for [`let_go_superseded`].
+fn superseded_start_index(due: &[usize], cursor: usize) -> usize {
+    let idx = due.partition_point(|&at| at < cursor);
+    if idx < due.len() { idx } else { 0 }
+}
+
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 06 and 07 and the slot eviction of their base.
 
@@ -5378,8 +5472,12 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
     let card_over = memory.is_some_and(|[budget, used, ..]| used > budget);
     let park_tight = crate::pool::park_on()
         && (!crate::pool::park_shared_room() || crate::residency::pressured() || crate::residency::host_room_low());
+    let park_waste = park_holes && crate::switch::on("VICTORY_PARK_COMPACT_WASTE") && {
+        let [blocks, free, ..] = crate::pool::park_blocks();
+        park_wasteful(blocks * crate::pool::PARK_BLOCK, free)
+    };
     let do_card = card_holes && (short_of_commit || card_over);
-    let do_park = park_holes && (short_of_commit || park_tight);
+    let do_park = park_holes && (short_of_commit || park_tight || park_waste);
     if !do_card && !do_park {
         return None;
     }
@@ -5395,14 +5493,55 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
         sparse.extend(crate::pool::sparse_texture_blocks(per_mille));
     }
     if do_park {
-        let per_mille = if !crate::pool::park_shared_room() {
-            COMPACT_SPARSE_PER_MILLE_CARD
-        } else {
-            COMPACT_SPARSE_PER_MILLE
-        };
+        let per_mille = park_compact_per_mille(crate::pool::park_shared_room(), park_waste);
         sparse.extend(crate::pool::sparse_parked_blocks(per_mille));
     }
     (!sparse.is_empty()).then_some(sparse)
+}
+
+/// Free bytes in parked texture blocks above which sparse blocks are compacted
+/// even when the PC still has room (`VICTORY_PARK_COMPACT_WASTE=1`; upstream
+/// cf5f2ea5 + 8a7ff4c0, lowered from 1 GiB to 512 MiB after Series X 1440p runs
+/// sat at 898 MiB free / 1,216 MiB held — 74% empty — without triggering).
+#[cfg(windows)]
+const PARK_WASTE: u64 = 512 << 20;
+
+/// Parked blocks of `held` bytes with `free` of them free hold more holes than
+/// is worth keeping: at least [`PARK_WASTE`] free and at least a third free.
+#[cfg(windows)]
+fn park_wasteful(held: u64, free: u64) -> bool {
+    free >= PARK_WASTE && free.saturating_mul(3) >= held
+}
+
+/// Fill threshold (per mille) below which a parked texture block is selected
+/// for compaction. Raised to 50% both when shared memory has no room left and
+/// when [`park_wasteful`] fired (a 36-min RX 9070 XT run sat at 3,200 MB held /
+/// 1,185–1,409 MB free with 16 blocks in the 25–50% bucket untouched at 35%).
+#[cfg(windows)]
+fn park_compact_per_mille(shared_room: bool, park_waste: bool) -> u64 {
+    if !shared_room || park_waste {
+        COMPACT_SPARSE_PER_MILLE_CARD
+    } else {
+        COMPACT_SPARSE_PER_MILLE
+    }
+}
+
+#[cfg(all(test, windows))]
+mod park_waste_tests {
+    use super::{COMPACT_SPARSE_PER_MILLE, COMPACT_SPARSE_PER_MILLE_CARD, park_compact_per_mille, park_wasteful};
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn parked_blocks_mostly_holes_are_compacted() {
+        assert!(park_wasteful(8768 * MB, 6672 * MB));
+        assert!(park_wasteful(3776 * MB, 1327 * MB));
+        assert!(park_wasteful(1216 * MB, 898 * MB));
+        assert!(!park_wasteful(1216 * MB, 500 * MB));
+        assert!(!park_wasteful(9000 * MB, 2900 * MB));
+        assert_eq!(park_compact_per_mille(true, false), COMPACT_SPARSE_PER_MILLE);
+        assert_eq!(park_compact_per_mille(false, false), COMPACT_SPARSE_PER_MILLE_CARD);
+        assert_eq!(park_compact_per_mille(true, true), COMPACT_SPARSE_PER_MILLE_CARD);
+    }
 }
 
 #[cfg(windows)]
@@ -6223,8 +6362,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
+    let park_blocked = !forced
+        && crate::toggled!("VICTORY_PARK_EVICT")
+        && crate::pool::park_on()
+        && !crate::pool::park_shared_room();
     let emergency_cold = emergency_cold_enabled(
-        cold_pressure,
+        cold_pressure || park_blocked,
         crate::sampled::warmed(),
         crate::toggled!("VICTORY_OVERBUDGET_SAMPLED_EVICT"),
     );
@@ -6239,8 +6382,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0, false);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let need = match settings {
-        _ if forced => u64::MAX,
+    let (need, park_only) = match settings {
+        _ if forced => (u64::MAX, false),
         Some(((high, low, cap), [budget, used, ..])) => {
             let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
@@ -6264,13 +6407,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let align = count_kept
                 && texture_budget_limit().is_none()
                 && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
-            let (on, need) =
+            let (on, card_need) =
                 slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), room_eff, align);
             EVICTING.store(on, Relaxed);
-            SLOT_STATE[0].store(u64::from(on), Relaxed);
-            need
+            let (need, park_only) = slot_need_with_park(card_need, park_blocked, cap);
+            SLOT_STATE[0].store(u64::from(on || park_only), Relaxed);
+            (need, park_only)
         }
-        None => 0,
+        None => (0, false),
     };
     if need == 0 {
         return (0, 0, false);
@@ -6288,7 +6432,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let mut rest = SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = *rest {
             let [budget, used, ..] = video.unwrap_or_default();
-            if !off.over(now_ms, used, budget, room(video)) {
+            if !off.over(now_ms, used, budget, room(video) && !park_blocked) {
                 return (0, 0, false);
             }
             *rest = None;
@@ -6301,7 +6445,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     } else {
         PROTECT_MS
     };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush };
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush, park_only };
     if !forced && slot_evict_aside() {
         let worked = slot_look_aside(job, video, bounded);
         return (0, 0, worked);
@@ -6355,7 +6499,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let backoff_ms = crate::sweeping::backoff_ms();
         if may_rest && backoff_ms > 0 {
             let [budget, used, ..] = video.unwrap_or_default();
-            let room = room(video);
+            let room = room(video) && !park_blocked;
             *SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(crate::sweeping::BackOff::new(now_ms, backoff_ms, used, room));
             tracing::info!(
@@ -6385,6 +6529,7 @@ struct SlotJob {
     cold_cutoff: Option<u64>,
     protect_ms: u64,
     flush: u8,
+    park_only: bool,
 }
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
@@ -6425,6 +6570,7 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((host, _)) = made.as_ref()
         && std::sync::Arc::strong_count(host) == 1
+        && (!job.park_only || crate::pool::is_parked(&host.texture) == Some(true))
     {
         look.copies.push((at, stamp & 0xffff_ffff, host.bytes));
         look.raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
@@ -6658,6 +6804,7 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
                 && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
                     std::sync::Arc::strong_count(host) == 1
                         && windows::core::Interface::as_raw(&host.texture) as usize == victim.raw
+                        && (!job.park_only || crate::pool::is_parked(&host.texture) == Some(true))
                 })
         }
     };
@@ -6828,6 +6975,204 @@ fn sweep_unmapped_on() -> bool {
 #[cfg(any(windows, test))]
 fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host_wrote: bool) -> bool {
     placed && fills && used != 0 && idle && !host_wrote
+}
+
+/// `VICTORY_TEXTURE_SUPERSEDED=1` (upstream 02e7d721): when the title reuses
+/// a virtual address for a placed texture of another shape (width, height, or
+/// layers), the older entry stays mapped (the new texture lives there), so
+/// unmapped-only sweeps skip it for up to ten minutes. With this switch, idle
+/// unheld title-filled copies of the older shape are reclaimed promptly.
+#[cfg(windows)]
+fn superseded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_SUPERSEDED"))
+}
+
+#[cfg(any(windows, test))]
+const SUPERSEDED_IDLE_GONE_MS: u64 = 2_000;
+#[cfg(any(windows, test))]
+const SUPERSEDED_BACK_MS: u64 = 10_000;
+
+#[cfg(windows)]
+static SUPERSEDED_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// `[marked, gone, gone_bytes, back_within_10s, back_total]`.
+#[cfg(windows)]
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(windows)]
+static SUPERSEDED_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether two placed texture descriptions differ in width, height, or layers.
+/// Format/mip-count differences at the same address represent alias views of
+/// the same texture, not a replacement.
+#[cfg(any(windows, test))]
+fn other_shape(a: &[u32; 14], b: &[u32; 14]) -> bool {
+    (a[4], a[5], a[6], a[7] & 0xFFFF) != (b[4], b[5], b[6], b[7] & 0xFFFF)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersededLook {
+    Now,
+    Later,
+    Out,
+}
+
+#[cfg(any(windows, test))]
+fn superseded_look(superseded: bool, used: u64, fills: bool, host_wrote: bool, idle: bool) -> SupersededLook {
+    if !superseded || used == 0 || !fills || host_wrote {
+        SupersededLook::Out
+    } else if idle {
+        SupersededLook::Now
+    } else {
+        SupersededLook::Later
+    }
+}
+
+/// Marks placed textures at `address` with a different shape than `desc` as
+/// superseded (caller holds `PLACED_TEXTURES`).
+#[cfg(windows)]
+fn supersede_at(
+    map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    address: u64,
+    desc: &[u32; 14],
+    current: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let marked: Vec<usize> = map
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| r != current && other_shape(k, desc))
+        .map(|(_, &r)| r)
+        .filter(|&r| !resource(r as This).host.superseded.swap(true, Relaxed))
+        .collect();
+    if !marked.is_empty() {
+        PLACED_SUPERSEDED[0].fetch_add(marked.len() as u64, Relaxed);
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(marked);
+    }
+}
+
+/// Reclaims idle unheld host copies of superseded placed textures within the
+/// active sweep deadline. `all`: `TEXTURES` table guard held by caller.
+#[cfg(windows)]
+fn let_go_superseded(
+    all: &std::collections::BTreeSet<usize>,
+    bounded_walks: bool,
+    deadline: crate::sweeping::Deadline,
+) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let mut due = std::mem::take(&mut *SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()));
+    if due.is_empty() {
+        SUPERSEDED_WAITING.store(0, Relaxed);
+        return (0, 0);
+    }
+    static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    due.sort_unstable();
+    due.dedup();
+    let start = superseded_start_index(&due, CURSOR.load(Relaxed));
+    let mut wrapped = true;
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut later = Vec::new();
+    let mut order = due[start..].iter().chain(&due[..start]).copied();
+    let mut seen = 0usize;
+    while let Some(at) = order.next() {
+        if bounded_walks
+            && seen > 0
+            && seen.is_multiple_of(crate::sweeping::CLOCK_EVERY)
+            && deadline.expired()
+        {
+            crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
+            CURSOR.store(at, Relaxed);
+            wrapped = false;
+            later.push(at);
+            later.extend(order);
+            break;
+        }
+        seen += 1;
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: `at` is in `all`, whose lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        match superseded_look(
+            r.host.superseded.load(Relaxed),
+            used,
+            fills(&r.desc),
+            crate::texture::host_wrote(at),
+            crate::host::long_ago(used, SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES),
+        ) {
+            SupersededLook::Out => continue,
+            SupersededLook::Later => {
+                later.push(at);
+                continue;
+            }
+            SupersededLook::Now => {}
+        }
+        let gone = {
+            let Ok(mut made) = r.host.made.try_lock() else {
+                later.push(at);
+                continue;
+            };
+            let free = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if free {
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        let Some((host, _)) = gone else {
+            later.push(at);
+            continue;
+        };
+        r.host.gone.store(true, Relaxed);
+        r.host.superseded_gone.store(crate::host::moment().max(1), Relaxed);
+        if host.filled {
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+        }
+        PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+        PLACED_SUPERSEDED[2].fetch_add(host.bytes, Relaxed);
+        went += 1;
+        bytes += host.bytes;
+        crate::host::retire(host);
+    }
+    if wrapped {
+        CURSOR.store(0, Relaxed);
+    }
+    SUPERSEDED_WAITING.store(later.len() as u64, Relaxed);
+    if !later.is_empty() {
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    }
+    (went, bytes)
+}
+
+/// Summary line for the 5-second meter when `VICTORY_TEXTURE_SUPERSEDED=1`.
+#[cfg(windows)]
+pub(crate) fn superseded_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !superseded_on() {
+        return None;
+    }
+    let [marked, gone, bytes, back_soon, back] = PLACED_SUPERSEDED.each_ref().map(|n| n.load(Relaxed));
+    Some(format!(
+        "placed textures superseded at their address by a texture of another shape (VICTORY_TEXTURE_SUPERSEDED), since the \
+         start: {marked} marked, {gone} host copies let go ({} MB), {back_soon} of them made again within {} s ({back} in all); \
+         {} superseded copies waiting now (a list or a slot holds them, or they were used within {} s)",
+        bytes >> 20,
+        SUPERSEDED_BACK_MS / 1000,
+        SUPERSEDED_WAITING.load(Relaxed),
+        SUPERSEDED_IDLE_GONE_MS / 1000,
+    ))
 }
 
 /// Since the start, of the sweeps that had a limit (the card over its
@@ -7939,6 +8284,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             creation: std::sync::atomic::AtomicU8::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
+            superseded: std::sync::atomic::AtomicBool::new(false),
+            superseded_gone: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -8513,6 +8860,12 @@ pub(crate) fn texture_at_with(address: u64, desc: &[u32; 14], create: bool) -> O
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        if create
+            && superseded_on()
+            && resource(r as This).host.superseded.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            supersede_at(&map, address, desc, r);
+        }
         return Some(r as This);
     }
     if !create {
@@ -8541,6 +8894,9 @@ pub(crate) fn texture_at_with(address: u64, desc: &[u32; 14], create: bool) -> O
         .placed
         .store(true, std::sync::atomic::Ordering::Release);
     map.insert((address, *desc), out as usize);
+    if superseded_on() {
+        supersede_at(&map, address, desc, out as usize);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -8905,6 +9261,7 @@ mod tests {
             cold_cutoff: None,
             protect_ms: super::PROTECT_MS,
             flush: 0,
+            park_only: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -8943,6 +9300,7 @@ mod tests {
             cold_cutoff: None,
             protect_ms: 0,
             flush: 0,
+            park_only: false,
         };
         let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
             let _busy = host.lock_made_for_test(0);
@@ -8998,7 +9356,7 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, cold_cutoff: None, protect_ms: 0, flush: 0 };
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, cold_cutoff: None, protect_ms: 0, flush: 0, park_only: false };
                 let result = super::slot_apply(vec![victim], &job, false, None);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)
@@ -10999,6 +11357,42 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     #[test]
+    fn a_texture_of_another_shape_supersedes_one_at_its_address() {
+        let bc7 = [3, 0, 0x10000, 0, 256, 0, 256, 9 << 16 | 1, 98, 1, 0, 0, 0, 0];
+        let mut bc3 = bc7;
+        bc3[8] = 77;
+        bc3[7] = 11 << 16 | 1;
+        bc3[2] = 0;
+        bc3[13] = 0xdead;
+        assert!(!other_shape(&bc7, &bc3));
+        let mut wider = bc7;
+        wider[4] = 512;
+        assert!(other_shape(&bc7, &wider));
+        let mut huge = bc7;
+        huge[5] = 1;
+        assert!(other_shape(&bc7, &huge));
+        let mut taller = bc7;
+        taller[6] = 128;
+        assert!(other_shape(&bc7, &taller));
+        let mut layers = bc7;
+        layers[7] = 9 << 16 | 6;
+        assert!(other_shape(&bc7, &layers));
+    }
+
+    #[test]
+    fn a_superseded_copy_goes_once_idle_and_its_own_again_leaves_the_list() {
+        use SupersededLook::{Later, Now, Out};
+        assert_eq!(superseded_look(true, 7, true, false, true), Now);
+        assert_eq!(superseded_look(true, 7, true, false, false), Later);
+        assert_eq!(superseded_look(false, 7, true, false, true), Out);
+        assert_eq!(superseded_look(true, 0, true, false, true), Out);
+        assert_eq!(superseded_look(true, 7, false, false, true), Out);
+        assert_eq!(superseded_look(true, 7, true, true, true), Out);
+        assert_eq!(SUPERSEDED_IDLE_GONE_MS, 2_000);
+        assert_eq!(SUPERSEDED_BACK_MS, 10_000);
+    }
+
+    #[test]
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(texture_floor_bytes(None), 2 * GIB);
@@ -11890,6 +12284,40 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+    }
+
+    #[test]
+    fn park_eviction_unlocks_mapped_parked_textures_when_shared_room_runs_out() {
+        use super::{EvictMode, evict_mode, park_evict_idle_ms, slot_need_with_park, superseded_start_index};
+
+        assert_eq!(park_evict_idle_ms(false, None), None);
+        assert_eq!(park_evict_idle_ms(false, Some(1_000)), None);
+        assert_eq!(park_evict_idle_ms(true, None), Some(10_000));
+        assert_eq!(park_evict_idle_ms(true, Some(5_000)), Some(5_000));
+
+        // Under host-only pressure (`unmapped_only = true`), unmapped copies keep
+        // the `wholly_unmapped` path while mapped idle parked copies are no longer skipped.
+        assert_eq!(evict_mode(true, true, true, true), EvictMode::UnmappedOnly);
+        assert_eq!(evict_mode(true, false, true, true), EvictMode::ParkedOnly);
+        assert_eq!(evict_mode(true, false, false, true), EvictMode::ParkedOnly);
+        assert_eq!(evict_mode(true, false, true, false), EvictMode::Skip);
+        // Under relaxed card rule (600 s), shared-memory exhaustion still releases old parked copies.
+        assert_eq!(evict_mode(false, false, true, true), EvictMode::Any);
+        assert_eq!(evict_mode(false, false, false, true), EvictMode::ParkedOnly);
+        assert_eq!(evict_mode(false, false, false, false), EvictMode::Skip);
+
+        // Slot eviction wakes in `park_only` mode only when VRAM itself needs nothing.
+        assert_eq!(slot_need_with_park(0, false, 512 << 20), (0, false));
+        assert_eq!(slot_need_with_park(128 << 20, true, 512 << 20), (128 << 20, false));
+        assert_eq!(slot_need_with_park(0, true, 512 << 20), (256 << 20, true));
+        assert_eq!(slot_need_with_park(0, true, 128 << 20), (128 << 20, true));
+
+        // Superseded sweep cursor wraps cleanly after advancing past held low addresses.
+        let due = [0x100usize, 0x200, 0x400, 0x800];
+        assert_eq!(superseded_start_index(&due, 0), 0);
+        assert_eq!(superseded_start_index(&due, 0x200), 1);
+        assert_eq!(superseded_start_index(&due, 0x250), 2);
+        assert_eq!(superseded_start_index(&due, 0x900), 0);
     }
 
     #[test]

@@ -90,12 +90,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
-    // Group-uniform early-out: threadgroups completely past `eff_count` skip
-    // LDS writes and both group barriers.
+    // Keep every threadgroup on the uniform path through both group barriers:
+    // returning early on `id.x - gi >= eff_count` makes Windows' built-in FXC
+    // (`d3dcompiler_47.dll`, `cs_5_1`) reject this shader with error X4026,
+    // which drops every indirect draw on PCs without `dxcompiler.dll`.
     uint first = id.x - gi;
-    if (first >= eff_count) {
-        return;
-    }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
@@ -155,7 +154,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint n = min(64u, eff_count - first);
+    uint n = first < eff_count ? min(64u, eff_count - first) : 0u;
     if (gi == 0) {
         bool any_cost = false;
         for (uint c_idx = 0; c_idx < n; c_idx++) {
@@ -4772,5 +4771,30 @@ void work() {
         assert!(!super::valid_gpu_va(0x1001));
         assert!(super::valid_gpu_va(4));
         assert!(super::valid_gpu_va(0x1000_0000));
+    }
+
+    /// Both indirect argument-clamp shaders must compile with Windows' built-in
+    /// FXC (`d3dcompiler_47.dll`, `cs_5_1`) so PCs without `dxcompiler.dll`
+    /// never drop all indirect 3D draws to a black screen.
+    #[test]
+    fn argument_clamp_shaders_compile_with_builtin_fxc() {
+        // Under Wine vkd3d-shader rejects raw buffer loads/atomics intentionally
+        // and relies on DXC; only assert on native Windows FXC.
+        if std::env::var_os("WINEPREFIX").is_some() {
+            return;
+        }
+        for (name, body) in [("single", super::SOURCE), ("batch", super::batch::SOURCE)] {
+            for widest in [65535u32, 262144u32] {
+                for rest in [0u32, 1u32] {
+                    let src = format!("#define WIDEST {widest}u\n#define REST {rest}\n{body}");
+                    let compiled = crate::hlsl::system_compile("clamp", &src);
+                    assert!(
+                        compiled.is_ok(),
+                        "{name} clamp (WIDEST={widest}, REST={rest}) must compile with built-in FXC: {:?}",
+                        compiled.err()
+                    );
+                }
+            }
+        }
     }
 }

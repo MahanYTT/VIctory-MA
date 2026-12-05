@@ -86,7 +86,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // (A pool passed by is counted on the sweep's thread's line,
     // `crate::host::sweeper`.)
     for textures in [&TEXTURES, &SMALL] {
-        reclaim_outside_lock(textures, tick, texture_limit);
+        reclaim_off_thread(textures, tick, texture_limit);
     }
     // The parked pools are the PC's memory: one empty block each at most,
     // and none under host or shared-GPU-memory pressure.
@@ -96,11 +96,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let park_spare = park_spares(pressure, host_low, critical, PARK_SHARED_ROOM.load(Ordering::Relaxed));
     PARK_SPARES.store(park_spare, Ordering::Relaxed);
     for parked in [&PARKED, &PARKED_SMALL] {
-        reclaim_outside_lock(parked, tick, park_spare);
+        reclaim_off_thread(parked, tick, park_spare);
     }
-    reclaim_outside_lock(&STAGING, tick, trimmed(staging_limit, &STAGING, tick));
+    reclaim_off_thread(&STAGING, tick, trimmed(staging_limit, &STAGING, tick));
     for buffers in [&UPLOADS, &SHARED] {
-        reclaim_outside_lock(buffers, tick, trimmed(buffers_limit, buffers, tick));
+        reclaim_off_thread(buffers, tick, trimmed(buffers_limit, buffers, tick));
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -120,6 +120,50 @@ fn quality_trim() -> bool {
 #[cfg(not(windows))]
 fn quality_trim() -> bool {
     false
+}
+
+/// Drops retired D3D12 pool blocks on a dedicated low-contention worker thread
+/// so `ID3D12Heap` / `ID3D12Resource::Release` (which can stall inside the
+/// kernel driver for several milliseconds) never stalls `sweep`, `submit`, or
+/// `StagingPiece::drop`. Under `#[cfg(test)]` or if the worker cannot start,
+/// drops inline for deterministic test behaviour; emergency OOM callers use
+/// [`reclaim_outside_lock`] synchronously so freed memory is visible at once.
+fn drop_retired_async<B: Send + 'static>(retired: Vec<B>) {
+    if retired.is_empty() {
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        static DROP_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> =
+            std::sync::OnceLock::new();
+        let tx = DROP_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            std::thread::Builder::new()
+                .name("victory-pool-drop".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = tx {
+            let _ = tx.send(Box::new(move || drop(retired)));
+        }
+    }
+    #[cfg(test)]
+    drop(retired);
+}
+
+fn reclaim_off_thread<B: Clone + Send + 'static>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> usize {
+    let retired = match pool.try_lock() {
+        Ok(mut pool) => pool.reclaim(tick, limit, true),
+        Err(_) => return 0,
+    };
+    let count = retired.len();
+    drop_retired_async(retired);
+    count
 }
 
 fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> usize {
@@ -1176,6 +1220,76 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
     .max(1024 << 20)
 }
 
+/// The size of one parked texture block (for `resource::compact_plan`).
+pub(crate) const PARK_BLOCK: u64 = BLOCK;
+
+/// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about
+/// 13.8 to 15.2 GB), not 12 GB ones (about 10.8 to 11.2 GB), where
+/// `VICTORY_TEX_PARK_LESS_MB` was measured (upstream 9c6fe0c7).
+const PARK_LESS_BIG: u64 = 13 << 30;
+
+/// What frame generation takes of the card for itself, at most (1.5 to 2 GB).
+const FRAMEGEN_ROOM: u64 = 2 << 30;
+
+/// Minimum local VRAM headroom retained below DXGI budget after
+/// `VICTORY_TEX_PARK_LESS_SETTLE=1` settles when `VICTORY_FRAMEGEN_ROOM_RESERVE=1`.
+const FRAMEGEN_SETTLED_KEEP: u64 = 1280 << 20;
+
+/// The park's `target` (a share of `budget`) less `less`, the room for what
+/// comes onto the card after the world loads ([`park_card_target`]). On cards
+/// with budget `>= PARK_LESS_BIG`, avoids counting both an 80% share and the
+/// 2.3 GB reserve twice (upstream 9c6fe0c7).
+pub(crate) fn park_target_less_on(budget: u64, target: u64, less: u64) -> u64 {
+    let lower = park_target_less_kept(target, less);
+    if less == 0 || budget < PARK_LESS_BIG {
+        return lower;
+    }
+    lower.max(budget.saturating_sub(less + FRAMEGEN_ROOM)).min(target.max(lower))
+}
+
+/// `VICTORY_TEX_PARK_LESS_SETTLE=1` (upstream fcca3f04): the room
+/// `VICTORY_TEX_PARK_LESS_MB` takes off is for what comes onto the card after
+/// the textures placed while the world loads (render targets, copies of title
+/// buffers, frame generation). Once that has arrived, DXGI's `used` figure
+/// already holds it; continuing to subtract 2.3 GB left ~2.4 GB of GDDR7 empty
+/// on a 16 GB RTX 5070 Ti while parking 1.2 GB (15,039 textures) in PC RAM.
+fn park_less_settle_on() -> bool {
+    crate::asked_for!("VICTORY_TEX_PARK_LESS_SETTLE")
+}
+
+/// Non-texture card usage (`used - card_blocks * BLOCK`) when first weighed,
+/// and whether it has since grown by `VICTORY_TEX_PARK_LESS_MB`.
+static PARK_LESS_BASE: AtomicU64 = AtomicU64::new(u64::MAX);
+static PARK_LESS_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the room taken off has come: the card's other use grew by `less` since `base`.
+pub(crate) fn park_less_settled(base: u64, other: u64, less: u64) -> bool {
+    less != 0 && base != u64::MAX && other >= base.saturating_add(less)
+}
+
+/// Weighs [`park_less_settled`] for a pass that found the card at `used` bytes.
+fn park_less_settle(used: u64) {
+    if !park_less_settle_on() || PARK_LESS_SETTLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let less = PARK_LESS.load(Ordering::Relaxed);
+    if less == 0 {
+        return;
+    }
+    let [_, _, card_blocks, _] = park_blocks();
+    let other = used.saturating_sub(card_blocks * BLOCK);
+    let base = PARK_LESS_BASE.fetch_min(other, Ordering::Relaxed).min(other);
+    if park_less_settled(base, other, less) {
+        PARK_LESS_SETTLED.store(true, Ordering::Relaxed);
+        tracing::info!(
+            "texture park: the room kept for what comes after the textures has come ({} MB more on the card besides textures); \
+             the target no longer takes it off (VICTORY_TEX_PARK_LESS_SETTLE=1)",
+            (other - base) >> 20
+        );
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn park_card_target_for(
     budget: u64,
     limit_mb: Option<u64>,
@@ -1185,11 +1299,67 @@ pub(crate) fn park_card_target_for(
     fg_reserve: bool,
     less_mb: u64,
 ) -> u64 {
+    park_card_target_settled(budget, limit_mb, given_mb, explicit_park_pct, room_pct, fg_reserve, less_mb, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn park_card_target_settled(
+    budget: u64,
+    limit_mb: Option<u64>,
+    given_mb: Option<u64>,
+    explicit_park_pct: Option<u64>,
+    room_pct: Option<u64>,
+    fg_reserve: bool,
+    less_mb: u64,
+    settled: bool,
+) -> u64 {
+    park_card_target_with_rt(budget, limit_mb, given_mb, explicit_park_pct, room_pct, fg_reserve, less_mb, settled, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn park_card_target_with_rt(
+    budget: u64,
+    limit_mb: Option<u64>,
+    given_mb: Option<u64>,
+    explicit_park_pct: Option<u64>,
+    room_pct: Option<u64>,
+    fg_reserve: bool,
+    less_mb: u64,
+    settled: bool,
+    rt_unspent: u64,
+) -> u64 {
+    if given_mb.is_some() {
+        return park_target_with(budget, limit_mb, given_mb, 90);
+    }
     let percent = explicit_park_pct
         .or_else(|| (less_mb == 0 || !fg_reserve).then_some(room_pct).flatten())
         .unwrap_or(90);
-    let less = if given_mb.is_some() { 0 } else { less_mb << 20 };
-    park_target_less_kept(park_target_with(budget, limit_mb, given_mb, percent), less)
+    let effective_budget = limit_mb.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
+    let target = park_target_with(budget, limit_mb, None, percent);
+    let rt_active = rt_unspent != 0 && explicit_park_pct.is_none() && effective_budget != 0;
+    if settled && less_mb > 0 {
+        // Post-world: render targets, buffer copies, and frame generation are
+        // already inside DXGI `used`. Stop subtracting `less_mb`, while keeping
+        // at least `FRAMEGEN_SETTLED_KEEP` below DXGI budget on smaller cards
+        // when `fg_reserve` lifted `percent` from 80% to 90%, and holding any
+        // unspent Hardware RT acceleration-structure headroom until BLASes land.
+        let post = if fg_reserve && explicit_park_pct.is_none() && effective_budget != 0 {
+            target.min(effective_budget.saturating_sub(FRAMEGEN_SETTLED_KEEP)).max(1024 << 20)
+        } else {
+            target
+        };
+        return if rt_active { post.saturating_sub(rt_unspent).max(1024 << 20) } else { post };
+    }
+    let less = less_mb << 20;
+    let base = park_target_less_on(effective_budget, target, less);
+    if rt_active {
+        // Pre-settle: do not double-subtract both the full FG reserve and the
+        // RT reserve at once, while still holding RT headroom when FG is off.
+        base.min(target.saturating_sub(rt_unspent).max(1024 << 20))
+    } else {
+        base
+    }
 }
 
 /// The card's use (DXGI's figure) over which no texture block is made on it
@@ -1206,15 +1376,97 @@ pub(crate) fn park_card_target() -> u64 {
         let fg_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some_and(|v| v == "1");
         (mb("VICTORY_VRAM_BUDGET_MB"), mb("VICTORY_TEX_PARK_CARD_MB"), explicit_park_pct, room_pct, fg_reserve, less_mb)
     });
-    park_card_target_for(
-        CARD_BUDGET.load(Ordering::Relaxed),
+    let budget = CARD_BUDGET.load(Ordering::Relaxed);
+    let effective_budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
+    let rt_unspent = crate::hwrt::unspent_reserve_bytes(effective_budget);
+    park_card_target_with_rt(
+        budget,
         limit,
         given,
         explicit_park_pct,
         room_pct,
         fg_reserve,
         less_mb,
+        PARK_LESS_SETTLED.load(Ordering::Relaxed),
+        rt_unspent,
     )
+}
+
+#[cfg(test)]
+mod hwrt_park_reserve_tests {
+    use super::park_card_target_with_rt;
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn settled_park_target_holds_unspent_hwrt_headroom_without_double_counting() {
+        // RX 9070 XT 16 GB (DXGI budget 13,316 MiB): right after world load settles
+        // (50 MiB live BLAS of 1,331 MiB budget + 512 MiB RT overhead = 1,793 MiB unspent),
+        // target drops from 11,984 MiB to 10,191 MiB so textures do not fill 69 blocks first.
+        let budget = 13_316 * MB;
+        let expected_blas = 1_331 * MB;
+        let early = crate::hwrt::unspent_reserve_for(expected_blas, 50 * MB);
+        assert_eq!(early, 1_793 * MB);
+        let base_settled = park_card_target_with_rt(budget, None, None, None, Some(80), true, 2_300, true, 0);
+        assert_eq!(
+            park_card_target_with_rt(budget, None, None, None, Some(80), true, 2_300, true, early),
+            base_settled - early
+        );
+        // Once BLASes grow to 1,224 MiB inside DXGI `used`, only the remaining 619 MiB is subtracted.
+        let late = crate::hwrt::unspent_reserve_for(expected_blas, 1_224 * MB);
+        assert_eq!(late, 619 * MB);
+        assert_eq!(
+            park_card_target_with_rt(budget, None, None, None, Some(80), true, 2_300, true, late),
+            base_settled - late
+        );
+        // Without Frame Gen (`less_mb = 0`), pre-settle still reserves unspent RT room.
+        let no_fg = park_card_target_with_rt(budget, None, None, None, Some(90), false, 0, false, early);
+        assert_eq!(no_fg, base_settled - early);
+        // Explicit `VICTORY_TEX_PARK_CARD_MB` and `VICTORY_TEX_PARK_PERCENT` overrides always win.
+        assert_eq!(
+            park_card_target_with_rt(budget, None, Some(9_500), None, Some(80), true, 2_300, true, early),
+            9_500 * MB
+        );
+        assert_eq!(
+            park_card_target_with_rt(budget, None, None, Some(85), Some(80), true, 2_300, true, early),
+            park_card_target_with_rt(budget, None, None, Some(85), Some(80), true, 2_300, true, 0)
+        );
+    }
+
+    #[test]
+    fn low_ram_with_large_free_pagefile_relaxes_default_park_phys_floor() {
+        const GB: u64 = 1 << 30;
+        let def = 1024 * MB;
+        // 16 GB RAM with 19 GB free commit: relaxes floor to 256 MiB.
+        assert_eq!(super::effective_park_phys_floor(Some(16 * GB), Some(19 * GB), def, false), 256 * MB);
+        // 16 GB RAM with only 4 GB free commit: keeps full 1024 MiB safety floor.
+        assert_eq!(super::effective_park_phys_floor(Some(16 * GB), Some(4 * GB), def, false), def);
+        // 32 GB RAM: keeps full 1024 MiB floor.
+        assert_eq!(super::effective_park_phys_floor(Some(32 * GB), Some(30 * GB), def, false), def);
+        // Explicit env override always wins.
+        assert_eq!(super::effective_park_phys_floor(Some(16 * GB), Some(19 * GB), 1536 * MB, true), 1536 * MB);
+        assert_eq!(super::effective_park_phys_floor(Some(16 * GB), Some(19 * GB), 0, false), 0);
+    }
+
+    #[test]
+    fn hwrt_card_texture_cap_prevents_loading_screen_vram_overshoot() {
+        use super::hwrt_card_texture_cap_for as cap;
+        // RX 9070 XT 16 GB at loading screen (budget 15,419 MiB, 64 KiB alignment, FSR 4 FG): 2,176 MiB (34 blocks).
+        assert_eq!(cap(true, None, false, 15_419 * MB, true, false), Some(2_176 * MB));
+        // RTX 5070 Ti 16 GB (4 KiB alignment, DLSS FG): 3,072 MiB (48 blocks, above its 44-block steady state).
+        assert_eq!(cap(true, None, false, 14_125 * MB, true, true), Some(3_072 * MB));
+        // RX 9070 XT without FG: 3,072 MiB.
+        assert_eq!(cap(true, None, false, 13_300 * MB, false, false), Some(3_072 * MB));
+        // 12 GB cards scale lower.
+        assert_eq!(cap(true, None, false, 10_500 * MB, true, false), Some(1_536 * MB));
+        assert_eq!(cap(true, None, false, 10_500 * MB, true, true), Some(2_048 * MB));
+        // Non-RT and 24+ GB cards remain uncapped.
+        assert_eq!(cap(false, None, false, 13_300 * MB, true, false), None);
+        assert_eq!(cap(true, None, false, 22_000 * MB, true, false), None);
+        // Explicit overrides always win.
+        assert_eq!(cap(true, Some(0), false, 13_300 * MB, true, false), None);
+        assert_eq!(cap(true, Some(2_560), false, 13_300 * MB, true, false), Some(2_560 * MB));
+        assert_eq!(cap(true, None, true, 13_300 * MB, true, false), None);
+    }
 }
 
 /// `VICTORY_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
@@ -1288,7 +1540,10 @@ pub(crate) fn park_target_less_kept(target: u64, kept: u64) -> u64 {
 /// The texture pass's word on card blocks ([`card_may_grow`]) and parked
 /// blocks ([`refresh_park_shared_room`]).
 pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
-    if let Some([budget, _, shared_budget, shared_used]) = memory {
+    if let Some([budget, used, shared_budget, shared_used]) = memory {
+        // Ensure `PARK_LESS` is initialised before checking settle even on the very first pass.
+        let _ = park_card_target();
+        park_less_settle(used);
         CARD_BUDGET.store(budget, Ordering::Relaxed);
         PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
         PC_SHARED[1].store(shared_used, Ordering::Relaxed);
@@ -1300,10 +1555,88 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
     // f-base and f-room80, 2026-12-01).
     let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
-    CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
-    CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
+    let mut headroom = card_headroom(room, memory, target);
+    if let Some(cap) = hwrt_card_texture_cap_bytes(memory) {
+        let [_, _, card_blocks, _] = park_blocks();
+        headroom = headroom.min(cap.saturating_sub(card_blocks * BLOCK));
+    }
+    CARD_ROOM.store(card_may_grow(room, memory, target) && headroom >= BLOCK, Ordering::Relaxed);
+    CARD_HEADROOM.store(headroom, Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
     refresh_park_shared_room(memory);
+}
+
+/// Cap on total on-card texture-block bytes when `VICTORY_TEX_PARK=1` and
+/// Hardware RT (`VICTORY_HW_RT=1`) are active (`VICTORY_TEX_PARK_BLOCKS_MAX_MB`
+/// sets it outright; `0` disables the automatic cap).
+///
+/// Textures stream into the pool during the initial world-load screen *before*
+/// render targets, window-mapped buffers, FSR 4 ML workspaces, and DXR BLAS/TLAS
+/// arrive (RX 9070 XT log 173807: 70 × 64 MiB = 4,480 MiB of card texture blocks
+/// were allocated while `used` was 4,678 / 15,419 MiB; non-texture VRAM then
+/// grew to 10,718 MiB and budget fell to 12,924 MiB, leaving 15,265 / 12,924 MiB
+/// and 70.7 ms GPU frame time from WDDM PCIe paging). Capping card texture blocks
+/// upfront on `<= 18 GiB` budgets keeps active render targets and BVHs in GDDR
+/// while overflow textures park cleanly in system RAM.
+pub(crate) fn hwrt_card_texture_cap_for(
+    hw_rt: bool,
+    explicit_cap_mb: Option<u64>,
+    explicit_card_target: bool,
+    effective_budget: u64,
+    fg_reserve: bool,
+    small_4k: bool,
+) -> Option<u64> {
+    if let Some(mb) = explicit_cap_mb {
+        return (mb > 0).then_some(mb << 20);
+    }
+    if !hw_rt || explicit_card_target || effective_budget == 0 || effective_budget > (18 << 30) {
+        return None;
+    }
+    let mb = if effective_budget <= (11_500 << 20) {
+        if !small_4k && fg_reserve { 1_536 } else { 2_048 }
+    } else if !small_4k && fg_reserve {
+        2_176
+    } else {
+        3_072
+    };
+    Some(mb << 20)
+}
+
+fn hwrt_card_texture_cap_bytes(memory: Option<[u64; 4]>) -> Option<u64> {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, bool, bool)> = std::sync::OnceLock::new();
+    let &(explicit_cap_mb, limit_mb, explicit_card_target, fg_reserve) = SET.get_or_init(|| {
+        let parse = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let explicit_cap_mb = parse("VICTORY_TEX_PARK_BLOCKS_MAX_MB");
+        let limit_mb = parse("VICTORY_VRAM_BUDGET_MB").filter(|&mb| mb > 0);
+        let explicit_card_target = parse("VICTORY_TEX_PARK_CARD_MB").is_some_and(|mb| mb > 0)
+            || parse("VICTORY_TEX_PARK_PERCENT").is_some_and(|mb| mb > 0);
+        let fg_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some_and(|v| v == "1");
+        (explicit_cap_mb, limit_mb, explicit_card_target, fg_reserve)
+    });
+    let budget = memory.map_or_else(|| CARD_BUDGET.load(Ordering::Relaxed), |[b, ..]| b);
+    let effective_budget = limit_mb.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
+    let cap = hwrt_card_texture_cap_for(
+        crate::hwrt::active(),
+        explicit_cap_mb,
+        explicit_card_target,
+        effective_budget,
+        fg_reserve,
+        small_placement(),
+    );
+    if let Some(bytes) = cap {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                cap_mb = bytes >> 20,
+                blocks = bytes / BLOCK,
+                budget_mb = effective_budget >> 20,
+                small_4k = small_placement(),
+                fg_reserve,
+                "texture park: capping on-card texture blocks during hardware RT (VICTORY_TEX_PARK_BLOCKS_MAX_MB=0 disables)"
+            );
+        });
+    }
+    cap
 }
 
 /// Minimum and maximum default reserve kept free under Windows' DXGI shared
@@ -1317,15 +1650,164 @@ const PARK_SHARED_KEEP_MAX: u64 = 3072 << 20;
 /// Default physical RAM floor (`ullAvailPhys`) below which no new parked
 /// blocks are allocated (matches `memguard`'s 1024 MiB physical floor).
 const PARK_PHYS_FLOOR_DEFAULT_MB: u64 = 1024;
+/// Reduced physical RAM floor on `<= 20 GiB` systems when at least `8 GiB` of
+/// instant OS commit (`ullAvailPageFile`) is free (e.g. 16 GB RAM + 40 GB SSD
+/// pagefile, where Windows keeps `ullAvailPhys` around 200–850 MiB constantly
+/// and the 1024 MiB floor locked `park_shared_room()` shut at 447 MB with
+/// 63,135 refusals and 43,996 held textures in RTX 4060 Ti 8 GB Series X runs).
+const PARK_PHYS_FLOOR_LOW_RAM_MB: u64 = 256;
+const PARK_LOW_RAM_MAX_BYTES: u64 = 20 << 30;
+const PARK_LOW_RAM_MIN_COMMIT_BYTES: u64 = 8 << 30;
 /// Default instant OS commit floor (`ullAvailPageFile`, without speculative
 /// pagefile growth) below which no new parked blocks are allocated.
 const PARK_COMMIT_FLOOR_DEFAULT_MB: u64 = 2048;
+/// Guards for allowing a single `64 MiB` parked block per pass when instant OS
+/// commit sits under the default floor (and `residency::critical_commit()` on
+/// `<= 32 GiB` hosts), so Windows can expand a small initial system-managed
+/// pagefile while gigabytes of physical RAM sit free.
+const PARK_GROWTH_MIN_PHYS_BYTES: u64 = 4 << 30;
+const PARK_GROWTH_MIN_INSTANT_COMMIT_BYTES: u64 = 512 << 20;
+const PARK_GROWTH_MIN_ROOM_BYTES: u64 = 2 << 30;
+
+/// Whether `VICTORY_TEX_PARK` may grant at most one `64 MiB` parked block per
+/// pass while instant OS commit (`ullAvailPageFile`) is under `commit_floor`
+/// so Windows gets a chance to expand a growable pagefile instead of holding
+/// texture parking shut with gigabytes of physical RAM free (RTX 4060 / 32 GB
+/// RAM log `164545-20904`: `7,798 MiB` free RAM, `5 GiB` system-managed
+/// `C:\pagefile.sys` at `36,809–37,105 / 37,814 MiB`, `273,437` refusals and
+/// `260,682` held texture slots while stuck at `3` parked blocks).
+///
+/// Stays off when `VICTORY_TEX_PARK_COMMIT_FLOOR_MB` is set explicitly, after
+/// any recent `E_OUTOFMEMORY` (`upload_refused`), when free physical RAM is
+/// under `4 GiB`, when instant commit is under `512 MiB`, or when no pagefile
+/// can grow by at least `2 GiB` (fixed-size pagefile or low disk space).
+pub(crate) fn park_growth_nudge_allowed(
+    phys_free: Option<u64>,
+    instant_commit: Option<u64>,
+    commit_growth: u64,
+    commit_floor: u64,
+    commit_explicit: bool,
+    upload_refused: bool,
+) -> bool {
+    if commit_explicit || upload_refused || commit_floor == 0 {
+        return false;
+    }
+    match (phys_free, instant_commit) {
+        (Some(phys), Some(instant)) => {
+            instant < commit_floor
+                && phys >= PARK_GROWTH_MIN_PHYS_BYTES
+                && instant >= PARK_GROWTH_MIN_INSTANT_COMMIT_BYTES
+                && commit_growth >= PARK_GROWTH_MIN_ROOM_BYTES
+        }
+        _ => false,
+    }
+}
+
+/// Computes `(headroom, growth_nudge)` for [`refresh_park_shared_room`]. When
+/// normal [`park_shared_headroom`] cannot fit a `64 MiB` block solely because
+/// instant commit is below `commit_floor` (or `critical_commit` tripped without
+/// an actual `E_OUTOFMEMORY`), [`park_growth_nudge_allowed`] permits at most
+/// one `BLOCK` (`64 MiB`) per pass while still honouring `shared_budget`,
+/// `phys_floor`, and `VICTORY_TEX_PARK_MAX_MB`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn park_effective_headroom(
+    memory: Option<[u64; 4]>,
+    parked_bytes: u64,
+    max_park_bytes: Option<u64>,
+    keep_free_override: Option<u64>,
+    phys_free: Option<u64>,
+    phys_floor: u64,
+    instant_commit: Option<u64>,
+    commit_growth: u64,
+    commit_floor: u64,
+    commit_explicit: bool,
+    critical_commit: bool,
+    upload_refused: bool,
+) -> (u64, bool) {
+    let base = park_shared_headroom(
+        memory,
+        parked_bytes,
+        max_park_bytes,
+        keep_free_override,
+        phys_free,
+        phys_floor,
+        instant_commit,
+        commit_floor,
+        critical_commit,
+    );
+    if base >= BLOCK {
+        return (base, false);
+    }
+    if !park_growth_nudge_allowed(phys_free, instant_commit, commit_growth, commit_floor, commit_explicit, upload_refused) {
+        return (base, false);
+    }
+    let without_commit = park_shared_headroom(
+        memory,
+        parked_bytes,
+        max_park_bytes,
+        keep_free_override,
+        phys_free,
+        phys_floor,
+        instant_commit,
+        0,
+        false,
+    );
+    let nudged = without_commit.min(BLOCK);
+    (nudged, nudged >= BLOCK)
+}
+
+/// Computes the active physical-RAM floor for [`refresh_park_shared_room`].
+/// Explicit `VICTORY_TEX_PARK_PHYS_FLOOR_MB` overrides always win; high-RAM
+/// systems and low-RAM systems without a large free pagefile keep `configured`.
+pub(crate) fn effective_park_phys_floor(
+    total_phys: Option<u64>,
+    instant_commit: Option<u64>,
+    configured: u64,
+    explicit_override: bool,
+) -> u64 {
+    if explicit_override || configured <= (PARK_PHYS_FLOOR_LOW_RAM_MB << 20) {
+        return configured;
+    }
+    match (total_phys, instant_commit) {
+        (Some(total), Some(commit))
+            if total > 0 && total <= PARK_LOW_RAM_MAX_BYTES && commit >= PARK_LOW_RAM_MIN_COMMIT_BYTES =>
+        {
+            PARK_PHYS_FLOOR_LOW_RAM_MB << 20
+        }
+        _ => configured,
+    }
+}
 
 /// Whether a new parked block may be allocated in PC shared GPU memory now.
 static PARK_SHARED_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Bytes new parked blocks may still take before the next pass/sweep weighs
 /// shared GPU memory and host RAM again ([`refresh_park_shared_room`]).
 static PARK_SHARED_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// True while the current pass allows a single `64 MiB` parked block to nudge
+/// a growable pagefile despite `instant_commit` sitting below the default floor.
+static PARK_GROWTH_NUDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True when the latest [`refresh_park_shared_room`] blocked new parked blocks
+/// because instant OS commit sat below `commit_floor` (or `critical_commit`),
+/// paired with `[phys_free_mb, instant_commit_mb, growth_mb, commit_floor_mb]`.
+static PARK_COMMIT_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PARK_COMMIT_DIAG: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn maybe_warn_park_commit_refused(refused_period: u64) {
+    if !PARK_COMMIT_BLOCKED.load(Ordering::Relaxed) {
+        return;
+    }
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WARNED.get_or_init(|| {
+        tracing::warn!(
+            phys_free_mb = PARK_COMMIT_DIAG[0].load(Ordering::Relaxed),
+            instant_commit_mb = PARK_COMMIT_DIAG[1].load(Ordering::Relaxed),
+            pagefile_growth_mb = PARK_COMMIT_DIAG[2].load(Ordering::Relaxed),
+            commit_floor_mb = PARK_COMMIT_DIAG[3].load(Ordering::Relaxed),
+            refused_period,
+            "texture park paused: OS commit headroom is under the floor; enlarge the Windows page file (system-managed on a drive with 40 GB free, or custom 32768 MB+) and close background apps holding commit (VICTORY_TEX_PARK_COMMIT_FLOOR_MB overrides)"
+        );
+    });
+}
 
 /// Default shared-GPU-memory reserve kept free for the driver, command
 /// allocators, staging buffers, and Streamline.
@@ -1405,15 +1887,17 @@ pub(crate) fn park_shared_headroom(
     headroom
 }
 
-fn park_limits() -> (Option<u64>, Option<u64>, u64, u64) {
-    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64, u64)> = std::sync::OnceLock::new();
+fn park_limits() -> (Option<u64>, Option<u64>, u64, bool, u64, bool) {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64, bool, u64, bool)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|v| v << 20);
         let max_park = mb("VICTORY_TEX_PARK_MAX_MB");
         let keep_free = mb("VICTORY_TEX_PARK_SHARED_KEEP_FREE_MB");
-        let phys_floor = mb("VICTORY_TEX_PARK_PHYS_FLOOR_MB").unwrap_or(PARK_PHYS_FLOOR_DEFAULT_MB << 20);
-        let commit_floor = mb("VICTORY_TEX_PARK_COMMIT_FLOOR_MB").unwrap_or(PARK_COMMIT_FLOOR_DEFAULT_MB << 20);
-        (max_park, keep_free, phys_floor, commit_floor)
+        let phys_override = mb("VICTORY_TEX_PARK_PHYS_FLOOR_MB");
+        let phys_floor = phys_override.unwrap_or(PARK_PHYS_FLOOR_DEFAULT_MB << 20);
+        let commit_override = mb("VICTORY_TEX_PARK_COMMIT_FLOOR_MB");
+        let commit_floor = commit_override.unwrap_or(PARK_COMMIT_FLOOR_DEFAULT_MB << 20);
+        (max_park, keep_free, phys_floor, phys_override.is_some(), commit_floor, commit_override.is_some())
     })
 }
 
@@ -1422,17 +1906,21 @@ fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
         PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
         PC_SHARED[1].store(shared_used, Ordering::Relaxed);
     }
-    let (max_park, keep_free, phys_floor, commit_floor) = park_limits();
+    let (max_park, keep_free, configured_phys_floor, phys_explicit, commit_floor, commit_explicit) = park_limits();
     let parked_bytes = if max_park.is_some() {
         (lock(&PARKED).blocks.iter().flatten().count() + lock(&PARKED_SMALL).blocks.iter().flatten().count()) as u64 * BLOCK
     } else {
         0
     };
     let status = crate::residency::memory_status();
+    let total_phys = status.map(|s| s.ullTotalPhys);
     let phys_free = status.map(|s| s.ullAvailPhys);
     let instant_commit = status.map(|s| s.ullAvailPageFile);
+    let growth = status.as_ref().map_or(0, crate::residency::commit_growth);
+    let phys_floor = effective_park_phys_floor(total_phys, instant_commit, configured_phys_floor, phys_explicit);
     let critical = crate::residency::critical_commit();
-    let headroom = park_shared_headroom(
+    let upload_refused = crate::residency::upload_refused();
+    let (headroom, nudged) = park_effective_headroom(
         memory,
         parked_bytes,
         max_park,
@@ -1440,9 +1928,35 @@ fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
         phys_free,
         phys_floor,
         instant_commit,
+        growth,
         commit_floor,
+        commit_explicit,
         critical,
+        upload_refused,
     );
+    if nudged {
+        static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        NOTED.get_or_init(|| {
+            tracing::info!(
+                phys_free_mb = phys_free.unwrap_or(0) >> 20,
+                instant_commit_mb = instant_commit.unwrap_or(0) >> 20,
+                pagefile_growth_mb = growth >> 20,
+                commit_floor_mb = commit_floor >> 20,
+                "texture park: admitting 1 block per pass while instant commit is low because physical RAM is plentiful and the page file can grow"
+            );
+        });
+    }
+    let commit_blocked = headroom < BLOCK
+        && (critical || (commit_floor > 0 && instant_commit.is_some_and(|c| c.saturating_sub(commit_floor) < BLOCK)))
+        && phys_free.is_none_or(|p| p >= phys_floor.saturating_add(BLOCK));
+    if commit_blocked {
+        PARK_COMMIT_DIAG[0].store(phys_free.unwrap_or(0) >> 20, Ordering::Relaxed);
+        PARK_COMMIT_DIAG[1].store(instant_commit.unwrap_or(0) >> 20, Ordering::Relaxed);
+        PARK_COMMIT_DIAG[2].store(growth >> 20, Ordering::Relaxed);
+        PARK_COMMIT_DIAG[3].store(commit_floor >> 20, Ordering::Relaxed);
+    }
+    PARK_COMMIT_BLOCKED.store(commit_blocked, Ordering::Relaxed);
+    PARK_GROWTH_NUDGE.store(nudged, Ordering::Relaxed);
     PARK_SHARED_HEADROOM.store(headroom, Ordering::Relaxed);
     PARK_SHARED_ROOM.store(headroom >= BLOCK, Ordering::Relaxed);
 }
@@ -1606,7 +2120,9 @@ pub(crate) fn pc_shared_has_room(shared_budget: u64, shared_used: u64, critical:
 /// A block of the PC's memory for parked textures ([`park_on`]).
 fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
     let (budget, used) = (PC_SHARED[0].load(Ordering::Relaxed), PC_SHARED[1].load(Ordering::Relaxed));
-    if !pc_shared_has_room(budget, used, crate::residency::critical_commit()) {
+    let critical = crate::residency::upload_refused()
+        || (crate::residency::critical_commit() && !PARK_GROWTH_NUDGE.load(Ordering::Relaxed));
+    if !pc_shared_has_room(budget, used, critical) {
         let n = PARK_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 5 || n.is_power_of_two() {
             tracing::warn!(
@@ -1633,6 +2149,9 @@ fn make_parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
         crate::residency::allocation_error(&e);
+        PARK_GROWTH_NUDGE.store(false, Ordering::Relaxed);
+        PARK_SHARED_HEADROOM.store(0, Ordering::Relaxed);
+        PARK_SHARED_ROOM.store(false, Ordering::Relaxed);
         tracing::warn!(error = %e, "no block of the PC's memory for parked textures");
     }
     if let Some(h) = &heap {
@@ -2046,7 +2565,7 @@ impl Drop for StagingPiece {
             let budget = p.budget.load(Ordering::Relaxed);
             p.reclaim(tick, budget, false)
         };
-        drop(retired);
+        drop_retired_async(retired);
     }
 }
 
@@ -2801,6 +3320,7 @@ pub(crate) unsafe fn texture(
             let taken = take_from_with_growth(pool, len, align, park_ripe, || {
                 if !park_block_allowed() {
                     PARK[PARK_SHARED_REFUSED].fetch_add(1, Ordering::Relaxed);
+                    maybe_warn_park_commit_refused(1);
                     return BlockGrowth::Deferred;
                 }
                 BlockGrowth::Attempted(parked_heap(device).map(|heap| (heap, BLOCK)))
@@ -3087,6 +3607,9 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
     let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
     let mb = |b: u64| b >> 20;
     let (budget, used) = memory.map_or((0, 0), |[b, u, ..]| (b, u));
+    if shared_refused > 0 {
+        maybe_warn_park_commit_refused(shared_refused);
+    }
     tracing::info!(
         "texture park (VICTORY_TEX_PARK=1), frames {from} to {frame}: card {} MB used of a budget of {} MB (target {} MB); \
          texture blocks on the card {} ({} MB, {} MB free in them); parked now {} textures, {} MB in {} blocks of the PC's \
@@ -3185,6 +3708,27 @@ mod tests {
         assert_eq!(
             park_card_target_for(14_600 * MB, None, Some(9_000), None, Some(80), true, 2_300),
             9_000 * MB,
+        );
+        // Upstream 9c6fe0c7: 16 GB+ cards without `fg_reserve` are not held back twice.
+        let (less, gb12, gb16, gb24) = (2_300 * MB, 11_200 * MB, 15_227 * MB, 23_500 * MB);
+        let share = |b: u64| b / 100 * 80;
+        assert_eq!(park_target_less_on(gb12, share(gb12), less), share(gb12) - less);
+        assert_eq!(park_target_less_on(gb16, share(gb16), less), gb16 - less - 2_048 * MB);
+        assert_eq!(park_target_less_on(gb24, share(gb24), less), share(gb24));
+        assert_eq!(park_target_less_on(gb16, share(gb16), 0), share(gb16));
+        // Upstream fcca3f04: once non-texture card use grows by `less`, `VICTORY_TEX_PARK_LESS_SETTLE=1`
+        // stops subtracting `less` while preserving at least `FRAMEGEN_SETTLED_KEEP` below budget.
+        assert!(!park_less_settled(u64::MAX, 5_000 * MB, 2_300 * MB));
+        assert!(!park_less_settled(2_000 * MB, 4_000 * MB, 2_300 * MB));
+        assert!(park_less_settled(2_000 * MB, 4_300 * MB, 2_300 * MB));
+        assert!(!park_less_settled(2_000 * MB, 9_000 * MB, 0));
+        assert_eq!(
+            park_card_target_settled(13_970 * MB, None, None, None, Some(80), true, 2_300, true),
+            13_970 * MB / 100 * 90,
+        );
+        assert_eq!(
+            park_card_target_settled(6_700 * MB, None, None, None, Some(80), true, 2_300, true),
+            6_700 * MB - FRAMEGEN_SETTLED_KEEP,
         );
         // Audit H2: parked pools still cut full `BLOCK` allocations when `ripe.ahead == 0`.
         let mut parked_pool = Pool::with_budget(PARK_SPARE, &PARK_SPARES);
@@ -4469,6 +5013,68 @@ mod tests {
         assert_eq!(park_spares(false, true, false, true), 0);
         assert_eq!(park_spares(false, false, true, true), 0);
         assert_eq!(park_spares(false, false, false, false), 0);
+
+        // Replay of RTX 4060 / 32 GB RAM run 164545-20904: 7,798 MB free RAM,
+        // 762 MB instant commit under the 2,048 MB floor (and critical_commit
+        // tripped), but a growable system-managed pagefile has >= 2 GiB room.
+        // Admit exactly one 64 MiB block per pass so Windows can grow it.
+        assert_eq!(
+            park_effective_headroom(
+                healthy,
+                192 * MB,
+                None,
+                None,
+                Some(7_798 * MB),
+                1_024 * MB,
+                Some(762 * MB),
+                4_096 * MB,
+                2_048 * MB,
+                false,
+                true,
+                false,
+            ),
+            (BLOCK, true),
+        );
+        // Fixed-size pagefile or low disk (growth < 2 GiB): stay locked at 0.
+        assert_eq!(
+            park_effective_headroom(
+                healthy, 192 * MB, None, None, Some(7_798 * MB), 1_024 * MB, Some(762 * MB), 1_024 * MB, 2_048 * MB, false, true, false,
+            ),
+            (0, false),
+        );
+        // Tight physical RAM (< 4 GiB), low instant commit (< 512 MiB), recent
+        // E_OUTOFMEMORY, explicit commit-floor override, or shared budget full:
+        // never nudge past the instant commit floor.
+        assert_eq!(
+            park_effective_headroom(
+                healthy, 192 * MB, None, None, Some(2_000 * MB), 1_024 * MB, Some(1_090 * MB), 8_192 * MB, 2_048 * MB, false, true, false,
+            ),
+            (0, false),
+        );
+        assert_eq!(
+            park_effective_headroom(
+                healthy, 192 * MB, None, None, Some(7_798 * MB), 1_024 * MB, Some(400 * MB), 8_192 * MB, 2_048 * MB, false, true, false,
+            ),
+            (0, false),
+        );
+        assert_eq!(
+            park_effective_headroom(
+                healthy, 192 * MB, None, None, Some(7_798 * MB), 1_024 * MB, Some(762 * MB), 8_192 * MB, 2_048 * MB, false, true, true,
+            ),
+            (0, false),
+        );
+        assert_eq!(
+            park_effective_headroom(
+                healthy, 192 * MB, None, None, Some(7_798 * MB), 1_024 * MB, Some(762 * MB), 8_192 * MB, 2_048 * MB, true, true, false,
+            ),
+            (0, false),
+        );
+        assert_eq!(
+            park_effective_headroom(
+                at_cap, 5_312 * MB, None, None, Some(7_798 * MB), 1_024 * MB, Some(762 * MB), 8_192 * MB, 2_048 * MB, false, true, false,
+            ),
+            (0, false),
+        );
     }
 
     #[test]

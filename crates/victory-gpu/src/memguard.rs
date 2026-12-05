@@ -71,12 +71,15 @@ pub(crate) enum Verdict {
     Throttle,
     /// The commit left would fall under its floor.
     Commit,
+    /// The graphics driver returned `E_OUTOFMEMORY` (`0x8007000E`) even though
+    /// Windows commit headroom may remain (internal compiler / shader heap cap).
+    DriverOom,
 }
 
 impl Verdict {
-    /// Whether the compile is turned down: only for commit.
+    /// Whether the compile is turned down: commit floor or driver `E_OUTOFMEMORY`.
     pub(crate) fn refuses(self) -> bool {
-        self == Verdict::Commit
+        matches!(self, Verdict::Commit | Verdict::DriverOom)
     }
 
     fn text(self) -> &'static str {
@@ -84,6 +87,7 @@ impl Verdict {
             Verdict::Allow => "allowed",
             Verdict::Throttle => "free physical memory or commit would fall under its soft floor",
             Verdict::Commit => "the commit left would fall under its floor",
+            Verdict::DriverOom => "the graphics driver returned E_OUTOFMEMORY (internal compiler/shader heap limit)",
         }
     }
 }

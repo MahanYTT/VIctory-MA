@@ -248,6 +248,41 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+/// `VICTORY_MESH_COUNTS=exact` (off by default): a mesh program whose thread 0 requests the
+/// group's outputs (`s_sendmsg` GS_ALLOC_REQ) ahead of a barrier every thread passes once
+/// declares the counts it requested there ([`Lower::mesh_counts_now`]), not the declared
+/// maxima at its start, and culls primitives up front only where the request's own path
+/// exported one (the console compiler's fallback for an empty or oversized meshlet: one culled
+/// primitive). Each primitive is then written once. Other mesh programs keep the maxima.
+///
+/// Why: the Arc A770 lost the device (a page fault in the driver's memory) in
+/// `MS_VS_LinearDepthPreSkin`'s indirect mesh draws (`824dc1956e7e38b6`), which declare 128
+/// vertices and 128 primitives whatever their meshlet holds and write every primitive twice:
+/// at the first step outside a building in two runs of two. Skipping those draws, and exact
+/// counts, each got past it; with exact counts, six times through that door and a walk among
+/// people (2026-12-04, upstream `b7e8f43e`).
+fn mesh_counts_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COUNTS_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_counts_exact`], for its thread only.
+    pub(super) static TEST_MESH_COUNTS_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Counts [`Lower::mesh_counts_now`] declared after a request, on this thread.
+    pub(super) static TEST_MESH_COUNTS_SET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
+const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -503,6 +538,13 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh with `VICTORY_MESH_COUNTS=exact` ([`mesh_counts_exact`]): the IR block whose first
+    /// `s_barrier` is followed by the output counts, and the shared-memory dword the request
+    /// is kept in (the next one: whether the request's own path exported a primitive).
+    mesh_counts: Option<(usize, u32)>,
+    /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
+    /// requesting thread alone runs; their exports are left out.
+    alloc_region: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -1769,6 +1811,7 @@ impl<'a> Lower<'a> {
             _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
+        let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1817,6 +1860,55 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+                if dominated {
+                    alloc_region.insert(b);
+                }
+            }
+            // `VICTORY_MESH_COUNTS=exact`: the first block after the request that every thread
+            // passes once, with a barrier ahead of every export the request does not dominate.
+            if mesh_counts_exact()
+                && let [a] = alloc[..]
+                && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
+                && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
+            {
+                let dominates = |c: usize, mut b: usize| loop {
+                    if b == c {
+                        break true;
+                    }
+                    if idom[b] == b || idom[b] == usize::MAX {
+                        break false;
+                    }
+                    b = idom[b];
+                };
+                let first = |b: usize, name: &str| p.blocks[b].insts.iter().position(|i| i.name() == name);
+                let request = first(a, "s_sendmsg").unwrap_or(usize::MAX);
+                let site = order
+                    .iter()
+                    .copied()
+                    .filter(|&b| index[b] > index[a] && !alloc_region.contains(&b))
+                    .filter(|&b| all.get(b).copied().unwrap_or(false) && once.get(b).copied().unwrap_or(false))
+                    .find_map(|c| first(c, "s_barrier").map(|at| (c, at)));
+                let fits = site.is_some_and(|(c, at)| {
+                    (0..p.blocks.len()).all(|b| {
+                        p.blocks[b].insts.iter().enumerate().all(|(k, i)| {
+                            !matches!(i.fields, Fields::Exp { .. })
+                                || if alloc_region.contains(&b) {
+                                    b != a || k > request
+                                } else {
+                                    dominates(c, b) && (b != c || k > at)
+                                }
+                        })
+                    })
+                });
+                if let (true, Some((c, _))) = (fits, site) {
+                    mesh_counts = Some((c, s.lds_dwords));
+                    s.lds_dwords += 2;
+                } else {
+                    alloc_region.clear();
+                }
+            }
+            if mesh_counts.is_none() {
+                alloc_region.clear();
             }
         }
         Lower {
@@ -1931,6 +2023,8 @@ impl<'a> Lower<'a> {
             pair_safe: true,
             flat: None,
             no_barrier,
+            mesh_counts,
+            alloc_region,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -5778,6 +5872,10 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if self.mesh_counts.is_some() {
+            // (both after the barrier that follows the request: `mesh_counts_now`)
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5815,6 +5913,74 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// `VICTORY_MESH_COUNTS=exact`: the requesting thread keeps its request (m0: vertices in
+    /// bits 0-11, primitives from bit 12) and, as yet, no export of its own path.
+    fn mesh_request(&mut self, inst: &Inst) -> Result<(), Why> {
+        let Some((_, base)) = self.mesh_counts else {
+            return Ok(());
+        };
+        let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
+        let lds = self.s.lds();
+        let c = self.cur;
+        let (at, flag, z) = (self.s.m.i32(base), self.s.m.i32(base + 1), self.s.m.i32(0));
+        let at = self.s.m.element(c, lds, at);
+        self.s.m.store(c, at, m0);
+        let flag = self.s.m.element(c, lds, flag);
+        self.s.m.store(c, flag, z);
+        Ok(())
+    }
+
+    /// `VICTORY_MESH_COUNTS=exact`, after the group barrier past the request: the requested
+    /// counts (within the declared maxima), and where the request's own path exported, every
+    /// primitive of them culled first (that path's culled primitive, left out there).
+    fn mesh_counts_now(&mut self) {
+        let (Some((_, base)), Some(mesh)) = (self.mesh_counts, self.s.mesh) else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let lds = self.s.lds();
+        let c = self.cur;
+        let at = self.s.m.i32(base);
+        let at = self.s.m.element(c, lds, at);
+        let word = self.s.m.load(c, at);
+        let (mask, twelve) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
+        let v = self.s.m.bin(c, Bin::And, word, mask);
+        let p = self.s.m.bin(c, Bin::LShr, word, twelve);
+        let p = self.s.m.bin(c, Bin::And, p, mask);
+        let mut within = |x: V, max: u32| {
+            let max = self.s.m.i32(max);
+            let below = self.s.m.cmp(c, pred::IULT, x, max);
+            self.s.m.select(c, below, x, max)
+        };
+        let (v, p) = (within(v, mesh.max_vertices), within(p, mesh.max_primitives));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        #[cfg(test)]
+        TEST_MESH_COUNTS_SET.set(TEST_MESH_COUNTS_SET.get() + 1);
+        let flag = self.s.m.i32(base + 1);
+        let flag = self.s.m.element(c, lds, flag);
+        let flag = self.s.m.load(c, flag);
+        let z = self.s.m.i32(0);
+        let exported = self.s.m.cmp(c, pred::NE, flag, z);
+        let flat = self.mesh_thread();
+        for pass in 0..mesh.max_primitives.div_ceil(threads.max(1)) {
+            let c = self.cur;
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(c, Bin::Add, flat, past)
+            };
+            let inside = self.s.m.cmp(c, pred::IULT, index, p);
+            let guard = self.s.m.bin(c, Bin::And, exported, inside);
+            let at = self.begin_guarded(Some(guard));
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            self.end_guarded(at, &[]);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -6944,8 +7110,13 @@ impl<'a> Lower<'a> {
         if ordered && !uav_barrier_emitted {
             self.memory_fence();
         }
+        // (`VICTORY_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
+        let counts_here = name == "s_barrier"
+            && matches!(self.mesh_counts, Some((at, _)) if at == b)
+            && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
@@ -7012,6 +7183,13 @@ impl<'a> Lower<'a> {
         };
         if ordered && r.is_ok() {
             self.memory_fence();
+        }
+        if counts_here && r.is_ok() {
+            // a group barrier of its own, whatever became of the title's (left out, fences
+            // only, or waves ordered by other means): the request in shared memory is seen
+            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.mesh_counts_now();
         }
         match r {
             Ok(()) => Ok(()),
@@ -14310,6 +14488,19 @@ impl<'a> Lower<'a> {
             .ok_or("an export I/O raising did not see")?;
         if e.compressed {
             return Err("a compressed export");
+        }
+        if self.alloc_region.contains(&b) {
+            // `VICTORY_MESH_COUNTS=exact`: the request's own path, ahead of the counts; its
+            // primitive is culled with the rest after them (`mesh_counts_now`)
+            if e.target == Target::Primitive
+                && let Some((_, base)) = self.mesh_counts
+            {
+                let lds = self.s.lds();
+                let (c, one, flag) = (self.cur, self.s.m.i32(1), self.s.m.i32(base + 1));
+                let flag = self.s.m.element(c, lds, flag);
+                self.s.m.store(c, flag, one);
+            }
+            return Ok(());
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();

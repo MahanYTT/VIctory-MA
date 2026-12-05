@@ -34,7 +34,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -112,6 +112,35 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
 /// Whether hardware RT is both requested and active on the host GPU.
 pub(crate) fn active() -> bool {
     requested() && manager().is_some()
+}
+
+/// The running ray-tracing mode for the F1 and F3 overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Software,
+    Hardware,
+}
+
+impl Mode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Software => "SOFTWARE",
+            Self::Hardware => "HARDWARE",
+        }
+    }
+}
+
+/// The running ray-tracing mode once the host device exists.
+pub(crate) fn active_mode() -> Mode {
+    if active() {
+        Mode::Hardware
+    } else if !requested() && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        Mode::Software
+    } else {
+        Mode::Off
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,8 +271,55 @@ pub(crate) enum HwRtOp {
 /// `VICTORY_HW_RT_TX_COPY` (on unless `0`): deferred builds take the
 /// transforms recorded with them ([`OwnedGeometry::Triangles::tx_copy`]).
 fn tx_copy_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_TX_COPY").is_some_and(|v| v == "0"))
+    crate::toggled!("VICTORY_HW_RT_TX_COPY")
+}
+
+/// `VICTORY_HW_RT_BLAS=0` (a test, #31): no BLAS is built or refitted on the
+/// card. The inputs are still sanitised and size answers still written, so
+/// every TLAS is built with all its instances masked (a BLAS never shown).
+/// Tells the BLAS builds apart from the TLAS builds in a device loss.
+fn blas_builds_on() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_BLAS");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if !on {
+            tracing::warn!(
+                "hardware RT: no BLAS is built on the card (VICTORY_HW_RT_BLAS=0); every instance is masked, RT shows nothing"
+            );
+        }
+    });
+    on
+}
+
+/// `VICTORY_HW_RT_TLAS_INSTANCES=0` (a test, #31): every TLAS is built empty,
+/// with no instance remap before it; BLASes are built as usual.
+fn tlas_instances_on() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_TLAS_INSTANCES");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if !on {
+            tracing::warn!(
+                "hardware RT: every TLAS is built with no instances (VICTORY_HW_RT_TLAS_INSTANCES=0); RT shows nothing"
+            );
+        }
+    });
+    on
+}
+
+/// Whether the title's rehydrated (console-built, static) BLASes are built
+/// (`VICTORY_HW_RT_REHYDRATE=0`: left out, their instances masked, so static
+/// geometry is missing from ray-traced reflections and shadows).
+fn rehydrate_on() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_REHYDRATE");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if !on {
+            tracing::warn!(
+                "hardware RT: the title's rehydrated BLASes are left out (VICTORY_HW_RT_REHYDRATE=0); static geometry is missing from RT"
+            );
+        }
+    });
+    on
 }
 
 /// `VICTORY_HW_RT_TLAS_FRESH=1` (off by default): every TLAS build gets a buffer of its
@@ -357,6 +433,12 @@ fn pc_build_flags(flags: u32, want_compaction: bool) -> D3D12_RAYTRACING_ACCELER
         f &= !0x8;
     }
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
+}
+
+/// Masks console geometry flags to PC-valid `D3D12_RAYTRACING_GEOMETRY_FLAGS`
+/// (`OPAQUE = 0x1`, `NO_DUPLICATE_ANYHIT_INVOCATION = 0x2`).
+fn pc_geometry_flags(flags: u32) -> D3D12_RAYTRACING_GEOMETRY_FLAGS {
+    D3D12_RAYTRACING_GEOMETRY_FLAGS((flags & 0x3) as i32)
 }
 
 /// The title builder's own geometry formats (worked out from
@@ -1006,6 +1088,25 @@ const LEASE_MIN: u64 = 64 << 10;
 /// The most bytes of pieces given back kept for the next builds; past it a
 /// piece given back is let go.
 const LEASE_SPARE: u64 = 256 << 20;
+/// Idle spare RT lease bytes kept across periodic sweeps outside pressure
+/// (`VICTORY_HW_RT_LEASE_KEEP_MB`, default 64 MiB). Startup world-entry waves
+/// fill `LeasePool` near `LEASE_SPARE` (~212 MiB measured on Series X 1440p);
+/// trimming oldest spares returns ~148–196 MiB of idle local VRAM without
+/// starving steady-state refit/TLAS builds.
+const LEASE_KEEP_IDLE: u64 = 64 << 20;
+/// Idle spare RT lease bytes kept when VRAM or commit is under pressure.
+const LEASE_KEEP_PRESSURED: u64 = 16 << 20;
+
+fn lease_keep_bytes(pressured: bool) -> u64 {
+    static CONFIGURED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let idle = *CONFIGURED.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_LEASE_KEEP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(LEASE_KEEP_IDLE, |mb| (mb << 20).min(LEASE_SPARE))
+    });
+    if pressured { idle.min(LEASE_KEEP_PRESSURED) } else { idle }
+}
 
 /// Pieces of card memory for the structure builds' scratch, instances and
 /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
@@ -1046,6 +1147,44 @@ impl<T> LeasePool<T> {
         self.free_bytes += bucket;
         self.free.push((bucket, piece));
         None
+    }
+
+    /// Evicts the oldest spare pieces (front of `free`, preserving more
+    /// recently returned buckets at the tail) until `free_bytes <= keep`.
+    fn trim_to(&mut self, keep: u64) -> Vec<T> {
+        let mut evicted = Vec::new();
+        while self.free_bytes > keep {
+            if self.free.is_empty() {
+                break;
+            }
+            let (b, piece) = self.free.remove(0);
+            self.free_bytes = self.free_bytes.saturating_sub(b);
+            evicted.push(piece);
+        }
+        evicted
+    }
+}
+
+/// Releases excess idle RT build/scratch lease buffers outside the pool lock.
+/// Uses `try_lock` so periodic background sweeps never block active BLAS/TLAS
+/// recording.
+pub(crate) fn trim_leases(pressured: bool) {
+    let Some(mgr) = manager() else { return };
+    let keep = lease_keep_bytes(pressured);
+    let evicted = match mgr.leases.try_lock() {
+        Ok(mut pool) => pool.trim_to(keep),
+        Err(_) => Vec::new(),
+    };
+    let evicted_rb = if pressured {
+        match mgr.readbacks.try_lock() {
+            Ok(mut pool) => pool.trim_to(LEASE_KEEP_PRESSURED),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    for buffer in evicted.into_iter().chain(evicted_rb) {
+        retire_resource(buffer);
     }
 }
 
@@ -1153,6 +1292,39 @@ fn blas_budget(local: u64) -> u64 {
 fn blas_budget_for(local: u64) -> u64 {
     let most = if local >= BLAS_BUDGET_BIG_CARD { BLAS_BUDGET_MOST_BIG } else { BLAS_BUDGET_MOST };
     (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, most)
+}
+
+/// Extra local VRAM held alongside [`blas_budget`] for Hardware RT scratch,
+/// TLAS buffers, and lease spares (~195 MB scratch + ~142 MB leases + TLAS on
+/// Series X 1440p).
+const RT_OVERHEAD_RESERVE: u64 = 512 << 20;
+
+/// Pure calculation behind [`unspent_reserve_bytes`]: expected RT footprint
+/// (`expected_blas + RT_OVERHEAD_RESERVE`) less `live_blas` already inside DXGI
+/// local `used`.
+pub(crate) fn unspent_reserve_for(expected_blas: u64, live_blas: u64) -> u64 {
+    expected_blas.saturating_add(RT_OVERHEAD_RESERVE).saturating_sub(live_blas)
+}
+
+/// Local VRAM reserved in [`crate::pool::park_card_target`] for Hardware RT
+/// acceleration structures that have not yet been allocated (`VICTORY_HW_RT_PARK_RESERVE`,
+/// default on unless `0`).
+///
+/// `VICTORY_TEX_PARK_LESS_SETTLE=1` clears the frame-generation reserve as soon
+/// as world render targets appear (~1 s after load), while BLAS usage is still
+/// near zero. On a 16 GB RX 9070 XT (where `VICTORY_POOL_SMALL=auto` keeps
+/// 64 KiB alignment and driver + FSR 4 ML take ~2.7–2.9 GB unaccounted), the
+/// texture pool filled 69 × 64 MiB blocks (4,416 MiB) before RT grew to
+/// ~2,017 MiB, pushing DXGI local use to 14,664–15,219 / 13,258 MiB (+1.4–1.8 GiB
+/// over budget), cutting frame rate from 32.9 ms (~61 FPS FG 2x) to 88–104 ms
+/// (~20–22 FPS FG 2x), slowing BLAS creation to 559–672 us each, and blocking
+/// first-time card texture uploads. Subtracting only the unspent share prevents
+/// premature texture-block fill without double-counting once BLASes are live.
+pub(crate) fn unspent_reserve_bytes(local_budget: u64) -> u64 {
+    if !active() || local_budget == 0 || !crate::toggled!("VICTORY_HW_RT_PARK_RESERVE") {
+        return 0;
+    }
+    unspent_reserve_for(blas_budget(local_budget), LEDGER.alive.load(Ordering::Relaxed))
 }
 
 /// BLAS memory since the start: made, and let go after the last fence that
@@ -1827,6 +1999,11 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             }
         }
 
+        // Strip console-only upper D3D12_RAYTRACING_INSTANCE_FLAGS bits (bits 4..7 of Flags,
+        // e.g. tree-pull-up TAPU4/TAPU16 hints) while keeping InstanceContributionToHitGroupIndex
+        // (bits 0..23) and the four PC DXR 1.1 instance flag bits (bits 24..27).
+        d3.y &= 0x0FFFFFFFu;
+
         if (found) {
             d3.z = h_lo;
             d3.w = h_hi;
@@ -1949,6 +2126,7 @@ struct PreparedBlas<'a> {
 }
 
 struct ReadyBlas<'a> {
+    dest_va: u64,
     was_update_req: bool,
     is_refit: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
@@ -1958,6 +2136,16 @@ struct ReadyBlas<'a> {
     source_gpu_va: u64,
     scratch_off: u64,
     postbuild: &'a [(u64, u32)],
+}
+
+impl HostAs {
+    fn shown(&self) -> Shown {
+        Shown {
+            gpu_va: self.gpu_va,
+            buffer: self.buffer.clone(),
+            memory: self.memory.clone(),
+        }
+    }
 }
 
 struct HostAs {
@@ -1974,6 +2162,18 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set by `execute_copy` when this `HostAs` is aliased to a second
+    /// console VA. For `AsKind::Tlas`, `alloc_or_reuse_as` checks this flag
+    /// instead of `Arc::strong_count == 1` so two `VICTORY_THIN` worker
+    /// threads overlapping in `execute_tlas` reuse the same TLAS buffer
+    /// instead of allocating an unbuilt TLAS and calling `refresh_tlas_views`
+    /// while earlier frames are tracing it (MMU fault).
+    copied: AtomicBool,
+    /// Set when the list that records a build into it is submitted ([`HostList::at_submit`]);
+    /// until then no refit reads it as its source ([`refit_sources_built`]). An `Arc` of its
+    /// own, so that the submit hook does not count as a holder of the entry
+    /// (`Arc::strong_count` decides reuse).
+    built: Arc<AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1994,6 +2194,42 @@ impl Drop for HostAs {
             retire(refs);
         }
     }
+}
+
+/// Whether a refit reads only a source whose build has been submitted
+/// (`VICTORY_HW_RT_REFIT_BUILT`, on unless `0`; `0`: any source in the map, as before).
+///
+/// An entry is in the map from when its build is recorded, but lists are recorded on several
+/// threads and submitted in the title's order, so a refit could name a source whose build was in
+/// a list submitted after the refit's, or in one never submitted. The refit then read whatever
+/// the source's memory held: zeros in a new committed buffer, or in reused units of a shared
+/// heap the tree of the BLAS placed there before. Such a request is built anew instead, as
+/// one that matches no source.
+fn refit_sources_built() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_REFIT_BUILT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: refits only from sources already sent (VICTORY_HW_RT_REFIT_BUILT)")
+    });
+    on
+}
+
+/// Whether a refit may read `src` ([`refit_sources_built`]). Counts the refits built anew
+/// instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if !refit_sources_built() || src.built.load(Ordering::Acquire) {
+        return true;
+    }
+    static UNBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not sent): built anew instead (VICTORY_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
 }
 
 struct ScratchPool {
@@ -2137,6 +2373,19 @@ impl Drop for DecodedIb {
     }
 }
 
+/// A bottom structure as the instances of a top level may name it ([`HwRtManager::shown`]).
+#[derive(Clone)]
+struct Shown {
+    gpu_va: u64,
+    buffer: ID3D12Resource,
+    memory: Option<Arc<BlasMemory>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Shown {}
+// SAFETY: as above.
+unsafe impl Sync for Shown {}
+
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
@@ -2152,6 +2401,10 @@ struct HwRtManager {
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    /// Bottom structures whose build list has been submitted ([`HostList::at_submit`]),
+    /// keyed by console GPU VA; TLAS instance remapping reads only this table so no
+    /// top level ever names an unsubmitted BLAS buffer under `VICTORY_THIN=1`.
+    shown: RwLock<HashMap<u64, Shown>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
@@ -2440,25 +2693,64 @@ fn create_default_buffer(
 // (the [`SlotReturn`] object kept as its private data is released by the
 // runtime then), so every holder a committed buffer had (lists keeping it,
 // retirements past their fences, TLASes naming it) holds the memory just as
-// long. Heaps are kept for the rest of the run. `VICTORY_HW_RT_BLAS_HEAPS=0`:
-// committed buffers, as before.
+// long. Heaps are split into four size classes (16 MiB for small/medium,
+// 32 MiB for large) so tiny BLASes do not fragment large heaps, allocated
+// fullest-fit (topping up nearly full heaps while letting LRU-draining heaps
+// empty out instead of refilling them), and released once completely empty
+// beyond one spare per class so long drives do not accumulate abandoned heaps
+// in VRAM. `VICTORY_HW_RT_BLAS_HEAPS=0`: committed buffers, as before.
 
-/// One shared heap's size.
-const BLAS_HEAP_BYTES: u64 = 64 << 20;
 /// Its unit: a placed buffer's alignment.
 const BLAS_HEAP_UNIT: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-/// Units in one heap.
-const BLAS_HEAP_UNITS: usize = (BLAS_HEAP_BYTES / BLAS_HEAP_UNIT) as usize;
+/// Largest heap's size (class 3); smaller classes use 16 MiB heaps.
+const BLAS_HEAP_MAX_BYTES: u64 = 32 << 20;
+/// Units in the largest heap (also the bitmap's fixed backing length).
+const BLAS_HEAP_MAX_UNITS: usize = (BLAS_HEAP_MAX_BYTES / BLAS_HEAP_UNIT) as usize;
 /// A BLAS larger than this keeps a committed buffer.
 const BLAS_HEAP_LARGEST: u64 = 16 << 20;
+/// Size classes for placed BLAS buffers:
+/// 0 = 1 unit (<= 64 KiB, 16 MiB heaps, zero external fragmentation),
+/// 1 = 2..=8 units (128..=512 KiB, 16 MiB heaps),
+/// 2 = 9..=32 units (576 KiB..=2 MiB, 16 MiB heaps),
+/// 3 = 33..=256 units (> 2..=16 MiB, 32 MiB heaps).
+const BLAS_HEAP_CLASSES: usize = 4;
+/// Size in bytes of one heap in each class.
+const BLAS_HEAP_CLASS_BYTES: [u64; BLAS_HEAP_CLASSES] = [16 << 20, 16 << 20, 16 << 20, 32 << 20];
+/// Empty heaps kept per class before releasing extras back to D3D12.
+const BLAS_HEAP_SPARE: usize = 1;
+
+fn blas_heap_class(units: usize) -> usize {
+    if units <= 1 {
+        0
+    } else if units <= 8 {
+        1
+    } else if units <= 32 {
+        2
+    } else {
+        3
+    }
+}
+
+fn blas_heap_class_units(class: usize) -> usize {
+    (BLAS_HEAP_CLASS_BYTES[class] / BLAS_HEAP_UNIT) as usize
+}
 
 /// Placed BLAS buffers since the start: 0 placed, 1 committed (too large, or
-/// the switch off, or a heap could not be made), 2 heaps made, 3 microseconds
-/// spent making BLAS buffers (both kinds), 4 units in use now.
-static BLAS_HEAP_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// the switch off, or a heap could not be made), 2 heaps live now,
+/// 3 microseconds spent making BLAS buffers (both kinds), 4 units in use now,
+/// 5 heaps released, 6 bytes held by live heaps now.
+static BLAS_HEAP_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The first free run of `units` in a heap's bitmap (bit set: in use).
 fn first_free_run(used: &[u64], units: usize) -> Option<usize> {
+    if units == 1 {
+        for (w, &word) in used.iter().enumerate() {
+            if word != u64::MAX {
+                return Some(w * 64 + (!word).trailing_zeros() as usize);
+            }
+        }
+        return None;
+    }
     let total = used.len() * 64;
     let mut run = 0usize;
     let mut i = 0usize;
@@ -2503,36 +2795,215 @@ fn mark_units(used: &mut [u64], start: usize, units: usize, on: bool) {
     }
 }
 
-struct BlasHeap {
-    heap: ID3D12Heap,
-    /// Bit set: the unit is in use. With the free units' count.
-    used: Mutex<([u64; BLAS_HEAP_UNITS / 64], usize)>,
+struct HeapHandle(ID3D12Heap);
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for HeapHandle {}
+// SAFETY: as above.
+unsafe impl Sync for HeapHandle {}
+
+struct BlasHeap<H> {
+    heap: H,
+    class: usize,
+    cap_units: usize,
+    /// Mirrors `used.1` (updated under `used`) so candidate selection skips
+    /// full and draining heaps without taking each heap's lock.
+    free_units: AtomicUsize,
+    /// Bit set: the unit is in use (active prefix `..cap_units / 64`).
+    /// With the free units' count.
+    used: Mutex<([u64; BLAS_HEAP_MAX_UNITS / 64], usize)>,
 }
 
-// SAFETY: D3D12 heaps are free-threaded; the bitmap is under its mutex.
-unsafe impl Send for BlasHeap {}
-// SAFETY: D3D12 heaps are free-threaded; the bitmap is under its mutex.
-unsafe impl Sync for BlasHeap {}
+impl<H> BlasHeap<H> {
+    fn try_take(&self, units: usize, allow_empty: bool) -> Option<usize> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if used.1 < units || (!allow_empty && used.1 == self.cap_units) {
+            return None;
+        }
+        let words = self.cap_units / 64;
+        let start = first_free_run(&used.0[..words], units)?;
+        mark_units(&mut used.0, start, units, true);
+        used.1 -= units;
+        self.free_units.store(used.1, Ordering::Release);
+        Some(start)
+    }
 
-fn blas_heaps() -> &'static Mutex<Vec<Arc<BlasHeap>>> {
-    static HEAPS: OnceLock<Mutex<Vec<Arc<BlasHeap>>>> = OnceLock::new();
-    HEAPS.get_or_init(|| Mutex::new(Vec::new()))
+    /// Returns `units` starting at `start`; true when the heap is now empty.
+    fn return_units(&self, start: usize, units: usize) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        mark_units(&mut used.0, start, units, false);
+        used.1 += units;
+        let free = used.1;
+        self.free_units.store(free, Ordering::Release);
+        free == self.cap_units
+    }
+}
+
+struct BlasHeapPool<H> {
+    classes: [Vec<Arc<BlasHeap<H>>>; BLAS_HEAP_CLASSES],
+}
+
+impl<H> BlasHeapPool<H> {
+    fn new() -> Self {
+        Self { classes: std::array::from_fn(|_| Vec::new()) }
+    }
+
+    /// Takes a contiguous run of `units` from an existing heap in its class:
+    /// fullest partially used heap first (smallest `free >= units`) so nearly
+    /// full heaps pack to 100% while LRU-draining heaps finish emptying and
+    /// can be released, falling back to an empty spare only when none fits.
+    fn take_existing(&self, units: usize) -> Option<(Arc<BlasHeap<H>>, usize)> {
+        let class = blas_heap_class(units);
+        let heaps = &self.classes[class];
+        let mut best: Option<(usize, usize)> = None;
+        let mut spare: Option<usize> = None;
+        for (idx, heap) in heaps.iter().enumerate() {
+            let free = heap.free_units.load(Ordering::Acquire);
+            if free == heap.cap_units {
+                if spare.is_none() {
+                    spare = Some(idx);
+                }
+                continue;
+            }
+            if free < units {
+                continue;
+            }
+            if best.is_none_or(|(best_free, _)| free < best_free) {
+                best = Some((free, idx));
+            }
+        }
+        if let Some((_, best_idx)) = best {
+            let heap = &heaps[best_idx];
+            if let Some(start) = heap.try_take(units, false) {
+                return Some((heap.clone(), start));
+            }
+            // The fullest heap was fragmented for a multi-unit run: try the
+            // remaining partially used heaps in ascending order of free units.
+            let mut rest: Vec<(usize, usize)> = heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, h)| {
+                    if idx == best_idx {
+                        return None;
+                    }
+                    let free = h.free_units.load(Ordering::Acquire);
+                    (free >= units && free < h.cap_units).then_some((free, idx))
+                })
+                .collect();
+            rest.sort_unstable_by_key(|&(free, _)| free);
+            for (_, idx) in rest {
+                let heap = &heaps[idx];
+                if let Some(start) = heap.try_take(units, false) {
+                    return Some((heap.clone(), start));
+                }
+            }
+        }
+        if let Some(idx) = spare {
+            let heap = &heaps[idx];
+            if let Some(start) = heap.try_take(units, true) {
+                return Some((heap.clone(), start));
+            }
+        }
+        None
+    }
+
+    fn push_new(&mut self, heap: H, units: usize) -> (Arc<BlasHeap<H>>, usize) {
+        let class = blas_heap_class(units);
+        let cap_units = blas_heap_class_units(class);
+        let free = cap_units - units;
+        let mut used = ([0u64; BLAS_HEAP_MAX_UNITS / 64], free);
+        mark_units(&mut used.0, 0, units, true);
+        let heap = Arc::new(BlasHeap {
+            heap,
+            class,
+            cap_units,
+            free_units: AtomicUsize::new(free),
+            used: Mutex::new(used),
+        });
+        self.classes[class].push(heap.clone());
+        (heap, 0)
+    }
+
+    /// Removes empty heaps past [`BLAS_HEAP_SPARE`] in `class` and returns
+    /// them so the caller can drop them outside the pool lock.
+    fn release_empty(&mut self, class: usize) -> Vec<Arc<BlasHeap<H>>> {
+        let mut kept_empty = 0usize;
+        let mut released = Vec::new();
+        self.classes[class].retain(|heap| {
+            let is_empty = heap.used.lock().unwrap_or_else(|e| e.into_inner()).1 == heap.cap_units;
+            if !is_empty {
+                return true;
+            }
+            if kept_empty < BLAS_HEAP_SPARE {
+                kept_empty += 1;
+                true
+            } else {
+                released.push(heap.clone());
+                false
+            }
+        });
+        released
+    }
+
+    #[cfg(test)]
+    fn heap_count(&self) -> usize {
+        self.classes.iter().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    fn class_heap_count(&self, class: usize) -> usize {
+        self.classes[class].len()
+    }
+
+    #[cfg(test)]
+    fn allocated_units(&self) -> usize {
+        self.classes
+            .iter()
+            .enumerate()
+            .map(|(c, v)| v.len() * blas_heap_class_units(c))
+            .sum()
+    }
+}
+
+fn blas_heaps() -> &'static Mutex<BlasHeapPool<HeapHandle>> {
+    static HEAPS: OnceLock<Mutex<BlasHeapPool<HeapHandle>>> = OnceLock::new();
+    HEAPS.get_or_init(|| Mutex::new(BlasHeapPool::new()))
+}
+
+fn release_empty_blas_heaps(class: usize) {
+    let released = {
+        let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+        pool.release_empty(class)
+    };
+    if !released.is_empty() {
+        let count = released.len() as u64;
+        let bytes = count * BLAS_HEAP_CLASS_BYTES[class];
+        BLAS_HEAP_STATS[2].fetch_sub(count, Ordering::Relaxed);
+        BLAS_HEAP_STATS[5].fetch_add(count, Ordering::Relaxed);
+        BLAS_HEAP_STATS[6].fetch_sub(bytes, Ordering::Relaxed);
+        // Drop outside `blas_heaps()` so `ID3D12Heap::Release` does not stall
+        // other threads placing BLAS buffers.
+        drop(released);
+    }
 }
 
 /// Gives a placed BLAS buffer's units back when the runtime releases it
 /// (kept as the buffer's private data: released when the object goes).
 struct SlotReturn {
-    heap: Arc<BlasHeap>,
+    heap: Arc<BlasHeap<HeapHandle>>,
     start: usize,
     units: usize,
 }
 
 impl Drop for SlotReturn {
     fn drop(&mut self) {
-        let mut used = self.heap.used.lock().unwrap_or_else(|e| e.into_inner());
-        mark_units(&mut used.0, self.start, self.units, false);
-        used.1 += self.units;
+        // Release `heap.used` before taking `blas_heaps()` so lock order stays
+        // `blas_heaps -> heap.used`, matching `take_units`.
+        let empty = self.heap.return_units(self.start, self.units);
         BLAS_HEAP_STATS[4].fetch_sub(self.units as u64, Ordering::Relaxed);
+        if empty {
+            release_empty_blas_heaps(self.heap.class);
+        }
     }
 }
 
@@ -2606,26 +3077,23 @@ const SLOT_RETURN_GUID: windows::core::GUID =
     windows::core::GUID::from_u128(0x6d61_7262_4c41_5348_6561_7053_6c6f_7431);
 
 /// A run of `units` in one of the heaps, a new heap made if none has one.
-fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usize)> {
-    let mut heaps = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
-    // The newest first: the older ones are the more crowded.
-    for heap in heaps.iter().rev() {
-        let mut used = heap.used.lock().unwrap_or_else(|e| e.into_inner());
-        if used.1 < units {
-            continue;
-        }
-        if let Some(start) = first_free_run(&used.0, units) {
-            mark_units(&mut used.0, start, units, true);
-            used.1 -= units;
-            return Some((heap.clone(), start));
+fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap<HeapHandle>>, usize)> {
+    {
+        let pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pool.take_existing(units) {
+            return Some(slot);
         }
     }
+    // Create the heap outside `blas_heaps()` so `SlotReturn::drop` (which runs
+    // under the D3D12 runtime's release path) can never invert lock order with
+    // `CreateHeap`.
+    let bytes = BLAS_HEAP_CLASS_BYTES[blas_heap_class(units)];
     let mut made: Option<ID3D12Heap> = None;
-    // SAFETY: plain 64 MiB DEFAULT buffer heap creation on a live device.
+    // SAFETY: plain DEFAULT buffer heap creation on a live device.
     unsafe {
         device.CreateHeap(
             &D3D12_HEAP_DESC {
-                SizeInBytes: BLAS_HEAP_BYTES,
+                SizeInBytes: bytes,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -2636,20 +3104,51 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usi
     .ok()?;
     let heap = made?;
     crate::cardledger::heap(&heap, crate::cardledger::Kind::AccelStructure);
+    let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pool.take_existing(units) {
+        // Another thread freed space or added a heap while `CreateHeap` ran;
+        // drop the extra heap outside the pool lock.
+        drop(pool);
+        drop(heap);
+        return Some(slot);
+    }
     BLAS_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
-    let mut used = ([0u64; BLAS_HEAP_UNITS / 64], BLAS_HEAP_UNITS - units);
-    mark_units(&mut used.0, 0, units, true);
-    let heap = Arc::new(BlasHeap { heap, used: Mutex::new(used) });
-    heaps.push(heap.clone());
-    Some((heap, 0))
+    BLAS_HEAP_STATS[6].fetch_add(bytes, Ordering::Relaxed);
+    Some(pool.push_new(HeapHandle(heap), units))
+}
+
+/// Whether BLASes that may be refitted (built with `ALLOW_UPDATE`) take committed buffers rather
+/// than units in the shared heaps (`VICTORY_HW_RT_REFIT_COMMITTED`, on unless `0`; `0`: placed
+/// like the rest).
+///
+/// Refitted BLASes placed in reused heap units hung the device (`0x887A0006`) during waves of
+/// in-place refits when the GPU followed stale/corrupted 32-bit internal node pointers.
+fn refit_committed() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_REFIT_COMMITTED");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            on,
+            "hwrt: refittable BLASes in committed buffers (VICTORY_HW_RT_REFIT_COMMITTED)"
+        )
+    });
+    on
 }
 
 /// A BLAS buffer of `bytes`: placed in a shared heap when it fits one and
-/// the switch is on, else committed ([`create_default_buffer`]).
-fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+/// the switch is on, unless it is `refittable` and [`refit_committed`] is on;
+/// else committed ([`create_default_buffer`]).
+fn create_blas_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    refittable: bool,
+) -> windows::core::Result<ID3D12Resource> {
     let started = std::time::Instant::now();
     let width = bytes.max(256).next_multiple_of(256);
-    let placed = if width <= BLAS_HEAP_LARGEST && crate::toggled!("VICTORY_HW_RT_BLAS_HEAPS") {
+    let placed = if width <= BLAS_HEAP_LARGEST
+        && crate::toggled!("VICTORY_HW_RT_BLAS_HEAPS")
+        && !(refittable && refit_committed())
+    {
         place_blas_buffer(device, width)
     } else {
         None
@@ -2681,10 +3180,10 @@ fn place_blas_buffer(device: &ID3D12Device, width: u64) -> Option<ID3D12Resource
     let ret = slot_return(SlotReturn { heap: heap.clone(), start, units });
     let mut res: Option<ID3D12Resource> = None;
     // SAFETY: a buffer placed at a 64 KiB-aligned offset inside the heap
-    // (`start + units <= BLAS_HEAP_UNITS`), in units no other live buffer has.
+    // (`start + units <= heap.cap_units`), in units no other live buffer has.
     unsafe {
         device.CreatePlacedResource(
-            &heap.heap,
+            &heap.heap.0,
             start as u64 * BLAS_HEAP_UNIT,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2857,13 +3356,14 @@ fn blas_heap_line() {
     let s = |i: usize| BLAS_HEAP_STATS[i].load(Ordering::Relaxed);
     let made = s(0) + s(1);
     tracing::info!(
-        "hardware RT BLAS buffers: {} placed in shared heaps, {} committed; {} heaps of {} MB ({} MB in use); \
+        "hardware RT BLAS buffers: {} placed in shared heaps, {} committed; {} heaps ({} MB allocated, {} MB in use, {} released); \
          making them {} ms in all ({:.1} us each)",
         s(0),
         s(1),
         s(2),
-        BLAS_HEAP_BYTES >> 20,
+        s(6) >> 20,
         (s(4) * BLAS_HEAP_UNIT) >> 20,
+        s(5),
         s(3) / 1000,
         if made == 0 { 0.0 } else { s(3) as f64 / made as f64 },
     );
@@ -3012,6 +3512,7 @@ impl HwRtManager {
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
+            shown: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
@@ -3102,6 +3603,9 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            copied: AtomicBool::new(false),
+            // Built above, and waited for.
+            built: Arc::new(AtomicBool::new(true)),
         }))
     }
 
@@ -3213,6 +3717,7 @@ impl HwRtManager {
         }
         let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
+        let mut victim_keys = Vec::new();
         for i in victims {
             let b = &live[i];
             let mut bytes = 0;
@@ -3224,6 +3729,7 @@ impl HwRtManager {
                         m.evicted.store(true, Ordering::Relaxed);
                     }
                     bytes = entry.size;
+                    victim_keys.push(key);
                     gone.push(map.remove(&key));
                     lru.evict(key);
                     LRU[0].fetch_add(1, Ordering::Relaxed);
@@ -3232,6 +3738,8 @@ impl HwRtManager {
             LRU[1].fetch_add(bytes, Ordering::Relaxed);
         }
         drop(map);
+        let keys: std::collections::HashSet<u64> = victim_keys.into_iter().collect();
+        self.hide(|k| keys.contains(&k));
         drop(lru);
         self.as_map_version.fetch_add(1, Ordering::Release);
         // (Dropped out of the locks: each structure retires past the fences.)
@@ -3295,7 +3803,7 @@ impl HwRtManager {
         if triangles {
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                Flags: pc_geometry_flags(flags),
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                         Transform3x4: 0,
@@ -3311,7 +3819,7 @@ impl HwRtManager {
         } else {
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                Flags: pc_geometry_flags(flags),
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                         AABBCount: 1,
@@ -3350,7 +3858,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && if kind == AsKind::Tlas {
+                    !existing.copied.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(existing) == 1
+                }
             {
                 return Some(existing.clone());
             }
@@ -3363,7 +3875,7 @@ impl HwRtManager {
             need
         };
         let buffer = if kind == AsKind::Blas {
-            create_blas_buffer(&self.device, alloc_size)
+            create_blas_buffer(&self.device, alloc_size, allow_update)
         } else {
             create_default_buffer(
                 &self.device,
@@ -3390,9 +3902,23 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            copied: AtomicBool::new(false),
+            built: Arc::new(AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            if kind == AsKind::Tlas
+                && !force_new
+                && !tlas_fresh()
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                let reused = existing.clone();
+                drop(map);
+                return Some(reused);
+            }
             map.insert(console_va, entry.clone());
         }
         if kind == AsKind::Blas {
@@ -3423,11 +3949,11 @@ impl HwRtManager {
             let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
-            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             let mut entries_of = Vec::new();
             for (&c_va, entry) in map.iter() {
-                if entry.kind == AsKind::Blas && c_va != 0 {
+                if c_va != 0 {
                     live.push((c_va, entry.gpu_va));
                     entries_of.push(entry);
                 }
@@ -3458,6 +3984,67 @@ impl HwRtManager {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
         cached.refs.clone().unwrap_or_default()
+    }
+
+    /// What top levels submitted from `list` on may name at these console addresses: from when
+    /// `list` is submitted, behind what is recorded in it so far.
+    fn show(&self, list: &HostList, items: Vec<(u64, Shown)>) {
+        if items.is_empty() {
+            return;
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut old = Vec::new();
+            let mut changed = false;
+            {
+                let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+                for (va, new) in &items {
+                    if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                        continue;
+                    }
+                    changed = true;
+                    old.extend(shown.insert(*va, new.clone()));
+                }
+            }
+            if changed {
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            }
+            if !old.is_empty() {
+                retire(old);
+            }
+        });
+    }
+
+    /// From when `list` is submitted, top levels are given for `dest` what they are for `src`
+    /// then.
+    fn show_copy(&self, list: &HostList, dest: u64, src: u64) {
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+            let Some(new) = shown.get(&src).cloned() else { return };
+            if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                return;
+            }
+            let old = shown.insert(dest, new);
+            drop(shown);
+            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            if let Some(old) = old {
+                retire(old);
+            }
+        });
+    }
+
+    /// No top level names these addresses any more; returns true if any entry was removed.
+    fn hide(&self, gone: impl Fn(u64) -> bool) -> bool {
+        let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = shown.keys().copied().filter(|&k| gone(k)).collect();
+        let old: Vec<Shown> = keys.iter().filter_map(|k| shown.remove(k)).collect();
+        drop(shown);
+        let removed = !old.is_empty();
+        if removed {
+            retire(old);
+        }
+        removed
     }
 
     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
@@ -3584,6 +4171,17 @@ impl HwRtManager {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
         };
+        if !blas_builds_on() {
+            // Not built, not shown: only the size answers the title waits for.
+            for r in wave.drain(..) {
+                let sizes: Vec<(u64, u32)> =
+                    r.postbuild.iter().copied().filter(|&(_, t)| t == 0 || t == 3).collect();
+                if !sizes.is_empty() {
+                    self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, &sizes);
+                }
+            }
+            return;
+        }
 
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
@@ -3619,6 +4217,14 @@ impl HwRtManager {
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
+        self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        let built: Vec<Arc<AtomicBool>> =
+            wave.iter().map(|r| r.dest_as.built.clone()).collect();
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -3779,6 +4385,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -3906,6 +4513,7 @@ impl HwRtManager {
             let scratch_off = wave_scratch;
             wave_scratch += need_aligned;
             wave.push(ReadyBlas {
+                dest_va: pb.dest_va,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 flags: ready_flags,
@@ -4206,7 +4814,7 @@ impl HwRtManager {
         }
         Some(D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
+            Flags: pc_geometry_flags(gflags),
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                     AABBCount: count,
@@ -4558,7 +5166,7 @@ impl HwRtManager {
         Some((
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
+                Flags: pc_geometry_flags(gflags),
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                         Transform3x4: host_tx,
@@ -4610,7 +5218,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
-            if n > 0 && b.instance_descs_va != 0 {
+            if n > 0 && b.instance_descs_va != 0 && tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
@@ -4636,7 +5244,12 @@ impl HwRtManager {
                 // sequentially copied into the upload chunk (zero WC memory reads).
                 let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
                     + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
-                    + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                    + self
+                        .as_map
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len()
+                        .max(self.shown.read().unwrap_or_else(|e| e.into_inner()).len());
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
                 let tlas_va = b.dest_va;
@@ -5010,11 +5623,16 @@ impl HwRtManager {
                     let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(existing) = map.get(&src).cloned() {
                         is_blas = existing.kind == AsKind::Blas;
+                        existing.copied.store(true, Ordering::Release);
+                        // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `copied`
+                        // (TLAS) or `Arc::strong_count` (BLAS) so a future build/update
+                        // at `src` allocates a fresh buffer without mutating `dest`.
                         map.insert(dest, existing);
                         STATS[4].fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if is_blas {
+                    self.show_copy(list, dest, src);
                     self.as_map_version.fetch_add(1, Ordering::Release);
                     self.lru
                         .lock()
@@ -5088,10 +5706,14 @@ impl HwRtManager {
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE,
                     );
                 }
+                let shown = dest_as.shown();
+                let built = dest_as.built.clone();
                 {
                     let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                     map.insert(dest, dest_as);
                 }
+                self.show(list, vec![(dest, shown)]);
+                list.at_submit(move || built.store(true, Ordering::Release));
                 self.as_map_version.fetch_add(1, Ordering::Release);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
@@ -5191,7 +5813,7 @@ pub fn prebuild_info(
                     };
                     host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
                         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                        Flags: pc_geometry_flags(flags),
                         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                                 // Only non-zero vs zero matters for prebuild sizing.
@@ -5224,7 +5846,7 @@ pub fn prebuild_info(
                     }
                     host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
                         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                        Flags: pc_geometry_flags(flags),
                         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                             AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                                 AABBCount: count,
@@ -5368,6 +5990,11 @@ pub fn rehydrate_batched2(
         return E_INVALIDARG;
     }
     if num_descs == 0 {
+        return S_OK;
+    }
+    if !rehydrate_on() {
+        // Never built: the TLAS masks their instances (a BLAS not in `shown`).
+        STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
         return S_OK;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
@@ -5595,6 +6222,7 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     map.retain(|&va, _| !gone(va));
     let mut removed = before - map.len();
     drop(map);
+    let hidden = mgr.hide(gone);
     // Requests waiting for a structure there go with it.
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
     // Nor are those evicted built again.
@@ -5608,8 +6236,10 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
         vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
-    if removed > 0 {
+    if removed > 0 || hidden {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
+    }
+    if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
 }
@@ -5848,6 +6478,14 @@ mod tests {
         assert_eq!(pool.free_bytes, LEASE_SPARE);
         assert!(pool.take(big).is_some());
         assert_eq!(pool.free_bytes, big);
+        // Trimming drops oldest spares (front) first while keeping the tail hot.
+        let mut trim_pool: LeasePool<u32> = LeasePool::new();
+        assert_eq!(trim_pool.give(b, 10), None);
+        assert_eq!(trim_pool.give(b, 20), None);
+        assert_eq!(trim_pool.give(b, 30), None);
+        assert_eq!(trim_pool.trim_to(b), vec![10, 20]);
+        assert_eq!(trim_pool.free_bytes, b);
+        assert_eq!(trim_pool.take(b), Some(30));
     }
 
     #[test]
@@ -5862,9 +6500,10 @@ mod tests {
     // --- BLAS budget, least recently used out (#3706) ---
 
     use super::{
-        BLAS_HEAP_UNITS, BlasLru, BlasMemory, Ledger, LiveBlas, MAX_HWRT_TITLE_BUF, MeshletCache,
-        OwnedBuild, OwnedGeometry, blas_budget_for, first_free_run, mark_units, marked,
-        read_title_soft,
+        BLAS_HEAP_CLASSES, BLAS_HEAP_MAX_UNITS, BLAS_HEAP_SPARE, BlasHeapPool, BlasLru,
+        BlasMemory, Ledger, LiveBlas, MAX_HWRT_TITLE_BUF, MeshletCache, OwnedBuild, OwnedGeometry,
+        blas_budget_for, blas_heap_class, blas_heap_class_units, first_free_run, mark_units,
+        marked, read_title_soft,
     };
 
     #[test]
@@ -5902,6 +6541,18 @@ mod tests {
 
     fn keys_of(live: &[LiveBlas], picked: Vec<usize>) -> Vec<u64> {
         picked.into_iter().map(|i| live[i].keys[0]).collect()
+    }
+
+    #[test]
+    fn pc_flags_strip_console_only_raytracing_bits() {
+        use super::{REMAP_HLSL, pc_build_flags, pc_geometry_flags};
+        // Strip DEHYDRATE (0x4000_0000) and resolve FAST_TRACE + FAST_BUILD conflict.
+        assert_eq!(pc_build_flags(0x4000_0000 | 0x04 | 0x08 | 0x01, false).0, 0x05);
+        assert_eq!(pc_build_flags(0x04, true).0, 0x06);
+        // Keep only OPAQUE (0x1) and NO_DUPLICATE_ANYHIT_INVOCATION (0x2).
+        assert_eq!(pc_geometry_flags(0xFFFF_FFFF).0, 0x3);
+        assert_eq!(pc_geometry_flags(0x8000_0001).0, 0x1);
+        assert!(REMAP_HLSL.contains("d3.y &= 0x0FFFFFFFu;"));
     }
 
     #[test]
@@ -5983,16 +6634,16 @@ mod tests {
 
     #[test]
     fn free_runs_are_found_across_words_and_given_back() {
-        let mut used = [0u64; BLAS_HEAP_UNITS / 64];
+        let mut used = [0u64; BLAS_HEAP_MAX_UNITS / 64];
         assert_eq!(first_free_run(&used, 1), Some(0));
-        assert_eq!(first_free_run(&used, BLAS_HEAP_UNITS), Some(0));
+        assert_eq!(first_free_run(&used, BLAS_HEAP_MAX_UNITS), Some(0));
         mark_units(&mut used, 0, 3, true);
         assert_eq!(first_free_run(&used, 2), Some(3));
         // A run crossing from a partly used word into free ones.
         mark_units(&mut used, 3, 60, true);
         assert_eq!(first_free_run(&used, 70), Some(63));
         // Whole words used, then a hole of exactly 64 at an aligned word.
-        mark_units(&mut used, 0, BLAS_HEAP_UNITS, true);
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, true);
         mark_units(&mut used, 128, 64, false);
         assert_eq!(first_free_run(&used, 65), None);
         assert_eq!(first_free_run(&used, 64), Some(128));
@@ -6001,8 +6652,201 @@ mod tests {
         mark_units(&mut used, 300, 100, false);
         assert_eq!(first_free_run(&used, 100), Some(300));
         assert_eq!(first_free_run(&used, 101), None);
-        mark_units(&mut used, 0, BLAS_HEAP_UNITS, false);
-        assert_eq!(first_free_run(&used, BLAS_HEAP_UNITS + 1), None);
+        // Single-unit fast path across full words.
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, true);
+        assert_eq!(first_free_run(&used, 1), None);
+        mark_units(&mut used, 67, 1, false);
+        assert_eq!(first_free_run(&used, 1), Some(67));
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, false);
+        assert_eq!(first_free_run(&used, BLAS_HEAP_MAX_UNITS + 1), None);
+    }
+
+    #[test]
+    fn blas_heaps_separate_small_and_large_size_classes() {
+        assert_eq!(blas_heap_class(1), 0);
+        assert_eq!(blas_heap_class(2), 1);
+        assert_eq!(blas_heap_class(8), 1);
+        assert_eq!(blas_heap_class(9), 2);
+        assert_eq!(blas_heap_class(32), 2);
+        assert_eq!(blas_heap_class(33), 3);
+        assert_eq!(blas_heap_class(256), 3);
+
+        let mut pool = BlasHeapPool::<usize>::new();
+        let (h0, s0) = pool.push_new(0, 1);
+        let (h1, s1) = pool.push_new(1, 4);
+        let (h2, s2) = pool.push_new(2, 16);
+        let (h3, s3) = pool.push_new(3, 64);
+        assert_eq!((h0.heap, s0, h0.cap_units), (0, 0, 256));
+        assert_eq!((h1.heap, s1, h1.cap_units), (1, 0, 256));
+        assert_eq!((h2.heap, s2, h2.cap_units), (2, 0, 256));
+        assert_eq!((h3.heap, s3, h3.cap_units), (3, 0, 512));
+        for c in 0..BLAS_HEAP_CLASSES {
+            assert_eq!(pool.class_heap_count(c), 1);
+        }
+
+        // Another 1-unit allocation shares class 0, never touching class 3.
+        let (h0_b, s0_b) = pool.take_existing(1).expect("fits in class 0");
+        assert_eq!((h0_b.heap, s0_b), (0, 1));
+        assert_eq!(pool.heap_count(), 4);
+    }
+
+    #[test]
+    fn blas_heaps_prefer_fullest_heap_so_draining_heaps_can_empty() {
+        let mut pool = BlasHeapPool::<usize>::new();
+        let alloc = |pool: &mut BlasHeapPool<usize>, next_id: &mut usize, units: usize| {
+            if let Some(hit) = pool.take_existing(units) {
+                hit
+            } else {
+                let id = *next_id;
+                *next_id += 1;
+                pool.push_new(id, units)
+            }
+        };
+        let cap = blas_heap_class_units(1);
+        let mut next_id = 0usize;
+        // Fill heap 0 and heap 1 completely with 4-unit slots, then put one
+        // slot in heap 2 as an empty-spare test below.
+        let mut heap0_slots = Vec::new();
+        for _ in 0..(cap / 4) {
+            heap0_slots.push(alloc(&mut pool, &mut next_id, 4));
+        }
+        let mut heap1_slots = Vec::new();
+        for _ in 0..(cap / 4) {
+            heap1_slots.push(alloc(&mut pool, &mut next_id, 4));
+        }
+        let (h2, s2) = alloc(&mut pool, &mut next_id, 4);
+        assert_eq!((h2.heap, s2), (2, 0));
+
+        // Drain heap 2 completely: it stays as the single empty spare.
+        assert!(h2.return_units(s2, 4));
+        assert!(pool.release_empty(1).is_empty());
+
+        // Drain most of heap 0 (simulating LRU eviction of an old area), while
+        // freeing just one slot in heap 1 (so heap 1 is nearly full).
+        for (h, s) in heap0_slots.drain(1..) {
+            assert!(!h.return_units(s, 4));
+        }
+        let (h1, hole) = heap1_slots.pop().unwrap();
+        assert!(!h1.return_units(hole, 4));
+
+        // Fullest-fit must pick nearly-full heap 1 instead of refilling the
+        // almost-empty heap 0 or dirtying the empty spare heap 2.
+        let (packed, at) = alloc(&mut pool, &mut next_id, 4);
+        assert_eq!((packed.heap, at), (1, hole));
+        assert_eq!(h2.used.lock().unwrap().1, cap, "empty spare stayed clean");
+
+        // Evicting the last entry in heap 0 empties it and releases one heap.
+        let (h0, last) = heap0_slots.pop().unwrap();
+        assert!(h0.return_units(last, 4));
+        assert_eq!(pool.release_empty(1).len(), 1);
+        assert_eq!(pool.class_heap_count(1), 2, "full heap 1 + one spare remain");
+    }
+
+    #[test]
+    fn empty_blas_heaps_past_the_spare_are_released() {
+        let mut pool = BlasHeapPool::<usize>::new();
+        let mut next_id = 0usize;
+        let mut live = Vec::new();
+        // 6 blocks of 256 units = 3 full 32 MiB heaps in class 3.
+        for _ in 0..6 {
+            let slot = if let Some(hit) = pool.take_existing(256) {
+                hit
+            } else {
+                let id = next_id;
+                next_id += 1;
+                pool.push_new(id, 256)
+            };
+            live.push(slot);
+        }
+        assert_eq!(pool.class_heap_count(3), 3);
+
+        let mut released_total = 0usize;
+        for (heap, start) in live {
+            if heap.return_units(start, 256) {
+                released_total += pool.release_empty(heap.class).len();
+            }
+        }
+        assert_eq!(released_total, 3 - BLAS_HEAP_SPARE);
+        assert_eq!(pool.class_heap_count(3), BLAS_HEAP_SPARE);
+    }
+
+    #[test]
+    fn blas_heaps_bound_overhead_under_lru_driving_churn() {
+        use std::collections::VecDeque;
+        let mut pool = BlasHeapPool::<usize>::new();
+        let mut next_id = 0usize;
+        let mut released = 0usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Mix FIFO-evicted transient BLASes (cars/areas left behind) with
+        // long-lived static BLASes, matching `BlasLru` during a long drive.
+        let mut transient = VecDeque::new();
+        let mut static_live = Vec::new();
+        let mut live_units = 0usize;
+        let cap_units = 24 * 1024; // 1.5 GiB of live 64 KiB units
+        let mut peak_alloc_units = 0usize;
+
+        for step in 0..16_000usize {
+            let r = next_u64() % 100;
+            let units = if r < 55 {
+                1
+            } else if r < 85 {
+                2 + (next_u64() as usize % 7)
+            } else if r < 97 {
+                9 + (next_u64() as usize % 24)
+            } else {
+                33 + (next_u64() as usize % 96)
+            };
+            let (heap, start) = if let Some(hit) = pool.take_existing(units) {
+                hit
+            } else {
+                let id = next_id;
+                next_id += 1;
+                pool.push_new(id, units)
+            };
+            live_units += units;
+            if step < 400 {
+                static_live.push((heap, start, units));
+            } else {
+                transient.push_back((heap, start, units));
+            }
+            peak_alloc_units = peak_alloc_units.max(pool.allocated_units());
+
+            while live_units > cap_units
+                && let Some((h, s, u)) = transient.pop_front()
+            {
+                live_units -= u;
+                if h.return_units(s, u) {
+                    released += pool.release_empty(h.class).len();
+                }
+            }
+        }
+        let overhead_pct =
+            ((peak_alloc_units - cap_units) as f64 / peak_alloc_units as f64) * 100.0;
+        assert!(
+            overhead_pct < 20.0,
+            "peak heap overhead stayed well under unsegregated ~35-40% (got {overhead_pct:.1}%: {peak_alloc_units} vs {cap_units} units, {released} released)"
+        );
+        assert!(released > 0, "empty heaps were actively released during LRU churn");
+
+        let mut drained = 0usize;
+        for (h, s, u) in transient.into_iter().chain(static_live) {
+            if h.return_units(s, u) {
+                drained += pool.release_empty(h.class).len();
+            }
+        }
+        assert!(drained > 0, "remaining heaps were released on final drain");
+        assert!(
+            pool.heap_count() <= BLAS_HEAP_CLASSES * BLAS_HEAP_SPARE,
+            "at most one spare heap per class remains (got {})",
+            pool.heap_count()
+        );
     }
 
     /// Nothing is judged on a frame whose TLASes have not come back: a BLAS

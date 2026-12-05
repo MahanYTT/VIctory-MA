@@ -807,6 +807,24 @@ pub fn keep_library() {
     super::library::note_preloaded();
 }
 
+/// Whether the process currently holds a live, non-removed host D3D12 device.
+/// Used by offline `victory warm` workers so `0x887A0005` / `0x887A0020` driver
+/// resets exit for retry instead of silently reporting pipelines as absent.
+pub fn host_device_healthy() -> bool {
+    #[cfg(windows)]
+    {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        // SAFETY: `host.device` is a valid live `ID3D12Device` owned by the global `Host`.
+        unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether

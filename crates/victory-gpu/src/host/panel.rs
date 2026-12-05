@@ -260,12 +260,11 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         Some((mode, _, _, None)) => mode.to_ascii_uppercase(),
         None => format!("OFF {}P", output.1),
     };
-    let (rt_val, rt_col, rt_bold) = if crate::hwrt::active() {
-        ("DXR".to_owned(), theme::PINK, true)
-    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
-        ("ON".to_owned(), theme::PINK, true)
-    } else {
-        ("OFF".to_owned(), theme::MUTED, false)
+    let ray_mode = crate::hwrt::active_mode();
+    let (rt_val, rt_col, rt_bold) = match ray_mode {
+        crate::hwrt::Mode::Hardware => ("HARDWARE (DXR)".to_owned(), theme::PINK, true),
+        crate::hwrt::Mode::Software => ("SOFTWARE".to_owned(), theme::PINK, true),
+        crate::hwrt::Mode::Off => ("OFF".to_owned(), theme::MUTED, false),
     };
     let vram_col = if budget > 0 && (used as f64 / budget as f64) > 0.85 { theme::CORAL } else { theme::TEXT };
     let drop_col = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
@@ -1097,9 +1096,7 @@ impl Advisor {
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
-            rays: crate::hwrt::active()
-                || (!crate::hwrt::requested()
-                    && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")),
+            rays: crate::hwrt::active_mode() != crate::hwrt::Mode::Off,
             dlss,
             upscaler,
             framegen: crate::streamline::shown_per_frame(),

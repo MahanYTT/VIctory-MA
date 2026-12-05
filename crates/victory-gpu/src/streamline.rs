@@ -359,6 +359,10 @@ static PRESENT_BEGUN_FRAME: AtomicU32 = AtomicU32::new(0);
 static REFLEX_SENT: AtomicU32 = AtomicU32::new(abi::REFLEX_OFF);
 static REFLEX_SLEEP_COUNT: AtomicU64 = AtomicU64::new(0);
 static REFLEX_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+/// Per-present `slReflexSleep` microseconds accumulated for [`Follow`] so the
+/// dynamic Reflex cap subtracts its own sleep time instead of positive-feedback
+/// locking onto it.
+static FOLLOW_SLEEP_US: AtomicU64 = AtomicU64::new(0);
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -1312,7 +1316,7 @@ impl GpuCaps {
                     dlss: true,
                     fsr_upscale: false,
                     can_dlss_fg: true,
-                    can_fsr3_fg: true,
+                    can_fsr3_fg: false,
                     can_fsr4_fg: false,
                     max_fg_x: 6,
                 },
@@ -1322,7 +1326,7 @@ impl GpuCaps {
                     dlss: true,
                     fsr_upscale: false,
                     can_dlss_fg: true,
-                    can_fsr3_fg: true,
+                    can_fsr3_fg: false,
                     can_fsr4_fg: false,
                     max_fg_x: 2,
                 },
@@ -1332,9 +1336,9 @@ impl GpuCaps {
                     dlss: true,
                     fsr_upscale: false,
                     can_dlss_fg: false,
-                    can_fsr3_fg: true,
+                    can_fsr3_fg: false,
                     can_fsr4_fg: false,
-                    max_fg_x: 2,
+                    max_fg_x: 0,
                 },
                 _ => Self {
                     tier: GpuTier::NvidiaGtx,
@@ -1342,9 +1346,9 @@ impl GpuCaps {
                     dlss: false,
                     fsr_upscale: true,
                     can_dlss_fg: false,
-                    can_fsr3_fg: true,
+                    can_fsr3_fg: false,
                     can_fsr4_fg: false,
-                    max_fg_x: 2,
+                    max_fg_x: 0,
                 },
             };
         }
@@ -1409,17 +1413,28 @@ impl GpuCaps {
         self.unrestricted || self.tier == GpuTier::NvidiaRtx40
     }
 
-    pub fn allowed_fg_types(self, mfg_unlocker: bool) -> &'static [&'static str] {
+    pub fn allowed_fg_types(self, _mfg_unlocker: bool) -> &'static [&'static str] {
         if self.unrestricted {
             return &["auto", "dlss", "fsr", "fsr4"];
         }
         match self.tier {
-            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["auto", "dlss", "fsr"],
-            GpuTier::NvidiaRtx20_30 if mfg_unlocker => &["auto", "dlss", "fsr"],
-            GpuTier::AmdRx9000 => &["auto", "fsr", "fsr4"],
-            GpuTier::AmdRx500 => &["auto"],
-            GpuTier::NvidiaGtx | GpuTier::NvidiaRtx20_30 | GpuTier::AmdRx5000_7000
-            | GpuTier::AmdRdna35 | GpuTier::Other => &["auto", "fsr"],
+            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["dlss"],
+            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 => &["auto"],
+            GpuTier::AmdRx9000 => &["fsr", "fsr4"],
+            GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => &["fsr"],
+            GpuTier::Other => &["auto", "fsr"],
+        }
+    }
+
+    pub fn default_fg_type(self, _mfg_unlocker: bool) -> &'static str {
+        if self.unrestricted {
+            return "auto";
+        }
+        match self.tier {
+            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => "dlss",
+            GpuTier::AmdRx9000 => "fsr4",
+            GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => "fsr",
+            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 | GpuTier::Other => "auto",
         }
     }
 
@@ -1427,7 +1442,7 @@ impl GpuCaps {
         self.allowed_fg_types(mfg_unlocker).contains(&fg_type)
     }
 
-    pub fn max_framegen_x(self, fg_type: &str, mfg_unlocker: bool, force_rtx40_3x: bool) -> u32 {
+    pub fn max_framegen_x(self, fg_type: &str, _mfg_unlocker: bool, _force_rtx40_3x: bool) -> u32 {
         if self.unrestricted {
             return 6;
         }
@@ -1439,8 +1454,7 @@ impl GpuCaps {
         }
         match self.tier {
             GpuTier::NvidiaRtx50 => 6,
-            GpuTier::NvidiaRtx40 => if force_rtx40_3x { 3 } else { 2 },
-            GpuTier::NvidiaRtx20_30 if mfg_unlocker && fg_type == "dlss" => 3,
+            GpuTier::NvidiaRtx40 => 2,
             _ => self.max_fg_x.min(2),
         }
     }
@@ -1978,12 +1992,13 @@ fn limit_us() -> u32 {
     limit_us_for(fps.unwrap_or(0.0))
 }
 
+fn limit_follows_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+}
+
 fn limit_follows() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_FG_LIMIT_FPS") {
-        Ok(v) => v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"),
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| limit_follows_for(std::env::var("VICTORY_FG_LIMIT_FPS").ok().as_deref()))
 }
 
 mod follow_rules {
@@ -1999,8 +2014,19 @@ mod follow_rules {
     pub(super) const KEEP: f64 = 0.03;
     pub(super) const FASTEST_US: u32 = 16_667;
     pub(super) const SLOWEST_US: u32 = 100_000;
+    /// Mean per-frame `slReflexSleep` time above which Reflex is actively holding
+    /// the title thread back (proving spare GPU/CPU budget; never back off).
+    pub(super) const SLEEP_ACTIVE_US: u32 = 2_000;
     pub(super) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
     pub(super) const WINDOW_FRAMES: usize = 20;
+}
+
+/// Unthrottled frame work time: inter-present gap minus `slReflexSleep` time,
+/// floored by `gpu_active_us` (when PCL latency telemetry reports it) because
+/// GPU work overlaps the title thread's sleep under `VICTORY_THIN=1`.
+const fn unthrottled_work_us(gap_us: u32, sleep_us: u32, gpu_active_us: u32) -> u32 {
+    let cpu_unblocked = gap_us.saturating_sub(sleep_us);
+    if gpu_active_us > cpu_unblocked { gpu_active_us } else { cpu_unblocked }
 }
 
 /// Dynamic Reflex cap (`VICTORY_FG_LIMIT_FPS=auto`) following median rendered cadence.
@@ -2017,6 +2043,7 @@ struct Follow {
     last: Option<std::time::Instant>,
     from: Option<std::time::Instant>,
     gaps: Vec<u32>,
+    sleeps: Vec<u32>,
 }
 
 impl Follow {
@@ -2032,6 +2059,7 @@ impl Follow {
             last: None,
             from: None,
             gaps: Vec::new(),
+            sleeps: Vec::new(),
         }
     }
 
@@ -2039,10 +2067,12 @@ impl Follow {
         self.limit / shown.max(1)
     }
 
-    fn present(&mut self, now: std::time::Instant) -> Option<u32> {
+    fn present_sample(&mut self, now: std::time::Instant, sleep_us: u32, gpu_active_us: u32) -> Option<u32> {
         use follow_rules::*;
         if let Some(last) = self.last.replace(now) {
-            self.gaps.push(now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+            let gap_us = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.gaps.push(unthrottled_work_us(gap_us, sleep_us, gpu_active_us));
+            self.sleeps.push(sleep_us);
         }
         let from = *self.from.get_or_insert(now);
         if now.duration_since(from) < WINDOW || self.gaps.len() < WINDOW_FRAMES {
@@ -2050,23 +2080,37 @@ impl Follow {
         }
         self.from = Some(now);
         let mut gaps = std::mem::take(&mut self.gaps);
+        let sleeps = std::mem::take(&mut self.sleeps);
         gaps.sort_unstable();
         let median = gaps[gaps.len() / 2];
+        let avg_sleep_us = if sleeps.is_empty() {
+            0
+        } else {
+            (sleeps.iter().map(|&s| u64::from(s)).sum::<u64>() / sleeps.len() as u64)
+                .min(u64::from(u32::MAX)) as u32
+        };
         let before = self.limit;
-        self.next(median);
+        self.next_with_sleep(median, avg_sleep_us);
         (self.limit != before).then_some(self.limit)
     }
 
+    #[cfg(test)]
     fn next(&mut self, median: u32) {
+        self.next_with_sleep(median, 0);
+    }
+
+    fn next_with_sleep(&mut self, median: u32, avg_sleep_us: u32) {
         use follow_rules::*;
         let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
+        let slept = avg_sleep_us > SLEEP_ACTIVE_US;
         let settle = clamp(f64::from(median) * HEADROOM);
-        let far = self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        let far = (self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST)
+            || (slept && f64::from(self.limit) > f64::from(settle) * FAR_FROM_BEST);
         let mut new = self.limit;
         if self.limit == 0 {
             new = settle;
             (self.at_limit, self.probed) = (0, false);
-        } else if f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
+        } else if slept || f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
             let held = self.probed;
             if held && far {
                 self.climb += 1;
@@ -2075,11 +2119,12 @@ impl Follow {
             }
             self.probed = false;
             self.at_limit += 1;
-            self.hold = self.hold.saturating_sub(1);
+            self.hold = if slept && far { 0 } else { self.hold.saturating_sub(1) };
             let after = if held && far { 1 } else { PROBE_AFTER };
             if self.at_limit >= after && self.hold == 0 {
                 let step = (PROBE_STEP * f64::from(1u32 << self.climb.min(8))).min(PROBE_MOST);
-                new = clamp(f64::from(self.limit) * (1.0 - step));
+                let stepped = clamp(f64::from(self.limit) * (1.0 - step));
+                new = if slept && settle < self.limit { stepped.max(settle) } else { stepped };
                 (self.at_limit, self.probed) = (0, true);
             }
         } else {
@@ -2187,8 +2232,10 @@ fn call_reflex_sleep(functions: &Functions, token: *const abi::FrameToken) {
     let began = std::time::Instant::now();
     // SAFETY: `slReflexSleep` is thread-safe per sl_reflex.h for a live frame token.
     let _ = unsafe { sleep(token) };
+    let slept_us = began.elapsed().as_micros() as u64;
     REFLEX_SLEEP_COUNT.fetch_add(1, Relaxed);
-    REFLEX_SLEEP_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    REFLEX_SLEEP_US.fetch_add(slept_us, Relaxed);
+    FOLLOW_SLEEP_US.fetch_add(slept_us, Relaxed);
 }
 
 /// Called on the title thread at the start of simulation for `frame`: invokes
@@ -2234,14 +2281,16 @@ pub(crate) fn simulation_end(frame: u32) {
 
 /// Called right before the first host `ExecuteCommandLists` of a frame to
 /// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
-pub(crate) fn render_submit_begin() {
+/// `frame`: the title's frame the lists were submitted in, counted as
+/// `simulation_begin` counts it (`queue::presented() + 1` on the title's
+/// thread), so a frame id's markers belong to one title frame. Not read here:
+/// the line (`queue::behind`) runs a frame's submissions after the title has
+/// presented it, which otherwise took the next frame's id.
+pub(crate) fn render_submit_begin(frame: u64) {
     if !pcl_active() {
         return;
     }
-    // The title's frame being made, counted as `simulation_begin` counts it
-    // (`queue::presented`), so a frame id's markers are one title frame's:
-    // the host's presents run behind the title's with the relay.
-    let frame = (crate::queue::presented().wrapping_add(1) as u32).max(1);
+    let frame = (frame as u32).max(1);
     if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
         return;
     }
@@ -3844,7 +3893,7 @@ pub(crate) struct Presenting {
 /// frame generation runs on it (it does when a fresh 3D upscaling was
 /// submitted since the last present; fullscreen videos with no 3D upscaling
 /// already take the `else` branch).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Option<Presenting> {
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     let fg_ready = FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire);
     let reflex_ready = REFLEX_READY.load(Acquire);
     if !fg_ready && !reflex_ready {
@@ -3911,6 +3960,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     let mut snapshot = None;
     let mut kept = Vec::new();
     let mut recompose_ui = false;
+    let mut submitted_tag_code: Option<i32> = None;
     let rearm_off = if fg_active { FG_REARM_OFF.swap(false, Relaxed) } else { false };
     let mut calls = calls();
     let long_gap = calls.last_present.replace(began).is_some_and(|last| began.duration_since(last) >= FG_HISTORY_GAP);
@@ -3993,6 +4043,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
             // SAFETY: tags of live textures in the states they are in at the
             // present (the line of submissions sends the present after them).
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            submitted_tag_code = Some(code);
             if code != 0 {
                 once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
@@ -4058,6 +4109,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
         if limit_follows() { calls.follow.limit_for(wanted.max(2)) } else { limit_us() }
     } else {
         calls.follow = Follow::new();
+        FOLLOW_SLEEP_US.store(0, Relaxed);
         0
     };
     let desired_limit = if desired_reflex.enabled() { desired_limit } else { 0 };
@@ -4113,6 +4165,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
                 recompose_ui,
                 code,
                 result = abi::result_name(code),
+                requested_multiplier = wanted,
+                video,
+                submitted_tag_code,
+                rearm_off,
+                vram_paused,
                 "DLSS Frame Generation switched"
             );
             if pacer_logged_timeout && !pacer_timed_out {
@@ -4405,13 +4462,48 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
-            FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
+            static LAST_PRESENTED: AtomicU32 = AtomicU32::new(u32::MAX);
+            let presented = state.num_frames_actually_presented;
+            let prev_presented = LAST_PRESENTED.swap(presented, Relaxed);
+            if calls.framegen_on && prev_presented != u32::MAX && prev_presented != presented {
+                let foreground = {
+                    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        GetForegroundWindow, GetWindowThreadProcessId,
+                    };
+                    // SAFETY: Win32 window/process query with our own `pid` out-parameter.
+                    unsafe {
+                        let hwnd = GetForegroundWindow();
+                        let mut pid = 0u32;
+                        if !hwnd.is_null() {
+                            GetWindowThreadProcessId(hwnd, &mut pid);
+                        }
+                        pid == GetCurrentProcessId()
+                    }
+                };
+                tracing::info!(
+                    from = prev_presented,
+                    to = presented,
+                    wanted = calls.framegen_times,
+                    status = format_args!("{:#x}", state.status),
+                    vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    foreground,
+                    "DLSS Frame Generation multiplier changed"
+                );
+            }
+            FG_PER.store(u64::from(presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             let reflex_mode = ReflexMode::from_sl(calls.reflex_mode);
             if limit_follows() && reflex_mode.enabled() {
                 let shown = state.num_frames_actually_presented.max(1);
-                let updated = calls.follow.present(std::time::Instant::now());
+                let sleep_us = FOLLOW_SLEEP_US.swap(0, Relaxed).min(u64::from(u32::MAX)) as u32;
+                let gpu_active_us = if sleep_us > 0 {
+                    reflex_latency_report(&calls, reflex_mode).map_or(0, |(_, gpu)| gpu)
+                } else {
+                    0
+                };
+                let updated = calls.follow.present_sample(std::time::Instant::now(), sleep_us, gpu_active_us);
                 let target = calls.follow.limit_for(shown);
                 if (updated.is_some() || (target != 0 && shown != calls.follow.sent_shown)) && target != calls.reflex_limit_us {
                     sync_reflex(functions, &mut calls, reflex_mode, target);
@@ -4583,6 +4675,7 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
         calls.recompose_ui = false;
         calls.last_present = None;
         calls.follow = Follow::new();
+        FOLLOW_SLEEP_US.store(0, Relaxed);
         calls.reflex_limit_us = 0;
         FG_RESOURCES_MADE.store(false, Relaxed);
         FG_RELEASE_ATTEMPTED.store(false, Relaxed);
@@ -4639,6 +4732,7 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
     }
     REFLEX_SLEEP_COUNT.store(0, Relaxed);
     REFLEX_SLEEP_US.store(0, Relaxed);
+    FOLLOW_SLEEP_US.store(0, Relaxed);
     *lock(&SUBMITTED) = None;
     pending().clear();
     lock(&HUD_SUBMITTED).clear();
@@ -5368,49 +5462,65 @@ mod card_tests {
 
         let gtx = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce GTX 1660 SUPER");
         assert_eq!(gtx.tier, GpuTier::NvidiaGtx);
-        assert!(!gtx.dlss && gtx.fsr_upscale && gtx.can_fsr3_fg && !gtx.can_dlss_fg);
-        assert_eq!(gtx.allowed_fg_types(false), &["auto", "fsr"]);
-        assert_eq!(gtx.max_framegen_x("auto", false, false), 2);
+        assert!(!gtx.dlss && gtx.fsr_upscale && !gtx.can_fsr3_fg && !gtx.can_dlss_fg);
+        assert_eq!(gtx.allowed_fg_types(false), &["auto"]);
+        assert_eq!(gtx.default_fg_type(false), "auto");
+        assert_eq!(gtx.max_framegen_x("auto", false, false), 0);
 
-        let rtx30 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080");
-        assert_eq!(rtx30.tier, GpuTier::NvidiaRtx20_30);
-        assert!(rtx30.dlss && !rtx30.fsr_upscale && !rtx30.can_dlss_fg && rtx30.can_fsr3_fg);
-        assert_eq!(rtx30.allowed_fg_types(false), &["auto", "fsr"]);
-        assert_eq!(rtx30.allowed_fg_types(true), &["auto", "dlss", "fsr"]);
+        for name in ["NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 3080"] {
+            let rtx_old = GpuCaps::from_adapter(Some(0x10DE), name);
+            assert_eq!(rtx_old.tier, GpuTier::NvidiaRtx20_30, "{name}");
+            assert!(rtx_old.dlss && !rtx_old.fsr_upscale && !rtx_old.can_dlss_fg && !rtx_old.can_fsr3_fg);
+            assert_eq!(rtx_old.allowed_fg_types(false), &["auto"]);
+            assert_eq!(rtx_old.allowed_fg_types(true), &["auto"]);
+            assert_eq!(rtx_old.default_fg_type(false), "auto");
+            assert_eq!(rtx_old.max_framegen_x("auto", false, false), 0);
+            assert_eq!(rtx_old.max_framegen_x("dlss", true, false), 0);
+        }
 
         let rtx40 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080");
         assert_eq!(rtx40.tier, GpuTier::NvidiaRtx40);
-        assert!(rtx40.dlss && !rtx40.fsr_upscale && rtx40.can_dlss_fg);
-        assert_eq!(rtx40.allowed_fg_types(false), &["auto", "dlss", "fsr"]);
+        assert!(rtx40.dlss && !rtx40.fsr_upscale && rtx40.can_dlss_fg && !rtx40.can_fsr3_fg);
+        assert_eq!(rtx40.allowed_fg_types(false), &["dlss"]);
+        assert_eq!(rtx40.default_fg_type(false), "dlss");
         assert_eq!(rtx40.max_framegen_x("dlss", false, false), 2);
-        assert_eq!(rtx40.max_framegen_x("dlss", false, true), 3);
+        assert_eq!(rtx40.max_framegen_x("dlss", false, true), 2);
 
         let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(rtx50.tier, GpuTier::NvidiaRtx50);
-        assert!(rtx50.dlss && !rtx50.fsr_upscale && rtx50.can_dlss_fg);
-        assert_eq!(rtx50.allowed_fg_types(false), &["auto", "dlss", "fsr"]);
+        assert!(rtx50.dlss && !rtx50.fsr_upscale && rtx50.can_dlss_fg && !rtx50.can_fsr3_fg);
+        assert_eq!(rtx50.allowed_fg_types(false), &["dlss"]);
+        assert_eq!(rtx50.default_fg_type(false), "dlss");
         assert_eq!(rtx50.max_framegen_x("dlss", false, false), 6);
-        assert_eq!(rtx50.max_framegen_x("fsr", false, false), 2);
 
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
         assert_eq!(rx580.tier, GpuTier::AmdRx500);
         assert!(!rx580.dlss && rx580.fsr_upscale && !rx580.can_fsr3_fg && !rx580.can_fsr4_fg);
         assert_eq!(rx580.allowed_fg_types(false), &["auto"]);
+        assert_eq!(rx580.default_fg_type(false), "auto");
         assert_eq!(rx580.max_framegen_x("auto", false, false), 0);
 
         for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 6800", "AMD Radeon RX 7900 XTX"] {
             let rdna = GpuCaps::from_adapter(Some(0x1002), name);
             assert_eq!(rdna.tier, GpuTier::AmdRx5000_7000, "{name}");
             assert!(!rdna.dlss && rdna.fsr_upscale && rdna.can_fsr3_fg && !rdna.can_fsr4_fg);
-            assert_eq!(rdna.allowed_fg_types(false), &["auto", "fsr"]);
+            assert_eq!(rdna.allowed_fg_types(false), &["fsr"]);
+            assert_eq!(rdna.default_fg_type(false), "fsr");
             assert_eq!(rdna.max_framegen_x("fsr", false, false), 2);
         }
 
         let rx9070 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT");
         assert_eq!(rx9070.tier, GpuTier::AmdRx9000);
         assert!(!rx9070.dlss && rx9070.fsr_upscale && rx9070.can_fsr3_fg && rx9070.can_fsr4_fg);
-        assert_eq!(rx9070.allowed_fg_types(false), &["auto", "fsr", "fsr4"]);
+        assert_eq!(rx9070.allowed_fg_types(false), &["fsr", "fsr4"]);
+        assert_eq!(rx9070.default_fg_type(false), "fsr4");
         assert_eq!(rx9070.max_framegen_x("fsr4", false, false), 2);
+
+        let arc = GpuCaps::from_adapter(Some(0x8086), "Intel(R) Arc(TM) A770 Graphics");
+        assert_eq!(arc.tier, GpuTier::Other);
+        assert_eq!(arc.allowed_fg_types(false), &["auto", "fsr"]);
+        assert_eq!(arc.default_fg_type(false), "auto");
+        assert_eq!(arc.max_framegen_x("fsr", false, false), 2);
     }
 
     #[test]
@@ -5421,7 +5531,8 @@ mod card_tests {
             let caps = GpuCaps::from_adapter(Some(0x1002), name);
             assert_eq!(caps.tier, GpuTier::AmdRdna35);
             assert!(caps.fsr_upscale && caps.can_fsr3_fg && !caps.can_fsr4_fg);
-            assert_eq!(caps.allowed_fg_types(false), &["auto", "fsr"]);
+            assert_eq!(caps.allowed_fg_types(false), &["fsr"]);
+            assert_eq!(caps.default_fg_type(false), "fsr");
             assert_eq!(caps.max_framegen_x("fsr", false, false), 2);
         }
     }
@@ -5440,6 +5551,65 @@ mod card_tests {
         f.next(42_000);
         assert_eq!(f.limit, 44_520);
         assert_eq!(f.hold, BACKOFF);
+    }
+
+    #[test]
+    fn fg_follow_is_opt_in_and_recovers_from_loading_hitch_with_sleep_overshoot() {
+        use super::{Follow, follow_rules::*, limit_follows_for, unthrottled_work_us};
+        use std::time::{Duration, Instant};
+
+        assert!(!limit_follows_for(None));
+        assert!(!limit_follows_for(Some("")));
+        assert!(!limit_follows_for(Some("0")));
+        assert!(!limit_follows_for(Some("60")));
+        assert!(limit_follows_for(Some("auto")));
+        assert!(limit_follows_for(Some(" AUTO ")));
+
+        // Pipelined frame: title thread slept 83.53 ms while GPU took 34.34 ms in parallel.
+        assert_eq!(unthrottled_work_us(87_400, 83_530, 34_340), 34_340);
+        // Without PCL GPU telemetry, subtracts sleep from raw gap.
+        assert_eq!(unthrottled_work_us(87_400, 53_400, 0), 34_000);
+
+        // Simulate an 85 ms loading hitch, then steady 34 ms GPU work with 4 ms OS sleep overshoot.
+        let mut f = Follow::new();
+        let mut now = Instant::now();
+        f.present_sample(now, 0, 0);
+        for _ in 0..30 {
+            now += Duration::from_micros(85_000);
+            f.present_sample(now, 0, 85_000);
+        }
+        assert_eq!(f.limit, 90_100, "initial window reflects loading hitch");
+
+        for _window in 0..8 {
+            let cap = f.limit;
+            // Reflex sleeps almost the entire gap plus 4 ms OS overshoot, just like the RT log.
+            let gap = cap + 4_000;
+            let sleep = gap.saturating_sub(4_000);
+            let step = Duration::from_micros(u64::from(gap));
+            let frames = ((WINDOW.as_micros() as u32) / gap + 2).max(WINDOW_FRAMES as u32);
+            for _ in 0..frames {
+                now += step;
+                f.present_sample(now, sleep, 34_000);
+            }
+        }
+        assert!(
+            f.limit <= 37_500 && f.limit >= 35_000,
+            "expected prompt recovery to ~36_040 us, got {} us",
+            f.limit
+        );
+        assert!(
+            f.limit_for(2) <= 18_750,
+            "expected 2x FG frame_limit_us ~18_020, got {}",
+            f.limit_for(2)
+        );
+
+        // Even if raw median exceeded limit * AT_LIMIT, active Reflex sleep never backs off upward.
+        let mut g = Follow::new();
+        g.next_with_sleep(81_450, 0);
+        let initial = g.limit;
+        g.next_with_sleep(87_400, 83_530);
+        assert!(g.limit <= initial, "active sleep must never ratchet limit slower");
+        assert_eq!(g.hold, 0);
     }
 }
 

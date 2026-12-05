@@ -52,6 +52,8 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 pub mod write_sites;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod vi_patch;
 #[cfg(windows)]
 mod windows;
 

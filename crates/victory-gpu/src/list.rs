@@ -388,20 +388,40 @@ pub(crate) fn idle() -> (usize, u64) {
 /// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
+    let _ = trim_idle_bounded(now, crate::sweeping::Deadline::unbounded());
+}
+
+/// Bounded version of [`trim_idle`] that releases at most a small batch of idle
+/// lists before re-checking `deadline`, keeping `Part::Light` under the sweep budget.
+#[cfg(windows)]
+pub(crate) fn trim_idle_bounded(now: u64, deadline: crate::sweeping::Deadline) -> bool {
     const WARM: usize = 16;
     const REST_MS: u64 = 2_000;
-    let retired = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        // Share the upstream age calculation; pressure adds a warm reserve.
-        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
-            .min(idle.0.len().saturating_sub(WARM));
-        let retired: Vec<Idle> = idle.0.drain(..n).collect();
-        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
-        retired
-    };
-    TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    // Releasing D3D12 objects and returning scratch must not hold the pool lock.
-    drop(retired);
+    const CHUNK: usize = 8;
+    let mut did = false;
+    loop {
+        let retired = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            // Share the upstream age calculation; pressure adds a warm reserve.
+            let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
+                .min(idle.0.len().saturating_sub(WARM))
+                .min(CHUNK);
+            if n == 0 {
+                break;
+            }
+            let retired: Vec<Idle> = idle.0.drain(..n).collect();
+            idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
+            retired
+        };
+        did = true;
+        TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        // Releasing D3D12 objects and returning scratch must not hold the pool lock.
+        drop(retired);
+        if deadline.expired() {
+            break;
+        }
+    }
+    did
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -3699,19 +3719,24 @@ impl Noted {
     }
 }
 
-/// `SetPixelShaderDepthForceZOrderX(ForceOrder)` (0x248, newer lists
-/// 0x258). The host has no such switch, so it is not
-/// applied; each value the title sets is logged once, to show whether it
-/// forces the order at all. Which value a list starts with is not
-/// known, so both are logged.
-// shortcut: not applied.
+/// `SetPixelShaderDepthForceZOrderX(BOOL ForceOrder)` (0x248, newer lists
+/// 0x258): `0` (`FALSE`) is the default automatic Z-order; non-zero (`TRUE`)
+/// forces Z-order from the pixel shader's compiled directive (`LATE_Z`,
+/// `EARLY_Z_THEN_LATE_Z`, `RE_Z`, `EARLY_Z_THEN_RE_Z`). Host D3D12 already
+/// honours early-Z directives via `VICTORY_EARLY_DEPTH=1` and has no dynamic
+/// command-list toggle for `RE_Z` pre-testing.
+// shortcut: dynamic `RE_Z` pre-test override is not applied on PC D3D12.
 extern "system" fn depth_force_z_order_x(_: This, force: i32) {
     static NOTED: Noted = Noted::new();
     if NOTED.first(force as u32 as u64) {
-        tracing::warn!(
-            force,
-            "SetPixelShaderDepthForceZOrderX: a depth order the host does not apply"
-        );
+        if force == 0 {
+            tracing::debug!(force, "SetPixelShaderDepthForceZOrderX: default automatic Z-order");
+        } else {
+            tracing::info!(
+                force,
+                "SetPixelShaderDepthForceZOrderX: shader-forced Z-order noted (early-Z via VICTORY_EARLY_DEPTH; dynamic RE_Z not toggled)"
+            );
+        }
     }
 }
 

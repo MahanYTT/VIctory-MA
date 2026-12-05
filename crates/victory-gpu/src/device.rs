@@ -736,8 +736,12 @@ fn dump_description(slot: usize, calls: u32, desc: *const u8) {
 /// what parsing made of it. With `VICTORY_LOOSE_PIPELINES=1`, a 0x218 call
 /// whose parts make an FSPX program (`victory_shader::loose_compute`) gets
 /// a compute pipeline from that container.
-/// shortcut: graphics pipelines are not made (the register block and input
-/// layout are not decoded), nor compute ones by default: those calls fail
+/// shortcut: graphics pipelines (`0x1c8`) are not made: the console SDK defines
+/// `D3D12XBOX_DESERIALIZE_GRAPHICS_PIPELINE_STATE` (`pRootSignature`, opaque
+/// `pPacket`/`pMetaData`, and 7 stage pairs `PS, VS, GS, ES, HS, LS, FS`),
+/// leaving the internal register order inside `pPacket` and `pMetaData` opaque.
+/// Compute pipelines (`0x218`) also default to `E_NOTIMPL` so the title's `0x1f0`
+/// container fallback runs (`VICTORY_DESERIALIZE_COMPUTE=selective` or `=1` opts in).
 /// as they always did, with `out` null. Answering `S_OK` without making
 /// the pipeline would hand the title whatever its stack held as an object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2481,6 +2481,10 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+        // Per the console runtime spec for `OMSetSampleMaskX`, binding a graphics
+        // PSO resets the 2x2 quad sample mask back to the PSO's own sample mask
+        // (and binding a compute PSO must be followed by a graphics PSO before any draw).
+        self.sample_mask = None;
     }
 
     /// The title bound `pipeline`, one of a mirror's view's, in its frame
@@ -5162,7 +5166,7 @@ impl State {
                         continue;
                     }
                     let n = if first_upload.is_some() { HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
-                    if n == 1 || n > 0 && n.is_multiple_of(250) {
+                    if n.is_power_of_two() {
                         tracing::info!(
                             so_far = n,
                             slot = index,
@@ -5172,7 +5176,7 @@ impl State {
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(500) {
+                    if n.is_power_of_two() {
                         tracing::info!(
                             so_far = n,
                             slot = index,
@@ -10229,6 +10233,23 @@ mod zero_alloc_tests {
         state.reset(mask);
         assert!(state.title_frame() < now + 1000);
         assert_eq!(state.mirror_mask, None);
+    }
+
+    #[test]
+    fn sample_mask_decodes_quad_checkerboard_and_resets_on_set_pipeline() {
+        use crate::object::This;
+        let mut state = super::State::default();
+        assert_eq!(state.pixel_mask(), None);
+        // 16 bits per pixel in a 2x2 quad: (1,0) and (0,1) enabled, (0,0) and (1,1) off.
+        state.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!(state.pixel_mask(), Some(0b0110));
+        state.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!(state.pixel_mask(), Some(0b1001));
+        state.set_pipeline(0x2000 as This);
+        assert_eq!(state.sample_mask, None);
+        assert_eq!(state.pixel_mask(), None);
+        state.set_sample_mask(u64::MAX);
+        assert_eq!(state.pixel_mask(), None);
     }
 
     #[test]

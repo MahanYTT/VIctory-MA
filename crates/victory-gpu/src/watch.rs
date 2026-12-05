@@ -2688,6 +2688,20 @@ impl Bits {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+/// Lock-free mirrors of `Guards::clean` and `Guards::held` updated under the
+/// guards' lock whenever those sets change, enabling lock-free `publish_ranges`
+/// (upstream 27422024).
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
+/// Whether `publish_ranges` uses lock-free `CLEAN_BITS`/`HELD_BITS` to skip
+/// locking `GUARDS` when nothing needs publishing, skips already-published
+/// words under the lock, and `guard()` uses word-level `absent & !held`
+/// (`VICTORY_FAST_PUBLISH=0` disables).
+fn fast_publish() -> bool {
+    crate::toggled!("VICTORY_FAST_PUBLISH")
+}
+
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
 /// again. Who finds none set has no guard to open and need not wait for the
@@ -3162,11 +3176,37 @@ fn publish_ranges(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
     }
+    // Lock-free fast-skip when every clean/held block in `ranges` is already
+    // published (or blocked by `BESIDE`/`OPENING`/`TOLD`). Actually flipping
+    // `PUBLISHED` from 0 -> 1 MUST happen under `GUARDS` so a concurrent
+    // `published()` check can never observe a speculative `PUBLISHED=1` racing
+    // against `title_memory_remapped`.
+    if fast_publish() {
+        let mut any_due = false;
+        'scan: for &(first, last) in ranges {
+            for word in first / 64..last.div_ceil(64) {
+                let mask = in_word(word * 64, first, last);
+                let ok = (CLEAN_BITS.word(word) | HELD_BITS.word(word))
+                    & !PUBLISHED.word(word)
+                    & !BESIDE.word(word)
+                    & !OPENING.word(word)
+                    & !TOLD.word(word)
+                    & mask;
+                if ok != 0 {
+                    any_due = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !any_due {
+            return;
+        }
+    }
     let g = guards();
     for &(first, last) in ranges {
         for word in first / 64..last.div_ceil(64) {
             let mask = in_word(word * 64, first, last);
-            let ok = (g.clean.word(word) | g.held.word(word)) & mask;
+            let ok = (g.clean.word(word) | g.held.word(word)) & !PUBLISHED.word(word) & mask;
             for bit in BitsOf(ok) {
                 let page = word * 64 + bit;
                 if !unsettled(page, page + 1) {
@@ -3483,6 +3523,7 @@ struct Blocks {
     flat: Vec<Option<Box<[u64; Blocks::WORDS]>>>,
     high: BTreeMap<usize, Box<[u64; Blocks::WORDS]>>,
     count: usize,
+    mirror: Option<&'static Bits>,
 }
 
 impl Blocks {
@@ -3491,7 +3532,11 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks { flat: Vec::new(), high: BTreeMap::new(), count: 0 }
+        Blocks { flat: Vec::new(), high: BTreeMap::new(), count: 0, mirror: None }
+    }
+
+    const fn new_mirrored(mirror: &'static Bits) -> Blocks {
+        Blocks { flat: Vec::new(), high: BTreeMap::new(), count: 0, mirror: Some(mirror) }
     }
 
     fn piece(&self, piece: usize) -> Option<&[u64; Blocks::WORDS]> {
@@ -3539,6 +3584,9 @@ impl Blocks {
         *word |= bit;
         if added {
             self.count += 1;
+            if let Some(m) = self.mirror {
+                m.set(block);
+            }
         }
         added
     }
@@ -3554,6 +3602,12 @@ impl Blocks {
         *word &= !bit;
         if removed {
             self.count -= 1;
+            if let Some(m) = self.mirror {
+                m.clear(block);
+                if !(CLEAN_BITS.any(block, block + 1) || HELD_BITS.any(block, block + 1)) {
+                    PUBLISHED.clear(block);
+                }
+            }
         }
         removed
     }
@@ -3561,6 +3615,7 @@ impl Blocks {
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
         let mut block = blocks.start;
         let last = blocks.end;
+        let mirror = self.mirror;
         while block < last {
             let piece_idx = block / Blocks::IN_PIECE;
             let base = piece_idx * Blocks::IN_PIECE;
@@ -3569,13 +3624,19 @@ impl Blocks {
             let mut added = 0usize;
             while block < piece_end {
                 let word_start = block / 64 * 64;
+                let next_block = word_start.saturating_add(64).min(piece_end);
                 let mask = in_word(word_start, block, piece_end);
                 let w = &mut piece[(word_start - base) / 64];
                 let old = *w;
                 let new = old | mask;
                 *w = new;
-                added += (new.count_ones() - old.count_ones()) as usize;
-                block = word_start.saturating_add(64).min(piece_end);
+                if new != old {
+                    added += (new.count_ones() - old.count_ones()) as usize;
+                    if let Some(m) = mirror {
+                        m.set_all(block, next_block);
+                    }
+                }
+                block = next_block;
             }
             self.count += added;
         }
@@ -3584,6 +3645,7 @@ impl Blocks {
     fn remove_all(&mut self, blocks: std::ops::Range<usize>) {
         let mut block = blocks.start;
         let last = blocks.end;
+        let mirror = self.mirror;
         while block < last {
             let piece_idx = block / Blocks::IN_PIECE;
             let base = piece_idx * Blocks::IN_PIECE;
@@ -3595,13 +3657,25 @@ impl Blocks {
             let mut removed = 0usize;
             while block < piece_end {
                 let word_start = block / 64 * 64;
+                let next_block = word_start.saturating_add(64).min(piece_end);
                 let mask = in_word(word_start, block, piece_end);
                 let w = &mut piece[(word_start - base) / 64];
                 let old = *w;
                 let new = old & !mask;
                 *w = new;
-                removed += (old.count_ones() - new.count_ones()) as usize;
-                block = word_start.saturating_add(64).min(piece_end);
+                let cleared = old & mask;
+                if cleared != 0 {
+                    removed += cleared.count_ones() as usize;
+                    if let Some(m) = mirror {
+                        m.clear_all(block, next_block);
+                        let word_idx = word_start / 64;
+                        let neither = cleared & !(CLEAN_BITS.word(word_idx) | HELD_BITS.word(word_idx));
+                        for bit in BitsOf(neither) {
+                            PUBLISHED.clear(word_start + bit);
+                        }
+                    }
+                }
+                block = next_block;
             }
             self.count -= removed;
         }
@@ -3891,9 +3965,9 @@ impl Guards {
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
     soft: Blocks::new(),
-    clean: Blocks::new(),
+    clean: Blocks::new_mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::new_mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
@@ -4236,7 +4310,18 @@ fn guard_locked(
         }
         return (g, written);
     }
-    let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+    let unsure: Vec<usize> = if fast_publish() {
+        let mut out = Vec::new();
+        for word in first / 64..last.div_ceil(64) {
+            let bits = (g.absent.word(word) & !g.held.word(word)) & in_word(word * 64, first, last);
+            for bit in BitsOf(bits) {
+                out.push(word * 64 + bit);
+            }
+        }
+        out
+    } else {
+        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+    };
     let mut came: Vec<(usize, bool)> = Vec::new();
     if !unsure.is_empty() {
         drop(g);

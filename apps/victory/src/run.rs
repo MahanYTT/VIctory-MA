@@ -427,6 +427,26 @@ pub fn run(
     }
     let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = victory_hle::streamline::init(&asked);
+    if execute
+        && (std::env::var("VICTORY_HW_RT").as_deref() == Ok("1")
+            || std::env::var("VICTORY_BVH_BUILDER").as_deref() == Ok("1"))
+        && victory_hle::streamline::adapter_name()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("nvidia"))
+    {
+        let exe_name = crate::nvprofile::running_exe();
+        let heap_status = crate::nvprofile::probe(std::slice::from_ref(&exe_name));
+        if let Some(warn) = crate::nvprofile::rt_warning(&heap_status, &exe_name) {
+            println!("nv-profile     WARNING: {warn}");
+        } else if let crate::nvprofile::HeapStatus::Set { ref profile, mb, .. } = heap_status {
+            println!("nv-profile     shader heap {mb} MiB (0x001ABC0F, profile '{profile}', exe '{exe_name}')");
+        }
+        if std::env::var_os("VICTORY_MENU_NV_HEAP").is_none()
+            && let Some(label) = crate::nvprofile::menu_label(&heap_status)
+        {
+            // SAFETY: still single-threaded startup before spawning title threads.
+            unsafe { std::env::set_var("VICTORY_MENU_NV_HEAP", label) };
+        }
+    }
     if s_larger && !available.dlss {
         // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
         asked.mode = mode_asked;
@@ -897,6 +917,27 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        // No vignette when aiming or moving fast (VICTORY_NO_AIM_VIGNETTE=1), no
+        // lens flare (VICTORY_NO_LENS_FLARE=1).
+        {
+            use victory_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+            type Apply = unsafe fn(usize, usize) -> Patched;
+            let asked: [(&str, &str, Apply); 2] = [
+                ("VICTORY_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+                ("VICTORY_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+            ];
+            for (name, what, apply) in asked {
+                if std::env::var(name).as_deref() != Ok("1") {
+                    continue;
+                }
+                // SAFETY: the image stays mapped, and nothing of it has run yet.
+                match unsafe { apply(image.base(), size) } {
+                    Patched::Done => println!("title patch    {what} ({name}=1)"),
+                    Patched::Differs => println!("title patch    {name} left out: the title's bytes are not the ones expected (another build?)"),
+                    Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+                }
+            }
+        }
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

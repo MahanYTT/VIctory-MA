@@ -22,8 +22,43 @@ const AT_ONCE: usize = 40;
 const AT_ONCE_USED: usize = 160;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
-/// Retries when a warm worker fails to start or exits before starting any pipeline.
-const WORKER_START_RETRIES: usize = 3;
+/// Retries when a warm worker fails to start, loses the D3D12 device, or exits
+/// before starting any pipeline.
+const WORKER_START_RETRIES: usize = 6;
+/// Distinct exit code returned by a `warm --these` child worker when the host
+/// D3D12 device is unavailable or removed (`0x887A0005` / `0x887A0020`), so the
+/// parent retries after WDDM TDR recovery instead of silently marking pipelines
+/// as absent (`"have no host pipeline"`) or poisoning `warm-bad.txt`.
+const DEVICE_LOST_EXIT: i32 = 86;
+/// Maximum default concurrent `warm` child processes on AMD Radeon GPUs
+/// (`0x1002`): 18 simultaneous `ID3D12Device` processes on an i7-14700K +
+/// RX 9070 XT triggered 1,512 `0x887A0005`/`0x887A0020` driver resets and 23
+/// `0xc0000005` compiler crashes (2026-12-05), whereas a single device with
+/// threads succeeded 5,121/5,122. `--jobs` or `VICTORY_WARM_JOBS` overrides.
+const AMD_DEFAULT_WARM_JOBS: usize = 4;
+
+fn default_warm_jobs(cores: usize, is_amd: bool, total_ram_bytes: Option<u64>) -> usize {
+    let mut jobs = (cores * 2 / 3).max(1);
+    if is_amd {
+        jobs = jobs.min(AMD_DEFAULT_WARM_JOBS);
+    }
+    if let Some(ram) = total_ram_bytes.filter(|&r| r > 0) {
+        if ram <= (18 << 30) {
+            jobs = jobs.min(3);
+        } else if ram <= (26 << 30) {
+            jobs = jobs.min(6);
+        }
+    }
+    jobs.max(1)
+}
+
+fn default_library_workers(cores: usize, total_ram_bytes: Option<u64>) -> usize {
+    let mut workers = (cores * 2 / 3).max(1);
+    if total_ram_bytes.is_some_and(|r| r > 0 && r <= (18 << 30)) {
+        workers = workers.min(4);
+    }
+    workers.max(1)
+}
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -239,7 +274,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
         );
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let is_amd = matches!(
+        victory_hle::streamline::GpuCaps::detect().tier,
+        victory_hle::streamline::GpuTier::AmdRx9000
+            | victory_hle::streamline::GpuTier::AmdRx5000_7000
+            | victory_hle::streamline::GpuTier::AmdRdna35
+            | victory_hle::streamline::GpuTier::AmdRx500
+    );
+    let total_ram = victory_hle::streamline::ram_and_page_files().map(|(ram, _)| ram);
+    let env_jobs = std::env::var("VICTORY_WARM_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let jobs = jobs
+        .or(env_jobs)
+        .unwrap_or_else(|| default_warm_jobs(cores, is_amd, total_ram))
+        .max(1);
     let naming = Instant::now();
     let names = known::names(&dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
@@ -274,6 +321,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
         let chunks: Vec<&[usize]> = todo.chunks(batch).collect();
         let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let answered = Mutex::new(HashSet::<usize>::new());
+        let saw_device_lost = AtomicBool::new(false);
         let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -325,6 +373,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
                             rest = &rest[outcome.made.min(rest.len())..];
                             match (outcome.ended, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
+                                    if outcome.device_lost {
+                                        saw_device_lost.store(true, Ordering::Relaxed);
+                                        start_retries += 1;
+                                        if start_retries <= WORKER_START_RETRIES {
+                                            std::thread::sleep(Duration::from_millis(
+                                                500 * start_retries as u64,
+                                            ));
+                                            continue;
+                                        }
+                                        println!("warm worker paused at pipeline {n}: host GPU device removed/resetting (will retry next round)");
+                                        break;
+                                    }
                                     if outcome.started != Some(n) {
                                         start_retries += 1;
                                         if start_retries <= WORKER_START_RETRIES {
@@ -360,11 +420,16 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
             }
             break;
         }
-        if todo.len() == before || round == ROUNDS {
+        if (todo.len() == before && !saw_device_lost.load(Ordering::Relaxed)) || round == ROUNDS {
             println!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len());
             break;
         }
-        println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
+        if saw_device_lost.load(Ordering::Relaxed) {
+            println!("host GPU device reset during warming; pausing 2 s before round {} of {ROUNDS} ({} remaining)", round + 1, todo.len());
+            std::thread::sleep(Duration::from_secs(2));
+        } else {
+            println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
+        }
     }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
@@ -388,6 +453,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, w
         }
     }
     set_console_title("VIctory-MA");
+    if !todo.is_empty() {
+        anyhow::bail!(
+            "{} pipelines were not warmed (host GPU device removed or workers ended early); keeping progress so the next launch resumes",
+            todo.len()
+        );
+    }
     Ok(())
 }
 
@@ -553,7 +624,9 @@ fn fill_library(
 }
 
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
-    let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let total_ram = victory_hle::streamline::ram_and_page_files().map(|(ram, _)| ram);
+    let requested = jobs.unwrap_or_else(|| default_library_workers(cores, total_ram));
     requested.max(1).min(pipelines)
 }
 
@@ -770,6 +843,9 @@ struct ChildOutcome {
     made: usize,
     /// The pipeline the worker reported entering (`at <n>`) without finishing, if any.
     started: Option<usize>,
+    /// True when the worker exited with [`DEVICE_LOST_EXIT`] because the host
+    /// D3D12 device was unavailable or removed (`0x887A0005` / `0x887A0020`).
+    device_lost: bool,
     ended: Option<String>,
 }
 
@@ -849,6 +925,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> ChildOutcom
             return ChildOutcome {
                 made: 0,
                 started: None,
+                device_lost: false,
                 ended: Some(format!("could not start worker: {e}")),
             };
         }
@@ -859,6 +936,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> ChildOutcom
         return ChildOutcome {
             made: 0,
             started: None,
+            device_lost: false,
             ended: Some("worker stdout unavailable".to_owned()),
         };
     };
@@ -898,17 +976,22 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> ChildOutcom
         return ChildOutcome {
             made: these.len(),
             started: None,
+            device_lost: false,
             ended: None,
         };
     }
+    let device_lost = status.as_ref().is_ok_and(|s| s.code() == Some(DEVICE_LOST_EXIT));
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
+    } else if device_lost {
+        "host D3D12 device unavailable or removed".to_owned()
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
     ChildOutcome {
         made,
         started,
+        device_lost,
         ended: Some(why),
     }
 }
@@ -922,8 +1005,15 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // of recompiling in the driver. The child exits without saving; `fill_library`
     // in the parent writes any newly compiled pipelines.
     victory_hle::known_pipelines::use_library(cfg.cache_subdir("shaders")?);
+    if !known::host_device_healthy() {
+        std::process::exit(DEVICE_LOST_EXIT);
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
+        if matches!(came, Some((_, false))) && !known::host_device_healthy() {
+            let _ = out.flush();
+            std::process::exit(DEVICE_LOST_EXIT);
+        }
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -1006,6 +1096,21 @@ mod tests {
         assert!(saves.load(Ordering::Relaxed) >= 2);
         let none = AtomicUsize::new(0);
         super::save_in_chunks(&none, Duration::from_millis(1), || panic!("no workers, no save"));
+    }
+
+    #[test]
+    fn warm_jobs_cap_amd_devices_and_low_ram_systems() {
+        const GB: u64 = 1 << 30;
+        // High-RAM NVIDIA keeps 2/3 logical cores.
+        assert_eq!(default_warm_jobs(28, false, Some(64 * GB)), 18);
+        // AMD Radeon caps simultaneous child D3D12 device processes to avoid 0x887A0020 resets.
+        assert_eq!(default_warm_jobs(28, true, Some(64 * GB)), AMD_DEFAULT_WARM_JOBS);
+        // 16 GB RAM caps both child processes (3) and library threads (4) to avoid swap storms.
+        assert_eq!(default_warm_jobs(16, false, Some(16 * GB)), 3);
+        assert_eq!(default_warm_jobs(16, true, Some(16 * GB)), 3);
+        assert_eq!(default_warm_jobs(16, false, Some(24 * GB)), 6);
+        assert_eq!(default_library_workers(16, Some(16 * GB)), 4);
+        assert_eq!(default_library_workers(28, Some(64 * GB)), 18);
     }
 
     /// A pipeline that ended a process stays out under the fingerprint it did

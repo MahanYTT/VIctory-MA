@@ -111,8 +111,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 53] = [
+const KEYED: [&str; 55] = [
     "VICTORY_EXACT64",
+    "VICTORY_HWRT_MIN_T",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -165,6 +166,7 @@ const KEYED: [&str; 53] = [
     "VICTORY_LEGACY_FINITE",
     "VICTORY_MOVREL_WATERFALL",
     "VICTORY_LICM_CBUF",
+    "VICTORY_MESH_COUNTS",
 ];
 
 /// Translation-affecting switches keyed outside [`KEYED`] in [`build`] / `host_settings`.
@@ -443,9 +445,50 @@ fn variant_key(
     key
 }
 
+/// The PostFX effects left out of the translations: `VICTORY_NO_VIGNETTE=1`,
+/// `VICTORY_NO_SCREEN_OVERLAY=1`, `VICTORY_NO_SCREEN_GRADIENT=1`,
+/// `VICTORY_NO_DOF=1` (`victory_shader::emit::Strips`).
+fn postfx_asked() -> victory_shader::emit::Strips {
+    static ASKED: OnceLock<victory_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = victory_shader::emit::Strips {
+            vignette: on("VICTORY_NO_VIGNETTE"),
+            overlay: on("VICTORY_NO_SCREEN_OVERLAY"),
+            gradient: on("VICTORY_NO_SCREEN_GRADIENT"),
+            dof: on("VICTORY_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// The key of a program translated without some of its effects: apart from
+/// the plain one, which stays as it was. No other shader's key changes.
+fn postfx_key(key: [u8; 32], strips: victory_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.overlay), u8::from(strips.gradient)]);
+    // (only when set, so the keys made before it stay as they were)
+    if strips.dof {
+        hasher.update(b"dof");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use victory_shader::emit;
+    let strips = emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::debug!(?strips, "a program translated without PostFX effects");
+    }
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -456,7 +499,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -472,7 +515,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1257,6 +1300,8 @@ mod tests {
             "VICTORY_REF_PS",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            // (a ray query test's: where a console program is)
+            "VICTORY_HWRT_SHADER",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
@@ -1355,5 +1400,21 @@ mod tests {
         if cfg!(feature = "diagnostics") {
             assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_SHADER_LOOP_LIMIT", "77")]));
         }
+    }
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        use victory_shader::emit::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+        ];
+        assert!(keys[..3].iter().all(|&k| k != keys[3] && k != [7; 32]));
+        assert!(keys.iter().all(|&k| k != [7; 32]));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
     }
 }

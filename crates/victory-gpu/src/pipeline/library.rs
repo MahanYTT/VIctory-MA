@@ -1035,7 +1035,7 @@ pub(crate) fn pipeline(
                 // `pipeline::make::Pending` will retry once memory pressure subsides.
                 crate::memguard::refuse_compile(
                     name,
-                    crate::memguard::Verdict::Commit,
+                    crate::memguard::Verdict::DriverOom,
                     crate::memguard::figures_now(),
                 );
             }
@@ -1122,8 +1122,13 @@ pub(crate) fn pipeline(
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
+        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+            format!("not in library or variant changed ({refused})")
+        } else {
+            format!("the library did not load it: {refused}")
+        };
         format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
+            "pipeline library: made {label} in {:.1} ms ({why})",
             began.elapsed().as_secs_f64() * 1e3
         )
     });

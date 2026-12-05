@@ -153,6 +153,10 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 const REPO: &str = "GITHUB.COM/MAHANYTT/VICTORY-MA";
 const ADAPTER: &str = "VICTORY_ADAPTER";
+/// Unified ray-tracing selector; saved as `VICTORY_HW_RT` / `VICTORY_BVH_BUILDER`.
+const RT: &str = "VICTORY_MENU_RT";
+/// Read-only NVIDIA driver shader-heap (`0x001ABC0F`) status set at startup.
+const NV_HEAP: &str = "VICTORY_MENU_NV_HEAP";
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS";
 const BINDS_HELP: &str = "UP/DOWN PICK   ENTER, THEN A KEY OR MOUSE BUTTON";
@@ -221,6 +225,8 @@ fn label_of(item: &Item) -> &'static str {
 
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
+/// Screen effects: the game's own (ON) unless its `VICTORY_NO_*` switch is `1`.
+const EFFECT: &[(&str, &str)] = &[("", "ON"), ("1", "OFF")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
@@ -272,9 +278,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
+    Item { var: RT, label: "RAY TRACING", values: &[("off", "OFF"), ("software", "SOFTWARE"), ("hardware", "HARDWARE")], live: false },
+    Item { var: NV_HEAP, label: "NVIDIA SHADER HEAP", values: &[("", "")], live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
+    // Screen effects: read at startup (`shader_cache`, `victory_loader::vi_patch`).
+    Item { var: "VICTORY_NO_VIGNETTE", label: "VIGNETTE", values: EFFECT, live: false },
+    Item { var: "VICTORY_NO_AIM_VIGNETTE", label: "AIM AND SPEED VIGNETTE", values: EFFECT, live: false },
+    Item { var: "VICTORY_NO_SCREEN_GRADIENT", label: "DARK SCREEN EDGES", values: EFFECT, live: false },
+    Item { var: "VICTORY_NO_SCREEN_OVERLAY", label: "SCREEN OVERLAY", values: EFFECT, live: false },
+    Item { var: "VICTORY_NO_LENS_FLARE", label: "LENS FLARE", values: EFFECT, live: false },
+    Item { var: "VICTORY_NO_DOF", label: "DEPTH OF FIELD", values: EFFECT, live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
@@ -438,15 +451,45 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
             "",
         ],
-        "VICTORY_BVH_BUILDER" => [
-            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
-            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
-            "OFF: LIGHT ESTIMATE STANDS IN.",
+        RT => [
+            "OFF: LIGHT ESTIMATE STANDS IN. SOFTWARE: COMPUTE BVH.",
+            "HARDWARE: DXR 1.1 RAY CORES (CLEARS SOFTWARE BVH).",
+            "WHEN DIFFERENT FROM THIS RUN, SHOWS (NOW: ...).",
         ],
-        "VICTORY_HW_RT" => [
-            "THE RAYS OF THE GAME ON THE RAY TRACING CORES OF THE CARD.",
-            "A TRIAL: IN PLACE OF RAY TRACING ABOVE, NOT WITH IT.",
-            "THE RAY TRACING SHADERS ARE TRANSLATED AGAIN.",
+        NV_HEAP => [
+            "NVIDIA DRIVER SHADER HEAP (0X001ABC0F) FOR VICTORY.EXE.",
+            "DEFAULT 512 MB CAN HANG UNDER HARDWARE RT (2100+ PSOS).",
+            "FIX ONCE (ADMIN): VICTORY NV-PROFILE --MB 2048",
+        ],
+        "VICTORY_NO_VIGNETTE" => [
+            "OFF: THE PICTURE'S VIGNETTE IS LEFT OUT.",
+            "SHADERS ARE TRANSLATED AGAIN, ONCE.",
+            "",
+        ],
+        "VICTORY_NO_AIM_VIGNETTE" => [
+            "OFF: NONE WHEN AIMING OR MOVING FAST; EXPOSURE STAYS.",
+            "NEEDS THE 1.0.2.1 GAME EXECUTABLE.",
+            "",
+        ],
+        "VICTORY_NO_SCREEN_GRADIENT" => [
+            "OFF: TOP, BOTTOM AND SIDES ARE NOT DARKENED.",
+            "SHADERS ARE TRANSLATED AGAIN, ONCE.",
+            "",
+        ],
+        "VICTORY_NO_SCREEN_OVERLAY" => [
+            "OFF: NO FULL-SCREEN TEXTURE OVER THE PICTURE.",
+            "EXPERIMENT AGAINST A DARK BAND AT THE TOP.",
+            "",
+        ],
+        "VICTORY_NO_LENS_FLARE" => [
+            "OFF: NO LENS FLARE.",
+            "NEEDS THE 1.0.2.1 GAME EXECUTABLE.",
+            "",
+        ],
+        "VICTORY_NO_DOF" => [
+            "OFF: NO BLUR OF WHAT IS NEARER OR FARTHER THAN FOCUS.",
+            "SHADERS ARE TRANSLATED AGAIN, ONCE.",
+            "",
         ],
         "VICTORY_WATER_LIGHT" => [
             "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
@@ -931,11 +974,62 @@ fn large_series_s_resolution(
 }
 
 fn shown_value(item: &Item, value: &str) -> String {
+    if item.var == NV_HEAP {
+        return value.to_ascii_uppercase();
+    }
     match index_of(item, value) {
         Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
         None => value.to_ascii_uppercase(),
     }
+}
+
+fn rt_choice_from_flags(hw_rt: &str, sw_bvh: &str) -> &'static str {
+    if hw_rt == "1" {
+        "hardware"
+    } else if sw_bvh == "1" {
+        "software"
+    } else {
+        "off"
+    }
+}
+
+/// Formats the `RAY TRACING` value alongside `(NOW: ...)` when the editable
+/// choice differs from the running mode (upstream `54d92e52`).
+fn shown_rt_value(item: &Item, value: &str, running: crate::hwrt::Mode) -> String {
+    let shown = shown_value(item, value);
+    let active = running.label();
+    if shown != active {
+        format!("{shown} (NOW: {active})")
+    } else {
+        shown
+    }
+}
+
+/// Keeps a list viewport (`scroll`) steady until `at` moves past its top or
+/// bottom edge (clamped to `[0, total.saturating_sub(visible)]`).
+fn keep_in_view(scroll: usize, at: usize, total: usize, visible: usize) -> usize {
+    let max_scroll = total.saturating_sub(visible);
+    let mut s = scroll.min(max_scroll);
+    if at < s {
+        s = at;
+    } else if visible > 0 && at >= s + visible {
+        s = at + 1 - visible;
+    }
+    s.min(max_scroll)
+}
+
+/// Applies wheel scroll notches to `(at, scroll)` without wrapping past list
+/// ends; the viewport moves with the wheel and only pulls `at` when needed.
+fn scroll_wheel(at: usize, scroll: usize, total: usize, visible: usize, dir: isize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let max_at = total - 1;
+    let max_scroll = total.saturating_sub(visible);
+    let next_at = (at as isize + dir).clamp(0, max_at as isize) as usize;
+    let next_scroll = (scroll as isize + dir).clamp(0, max_scroll as isize) as usize;
+    (next_at, keep_in_view(next_scroll, next_at, total, visible))
 }
 
 #[derive(Clone, Copy)]
@@ -1087,6 +1181,7 @@ pub(super) struct Menu {
     started: Vec<String>,
     caps: crate::streamline::GpuCaps,
     at: usize,
+    scroll: usize,
     note: String,
     changed: bool,
     painted: Option<String>,
@@ -1094,12 +1189,14 @@ pub(super) struct Menu {
     failed: bool,
     imports: Vec<String>,
     import_at: usize,
+    import_scroll: usize,
     picking: bool,
     /// Pending restart requested by the menu, warm-up, or save import
     /// (`Some((then, own_command))`), executed by `finish_restart` once
     /// `Host::present_planes` releases its presenter lock.
     pending_restart: Option<(Then, bool)>,
     binds: Option<binds::Binds>,
+    binds_scroll: usize,
 }
 
 impl Menu {
@@ -1116,7 +1213,9 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == REFLEX {
+                if i.var == RT {
+                    rt_choice_from_flags(&get("VICTORY_HW_RT"), &get("VICTORY_BVH_BUILDER")).to_owned()
+                } else if i.var == REFLEX {
                     match crate::streamline::ReflexMode::from_env_value(&v) {
                         crate::streamline::ReflexMode::Off => String::new(),
                         crate::streamline::ReflexMode::On => "on".to_owned(),
@@ -1134,6 +1233,7 @@ impl Menu {
             values,
             caps,
             at: 0,
+            scroll: 0,
             note: String::new(),
             changed: true,
             painted: None,
@@ -1141,9 +1241,11 @@ impl Menu {
             failed: false,
             imports: Vec::new(),
             import_at: 0,
+            import_scroll: 0,
             picking: false,
             pending_restart: None,
             binds: None,
+            binds_scroll: 0,
         };
         menu.clamp_for_caps();
         menu.started = menu.values.clone();
@@ -1172,8 +1274,21 @@ impl Menu {
             DLSS | DLSS_PRESET if !self.caps.dlss => Some("UNAVAILABLE: NEEDS AN NVIDIA RTX GPU (USE FSR BELOW)"),
             FSR if !self.caps.fsr_upscale => Some("UNAVAILABLE ON NVIDIA RTX: USES DLSS ABOVE"),
             FRAMEGEN if self.caps.max_fg_x == 0 => Some("UNAVAILABLE: THIS GPU DOES NOT SUPPORT FRAME GEN"),
-            FG_TYPE if self.caps.allowed_fg_types(mfg_on).len() <= 1 => Some("UNAVAILABLE: ONLY AUTO IS SUPPORTED ON THIS GPU"),
+            FG_TYPE if self.caps.allowed_fg_types(mfg_on).len() <= 1 => {
+                Some(match self.caps.allowed_fg_types(mfg_on).first().copied() {
+                    Some("dlss") => "LOCKED TO DLSS ON THIS NVIDIA GPU",
+                    Some("fsr") => "LOCKED TO FSR 3 ON THIS AMD GPU (FSR 4 NEEDS RX 9000)",
+                    Some("fsr4") => "LOCKED TO FSR 4 ON THIS AMD GPU",
+                    _ => "UNAVAILABLE: ONLY AUTO IS SUPPORTED ON THIS GPU",
+                })
+            }
+            MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx20_30 => {
+                Some("UNAVAILABLE: RTX 20 / 30 USES DLSS UPSCALING ONLY (FRAME GEN OFF)")
+            }
             MFG if !self.caps.is_rtx_20_30() => Some("UNAVAILABLE: MFG UNLOCKER IS FOR RTX 20 / 30 ONLY"),
+            FORCE_MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx40 => {
+                Some("UNAVAILABLE: RTX 40 IS LOCKED TO 2X DLSS FRAME GEN")
+            }
             FORCE_MFG if !self.caps.is_rtx_40() => Some("UNAVAILABLE: FORCE 3X IS FOR RTX 40 ONLY"),
             _ => None,
         }
@@ -1212,11 +1327,21 @@ impl Menu {
         {
             "off".clone_into(&mut self.values[idx]);
         }
+        if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx20_30
+            && let Some(idx) = Self::item_idx(MFG)
+        {
+            self.values[idx].clear();
+        }
+        if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx40
+            && let Some(idx) = Self::item_idx(FORCE_MFG)
+        {
+            self.values[idx].clear();
+        }
         let mfg_on = self.value(MFG) == "1";
         if let Some(idx) = Self::item_idx(FG_TYPE) {
             let cur = self.values[idx].as_str();
             if cur.is_empty() || !self.caps.allows_fg_type(cur, mfg_on) {
-                "auto".clone_into(&mut self.values[idx]);
+                self.caps.default_fg_type(mfg_on).clone_into(&mut self.values[idx]);
             }
         }
         if let Some(idx) = Self::item_idx(FRAMEGEN) {
@@ -1234,7 +1359,15 @@ impl Menu {
 
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT })
+        ITEMS.get(row).is_some_and(|i| {
+            if i.var == NV_HEAP {
+                self.values[row].is_empty()
+            } else if series_s {
+                i.var == X_RES
+            } else {
+                i.var == S_RES || i.var == S_OUT
+            }
+        })
     }
 
     fn rows(&self) -> Vec<usize> {
@@ -1289,7 +1422,7 @@ impl Menu {
                 avail = ROWS.saturating_sub(1);
             }
             let total = self.imports.len() + 1;
-            let first = self.import_at.saturating_sub(avail / 2).min(total.saturating_sub(avail));
+            let first = keep_in_view(self.import_scroll, self.import_at, total, avail);
             for row in first..(first + avail).min(total) {
                 let selected = row == self.import_at;
                 if selected {
@@ -1332,7 +1465,7 @@ impl Menu {
             let val_x = s(366, pct) as i32;
             let mut y = (div1_y + s(8, pct)) as i32;
             let total = binds::ROWS.len() + 1;
-            let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+            let first = keep_in_view(self.binds_scroll, b.at, total, ROWS);
             for row in first..(first + ROWS).min(total) {
                 let selected = row == b.at;
                 if selected {
@@ -1387,7 +1520,7 @@ impl Menu {
         let rows = self.rows();
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = keep_in_view(self.scroll, at, total, ROWS);
         let streamline_configured = std::env::var_os("VICTORY_STREAMLINE_DIR").is_some();
         let val_x = s(366, pct) as i32;
         let mut y = (div1_y + s(8, pct)) as i32;
@@ -1414,10 +1547,12 @@ impl Menu {
                         streamline_configured,
                     )
                     .unwrap_or_else(|| shown_value(item, value))
+                } else if item.var == RT {
+                    shown_rt_value(item, value, crate::hwrt::active_mode())
                 } else {
                     shown_value(item, value)
                 };
-                let is_changed = disabled.is_none() && *value != self.started[row];
+                let is_changed = disabled.is_none() && item.var != NV_HEAP && *value != self.started[row];
                 let is_live = disabled.is_none() && live(item);
                 let lbl_col = if disabled.is_some() {
                     theme::DISABLED
@@ -1430,18 +1565,25 @@ impl Menu {
 
                 let val_col = if disabled.is_some() {
                     theme::DISABLED
+                } else if item.var == NV_HEAP {
+                    if shown.contains("LOW") || shown.contains("DEFAULT") {
+                        theme::AMBER
+                    } else {
+                        theme::MINT
+                    }
                 } else {
                     match shown.as_str() {
-                        "ON" | "ON + BOOST" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
+                        "ON" | "ON + BOOST" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" | "HARDWARE" => theme::MINT,
                         "OFF" | "0% (OFF)" | "0 (OFF)" | "NOT SET" => theme::MUTED,
                         "DLSS" | "FSR 3" | "FSR 4" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
                         | "DLAA (NATIVE)" | "NATIVE AA" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
-                        | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" => theme::CYAN,
+                        | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" | "SOFTWARE" => theme::CYAN,
+                        _ if item.var == RT => theme::AMBER,
                         _ if item.var == S_RES => theme::CYAN,
                         _ => theme::TEXT,
                     }
                 };
-                let val_txt = format!("< {shown} >");
+                let val_txt = if item.var == NV_HEAP { shown } else { format!("< {shown} >") };
                 c.text(val_x, y, &val_txt, "Consolas", f_row, selected && disabled.is_none(), val_col, shadow);
 
                 let tag = if is_changed {
@@ -1593,6 +1735,10 @@ impl Menu {
             return false;
         }
         let item = &ITEMS[i];
+        if item.var == NV_HEAP {
+            "RUN ADMIN: VICTORY NV-PROFILE --MB 2048".clone_into(&mut self.note);
+            return false;
+        }
         let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let dir = if step >= 0 { 1 } else { -1 };
@@ -1689,7 +1835,20 @@ impl Menu {
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
+            if item.var == NV_HEAP || self.values[i] == self.started[i] {
+                continue;
+            }
+            if item.var == RT {
+                // Save clean hardware/software switches so hardware RT never leaves a stale
+                // `VICTORY_BVH_BUILDER=1` entry behind.
+                kept.retain(|(k, _)| k != RT && k != "VICTORY_HW_RT" && k != "VICTORY_BVH_BUILDER");
+                let (hw, sw) = match self.values[i].as_str() {
+                    "hardware" => ("1", ""),
+                    "software" => ("", "1"),
+                    _ => ("", ""),
+                };
+                kept.push(("VICTORY_HW_RT".to_owned(), hw.to_owned()));
+                kept.push(("VICTORY_BVH_BUILDER".to_owned(), sw.to_owned()));
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
@@ -1879,7 +2038,17 @@ impl Menu {
             self.note = "COULD NOT RESET THE SETTINGS FILE".to_owned();
             return;
         }
-        let defaults: Vec<String> = ITEMS.iter().map(|i| default_value(i).to_owned()).collect();
+        let defaults: Vec<String> = ITEMS
+            .iter()
+            .enumerate()
+            .map(|(idx, i)| {
+                if i.var == NV_HEAP {
+                    self.values[idx].clone()
+                } else {
+                    default_value(i).to_owned()
+                }
+            })
+            .collect();
         self.values = defaults;
         self.clamp_for_caps();
         self.started = self.values.clone();
@@ -1923,12 +2092,19 @@ impl Menu {
                     for _ in 0..notches.unsigned_abs().min(64) {
                         if self.picking {
                             let n = self.imports.len() + 1;
-                            self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
+                            let avail = if self.imports.is_empty() { ROWS.saturating_sub(1) } else { ROWS };
+                            (self.import_at, self.import_scroll) =
+                                scroll_wheel(self.import_at, self.import_scroll, n, avail, dir);
                         } else if let Some(b) = self.binds.as_mut() {
                             let n = binds::ROWS.len() + 1;
-                            b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
+                            (b.at, self.binds_scroll) =
+                                scroll_wheel(b.at, self.binds_scroll, n, ROWS, dir);
                         } else {
-                            self.at = self.step(dir);
+                            let rows = self.rows();
+                            let pos = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+                            let (next_pos, next_scroll) = scroll_wheel(pos, self.scroll, rows.len(), ROWS, dir);
+                            self.at = rows[next_pos];
+                            self.scroll = next_scroll;
                         }
                     }
                     self.changed = true;
@@ -1983,8 +2159,16 @@ impl Menu {
             if self.picking {
                 let (n, back) = (self.imports.len() + 1, self.import_at >= self.imports.len());
                 match vk {
-                    VK_UP => self.import_at = (self.import_at + n - 1) % n,
-                    VK_DOWN => self.import_at = (self.import_at + 1) % n,
+                    VK_UP => {
+                        self.import_at = (self.import_at + n - 1) % n;
+                        let avail = if self.imports.is_empty() { ROWS.saturating_sub(1) } else { ROWS };
+                        self.import_scroll = keep_in_view(self.import_scroll, self.import_at, n, avail);
+                    }
+                    VK_DOWN => {
+                        self.import_at = (self.import_at + 1) % n;
+                        let avail = if self.imports.is_empty() { ROWS.saturating_sub(1) } else { ROWS };
+                        self.import_scroll = keep_in_view(self.import_scroll, self.import_at, n, avail);
+                    }
                     VK_RETURN if back => self.picking = false,
                     VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
                     VK_RETURN => self.import_save(),
@@ -2001,8 +2185,14 @@ impl Menu {
                 let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
                 if b.waiting.is_none() {
                     match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
+                        VK_UP => {
+                            b.at = (b.at + n - 1) % n;
+                            self.binds_scroll = keep_in_view(self.binds_scroll, b.at, n, ROWS);
+                        }
+                        VK_DOWN => {
+                            b.at = (b.at + 1) % n;
+                            self.binds_scroll = keep_in_view(self.binds_scroll, b.at, n, ROWS);
+                        }
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
@@ -2022,13 +2212,24 @@ impl Menu {
                 continue;
             }
             match vk {
-                VK_UP => self.at = self.step(-1),
-                VK_DOWN => self.at = self.step(1),
+                VK_UP => {
+                    self.at = self.step(-1);
+                    let rows = self.rows();
+                    let pos = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+                    self.scroll = keep_in_view(self.scroll, pos, rows.len(), ROWS);
+                }
+                VK_DOWN => {
+                    self.at = self.step(1);
+                    let rows = self.rows();
+                    let pos = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+                    self.scroll = keep_in_view(self.scroll, pos, rows.len(), ROWS);
+                }
                 VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
                     Some(b) => {
                         self.binds = Some(b);
+                        self.binds_scroll = 0;
                         self.note.clear();
                     }
                     None => BINDS_OFF.clone_into(&mut self.note),
@@ -2075,6 +2276,7 @@ impl Menu {
                     IMPORT => {
                         self.read_imports();
                         self.import_at = 0;
+                        self.import_scroll = 0;
                         self.picking = true;
                     }
                     _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
@@ -2336,6 +2538,7 @@ mod tests {
             values,
             caps,
             at: 0,
+            scroll: 0,
             note: String::new(),
             changed: true,
             painted: None,
@@ -2343,9 +2546,11 @@ mod tests {
             failed: false,
             imports: Vec::new(),
             import_at: 0,
+            import_scroll: 0,
             picking: false,
             pending_restart: None,
             binds: None,
+            binds_scroll: 0,
         }
     }
 
@@ -2440,6 +2645,7 @@ mod tests {
             values,
             caps: crate::streamline::GpuCaps::unrestricted(),
             at: row,
+            scroll: 0,
             note: String::new(),
             changed: true,
             painted: None,
@@ -2447,9 +2653,11 @@ mod tests {
             failed: false,
             imports: Vec::new(),
             import_at: 0,
+            import_scroll: 0,
             picking: false,
             pending_restart: None,
             binds: None,
+            binds_scroll: 0,
         };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
@@ -2497,6 +2705,7 @@ mod tests {
             started,
             caps: crate::streamline::GpuCaps::unrestricted(),
             at: 0,
+            scroll: 0,
             note: String::new(),
             changed: false,
             painted: None,
@@ -2504,9 +2713,11 @@ mod tests {
             failed: false,
             imports: Vec::new(),
             import_at: 0,
+            import_scroll: 0,
             picking: false,
             pending_restart: None,
             binds: None,
+            binds_scroll: 0,
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -2539,13 +2750,14 @@ mod tests {
     fn menu_greys_out_and_clamps_options_by_gpu_tier() {
         use crate::streamline::GpuCaps;
 
-        // AMD RX 9000: DLSS greyed out, FSR enabled with all 5 modes + Off, FG Type allows Auto / FSR 3 / FSR 4, max 2x.
+        // AMD RX 9000: DLSS greyed out, FSR enabled with all 5 modes + Off, FG Type toggles strictly FSR 3 / FSR 4 (default FSR 4), max 2x.
         let mut rx9000 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT"));
         rx9000.values[Menu::item_idx(DLSS).unwrap()] = "quality".to_owned();
         rx9000.values[Menu::item_idx(FSR).unwrap()] = "quality".to_owned();
         rx9000.values[Menu::item_idx(FRAMEGEN).unwrap()] = "4".to_owned();
         rx9000.clamp_for_caps();
         assert_eq!(rx9000.value(DLSS), "off");
+        assert_eq!(rx9000.value(FG_TYPE), "fsr4");
         assert_eq!(rx9000.value(FRAMEGEN), "2");
         assert!(rx9000.disabled_reason(Menu::item_idx(DLSS).unwrap()).is_some());
         assert!(rx9000.disabled_reason(Menu::item_idx(DLSS_PRESET).unwrap()).is_some());
@@ -2555,11 +2767,11 @@ mod tests {
         assert_eq!(rx9000.value(FSR), "balanced");
         let fg_type_idx = Menu::item_idx(FG_TYPE).unwrap();
         let mut seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             rx9000.change(fg_type_idx, 1);
             seen.push(rx9000.value(FG_TYPE).to_owned());
         }
-        assert_eq!(seen, ["fsr", "fsr4", "auto"]);
+        assert_eq!(seen, ["fsr", "fsr4"]);
 
         // AMD RX 500: DLSS and Frame Gen greyed out, FG Type locked to Auto.
         let mut rx580 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series"));
@@ -2571,24 +2783,50 @@ mod tests {
         assert!(rx580.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
         assert!(rx580.disabled_reason(Menu::item_idx(FG_TYPE).unwrap()).is_some());
 
-        // NVIDIA RTX 50: FSR greyed out, DLSS active, Frame Gen cycles 0..=6 under DLSS and 0..=2 under FSR 3.
+        // NVIDIA RTX 30: DLSS upscaling only, FG Type locked to Auto, Frame Gen always Off.
+        let mut rtx30 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080"));
+        rtx30.values[Menu::item_idx(FRAMEGEN).unwrap()] = "2".to_owned();
+        rtx30.values[Menu::item_idx(FG_TYPE).unwrap()] = "dlss".to_owned();
+        rtx30.values[Menu::item_idx(MFG).unwrap()] = "1".to_owned();
+        rtx30.clamp_for_caps();
+        assert_eq!(rtx30.value(FG_TYPE), "auto");
+        assert_eq!(rtx30.value(FRAMEGEN), "0");
+        assert_eq!(rtx30.value(MFG), "");
+        assert!(rtx30.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
+        assert!(rtx30.disabled_reason(fg_type_idx).is_some());
+        assert!(rtx30.disabled_reason(Menu::item_idx(MFG).unwrap()).is_some());
+
+        // NVIDIA RTX 40: FG Type locked to DLSS, Frame Gen capped strictly at 2x.
+        let mut rtx40 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080"));
+        rtx40.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr".to_owned();
+        rtx40.values[Menu::item_idx(FRAMEGEN).unwrap()] = "4".to_owned();
+        rtx40.values[Menu::item_idx(FORCE_MFG).unwrap()] = "1".to_owned();
+        rtx40.clamp_for_caps();
+        assert_eq!(rtx40.value(FG_TYPE), "dlss");
+        assert_eq!(rtx40.value(FRAMEGEN), "2");
+        assert_eq!(rtx40.value(FORCE_MFG), "");
+        assert!(rtx40.disabled_reason(fg_type_idx).is_some());
+        assert!(rtx40.disabled_reason(Menu::item_idx(FORCE_MFG).unwrap()).is_some());
+
+        // NVIDIA RTX 50: FSR greyed out, DLSS active, FG Type locked to DLSS, Frame Gen cycles 0, 2, 3, 4, 5, 6.
         let mut rtx50 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti"));
         rtx50.values[Menu::item_idx(FSR).unwrap()] = "quality".to_owned();
         rtx50.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr4".to_owned();
         rtx50.clamp_for_caps();
         assert_eq!(rtx50.value(FSR), "off");
-        assert_eq!(rtx50.value(FG_TYPE), "auto");
+        assert_eq!(rtx50.value(FG_TYPE), "dlss");
         assert!(rtx50.disabled_reason(Menu::item_idx(FSR).unwrap()).is_some());
         assert!(rtx50.disabled_reason(Menu::item_idx(DLSS).unwrap()).is_none());
+        assert!(rtx50.disabled_reason(fg_type_idx).is_some());
+        assert!(!rtx50.change(fg_type_idx, 1));
         let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
         rtx50.values[fg_idx] = "0".to_owned();
-        assert!(rtx50.change(fg_idx, 1));
-        assert_eq!(rtx50.value(FRAMEGEN), "2");
-        rtx50.values[fg_idx] = "6".to_owned();
-        rtx50.values[fg_type_idx] = "dlss".to_owned();
-        assert!(rtx50.change(fg_type_idx, 1));
-        assert_eq!(rtx50.value(FG_TYPE), "fsr");
-        assert_eq!(rtx50.value(FRAMEGEN), "2");
+        let mut mults = Vec::new();
+        for _ in 0..6 {
+            assert!(rtx50.change(fg_idx, 1));
+            mults.push(rtx50.value(FRAMEGEN).to_owned());
+        }
+        assert_eq!(mults, ["2", "3", "4", "5", "6", "0"]);
     }
 
     #[test]
@@ -2701,5 +2939,98 @@ mod tests {
             assert_eq!((note.as_str(), show), (text, false));
             assert!(note.len() <= COLUMNS as usize, "{note}");
         }
+    }
+
+    #[test]
+    fn ray_tracing_row_shows_running_mode_and_saves_clean_switches() {
+        use crate::hwrt::Mode;
+
+        let row = ITEMS.iter().position(|i| i.var == RT).unwrap();
+        let item = &ITEMS[row];
+        for (choice, running, expected) in [
+            ("software", Mode::Hardware, "SOFTWARE (NOW: HARDWARE)"),
+            ("software", Mode::Software, "SOFTWARE"),
+            ("off", Mode::Hardware, "OFF (NOW: HARDWARE)"),
+            ("hardware", Mode::Off, "HARDWARE (NOW: OFF)"),
+            ("hardware", Mode::Software, "HARDWARE (NOW: SOFTWARE)"),
+            ("hardware", Mode::Hardware, "HARDWARE"),
+        ] {
+            assert_eq!(shown_rt_value(item, choice, running), expected);
+        }
+        assert_eq!(rt_choice_from_flags("1", "1"), "hardware");
+        assert_eq!(rt_choice_from_flags("", "1"), "software");
+        assert_eq!(rt_choice_from_flags("", ""), "off");
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("victory-menu-rt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("settings.txt");
+        let _ = std::fs::write(&file, "VICTORY_BVH_BUILDER=1\r\nVICTORY_MENU_RT=software\r\n");
+        let prev = std::env::var_os("VICTORY_MENU_FILE");
+        // SAFETY: serialised by `ENV_LOCK` for this test.
+        unsafe { std::env::set_var("VICTORY_MENU_FILE", &file) };
+
+        let mut menu = settings_test_menu();
+        menu.started[row] = "software".to_owned();
+        menu.values[row] = "hardware".to_owned();
+        assert!(menu.save());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("VICTORY_HW_RT=1\r\n"), "{saved}");
+        assert!(saved.contains("VICTORY_BVH_BUILDER=\r\n"), "{saved}");
+        assert!(!saved.contains("VICTORY_MENU_RT="), "{saved}");
+
+        // Reset restores VICTORY_LEAVE_OUT default and RT off while preserving NV_HEAP display.
+        let nv_row = ITEMS.iter().position(|i| i.var == NV_HEAP).unwrap();
+        menu.values[nv_row] = "DEFAULT 512 MB (LOW FOR RT)".to_owned();
+        menu.reset_at(&file);
+        assert_eq!(menu.value(RT), "off");
+        assert_eq!(menu.value("VICTORY_LEAVE_OUT"), "02384a60fda6f2d0,731a39171b568298");
+        assert_eq!(menu.value(NV_HEAP), "DEFAULT 512 MB (LOW FOR RT)");
+
+        // SAFETY: serialised by `ENV_LOCK` for this test.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("VICTORY_MENU_FILE", v),
+                None => std::env::remove_var("VICTORY_MENU_FILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_effects_default_on_and_nv_heap_is_read_only() {
+        let mut menu = settings_test_menu();
+        for key in [
+            "VICTORY_NO_VIGNETTE",
+            "VICTORY_NO_AIM_VIGNETTE",
+            "VICTORY_NO_SCREEN_GRADIENT",
+            "VICTORY_NO_SCREEN_OVERLAY",
+            "VICTORY_NO_LENS_FLARE",
+            "VICTORY_NO_DOF",
+        ] {
+            let row = ITEMS.iter().position(|i| i.var == key).unwrap();
+            assert_eq!(default_value(&ITEMS[row]), "", "{key}");
+            assert_eq!(shown_value(&ITEMS[row], ""), "ON", "{key}");
+            assert_eq!(shown_value(&ITEMS[row], "1"), "OFF", "{key}");
+        }
+        let nv_row = ITEMS.iter().position(|i| i.var == NV_HEAP).unwrap();
+        assert!(menu.hidden(nv_row), "empty NV_HEAP row stays hidden");
+        menu.values[nv_row] = "2048 MB (OK)".to_owned();
+        assert!(!menu.hidden(nv_row));
+        assert!(!menu.change(nv_row, 1), "NV_HEAP row is read-only");
+        assert!(menu.note.contains("NV-PROFILE --MB 2048"));
+    }
+
+    #[test]
+    fn wheel_and_edge_scroll_keeps_viewport_steady() {
+        // Stepping inside the visible window leaves `scroll` untouched.
+        assert_eq!(keep_in_view(4, 4, 40, 12), 4);
+        assert_eq!(keep_in_view(4, 15, 40, 12), 4);
+        assert_eq!(keep_in_view(4, 16, 40, 12), 5);
+        assert_eq!(keep_in_view(4, 3, 40, 12), 3);
+        // Wheel clamps at list edges instead of wrapping.
+        assert_eq!(scroll_wheel(0, 0, 40, 12, -1), (0, 0));
+        assert_eq!(scroll_wheel(5, 2, 40, 12, 1), (6, 3));
+        assert_eq!(scroll_wheel(39, 28, 40, 12, 1), (39, 28));
     }
 }

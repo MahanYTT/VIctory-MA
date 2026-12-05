@@ -123,7 +123,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_INDEX_HEAP_SPANS", "1"),
     ("VICTORY_STATE_CACHE", "1"),
     ("VICTORY_PRESENT_SMOOTH", "0.9"),
-    ("VICTORY_FG_LIMIT_FPS", "auto"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1"),
@@ -182,9 +181,20 @@ const SETTINGS: &[(&str, &str)] = &[
     // Page buffers mode 3 (upstream 60574ec9): windows' CPU side only reserved and their shader side
     // held page by page, cutting 2.7-2.9 GB commit and 1.9-2.3 GB shared GPU memory.
     ("VICTORY_PAGE_BUFFERS", "3"),
+    // Pack page-buffer tiles into fullest non-full heaps first so sparse 64 MiB heaps drain and
+    // return whole (upstream 538c9e73; `=0` disables).
+    ("VICTORY_PAGE_PACK", "1"),
+    // Cut PC-side staging and CPU buffer pools in 16 MiB blocks instead of 64 MiB and drop idle
+    // empty blocks after 10 s (shrinks `tex-staging` from ~576 MiB toward ~128-192 MiB; `=0` disables).
+    ("VICTORY_POOL_TRIM", "1"),
     // Capped texture park (upstream `3390c88d`/`0537154e`/`463abe47`): cuts commit ~3.5 GB while
     // respecting DXGI shared GPU reserve, 1 GiB RAM floor, and 2 GiB instant commit floor.
     ("VICTORY_TEX_PARK", "1"),
+    // Compact heavily fragmented parked texture blocks (>= 512 MiB and >= 1/3 free) even before
+    // host commit gets tight (upstream cf5f2ea5 + 8a7ff4c0; `=0` disables).
+    ("VICTORY_PARK_COMPACT_WASTE", "1"),
+    // (`VICTORY_TEXTURE_SUPERSEDED` stays opt-in (`=1`): on a 10m Series X drive it evicted 86,539
+    // copies and re-created 30,613 (35.4%), pushing the texture pass to 1,008 ms/5s and staging to 768 MB.)
     // Without ray tracing 34992f2b65a789a5 is left out (upstream `c8973968`): folded, it washed
     // out phone screens and glass (#267). With ray tracing it stays ([`EXACT64_RT`]). Keyed in shader_cache.
     ("VICTORY_EXACT64", EXACT64_NO_RT),
@@ -836,7 +846,7 @@ fn settings_for_gpu(
     }
     let mut fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
     if !caps.allows_fg_type(fg_type, mfg_on) {
-        fg_type = "auto";
+        fg_type = caps.default_fg_type(mfg_on);
     }
     let max_fg_x = caps.max_framegen_x(fg_type, mfg_on, force_rtx40_3x);
     let mut fg_ready = o.framegen_ready && !o.no_framegen_ready;
@@ -847,7 +857,8 @@ fn settings_for_gpu(
     } else if framegen {
         times = times.clamp(2, max_fg_x);
     }
-    let fsr4 = fg_type == "fsr4";
+    let wants_fg = (framegen || fg_ready) && max_fg_x > 0;
+    let fsr4 = fg_type == "fsr4" && wants_fg;
     let s_allow_full = o.more.iter().any(|m| m.replace(' ', "") == "VICTORY_S_FULL_SCENE=1");
     let fsr_mode = Some(fsr_choice).filter(|m| !fsr_off(m)).map(|m| match m {
         "native" if series_s && !s_allow_full => "quality",
@@ -894,7 +905,7 @@ fn settings_for_gpu(
             set("VICTORY_RT_HEAP_MB", "8000");
             set("VICTORY_SCENE_POOL_MB", "1600");
         }
-        let dlss_fg_supported = caps.can_dlss_fg || (caps.is_rtx_20_30() && mfg_on);
+        let dlss_fg_supported = caps.can_dlss_fg || (caps.is_rtx_20_30() && mfg_on && max_fg_x > 0);
         if dlss_fg_supported && fg_type != "fsr" {
             if framegen {
                 framegen_x = Some(times);
@@ -911,11 +922,11 @@ fn settings_for_gpu(
                 set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
                 if framegen {
                     set("VICTORY_TEX_PARK_LESS_MB", "2300");
+                    set("VICTORY_TEX_PARK_LESS_SETTLE", "1");
                 }
             }
         }
     }
-    let wants_fg = (framegen || fg_ready) && max_fg_x > 0;
     if (pc_fsr || dlss_on && dlss != "dlaa") && fg_type != "dlss" && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if fsr4 { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
@@ -929,11 +940,15 @@ fn settings_for_gpu(
             s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
             if framegen {
                 s.insert("VICTORY_TEX_PARK_LESS_MB".to_owned(), "2300".to_owned());
+                s.insert("VICTORY_TEX_PARK_LESS_SETTLE".to_owned(), "1".to_owned());
             }
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    // Never force `VICTORY_FG_LIMIT_FPS=auto` when uncapped (`VICTORY_MENU_FPS=1000` / NONE);
+    // explicit `VICTORY_FG_LIMIT_FPS` in saved settings or `--set` still overrides below.
+    set("VICTORY_FG_LIMIT_FPS", if fps >= 1000 { "0" } else { "auto" });
     if card_mb(o).is_some_and(|mb| mb < SMALL_CARD_MB) {
         for (k, v) in small_card(series_s, framegen_x.is_some()) {
             s.insert(k.to_owned(), v.to_owned());
@@ -943,6 +958,7 @@ fn settings_for_gpu(
         if matches!(k.as_str(), "VICTORY_TEXTURE_ROOM_PERCENT" | "VICTORY_TEX_PARK_CARD_MB") {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
             s.remove("VICTORY_TEX_PARK_LESS_MB");
+            s.remove("VICTORY_TEX_PARK_LESS_SETTLE");
         }
         if v.is_empty() {
             s.remove(k);
@@ -971,8 +987,14 @@ fn settings_for_gpu(
         if matches!(k.trim(), "VICTORY_TEXTURE_ROOM_PERCENT" | "VICTORY_TEX_PARK_CARD_MB") {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
             s.remove("VICTORY_TEX_PARK_LESS_MB");
+            s.remove("VICTORY_TEX_PARK_LESS_SETTLE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    // Hardware RT supersedes software BVH builder; drop any lingering `VICTORY_BVH_BUILDER`
+    // so both are never active in the launched environment simultaneously.
+    if s.get("VICTORY_HW_RT").is_some_and(|v| v == "1") {
+        s.remove("VICTORY_BVH_BUILDER");
     }
     // The default exact programs follow ray tracing; any other value set by hand stays.
     let rt_on = s.get("VICTORY_HW_RT").is_some_and(|v| v == "1")
@@ -1690,6 +1712,24 @@ fn managed_page_file_warning(ram: u64, files: &[String], limit: Option<u64>) -> 
     ))
 }
 
+/// Advises switching from Series X to Series S when starting on `<= 18 GiB` of
+/// physical RAM (especially alongside an `<= 8 GB` GPU), where Series X 1440p
+/// pushes commit 20+ GB past RAM and starves texture streaming.
+fn low_ram_series_x_warning(series_s: bool, ram: u64, vram_mb: Option<u64>) -> Option<String> {
+    if series_s || ram == 0 || ram > (18 << 30) {
+        return None;
+    }
+    let ram_gb = ram as f64 / (1u64 << 30) as f64;
+    let vram = match vram_mb.filter(|&mb| mb < SMALL_CARD_MB) {
+        Some(mb) => format!(" and a {:.0} GB GPU", mb as f64 / 1024.0),
+        None => String::new(),
+    };
+    Some(format!(
+        "Note: running Series X on {ram_gb:.0} GB of RAM{vram} can exhaust memory and delay texture loading.\n\
+         Recommended: switch to Series S in the F1 menu (CONSOLE -> SERIES S, then restart) or pass `--series-s`."
+    ))
+}
+
 /// The file that says this shader translator (`VICTORY_TRANSLATOR`), GPU adapter,
 /// driver version, and shader switches have already preloaded their shaders and
 /// pipeline library: `%LOCALAPPDATA%\victory\warmed\translator-<hash>`.
@@ -1758,21 +1798,67 @@ fn shared_marks(s: &BTreeMap<String, String>) -> bool {
     s.get("VICTORY_WARM_SHARED").is_none_or(|v| v != "0")
 }
 
-/// The file that says a preload finished for this translator, card and driver,
-/// whatever victory.exe made it: `<home>\warmed\shared-<hash>`. `None`: no translator id.
-fn shared_mark(home: &Path) -> Option<PathBuf> {
+/// The file that says a preload finished for this translator, card, driver, and
+/// active translation-affecting shader switches (such as `VICTORY_HW_RT`,
+/// `VICTORY_EXACT64`, `VICTORY_SAMPLED_MARKS`), whatever `victory.exe` made it:
+/// `<home>\warmed\shared-<hash>`. `None`: no translator id.
+///
+/// Omitting shader switches let toggling `RAY TRACING = HARDWARE` reuse a
+/// non-RT preload mark, skipping preload and forcing 4,460 live shader
+/// translations + 34 multi-second AMD compute PSO stalls during gameplay
+/// (RX 9070 XT, 2026-12-05).
+fn shared_mark(home: &Path, s: &BTreeMap<String, String>) -> Option<PathBuf> {
     let id = victory_hle::modules::d3d12x::shader_translator_id()?;
     let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-    Some(shared_mark_in(home, &id, &card, victory_shader::emit::host::adapter_driver()))
+    let names = victory_hle::known_pipelines::warmup_shader_switches();
+    let switches: Vec<(&str, &str)> = names
+        .iter()
+        .map(|&k| (k, s.get(k).map_or("", String::as_str)))
+        .collect();
+    Some(shared_mark_in(home, &id, &card, victory_shader::emit::host::adapter_driver(), &switches))
 }
 
-fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> PathBuf {
+/// Previous switch-less shared preload mark, migrated forward only when this
+/// start uses the default non-RT shader switches so existing non-RT users do
+/// not sit through a redundant preload on upgrade.
+fn shared_mark_legacy(home: &Path) -> Option<PathBuf> {
+    let id = victory_hle::modules::d3d12x::shader_translator_id()?;
+    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    Some(shared_mark_in(home, &id, &card, victory_shader::emit::host::adapter_driver(), &[]))
+}
+
+/// Whether `s` keeps the default non-RT shader-translation switches (eligible
+/// to inherit a legacy switch-less preload mark).
+fn default_non_rt_shader_switches(s: &BTreeMap<String, String>) -> bool {
+    let rt_on = s.get("VICTORY_HW_RT").is_some_and(|v| v == "1")
+        || s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    let exact_default = s.get("VICTORY_EXACT64").is_none_or(|v| v == EXACT64_NO_RT);
+    let marks_default = s.get("VICTORY_SAMPLED_MARKS").is_none_or(|v| v == "0");
+    !rt_on && exact_default && marks_default
+}
+
+fn shared_mark_in(
+    home: &Path,
+    translator: &str,
+    card: &str,
+    driver: i64,
+    switches: &[(&str, &str)],
+) -> PathBuf {
     let mut h = blake3::Hasher::new();
     h.update(b"shared-library");
     h.update(translator.as_bytes());
     h.update(&[0]);
     h.update(card.as_bytes());
     h.update(&driver.to_le_bytes());
+    if !switches.is_empty() {
+        h.update(b"\0switches\0");
+        for &(k, v) in switches {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+            h.update(&[0]);
+        }
+    }
     home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
 }
 
@@ -1951,9 +2037,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     } else {
         o
     };
-    if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
-        && let Some(warning) = memory_warning(ram, &files)
-            .or_else(|| managed_page_file_warning(ram, &files, victory_hle::streamline::commit_limit()))
+    let ram_info = victory_hle::streamline::ram_and_page_files();
+    if let Some((ram, files)) = &ram_info
+        && let Some(warning) = memory_warning(*ram, files)
+            .or_else(|| managed_page_file_warning(*ram, files, victory_hle::streamline::commit_limit()))
     {
         println!("{warning}");
     }
@@ -1967,7 +2054,26 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings_for_gpu(o, &menu, streamline.as_deref(), Some(&caps));
+    if let Some((ram, _)) = &ram_info
+        && let Some(note) = low_ram_series_x_warning(series_s, *ram, card_mb(o))
+    {
+        println!("{note}");
+    }
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    if victory_hle::streamline::adapter_name()
+        .is_some_and(|n| n.to_ascii_lowercase().contains("nvidia"))
+    {
+        let exe_name = crate::nvprofile::running_exe();
+        let heap_status = crate::nvprofile::probe(std::slice::from_ref(&exe_name));
+        if let Some(label) = crate::nvprofile::menu_label(&heap_status) {
+            s.insert("VICTORY_MENU_NV_HEAP".to_owned(), label);
+        }
+        let rt_on = s.get("VICTORY_HW_RT").is_some_and(|v| v == "1")
+            || s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if rt_on && let Some(warn) = crate::nvprofile::rt_warning(&heap_status, &exe_name) {
+            println!("nv-profile     WARNING: {warn}");
+        }
+    }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -2016,10 +2122,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
-    // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
-    // on such a card with DLSS on, where the choice was never made and no mod DLL is beside us.
+    // MFG Unlocker (F1, MFG UNLOCKER): gated off on detected RTX 20/30 where frame generation is always Off.
+    let detected_caps = victory_hle::streamline::GpuCaps::detect();
     let mods = mod_dlls(&here);
     if s.contains_key("VICTORY_DLSS")
+        && detected_caps.is_rtx_20_30()
+        && detected_caps.max_framegen_x("dlss", true, false) > 0
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
@@ -2028,11 +2136,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     {
         s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
     }
-    // F1's FORCE 3X ON RTX 40 (`VICTORY_FORCE_MFG_RTX40=1`): MFG Unlocker on, and frame generation
-    // at 3x where it was on at 2x. The layer still asks Streamline how many frames the card gives
-    // and keeps 2x if the mod did not raise that (`streamline.rs`, "more frames asked").
+    // F1's FORCE 3X ON RTX 40 (`VICTORY_FORCE_MFG_RTX40=1`): gated off on detected RTX 40 where FG is locked to 2x.
     let forced = s.get("VICTORY_FORCE_MFG_RTX40").map(String::as_str) == Some("1");
-    if forced {
+    if forced && detected_caps.is_rtx_40() && detected_caps.max_framegen_x("dlss", false, true) >= 3 {
         force_mfg(&mut s);
     }
     // The first start of this shader translator (no mark for its translator+GPU+driver yet):
@@ -2048,18 +2154,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let restart = s.contains_key("VICTORY_WARMUP_RESTART");
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
     // `VICTORY_WARM_SHARED` (default on unless `0`): the preload's "done" mark is by content
-    // (translator, card, driver), not by this exe's bytes: the pipelines are in the host library,
-    // which any build of the same translator reads.
-    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    // (translator, card, driver, and shader-translation switches such as `VICTORY_HW_RT`),
+    // not by this exe's bytes: exe-only updates reuse it, while toggling ray tracing triggers
+    // a one-time preload for the new DXIL/PSO set instead of stalling in-game.
+    let by_content = shared_marks(&s).then(|| shared_mark(&home, &s)).flatten();
     let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
     let warmup_mark = if !clearing && !restart && !named_cache {
         match window_mark(&home, &program, by_content.as_deref()) {
             Some(mark) => {
                 let warm_dir = home.join("warmed");
                 let translator_mark = warmup_mark(&home, &s);
+                let legacy_ok = default_non_rt_shader_switches(&s)
+                    && (shared_mark_legacy(&home).is_some_and(|m| m.is_file())
+                        || has_legacy_warmed_mark(&warm_dir));
                 let migrated = by_content.is_some()
                     && has_warm_pipeline_library(&home, &s)
-                    && (translator_mark.is_file() || has_legacy_warmed_mark(&warm_dir));
+                    && (translator_mark.is_file() || legacy_ok);
                 if migrated {
                     if let Some(dir) = mark.parent() {
                         let _ = std::fs::create_dir_all(dir);
@@ -2078,8 +2188,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     if let Some(mark) = &warmup_mark
         && says_not_preloaded(mark, crate::preload_resume::on())
     {
-        println!("First start with this shader translator: preloading shaders and pipelines before the game starts,");
-        println!("once (updates that do not change the shader translator skip this step automatically).");
+        println!("First start with this shader translator or shader settings (e.g. ray tracing): preloading shaders and pipelines,");
+        println!("once (updates that do not change the translator or shader settings skip this step automatically).");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -2510,12 +2620,26 @@ mod tests {
     #[test]
     fn shared_preload_mark_is_by_content_not_by_exe() {
         let home = Path::new("h");
-        let a = shared_mark_in(home, "t1", "card", 7);
-        assert_eq!(a, shared_mark_in(home, "t1", "card", 7));
-        assert_ne!(a, shared_mark_in(home, "t2", "card", 7), "translator");
-        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7), "card");
-        assert_ne!(a, shared_mark_in(home, "t1", "card", 8), "driver");
+        let off = [("VICTORY_HW_RT", ""), ("VICTORY_EXACT64", EXACT64_NO_RT)];
+        let hw_rt = [("VICTORY_HW_RT", "1"), ("VICTORY_EXACT64", EXACT64_RT)];
+        let a = shared_mark_in(home, "t1", "card", 7, &off);
+        assert_eq!(a, shared_mark_in(home, "t1", "card", 7, &off));
+        assert_ne!(a, shared_mark_in(home, "t2", "card", 7, &off), "translator");
+        assert_ne!(a, shared_mark_in(home, "t1", "card2", 7, &off), "card");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 8, &off), "driver");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 7, &hw_rt), "ray tracing switches");
         assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+
+        let mut base = BTreeMap::from([
+            ("VICTORY_EXACT64".to_owned(), EXACT64_NO_RT.to_owned()),
+            ("VICTORY_SAMPLED_MARKS".to_owned(), "0".to_owned()),
+        ]);
+        assert!(default_non_rt_shader_switches(&base));
+        base.insert("VICTORY_HW_RT".to_owned(), "1".to_owned());
+        assert!(!default_non_rt_shader_switches(&base));
+        base.remove("VICTORY_HW_RT");
+        base.insert("VICTORY_SAMPLED_MARKS".to_owned(), "1".to_owned());
+        assert!(!default_non_rt_shader_switches(&base));
     }
 
     #[test]
@@ -2525,7 +2649,7 @@ mod tests {
         let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
         std::fs::write(&one, b"build one").unwrap();
         std::fs::write(&two, b"build two").unwrap();
-        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        let shared = shared_mark_in(dir.path(), "t", "card", 1, &[]);
         // Off: each exe has its own mark.
         assert_ne!(window_mark(dir.path(), &one, None), window_mark(dir.path(), &two, None));
         // On: both wait for the same mark; once one preload wrote it, neither opens the window.
@@ -2568,6 +2692,24 @@ mod tests {
             Some("71883e40")
         );
         assert_eq!(exact(&run("", &["VICTORY_EXACT64=1"])).as_deref(), Some("1"));
+        // Uncapped FPS (default 1000) keeps VICTORY_FG_LIMIT_FPS off unless explicitly asked.
+        assert_eq!(run("", &[]).get("VICTORY_FG_LIMIT_FPS").map(String::as_str), Some("0"));
+        assert_eq!(
+            run("", &["VICTORY_FG_LIMIT_FPS=auto"]).get("VICTORY_FG_LIMIT_FPS").map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            run("VICTORY_MENU_FPS=60\r\n", &[]).get("VICTORY_FG_LIMIT_FPS").map(String::as_str),
+            Some("auto")
+        );
+        // Hardware RT clears lingering VICTORY_BVH_BUILDER and defaults preserve VICTORY_LEAVE_OUT.
+        let hw = run("VICTORY_HW_RT=1\r\nVICTORY_BVH_BUILDER=1\r\n", &[]);
+        assert_eq!(hw.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(hw.get("VICTORY_BVH_BUILDER"), None);
+        assert_eq!(
+            hw.get("VICTORY_LEAVE_OUT").map(String::as_str),
+            Some("02384a60fda6f2d0,731a39171b568298")
+        );
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
@@ -2647,18 +2789,40 @@ mod tests {
         use victory_hle::streamline::GpuCaps;
 
         let sdk = Path::new(r"C:\nvidia");
-        // AMD RX 9070 XT: DLSS disabled, FSR Quality enabled, FSR4 selectable, FG clamped to 2x.
+        // AMD RX 9070 XT: DLSS disabled, FSR Quality enabled, auto/dlss default to fsr4, FG clamped to 2x.
         let rx9070 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT");
         let mut o = options();
         o.dlss = "quality".to_owned();
         o.framegen = Some(4);
-        o.fg_type = "fsr4".to_owned();
+        o.fg_type = "auto".to_owned();
         let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rx9070));
         assert!(!s.contains_key("VICTORY_DLSS"));
         assert_eq!(s["VICTORY_MENU_DLSS"], "off");
         assert_eq!(s["VICTORY_MENU_FSR"], "quality");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "fsr4");
         assert_eq!(s["VICTORY_PC_FSR"], "1");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "4");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
+        o.fg_type = "fsr".to_owned();
+        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rx9070));
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "fsr");
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
+        // With both FSR upscaling and Frame Gen turned off, defaulting FG Type to fsr4 must not force PC FSR on.
+        let mut rx_off = options();
+        rx_off.fsr = "off".to_owned();
+        rx_off.framegen = None;
+        rx_off.framegen_ready = false;
+        let (s, _) = settings_for_gpu(&rx_off, &[], Some(sdk), Some(&rx9070));
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "fsr4");
+        assert!(!s.contains_key("VICTORY_PC_FSR"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+
+        // AMD RX 6800 (RDNA 2): locked to FSR 3 (no auto, no fsr4, no dlss), max 2x.
+        let rx6800 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 6800");
+        o.fg_type = "fsr4".to_owned();
+        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rx6800));
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "fsr");
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
 
         // AMD RX 580: DLSS disabled, FSR enabled, Frame Gen disabled completely.
@@ -2672,28 +2836,39 @@ mod tests {
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
 
-        // NVIDIA RTX 4080: FSR disabled, DLSS enabled, FG Type fsr4 rejected -> auto, FG clamped to 2x.
+        // NVIDIA RTX 4080: FSR disabled, DLSS enabled, FG Type locked to dlss, FG clamped to 2x even with FORCE_MFG.
         let rtx40 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080");
         o.fg_type = "fsr4".to_owned();
         o.framegen = Some(6);
-        let menu = parse_menu("VICTORY_MENU_FSR=performance\r\n");
+        let menu = parse_menu("VICTORY_MENU_FSR=performance\r\nVICTORY_FORCE_MFG_RTX40=1\r\n");
         let (s, _) = settings_for_gpu(&o, &menu, Some(sdk), Some(&rtx40));
         assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_MENU_FSR"], "off");
         assert!(!s.contains_key("VICTORY_PC_FSR"));
-        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "auto");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "dlss");
+        assert_eq!(s["VICTORY_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
 
-        // NVIDIA RTX 3080 without MFG Unlocker: DLSS upscaling, FSR3 FG only (dlss fg_type clamped to auto).
+        // NVIDIA RTX 5070 Ti: FG Type locked to dlss, Frame Gen allows up to 6x.
+        let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
+        o.fg_type = "fsr".to_owned();
+        o.framegen = Some(6);
+        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rtx50));
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "dlss");
+        assert_eq!(s["VICTORY_FRAMEGEN"], "1");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
+
+        // NVIDIA RTX 3080 (and RTX 20): DLSS upscaling only, FG Type locked to auto, Frame Gen always Off.
         let rtx30 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080");
         o.fg_type = "dlss".to_owned();
         o.framegen = Some(4);
-        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rtx30));
+        let mfg_menu = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
+        let (s, _) = settings_for_gpu(&o, &mfg_menu, Some(sdk), Some(&rtx30));
         assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_MENU_FG_TYPE"], "auto");
-        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
     }
 
     #[test]
@@ -3095,11 +3270,26 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEX_PARK_LESS_SETTLE"), Some("1"));
+        assert_eq!(get("VICTORY_POOL_TRIM"), Some("1"));
+        assert_eq!(get("VICTORY_PAGE_PACK"), Some("1"));
+        assert_eq!(get("VICTORY_PARK_COMPACT_WASTE"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_SUPERSEDED"), None);
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn a_saved_settle_off_beats_the_frame_generation_default() {
+        let menu = parse_menu(
+            "VICTORY_MENU_FRAMEGEN=2\nVICTORY_MENU_DLSS=quality\nVICTORY_TEX_PARK_LESS_SETTLE=0\n",
+        );
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_TEX_PARK_LESS_SETTLE").map(String::as_str), Some("0"));
     }
 
     #[test]
@@ -3346,6 +3536,11 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+        let sx = low_ram_series_x_warning(false, 16 * GB, Some(7_949)).expect("16 GB + 8 GB on Series X");
+        assert!(sx.contains("16 GB of RAM") && sx.contains("8 GB GPU") && sx.contains("SERIES S"), "{sx}");
+        assert!(low_ram_series_x_warning(false, 16 * GB, Some(16_000)).is_some());
+        assert_eq!(low_ram_series_x_warning(true, 16 * GB, Some(7_949)), None);
+        assert_eq!(low_ram_series_x_warning(false, 32 * GB, Some(7_949)), None);
     }
 
     /// A page file Windows sizes: the warning reads what programs can have now, and asks

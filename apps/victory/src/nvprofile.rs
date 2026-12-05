@@ -20,6 +20,19 @@ pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 pub const PROFILE: &str = "VIctory (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
+/// Minimum recommended NVIDIA shader heap (MiB) when ray tracing is active.
+pub const RECOMMENDED_MIN_MB: u32 = 1024;
+
+/// Non-elevated read result for [`SHADER_HEAP_SETTING`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeapStatus {
+    /// `nvapi64.dll` could not be loaded or queried (no NVIDIA driver/GPU).
+    Unavailable,
+    /// Driver is present, but no checked executable has `0x001ABC0F` configured (512 MiB default).
+    Default,
+    /// `0x001ABC0F` is configured for `exe` inside `profile` at `mb` MiB.
+    Set { exe: String, profile: String, mb: u32 },
+}
 
 const UNICODE_LEN: usize = 2048;
 type Unicode = [u16; UNICODE_LEN];
@@ -322,6 +335,77 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+/// Reads [`SHADER_HEAP_SETTING`] without administrator privileges for the first executable in
+/// `exes` that carries an explicit value.
+pub fn probe(exes: &[String]) -> HeapStatus {
+    let Ok(drs) = Drs::open() else {
+        return HeapStatus::Unavailable;
+    };
+    for exe in exes {
+        if let Ok(Some((handle, profile))) = drs.profile_of(exe)
+            && let Ok(Some(bytes)) = drs.heap(handle)
+        {
+            return HeapStatus::Set {
+                exe: exe.clone(),
+                profile,
+                mb: bytes >> 20,
+            };
+        }
+    }
+    HeapStatus::Default
+}
+
+/// Returns the configured NVIDIA shader heap size in MiB for `exes`, or `None` when using the
+/// driver's default 512 MiB or when NVAPI is unavailable.
+#[allow(dead_code)]
+pub fn current_mb(exes: &[String]) -> Option<u32> {
+    match probe(exes) {
+        HeapStatus::Set { mb, .. } => Some(mb),
+        HeapStatus::Unavailable | HeapStatus::Default => None,
+    }
+}
+
+/// File name of the currently running executable (for example `victory.exe`).
+pub fn running_exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "victory.exe".to_owned())
+}
+
+/// Formats a startup warning when `status` is below [`RECOMMENDED_MIN_MB`] for ray tracing.
+pub fn rt_warning(status: &HeapStatus, exe: &str) -> Option<String> {
+    match status {
+        HeapStatus::Unavailable => None,
+        HeapStatus::Default => Some(format!(
+            "NVIDIA driver shader heap (0x001ABC0F) is not set for {exe} (driver default 512 MiB). \
+             With ray tracing on Series X the heap can overflow past ~2,100-2,700 pipelines and fail \
+             with 0x887A0005/0x887A0006. Run `victory nv-profile --mb 2048` from an administrator prompt, \
+             then restart."
+        )),
+        HeapStatus::Set { profile, mb, .. } if *mb < RECOMMENDED_MIN_MB => Some(format!(
+            "NVIDIA driver shader heap (0x001ABC0F) for {exe} in profile \"{profile}\" is {mb} MiB \
+             (< {RECOMMENDED_MIN_MB} MiB). With ray tracing on Series X it can overflow past ~2,100-2,700 \
+             pipelines and fail with 0x887A0005/0x887A0006. Run `victory nv-profile --mb 2048` from an \
+             administrator prompt, then restart."
+        )),
+        HeapStatus::Set { .. } => None,
+    }
+}
+
+/// Short menu-ready label describing `status` for the F1 settings menu.
+pub fn menu_label(status: &HeapStatus) -> Option<String> {
+    match status {
+        HeapStatus::Unavailable => None,
+        HeapStatus::Default => Some("512 MB (DEFAULT - RUN VICTORY NV-PROFILE --MB 2048)".to_owned()),
+        HeapStatus::Set { mb, .. } if *mb < RECOMMENDED_MIN_MB => {
+            Some(format!("{mb} MB (LOW FOR RT - RUN VICTORY NV-PROFILE --MB 2048)"))
+        }
+        HeapStatus::Set { mb, .. } => Some(format!("{mb} MB (OK)")),
+    }
+}
+
 /// What the driver applies to each exe now.
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
@@ -410,5 +494,37 @@ mod tests {
         let u = unicode(&long);
         assert_eq!(u[UNICODE_LEN - 1], 0);
         assert_eq!(from_unicode(&u).len(), UNICODE_LEN - 1);
+    }
+
+    #[test]
+    fn rt_warning_flags_default_and_small_nvidia_heaps_only() {
+        assert!(rt_warning(&HeapStatus::Unavailable, "victory.exe").is_none());
+        let def = rt_warning(&HeapStatus::Default, "victory.exe").expect("default 512 MiB warns");
+        assert!(def.contains("0x001ABC0F") && def.contains("victory nv-profile --mb 2048"));
+        let low = rt_warning(
+            &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 512 },
+            "victory.exe",
+        )
+        .expect("512 MiB warns");
+        assert!(low.contains("512 MiB"));
+        assert!(
+            rt_warning(
+                &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 1024 },
+                "victory.exe",
+            )
+            .is_none()
+        );
+        assert!(
+            rt_warning(
+                &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 2048 },
+                "victory.exe",
+            )
+            .is_none()
+        );
+        assert_eq!(
+            menu_label(&HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 2048 }).as_deref(),
+            Some("2048 MB (OK)")
+        );
+        assert!(menu_label(&HeapStatus::Default).is_some_and(|s| s.contains("512 MB")));
     }
 }

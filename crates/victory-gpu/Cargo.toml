@@ -24,7 +24,7 @@ blake3.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["victory-shader/diagnostics"]
 # The A/B switches (`VICTORY_AB`, crate::ab) without the rest of diagnostics.
 ab = []
 

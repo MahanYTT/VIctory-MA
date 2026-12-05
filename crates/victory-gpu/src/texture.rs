@@ -153,6 +153,44 @@ pub(crate) fn trim_spare_linear() {
     drop(spare); // The D3D12 objects go outside the lock.
 }
 
+/// Bounded version of [`trim_spare_linear`] for the once-a-second sweep.
+pub(crate) fn trim_spare_linear_bounded(deadline: crate::sweeping::Deadline) -> bool {
+    const CHUNK: usize = 8;
+    let mut did = false;
+    loop {
+        let mut batch = Vec::with_capacity(CHUNK);
+        {
+            let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+            if all.1 == 0 {
+                break;
+            }
+            let sizes: Vec<u64> = all.0.keys().copied().collect();
+            for size in sizes {
+                while batch.len() < CHUNK {
+                    let Some(item) = all.0.get_mut(&size).and_then(Vec::pop) else {
+                        all.0.remove(&size);
+                        break;
+                    };
+                    all.1 = all.1.saturating_sub(size);
+                    batch.push(item);
+                }
+                if batch.len() >= CHUNK {
+                    break;
+                }
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        did = true;
+        drop(batch); // The D3D12 objects go outside the lock.
+        if deadline.expired() {
+            break;
+        }
+    }
+    did
+}
+
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.

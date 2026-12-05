@@ -1108,25 +1108,119 @@ pub(crate) fn fspx_container_parts(parts: [&[u8]; 4]) -> Vec<u8> {
     container
 }
 
-/// Whether compute pipelines the console serialized are loaded
-/// (`VICTORY_DESERIALIZE_COMPUTE=1`). Off by default: refused, the title
-/// builds those pipelines itself, from shaders that translate. Loaded, many
-/// of its own compute pipelines (not only FidelityFX's) came from console
-/// code the translator does not take, and their dispatches were dropped:
-/// the scene stayed grey behind the interface (2026-11-28).
-fn deserialize_compute_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_some_and(|v| v == "1"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeserializeComputeMode {
+    /// Always refuse (`E_NOTIMPL`, default) so the title builds compute pipelines
+    /// through `0x1f0` with their full containers and digests.
+    ///
+    /// Why default off: in an on-rig run (`2026-12-05`, Series X RT), defaulting to
+    /// `Selective` intercepted 217 compute pipelines via `0x218` using synthetic
+    /// `FSPX` containers (including `9146291b38ea9ce1` `meshlet_args` and default
+    /// loop-limited `7b2c3c1db2298f44`), bypassing hash-keyed fixes and breaking
+    /// indirect mesh counter resets (`28,952` -> `7,591,208` mesh groups/frame,
+    /// `822` indirect draws/frame dropped empty, GPU time `30 ms` -> `353.6 ms`,
+    /// grey scene behind the pause menu). With `Off`, `0x1f0` translates all of
+    /// them with 0 pipeline failures.
+    Off,
+    /// Opt-in (`VICTORY_DESERIALIZE_COMPUTE=selective`): accept when parts parse
+    /// (`fspx_program` or `loose_compute`) AND DXIL translation succeeds; return
+    /// `E_NOTIMPL` on failure so the title's `0x1f0` fallback still runs.
+    Selective,
+    /// Legacy eager opt-in (`VICTORY_DESERIALIZE_COMPUTE=1`): accept any parseable `FSPX`.
+    All,
+}
+
+fn parse_deserialize_compute_mode(raw: Option<&str>) -> DeserializeComputeMode {
+    match raw.map(str::trim) {
+        Some("1") => DeserializeComputeMode::All,
+        Some(v) if v.eq_ignore_ascii_case("selective") => DeserializeComputeMode::Selective,
+        _ => DeserializeComputeMode::Off,
+    }
+}
+
+fn deserialize_compute_mode() -> DeserializeComputeMode {
+    static MODE: OnceLock<DeserializeComputeMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_deserialize_compute_mode(std::env::var("VICTORY_DESERIALIZE_COMPUTE").ok().as_deref())
+    })
+}
+
+/// Reads a `DeserializeCompute` description and tries to build a validated `ACCC`/`FSPX`
+/// compute container using either direct `FSPX` packing (FidelityFX style) or
+/// `victory_shader::loose_compute` (title cache style).
+#[cfg(windows)]
+fn read_deserialize_compute_container(desc: *const DeserializeCompute) -> Option<Vec<u8>> {
+    if desc.is_null() {
+        return None;
+    }
+    let mut raw = [0u8; size_of::<DeserializeCompute>()];
+    if !crate::host::read_into(desc.cast::<u8>(), &mut raw) {
+        return None;
+    }
+    // SAFETY: `DeserializeCompute` is `repr(C)` plain pointers and `usize`s matching `raw.len()`.
+    let d: DeserializeCompute = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+    let read_part = |at: *const u8, size: usize| -> Option<Vec<u8>> {
+        if at.is_null() || size == 0 || size > MAX_SHADER_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        crate::host::read_into(at, &mut buf).then_some(buf)
+    };
+    let packet = read_part(d.packet, d.packet_size)?;
+    let code = read_part(d.cs.code, d.cs.code_size)?;
+    let code_metadata = read_part(d.cs.metadata, d.cs.metadata_size)?;
+    if let Some(metadata) = read_part(d.metadata, d.metadata_size) {
+        let container = fspx_container_parts([&packet, &metadata, &code, &code_metadata]);
+        if victory_shader::native::fspx_program(&container[0x2c..]).is_ok() {
+            return Some(container);
+        }
+    }
+    victory_shader::loose_compute(&packet, &code, &code_metadata).ok()
+}
+
+/// Selectively deserializes a `0x218` compute pipeline only when its parts assemble into a
+/// valid container AND DXIL translation succeeds (caching negative hashes so repeated misses
+/// return `None` in nanoseconds and fall back to `0x1f0`).
+#[cfg(windows)]
+fn try_load_compute_selective(
+    desc: *const DeserializeCompute,
+    iid: *const Iid,
+    out: *mut This,
+) -> Option<HRESULT> {
+    let container = read_deserialize_compute_container(desc)?;
+    let full_hash = *blake3::hash(&container).as_bytes();
+    static REJECTED: OnceLock<Mutex<std::collections::HashSet<[u8; 32]>>> = OnceLock::new();
+    let rejected = REJECTED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if rejected.lock().unwrap_or_else(|e| e.into_inner()).contains(&full_hash) {
+        return None;
+    }
+    let s = if let Some(existing) = shader_cached(&full_hash) {
+        if existing.translated.get().is_some_and(Option::is_some) {
+            existing
+        } else if let Ok(done) = translate(&existing.container, false) {
+            let _ = existing.translated.set(Some(done));
+            existing
+        } else {
+            rejected.lock().unwrap_or_else(|e| e.into_inner()).insert(full_hash);
+            return None;
+        }
+    } else {
+        let Ok(done) = translate(&container, false) else {
+            rejected.lock().unwrap_or_else(|e| e.into_inner()).insert(full_hash);
+            return None;
+        };
+        let s = shader_from_owned("compute", full_hash, container);
+        let _ = s.translated.set(Some(done));
+        s
+    };
+    Some(hand_out(vec![s], None, None, iid, out))
 }
 
 /// Device method 0x218 `DeserializeComputePipelineStateX(desc, iid, out)`:
 /// a compute pipeline from the parts `SerializeComputePipelineStateX` gave
-/// on a console. The title's FidelityFX upscaler loads its pipelines this
-/// way, from the same `FSPX` parts its shader containers carry, so they
-/// become such a container ([`fspx_container`]) and a pipeline like any
-/// other. Like [`create_compute`], the root signature is the one the list
-/// binds. Only with [`deserialize_compute_on`]; otherwise refused as an
-/// unloaded pipeline is ([`crate::device::unknown_pipeline`]).
+/// on a console. Off by default (`E_NOTIMPL`) so the title's `0x1f0` container
+/// path runs with full digests and metadata; `VICTORY_DESERIALIZE_COMPUTE=selective`
+/// opts into translation-verified loading and `=1` opts into eager `FSPX` loading.
 pub(crate) extern "system" fn deserialize_compute(
     this: This,
     desc: *const DeserializeCompute,
@@ -1137,10 +1231,19 @@ pub(crate) extern "system" fn deserialize_compute(
         // SAFETY: the title's out pointer.
         unsafe { *out = std::ptr::null() };
     }
-    if !deserialize_compute_on() {
-        return crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out);
+    match deserialize_compute_mode() {
+        DeserializeComputeMode::Off => {
+            crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out)
+        }
+        DeserializeComputeMode::All => load_compute(desc, iid, out),
+        DeserializeComputeMode::Selective => {
+            #[cfg(windows)]
+            if let Some(hr) = try_load_compute_selective(desc, iid, out) {
+                return hr;
+            }
+            crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out)
+        }
     }
-    load_compute(desc, iid, out)
 }
 
 /// [`deserialize_compute`]'s loading. A description with a part missing,
@@ -1738,6 +1841,23 @@ mod tests {
             E_INVALIDARG
         );
         assert!(r.is_null());
+
+        // Default must stay `Off` so `0x1f0` handles compute pipelines unless explicitly opted in.
+        assert_eq!(parse_deserialize_compute_mode(None), DeserializeComputeMode::Off);
+        assert_eq!(parse_deserialize_compute_mode(Some("")), DeserializeComputeMode::Off);
+        assert_eq!(parse_deserialize_compute_mode(Some("0")), DeserializeComputeMode::Off);
+        assert_eq!(parse_deserialize_compute_mode(Some("selective")), DeserializeComputeMode::Selective);
+        assert_eq!(parse_deserialize_compute_mode(Some("1")), DeserializeComputeMode::All);
+
+        // Selective mode rejects null / untranslatable loose compute descriptors so
+        // `deserialize_compute` returns E_NOTIMPL and the title's 0x1f0 fallback runs.
+        #[cfg(windows)]
+        {
+            let mut s_out = std::ptr::dangling();
+            assert!(try_load_compute_selective(std::ptr::null(), &PIPELINE_IIDS[0], &mut s_out).is_none());
+            assert!(try_load_compute_selective(&no_code, &PIPELINE_IIDS[0], &mut s_out).is_none());
+            assert!(try_load_compute_selective(&short, &PIPELINE_IIDS[0], &mut s_out).is_none());
+        }
     }
 
     /// Every `FSPX` blob in the title's FidelityFX upscaler, taken apart

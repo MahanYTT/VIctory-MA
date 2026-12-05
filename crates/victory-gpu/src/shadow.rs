@@ -4597,7 +4597,7 @@ pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Memory classes of title memory by the protection the title asked for
-/// (GDK `XMemVirtualAlloc`, graphics memory overview): who may read what
+/// (console SDK `XMemVirtualAlloc`, graphics memory overview): who may read what
 /// the GPU writes there, on the console.
 pub(crate) mod mem_class {
     /// No protection known for the address (not the title's XMem memory).
@@ -4888,41 +4888,95 @@ mod unified_class_tests {
     }
 }
 
-/// Title memory the title asked for write-combined (the console's 0x400
-/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
-static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Title memory marked write-combined (`0x400`) or non-coherent graphics
+/// (`VICTORY_NONCOHERENT_NO_BACK`), kept sorted as `(start, end, origin)`.
+/// Tracking `origin` lets `write_combined_freed(at, 0)` (`MEM_RELEASE`) clear
+/// every split fragment of an allocation while partial `VirtualProtect` or
+/// `MEM_DECOMMIT` (`len > 0`) carves out only `[at, at + len)` instead of
+/// wiping an entire multi-gigabyte graphics pool.
+static WRITE_COMBINED: RwLock<Vec<(u64, u64, u64)>> = RwLock::new(Vec::new());
 
-/// The title asked for `[at, at + len)` write-combined: its CPU writes the
-/// memory and does not read it (reads of such memory are uncached on the
-/// console, the GDK's read-back memory is cacheable).
+/// The title asked for `[at, at + len)` write-combined or non-coherent: its
+/// CPU writes the memory and does not rely on coherent reads (console SDK
+/// read-back memory is marked cacheable + `PAGE_GRAPHICS_COHERENT`).
 pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if start >= end {
+        return;
+    }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
-}
-
-/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
-pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
+    all.push((start, end, start));
+    all.sort_unstable_by_key(|&(from, to, origin)| (from, to, origin));
+    let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(all.len());
+    for (from, to, origin) in all.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && last.2 == origin
+            && from <= last.1
+        {
+            last.1 = last.1.max(to);
         } else {
-            to <= at || from >= end
+            merged.push((from, to, origin));
         }
-    });
+    }
+    *all = merged;
 }
 
-/// Whether all of `[start, start + len)` lies in write-combined title memory
-/// (in one region the title asked for so: regions are hundreds of MB to GB).
+/// The title let go of or re-protected `[at, at + len)` (`len == 0`: full
+/// release of the allocation at `at`): removes matching allocations when
+/// `len == 0`, and carves only `[at, at + len)` out of overlapping intervals
+/// when `len > 0` so untouched siblings in a shared reservation keep their
+/// write-combined / non-coherent state.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let start = at as u64;
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if len == 0 {
+        all.retain(|&(from, _, origin)| origin != start && from != start);
+        return;
+    }
+    let end = start.saturating_add(len as u64);
+    let mut next = Vec::with_capacity(all.len());
+    for (from, to, origin) in all.drain(..) {
+        if to <= start || from >= end {
+            next.push((from, to, origin));
+        } else {
+            if from < start {
+                next.push((from, start, origin));
+            }
+            if end < to {
+                next.push((end, to, origin));
+            }
+        }
+    }
+    *all = next;
+}
+
+/// Whether all of `[start, start + len)` is continuously covered by
+/// write-combined / non-coherent title memory intervals.
 fn is_write_combined(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    if len == 0 {
+        return all.iter().any(|&(from, to, _)| from <= start && start <= to);
+    }
+    let mut cursor = start;
+    for &(from, to, _) in all.iter() {
+        if from > cursor {
+            break;
+        }
+        if to > cursor {
+            cursor = to;
+            if cursor >= end {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Title memory the title asked for with read-only GPU page protection
@@ -11469,9 +11523,32 @@ mod write_combined_tests {
         );
         write_combined_freed(base + 0x10_0000, 0x1000);
         assert!(
-            !is_write_combined(base as u64, 0x1000),
-            "part of it decommitted"
+            !is_write_combined(base as u64 + 0x10_0000, 0x1000),
+            "decommitted sub-range cleared"
         );
+        assert!(
+            !is_write_combined(base as u64 + 0x0f_f000, 0x3000),
+            "range spanning the cleared gap is not write-combined"
+        );
+        assert!(
+            is_write_combined(base as u64, 0x10_0000),
+            "untouched prefix survives partial decommit/VirtualProtect"
+        );
+        assert!(
+            is_write_combined(base as u64 + 0x10_1000, 0x1000),
+            "untouched suffix survives partial decommit/VirtualProtect"
+        );
+        // Full MEM_RELEASE (len == 0) drops all split fragments of `base`.
+        write_combined_freed(base, 0);
+        assert!(!is_write_combined(base as u64, 0x1000));
+        assert!(!is_write_combined(base as u64 + 0x10_1000, 0x1000));
+        // Adjacent slices combine continuously for queries.
+        let adj = base + 0x2000_0000;
+        title_memory_write_combined(adj, 0x10_0000);
+        title_memory_write_combined(adj + 0x10_0000, 0x10_0000);
+        assert!(is_write_combined(adj as u64 + 0x08_0000, 0x10_0000));
+        write_combined_freed(adj, 0x20_0000);
+        assert!(!is_write_combined(adj as u64, 0x1000));
         let other = base + 0x1000_0000;
         title_memory_write_combined(other, 0x10_0000);
         write_combined_freed(other, 0);
