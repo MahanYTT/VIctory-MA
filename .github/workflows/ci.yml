@@ -31,9 +31,133 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
-      - name: Native crash events (on failure)
+      - name: Native crash diagnostics (on failure)
         if: failure()
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001 } -MaxEvents 5 -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.TimeCreated; $_.Message; '---' }
+          foreach ($dll in @('d3d10warp.dll', 'd3d12core.dll', 'd3dcompiler_47.dll', 'dxgi.dll')) {
+            $p = Join-Path $env:WINDIR "System32\$dll"
+            if (Test-Path $p) {
+              $vi = (Get-Item $p).VersionInfo
+              Write-Host "$dll : $($vi.FileVersion)"
+            }
+          }
+          $gpuExe = Get-ChildItem target\debug\deps\victory_gpu-*.exe -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $gpuExe) {
+            Write-Host "No victory_gpu test binary found."
+            exit 0
+          }
+          Write-Host "Repro target: $($gpuExe.FullName)"
+          $cdb = @(
+            (Get-Command cdb.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $cdb) {
+            $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits' -Filter cdb.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if ($cdb) {
+            Write-Host "Using cdb: $cdb"
+            $sym = Join-Path $env:TEMP 'victory-sym'
+            $cf = Join-Path $env:TEMP 'victory-cdb.txt'
+            @"
+          sxi av
+          sxi gp
+          sxi eh
+          sxi ld
+          sxi ud
+          sxe dz
+          g
+          .sympath+ srv*$sym*https://msdl.microsoft.com/download/symbols
+          .reload /i
+          .lastevent
+          r
+          u @rip L8
+          kn 40
+          ~*kn 10
+          lm m victory_gpu*
+          lm m d3d*
+          lm m dxgi*
+          q
+          "@ | ForEach-Object { $_ -replace '(?m)^          ', '' } | Set-Content -Path $cf -Encoding Ascii
+            for ($try = 1; $try -le 3; $try++) {
+              Write-Host "=== CDB RUN $try ==="
+              $out = & $cdb -G -lines -y $gpuExe.DirectoryName -cf $cf $gpuExe.FullName -q 2>&1
+              if ($out -match 'Integer divide-by-zero|c0000094|Second chance|Last event:') {
+                $out | Select-Object -Last 200
+                break
+              }
+              $out | Select-Object -Last 20
+            }
+          } else {
+            Write-Host "cdb.exe not found; running with --no-capture check"
+            Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class MiniDbg {
+            [StructLayout(LayoutKind.Sequential)] struct STARTUPINFO { public int cb; public IntPtr r1,r2,r3; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,cr; public IntPtr r4,si,so,se; }
+            [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
+            [StructLayout(LayoutKind.Sequential)] struct EXCEPTION_RECORD { public uint Code, Flags; public IntPtr Next, Addr; public uint NumParams; [MarshalAs(UnmanagedType.ByValArray, SizeConst=15)] public ulong[] Info; }
+            [StructLayout(LayoutKind.Sequential)] struct DEBUG_EVENT { public uint Code, Pid, Tid, Pad; [MarshalAs(UnmanagedType.ByValArray, SizeConst=160)] public byte[] Data; }
+            [StructLayout(LayoutKind.Sequential)] struct MODULEINFO { public IntPtr Base; public uint Size; public IntPtr Entry; }
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+            [DllImport("kernel32.dll")] static extern bool WaitForDebugEvent(out DEBUG_EVENT ev, uint ms);
+            [DllImport("kernel32.dll")] static extern bool ContinueDebugEvent(uint pid, uint tid, uint status);
+            [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr hp, uint code);
+            [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr hp, IntPtr addr, byte[] buf, int sz, out IntPtr read);
+            [DllImport("psapi.dll")] static extern bool EnumProcessModules(IntPtr hp, IntPtr[] mods, uint cb, out uint needed);
+            [DllImport("psapi.dll")] static extern bool GetModuleInformation(IntPtr hp, IntPtr hm, out MODULEINFO mi, uint cb);
+            [DllImport("psapi.dll", CharSet=CharSet.Unicode)] static extern uint GetModuleFileNameExW(IntPtr hp, IntPtr hm, StringBuilder sb, uint n);
+            public static void Run(string exe, string args) {
+              var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+              if (!CreateProcessW(exe, "\"" + exe + "\" " + args, IntPtr.Zero, IntPtr.Zero, false, 0x2, IntPtr.Zero, null, ref si, out var pi)) {
+                Console.WriteLine("CreateProcessW failed: " + Marshal.GetLastWin32Error()); return;
+              }
+              while (WaitForDebugEvent(out var ev, 120000)) {
+                uint st = 0x00010002;
+                if (ev.Code == 1) {
+                  uint code = BitConverter.ToUInt32(ev.Data, 0);
+                  ulong addr = BitConverter.ToUInt64(ev.Data, 16);
+                  uint first = BitConverter.ToUInt32(ev.Data, 152);
+                  if (code == 0xC0000094 || (first == 0 && code != 0x80000003)) {
+                    Console.WriteLine($"CRASH code=0x{code:X8} first={first} tid={ev.Tid} addr=0x{addr:X16}");
+                    var mods = new IntPtr[512];
+                    if (EnumProcessModules(pi.hProcess, mods, (uint)(mods.Length * IntPtr.Size), out uint need)) {
+                      int cnt = (int)Math.Min(mods.Length, need / (uint)IntPtr.Size);
+                      for (int i = 0; i < cnt; i++) {
+                        if (GetModuleInformation(pi.hProcess, mods[i], out var mi, (uint)Marshal.SizeOf<MODULEINFO>())) {
+                          ulong b = (ulong)mi.Base.ToInt64();
+                          if (addr >= b && addr < b + mi.Size) {
+                            var sb = new StringBuilder(512);
+                            GetModuleFileNameExW(pi.hProcess, mods[i], sb, (uint)sb.Capacity);
+                            Console.WriteLine($"MODULE {sb} base=0x{b:X16} rva=0x{addr - b:X}");
+                          }
+                        }
+                      }
+                    }
+                    var ins = new byte[16];
+                    if (ReadProcessMemory(pi.hProcess, (IntPtr)addr, ins, ins.Length, out _)) {
+                      Console.WriteLine("BYTES " + BitConverter.ToString(ins));
+                    }
+                    TerminateProcess(pi.hProcess, code);
+                    break;
+                  }
+                  if (code != 0x80000003) st = 0x80010001;
+                } else if (ev.Code == 5) {
+                  Console.WriteLine("EXIT normal");
+                  break;
+                }
+                ContinueDebugEvent(ev.Pid, ev.Tid, st);
+              }
+            }
+          }
+          '@
+            [MiniDbg]::Run($gpuExe.FullName, '-q')
+          }
+          Write-Host "=== SINGLE-THREADED CHECK ==="
+          & $gpuExe.FullName --test-threads=1 -q
+          Write-Host ("SINGLE-THREADED EXIT: 0x{0:x} ({0})" -f $LASTEXITCODE)
+          exit 0
