@@ -254,6 +254,16 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
             (lbl, format!("{:.1} FPS", fps * f64::from(per)), theme::MINT)
         }
         crate::streamline::FramegenReading::Fsr => ("FSR3", "2X ON".to_owned(), theme::MINT),
+        crate::streamline::FramegenReading::Mvfg(per) => {
+            let lbl = match per {
+                2 => "MVFG 2X",
+                3 => "MVFG 3X",
+                4 => "MVFG 4X",
+                _ => "MVFG",
+            };
+            (lbl, format!("{:.1} FPS", fps * f64::from(per)), theme::MINT)
+        }
+        crate::streamline::FramegenReading::Ditto => ("DITTO 2X", format!("{:.1} FPS", fps * 2.0), theme::MINT),
     };
     let dlss_val = match crate::streamline::upscaled_lately() {
         Some((mode, _, _, Some(preset))) => format!("{} ({preset})", mode.to_ascii_uppercase()),
@@ -270,7 +280,13 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
     let drop_col = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
     let free_col = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
 
-    let dlss_lbl = if crate::streamline::fsr::pc_asked() { "FSR" } else { "DLSS" };
+    let dlss_lbl = if crate::streamline::fsr::ditto_upscale_asked() {
+        "DITTO"
+    } else if crate::streamline::fsr::pc_asked() {
+        "FSR"
+    } else {
+        "DLSS"
+    };
     vec![
         StatRow::Metric { label: "FPS", value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
         StatRow::Metric { label: "FRAME", value: format!("{ms:.1} ms"), color: theme::TEXT, bold: false, small: false },
@@ -1129,7 +1145,9 @@ impl Advisor {
         });
         static HAS_DLSS: OnceLock<bool> = OnceLock::new();
         let has_dlss = *HAS_DLSS.get_or_init(|| crate::streamline::GpuCaps::detect().dlss);
-        let upscaler = if crate::streamline::fsr::pc_asked() || !has_dlss {
+        let upscaler = if crate::streamline::fsr::ditto_upscale_asked() {
+            "DITTO"
+        } else if crate::streamline::fsr::pc_asked() || !has_dlss {
             "FSR"
         } else {
             "DLSS"

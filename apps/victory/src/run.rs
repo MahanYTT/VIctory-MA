@@ -464,41 +464,68 @@ pub fn run(
             }
         }
     }
-    let pc_fsr = execute
+    let pc_fsr_env = std::env::var("VICTORY_PC_FSR").unwrap_or_default();
+    let ditto_upscale = execute
         && !available.dlss
-        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
-        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+        && pc_fsr_env.trim().eq_ignore_ascii_case("ditto")
+        && victory_hle::modules::fidelityfx::init_ditto();
+    let pc_fsr = ditto_upscale
+        || (execute
+            && !available.dlss
+            && pc_fsr_env.trim() == "1"
+            && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir));
     victory_hle::streamline::host_upscaler(pc_fsr);
     let pc_fg = pc_fsr
+        && !ditto_upscale
         && asked.fsr_framegen
         && victory_hle::streamline::enable_host_framegen(&asked.fidelityfx_dir);
+    let soft_fg = execute
+        && !available.framegen
+        && !available.fsr_framegen
+        && !pc_fg
+        && victory_hle::streamline::init_soft_framegen();
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison (Series S only: see `upscaler_mode`).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
-    // Generation does: the title renders through its FidelityFX path too.)
+    // (FSR 3/4, MVFG, and DittoSR frame generation read the upscaling's inputs
+    // as DLSS Frame Generation does: the title renders through its FidelityFX path too.)
     let pc_scale = if pc_fsr {
-        let fsr4 = victory_hle::streamline::fsr4_requested()
-            || std::env::var("VICTORY_MENU_FG_TYPE").as_deref() == Ok("fsr4");
+        let fsr4 = !ditto_upscale
+            && (victory_hle::streamline::fsr4_requested()
+                || std::env::var("VICTORY_MENU_FG_TYPE").as_deref() == Ok("fsr4"));
         pc_upscaler_scale(console, asked.mode, fsr4, std::env::var("VICTORY_PC_FSR_S").as_deref() != Ok("0"))
     } else {
         None
     };
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_scale.is_some() || fsr_path,
+        available.dlss || available.framegen || available.fsr_framegen || pc_scale.is_some() || fsr_path || soft_fg,
         available.dlss || pc_scale.is_some(),
         asked.series_s,
         pc_scale.unwrap_or(asked.mode),
     );
-    if pc_fsr {
+    if ditto_upscale {
+        println!(
+            "upscaling      DittoSR (amd_fidelityfx_dx12.dll); {}",
+            if soft_fg { "software-paced frame generation armed" } else { "frame generation off" }
+        );
+    } else if pc_fsr {
         let fg = match (pc_fg, victory_hle::streamline::fsr4_requested()) {
             (true, true) => "experimental FSR 4 frame generation requested",
             (true, false) => "FSR 3 frame generation ready (experimental without DLSS)",
+            (false, _) if soft_fg => "software-paced frame generation armed (MVFG / DittoSR)",
             (false, _) if asked.fsr_framegen => "frame generation off (AMD's files did not load: see the log)",
             (false, _) => "frame generation off",
         };
         println!("upscaling      PC FidelityFX (AMD's own upscaler, no DLSS); {fg}");
+    }
+    if soft_fg {
+        let kind = if std::env::var("VICTORY_DITTOSR_FG").as_deref() == Ok("1") {
+            "DittoSR (2x, software-paced)"
+        } else {
+            "MVFG (2x–4x, vendor-agnostic, software-paced)"
+        };
+        println!("frame gen      {kind}");
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");

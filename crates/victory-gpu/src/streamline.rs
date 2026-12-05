@@ -278,10 +278,12 @@ macro_rules! once {
     }};
 }
 
+pub mod ditto;
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
 mod mfg;
 
+pub use crate::softfg::init_from_env as init_soft_framegen;
 pub use mfg::loaded as mfg_loaded;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -1415,14 +1417,14 @@ impl GpuCaps {
 
     pub fn allowed_fg_types(self, _mfg_unlocker: bool) -> &'static [&'static str] {
         if self.unrestricted {
-            return &["auto", "dlss", "fsr", "fsr4"];
+            return &["auto", "dlss", "fsr", "fsr4", "mvfg", "ditto"];
         }
         match self.tier {
-            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["dlss"],
-            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 => &["auto"],
-            GpuTier::AmdRx9000 => &["fsr", "fsr4"],
-            GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => &["fsr"],
-            GpuTier::Other => &["auto", "fsr"],
+            GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["dlss", "mvfg", "ditto"],
+            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 => &["auto", "mvfg", "ditto"],
+            GpuTier::AmdRx9000 => &["fsr", "fsr4", "mvfg", "ditto"],
+            GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => &["fsr", "mvfg", "ditto"],
+            GpuTier::Other => &["auto", "fsr", "mvfg", "ditto"],
         }
     }
 
@@ -1443,6 +1445,12 @@ impl GpuCaps {
     }
 
     pub fn max_framegen_x(self, fg_type: &str, _mfg_unlocker: bool, _force_rtx40_3x: bool) -> u32 {
+        if fg_type == "mvfg" {
+            return 4;
+        }
+        if fg_type == "ditto" {
+            return 2;
+        }
         if self.unrestricted {
             return 6;
         }
@@ -1864,7 +1872,7 @@ pub fn host_upscaler(on: bool) {
 static HOST_UPSCALER: AtomicBool = AtomicBool::new(false);
 
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || crate::softfg::noting()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -2521,9 +2529,9 @@ pub fn upscale(up: &Upscale) -> Taken {
     }
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
-    // (FSR 3 frame generation reads the same inputs at the present.)
+    // (FSR 3/4, MVFG, and DittoSR frame generation read the same inputs at present.)
     let native_fg = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire);
-    let framegen = native_fg || fsr::noting();
+    let framegen = native_fg || fsr::noting() || crate::softfg::noting();
     if !dlss && !framegen {
         return Taken::No(if plan.is_none() {
             "Streamline is not loaded"
@@ -2626,7 +2634,7 @@ pub fn record_host_upscale(
         }
         if record(&host.list, textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
-            if fsr::noting() {
+            if fsr::noting() || crate::softfg::noting() {
                 note(host, &up, id, false);
             }
         }
@@ -3745,10 +3753,16 @@ pub(crate) fn hudless_submitted(id: u64) {
     }
 }
 
+pub(crate) fn enable_hudless_if(on: bool) {
+    if on {
+        HUDLESS_WANTED.store(true, Release);
+    }
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
@@ -4331,7 +4345,7 @@ pub(crate) fn framegen_wanted() -> u32 {
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain() || crate::softfg::live()
 }
 
 /// Which frame generation provider is ready at the presenter.
@@ -4340,6 +4354,8 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
         Some("DLSS")
     } else if fsr::live_swap_chain() {
         Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
+    } else if crate::softfg::live() {
+        Some(crate::softfg::backend().name())
     } else {
         None
     }
@@ -4358,8 +4374,8 @@ pub(crate) fn set_framegen(times: u32) {
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
     match framegen_reading() {
-        FramegenReading::Dlss(Some(per)) => per.max(1),
-        FramegenReading::Fsr => 2,
+        FramegenReading::Dlss(Some(per)) | FramegenReading::Mvfg(per) => per.max(1),
+        FramegenReading::Fsr | FramegenReading::Ditto => 2,
         _ => 1,
     }
 }
@@ -4370,11 +4386,22 @@ pub(crate) enum FramegenReading {
     Dlss(Option<u32>),
     /// The FSR backend enables 2x but exposes no presented-frame counter.
     Fsr,
+    /// Built-in vendor-agnostic MVFG frame generation (2x–4x).
+    Mvfg(u32),
+    /// External DittoSR FFX provider frame generation (2x).
+    Ditto,
 }
 
 pub(crate) fn framegen_reading() -> FramegenReading {
     if fsr::shown_per_frame().is_some() {
         return FramegenReading::Fsr;
+    }
+    if let Some((backend, per)) = crate::softfg::reading() {
+        return match backend {
+            crate::softfg::Backend::Mvfg => FramegenReading::Mvfg(per),
+            crate::softfg::Backend::Ditto => FramegenReading::Ditto,
+            crate::softfg::Backend::None => FramegenReading::Off,
+        };
     }
     match FG_PER.load(Relaxed) {
         FG_DISABLED => FramegenReading::Off,
@@ -4722,6 +4749,7 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
         host.drop_presenter()?;
     }
     fsr::shutdown();
+    crate::softfg::shutdown();
     for ready in [&FG_READY, &DLSS_READY, &REFLEX_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
@@ -5463,64 +5491,76 @@ mod card_tests {
         let gtx = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce GTX 1660 SUPER");
         assert_eq!(gtx.tier, GpuTier::NvidiaGtx);
         assert!(!gtx.dlss && gtx.fsr_upscale && !gtx.can_fsr3_fg && !gtx.can_dlss_fg);
-        assert_eq!(gtx.allowed_fg_types(false), &["auto"]);
+        assert_eq!(gtx.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
         assert_eq!(gtx.default_fg_type(false), "auto");
         assert_eq!(gtx.max_framegen_x("auto", false, false), 0);
+        assert_eq!(gtx.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(gtx.max_framegen_x("ditto", false, false), 2);
 
         for name in ["NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 3080"] {
             let rtx_old = GpuCaps::from_adapter(Some(0x10DE), name);
             assert_eq!(rtx_old.tier, GpuTier::NvidiaRtx20_30, "{name}");
             assert!(rtx_old.dlss && !rtx_old.fsr_upscale && !rtx_old.can_dlss_fg && !rtx_old.can_fsr3_fg);
-            assert_eq!(rtx_old.allowed_fg_types(false), &["auto"]);
-            assert_eq!(rtx_old.allowed_fg_types(true), &["auto"]);
+            assert_eq!(rtx_old.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
+            assert_eq!(rtx_old.allowed_fg_types(true), &["auto", "mvfg", "ditto"]);
             assert_eq!(rtx_old.default_fg_type(false), "auto");
             assert_eq!(rtx_old.max_framegen_x("auto", false, false), 0);
             assert_eq!(rtx_old.max_framegen_x("dlss", true, false), 0);
+            assert_eq!(rtx_old.max_framegen_x("mvfg", false, false), 4);
+            assert_eq!(rtx_old.max_framegen_x("ditto", false, false), 2);
         }
 
         let rtx40 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080");
         assert_eq!(rtx40.tier, GpuTier::NvidiaRtx40);
         assert!(rtx40.dlss && !rtx40.fsr_upscale && rtx40.can_dlss_fg && !rtx40.can_fsr3_fg);
-        assert_eq!(rtx40.allowed_fg_types(false), &["dlss"]);
+        assert_eq!(rtx40.allowed_fg_types(false), &["dlss", "mvfg", "ditto"]);
         assert_eq!(rtx40.default_fg_type(false), "dlss");
         assert_eq!(rtx40.max_framegen_x("dlss", false, false), 2);
         assert_eq!(rtx40.max_framegen_x("dlss", false, true), 2);
+        assert_eq!(rtx40.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rtx40.max_framegen_x("ditto", false, false), 2);
 
         let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(rtx50.tier, GpuTier::NvidiaRtx50);
         assert!(rtx50.dlss && !rtx50.fsr_upscale && rtx50.can_dlss_fg && !rtx50.can_fsr3_fg);
-        assert_eq!(rtx50.allowed_fg_types(false), &["dlss"]);
+        assert_eq!(rtx50.allowed_fg_types(false), &["dlss", "mvfg", "ditto"]);
         assert_eq!(rtx50.default_fg_type(false), "dlss");
         assert_eq!(rtx50.max_framegen_x("dlss", false, false), 6);
+        assert_eq!(rtx50.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rtx50.max_framegen_x("ditto", false, false), 2);
 
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
         assert_eq!(rx580.tier, GpuTier::AmdRx500);
         assert!(!rx580.dlss && rx580.fsr_upscale && !rx580.can_fsr3_fg && !rx580.can_fsr4_fg);
-        assert_eq!(rx580.allowed_fg_types(false), &["auto"]);
+        assert_eq!(rx580.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
         assert_eq!(rx580.default_fg_type(false), "auto");
         assert_eq!(rx580.max_framegen_x("auto", false, false), 0);
+        assert_eq!(rx580.max_framegen_x("mvfg", false, false), 4);
 
         for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 6800", "AMD Radeon RX 7900 XTX"] {
             let rdna = GpuCaps::from_adapter(Some(0x1002), name);
             assert_eq!(rdna.tier, GpuTier::AmdRx5000_7000, "{name}");
             assert!(!rdna.dlss && rdna.fsr_upscale && rdna.can_fsr3_fg && !rdna.can_fsr4_fg);
-            assert_eq!(rdna.allowed_fg_types(false), &["fsr"]);
+            assert_eq!(rdna.allowed_fg_types(false), &["fsr", "mvfg", "ditto"]);
             assert_eq!(rdna.default_fg_type(false), "fsr");
             assert_eq!(rdna.max_framegen_x("fsr", false, false), 2);
+            assert_eq!(rdna.max_framegen_x("mvfg", false, false), 4);
         }
 
         let rx9070 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT");
         assert_eq!(rx9070.tier, GpuTier::AmdRx9000);
         assert!(!rx9070.dlss && rx9070.fsr_upscale && rx9070.can_fsr3_fg && rx9070.can_fsr4_fg);
-        assert_eq!(rx9070.allowed_fg_types(false), &["fsr", "fsr4"]);
+        assert_eq!(rx9070.allowed_fg_types(false), &["fsr", "fsr4", "mvfg", "ditto"]);
         assert_eq!(rx9070.default_fg_type(false), "fsr4");
         assert_eq!(rx9070.max_framegen_x("fsr4", false, false), 2);
+        assert_eq!(rx9070.max_framegen_x("mvfg", false, false), 4);
 
         let arc = GpuCaps::from_adapter(Some(0x8086), "Intel(R) Arc(TM) A770 Graphics");
         assert_eq!(arc.tier, GpuTier::Other);
-        assert_eq!(arc.allowed_fg_types(false), &["auto", "fsr"]);
+        assert_eq!(arc.allowed_fg_types(false), &["auto", "fsr", "mvfg", "ditto"]);
         assert_eq!(arc.default_fg_type(false), "auto");
         assert_eq!(arc.max_framegen_x("fsr", false, false), 2);
+        assert_eq!(arc.max_framegen_x("mvfg", false, false), 4);
     }
 
     #[test]
@@ -5531,7 +5571,7 @@ mod card_tests {
             let caps = GpuCaps::from_adapter(Some(0x1002), name);
             assert_eq!(caps.tier, GpuTier::AmdRdna35);
             assert!(caps.fsr_upscale && caps.can_fsr3_fg && !caps.can_fsr4_fg);
-            assert_eq!(caps.allowed_fg_types(false), &["fsr"]);
+            assert_eq!(caps.allowed_fg_types(false), &["fsr", "mvfg", "ditto"]);
             assert_eq!(caps.default_fg_type(false), "fsr");
             assert_eq!(caps.max_framegen_x("fsr", false, false), 2);
         }

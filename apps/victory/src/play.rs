@@ -235,6 +235,12 @@ const KEPT: &[&str] = &[
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
+    "VICTORY_DITTOSR_PATH",
+    "VICTORY_DITTOSR_UPSCALE",
+    "VICTORY_DITTOSR_FG",
+    "VICTORY_MVFG",
+    "VICTORY_MVFG_OFF",
+    "VICTORY_FG_PACE_MADE",
     "VICTORY_LOG",
     "VICTORY_ALLOW_MODDED",
     "VICTORY_MENU_PAD",
@@ -260,7 +266,7 @@ fn stale_switch(name: &str) -> bool {
     name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
-const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
+const FG_TYPES: [&str; 6] = ["auto", "dlss", "fsr", "fsr4", "mvfg", "ditto"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
@@ -862,14 +868,17 @@ fn settings_for_gpu(
         times = times.clamp(2, max_fg_x);
     }
     let wants_fg = (framegen || fg_ready) && max_fg_x > 0;
+    let soft_fg_type = matches!(fg_type, "mvfg" | "ditto");
     let fsr4 = fg_type == "fsr4" && wants_fg;
+    let ditto_upscale = saved("VICTORY_DITTOSR_UPSCALE").is_some_and(|v| v == "1")
+        || o.more.iter().any(|m| m.replace(' ', "") == "VICTORY_DITTOSR_UPSCALE=1");
     let s_allow_full = o.more.iter().any(|m| m.replace(' ', "") == "VICTORY_S_FULL_SCENE=1");
     let fsr_mode = Some(fsr_choice).filter(|m| !fsr_off(m)).map(|m| match m {
         "native" if series_s && !s_allow_full => "quality",
         "native" => "dlaa",
         m => m,
     });
-    let pc_fsr = fsr4 || fsr_mode.is_some();
+    let pc_fsr = !ditto_upscale && (fsr4 || fsr_mode.is_some());
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -886,11 +895,14 @@ fn settings_for_gpu(
         }
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
-    if pc_fsr {
+    if ditto_upscale {
+        set("VICTORY_PC_FSR", "ditto");
+        set("VICTORY_DLSS_MODE", fsr_mode.unwrap_or(if dlss != "off" { dlss } else { "quality" }));
+    } else if pc_fsr {
         set("VICTORY_PC_FSR", "1");
         set("VICTORY_DLSS_MODE", fsr_mode.unwrap_or(if dlss != "off" { dlss } else { "quality" }));
     }
-    if !pc_fsr && caps.dlss && dlss != "off"
+    if !pc_fsr && !ditto_upscale && caps.dlss && dlss != "off"
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -910,7 +922,7 @@ fn settings_for_gpu(
             set("VICTORY_SCENE_POOL_MB", "1600");
         }
         let dlss_fg_supported = caps.can_dlss_fg || (caps.is_rtx_20_30() && mfg_on && max_fg_x > 0);
-        if dlss_fg_supported && fg_type != "fsr" {
+        if dlss_fg_supported && !matches!(fg_type, "fsr" | "fsr4" | "mvfg" | "ditto") {
             if framegen {
                 framegen_x = Some(times);
             } else if fg_ready {
@@ -931,7 +943,20 @@ fn settings_for_gpu(
             }
         }
     }
-    if (pc_fsr || dlss_on && dlss != "dlaa") && fg_type != "dlss" && wants_fg {
+    if soft_fg_type && wants_fg {
+        s.remove("VICTORY_FRAMEGEN");
+        s.remove("VICTORY_FSR_FRAMEGEN");
+        if fg_type == "mvfg" {
+            s.insert("VICTORY_MVFG".to_owned(), "1".to_owned());
+            s.remove("VICTORY_DITTOSR_FG");
+        } else {
+            s.insert("VICTORY_DITTOSR_FG".to_owned(), "1".to_owned());
+            s.remove("VICTORY_MVFG");
+        }
+        let x = if framegen { times } else { 0 };
+        framegen_x = Some(x);
+        s.insert("VICTORY_FRAMEGEN_X".to_owned(), x.to_string());
+    } else if (pc_fsr || dlss_on && dlss != "dlaa") && fg_type != "dlss" && !soft_fg_type && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if fsr4 { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("VICTORY_FRAMEGEN");
@@ -1008,7 +1033,7 @@ fn settings_for_gpu(
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
-    let pc_s = pc_fsr && !fsr4;
+    let pc_s = (pc_fsr || ditto_upscale) && !fsr4;
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on || pc_s { s_res } else { "720" });
@@ -1018,6 +1043,8 @@ fn settings_for_gpu(
     set("VICTORY_MENU_FSR", if !caps.fsr_upscale || fsr_off(fsr_choice) { "off" } else { fsr_choice });
     let menu_framegen = if max_fg_x == 0 {
         0
+    } else if soft_fg_type {
+        framegen_x.unwrap_or(0)
     } else if pc_fsr && framegen && fg_type != "dlss" {
         times
     } else {
@@ -1028,7 +1055,7 @@ fn settings_for_gpu(
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if !pc_fsr && fg_type != "dlss" && wants_fg {
+        if !pc_fsr && !ditto_upscale && !soft_fg_type && fg_type != "dlss" && wants_fg {
             off.push(if caps.dlss {
                 "FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)"
             } else {
@@ -2873,6 +2900,30 @@ mod tests {
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
+
+        // Opt-in MVFG on RTX 3080 keeps DLSS upscaling on, arms VICTORY_MVFG=1, and clamps 6x -> 4x.
+        o.fg_type = "mvfg".to_owned();
+        o.framegen = Some(6);
+        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rtx30));
+        assert_eq!(s["VICTORY_DLSS"], "1");
+        assert_eq!(s["VICTORY_MVFG"], "1");
+        assert_eq!(s["VICTORY_FRAMEGEN_X"], "4");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FSR_FRAMEGEN"));
+
+        // Opt-in DittoSR FG + DittoSR upscaler route through VICTORY_PC_FSR=ditto and VICTORY_DITTOSR_FG=1 (2x).
+        o.fg_type = "ditto".to_owned();
+        o.framegen = Some(4);
+        let ditto_menu = parse_menu("VICTORY_DITTOSR_UPSCALE=1\r\n");
+        let (s, _) = settings_for_gpu(&o, &ditto_menu, Some(sdk), Some(&rtx30));
+        assert_eq!(s["VICTORY_PC_FSR"], "ditto");
+        assert_eq!(s["VICTORY_DITTOSR_FG"], "1");
+        assert_eq!(s["VICTORY_FRAMEGEN_X"], "2");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "ditto");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!s.contains_key(NO_DLSS_NOTE));
     }
 
     #[test]

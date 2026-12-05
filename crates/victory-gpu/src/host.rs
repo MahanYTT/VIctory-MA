@@ -19096,6 +19096,7 @@ impl Host {
                 return None;
             }
             crate::streamline::fsr::resizing();
+            crate::softfg::resizing();
             settle_now(WHY_SYNC);
             let resized = retry.attempt(Instant::now(), || {
                 // SAFETY: no back buffer is held; every submission was waited for.
@@ -19152,6 +19153,11 @@ impl Host {
         let (result, restart) = unsafe {
             // (With a queue of the swap chain's own: the frame's stand-in, copied to the back
             // buffer on that queue.)
+            // Flush any previous software-paced frame before querying the swap chain's
+            // current back buffer so `victory-softfg` never races with us.
+            if p.own.is_none() {
+                crate::softfg::catch_up(self);
+            }
             let back = match p.own.as_mut() {
                 Some(own) => own.stand_in(&self.device, width, height, format)?,
                 None => {
@@ -19236,7 +19242,7 @@ impl Host {
                 _ => None,
             };
             let (scene, scene_state) = sharpened.as_ref().map_or((texture, state), |(t, s)| (t, *s));
-            let hudless_scene = if ui.is_some() {
+            let hudless_scene = if ui.is_some() || (crate::softfg::wants_hudless() && overlay.is_some()) {
                 planes.and_then(|(base_fmt, _)| {
                     p.composer.as_mut()?.copy_scene(self, copy, (scene, scene_state), base_fmt, [width, height])
                 })
@@ -19418,6 +19424,31 @@ impl Host {
             if ui.is_none() {
                 draw_interface(&back);
             }
+            // Software-paced frame generation (MVFG 2x–4x or DittoSR 2x) on plain
+            // non-proxied swap chains: captures `back` (scene + UI + our overlay),
+            // generates intermediate frame(s), stamps unmoved UI back over them,
+            // and writes generated frame 0 into `back` before it transitions to PRESENT.
+            if !read_now && p.own.is_none() && !present_aside::on() && crate::softfg::armed() {
+                let two_planes = composed && overlay.is_some();
+                let hudless_src = if two_planes {
+                    hudless_scene
+                        .as_ref()
+                        .map(|h| (h, D3D12_RESOURCE_STATE_COPY_DEST))
+                        .or(Some((scene, scene_state)))
+                } else {
+                    Some((scene, scene_state))
+                };
+                crate::softfg::before_present(
+                    &self.device,
+                    &p.swap_chain,
+                    copy,
+                    &back,
+                    [width, height],
+                    format,
+                    hudless_src,
+                    two_planes,
+                );
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -19558,6 +19589,9 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
+            if p.own.is_none() && !present_aside::on() {
+                crate::softfg::schedule_rest(self, &p.swap_chain, p.presents_tearing);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
@@ -19604,6 +19638,7 @@ impl Host {
         settle_now(WHY_SYNC);
         crate::streamline::resizing()?;
         crate::streamline::fsr::resizing();
+        crate::softfg::resizing();
         settle_now(WHY_SYNC);
         *presentation = Presentation::default();
         Ok(())

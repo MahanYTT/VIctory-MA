@@ -121,6 +121,7 @@ const ABOUT_MFG: [&str; 3] = [
 ];
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const FSR: &str = "VICTORY_MENU_FSR";
+const DITTO_UPSCALE: &str = "VICTORY_DITTOSR_UPSCALE";
 const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
 /// Sharpening after DLSS (`crate::sharpen`) and which filter, live.
@@ -256,8 +257,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FSR", label: "FSR", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("native", "NATIVE AA"), ("off", "OFF")], live: false },
+    Item { var: DITTO_UPSCALE, label: "DITTOSR UPSCALER (DLL)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3"), ("fsr4", "FSR 4")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3"), ("fsr4", "FSR 4"), ("mvfg", "MVFG (ANY GPU)"), ("ditto", "DITTOSR (DLL)")], live: false },
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
@@ -339,15 +341,20 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "SCENE ON CARDS WITHOUT DLSS (AMD, INTEL, NVIDIA GTX).",
             "QUALITY LOOKS BEST. NATIVE AA KEEPS NATIVE RESOLUTION.",
         ],
+        DITTO_UPSCALE => [
+            "EXTERNAL DITTOSR UPSCALER (AMD_FIDELITYFX_DX12.DLL) IN",
+            "DITTOSR\\ BESIDE VICTORY.EXE OR VICTORY_DITTOSR_PATH.",
+            "REPLACES DLSS/AMD FSR AT THE NEXT START WHEN ON.",
+        ],
         FRAMEGEN => [
-            "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
-            "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
-            "THE FRAMES. 3X-6X NEED AN RTX 50 CARD (OR A MOD).",
+            "ADDS FRAMES BETWEEN REAL FRAMES: 2X-6X DLSS (RTX 40/50),",
+            "2X FSR 3/4 (AMD), 2X-4X MVFG (ANY GPU, NO SDK NEEDED),",
+            "OR 2X DITTOSR (EXTERNAL DLL). LIVE ONCE ARMED.",
         ],
         "VICTORY_MENU_FG_TYPE" => [
-            "WHICH FRAME GENERATION: DLSS ON RTX 40/50, FSR 3 ON OLDER",
-            "CARDS AND RX 5000-7000, FSR 3/4 ON RX 9000.",
-            "AUTO PICKS THE BEST PROVIDER YOUR GPU SUPPORTS.",
+            "DLSS (RTX 40/50), FSR 3/4 (AMD), MVFG (2X-4X ON ANY GPU,",
+            "NO DLLS), OR DITTOSR (2X, DITTOSR\\AMD_FIDELITYFX_DX12.DLL",
+            "WITH FRAME_GEN=1 & MENU_KEY=0 IN DITTOSR.INI).",
         ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
@@ -709,6 +716,7 @@ fn item_tab(var: &str) -> MenuTab {
         "VICTORY_ADVISOR"
         | DLSS
         | FSR
+        | DITTO_UPSCALE
         | FRAMEGEN
         | FG_TYPE
         | "VICTORY_MOVIE_GATE"
@@ -1595,7 +1603,7 @@ impl Menu {
                     String::new()
                 } else if i.var == FIRST_PERSON {
                     if crate::firstperson::on() || v == "1" { "1" } else { "" }.to_owned()
-                } else if i.var == CVV && v != "1" {
+                } else if matches!(i.var, CVV | DITTO_UPSCALE) && v != "1" {
                     String::new()
                 } else {
                     v
@@ -1651,7 +1659,14 @@ impl Menu {
         match item.var {
             DLSS | DLSS_PRESET if !self.caps.dlss => Some("UNAVAILABLE: NEEDS AN NVIDIA RTX GPU (USE FSR BELOW)"),
             FSR if !self.caps.fsr_upscale => Some("UNAVAILABLE ON NVIDIA RTX: USES DLSS ABOVE"),
-            FRAMEGEN if self.caps.max_fg_x == 0 => Some("UNAVAILABLE: THIS GPU DOES NOT SUPPORT FRAME GEN"),
+            FRAMEGEN
+                if self
+                    .caps
+                    .max_framegen_x(self.value(FG_TYPE), mfg_on, self.value(FORCE_MFG) == "1")
+                    == 0 =>
+            {
+                Some("PICK MVFG (ANY GPU) OR DITTOSR IN FRAME GEN TYPE BELOW")
+            }
             FG_TYPE if self.caps.allowed_fg_types(mfg_on).len() <= 1 => {
                 Some(match self.caps.allowed_fg_types(mfg_on).first().copied() {
                     Some("dlss") => "LOCKED TO DLSS ON THIS NVIDIA GPU",
@@ -2146,6 +2161,19 @@ impl Menu {
                         Some(st) => format!("{base} ({st})"),
                         None => base,
                     }
+                } else if item.var == DITTO_UPSCALE {
+                    let base = shown_value(item, value);
+                    if value == "1" {
+                        if crate::streamline::ditto::dll_present() {
+                            format!("{base} (DLL OK)")
+                        } else {
+                            format!("{base} (NO DLL)")
+                        }
+                    } else {
+                        base
+                    }
+                } else if item.var == FG_TYPE && value == "ditto" && !crate::streamline::ditto::dll_present() {
+                    "DITTOSR (NO DLL)".to_owned()
                 } else {
                     shown_value(item, value)
                 };
@@ -2172,9 +2200,13 @@ impl Menu {
                     match shown.as_str() {
                         "ON" | "ON + BOOST" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" | "HARDWARE" => theme::MINT,
                         "OFF" | "0% (OFF)" | "0 (OFF)" | "NOT SET" => theme::MUTED,
-                        "DLSS" | "FSR 3" | "FSR 4" | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
+                        "DLSS" | "FSR 3" | "FSR 4" | "MVFG (ANY GPU)" | "DITTOSR (DLL)"
+                        | "QUALITY" | "BALANCED" | "PERFORMANCE" | "ULTRA PERFORMANCE"
                         | "DLAA (NATIVE)" | "NATIVE AA" | "3840X2160" | "2560X1440" | "1280X720 (THE GAME)"
                         | "1113X626" | "960X540" | "640X360 (FASTEST)" | "ENTER OPENS" | "SOFTWARE" => theme::CYAN,
+                        "DITTOSR (NO DLL)" => theme::AMBER,
+                        _ if item.var == DITTO_UPSCALE && shown.contains("NO DLL") => theme::AMBER,
+                        _ if item.var == DITTO_UPSCALE && shown.starts_with("ON") => theme::MINT,
                         _ if item.var == RT => theme::AMBER,
                         _ if item.var == S_RES => theme::CYAN,
                         _ if item.var == CVV && shown.starts_with("ON") => theme::MINT,
@@ -3675,13 +3707,13 @@ mod tests {
         assert_eq!(rx9000.value(FSR), "balanced");
         let fg_type_idx = Menu::item_idx(FG_TYPE).unwrap();
         let mut seen = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             rx9000.change(fg_type_idx, 1);
             seen.push(rx9000.value(FG_TYPE).to_owned());
         }
-        assert_eq!(seen, ["fsr", "fsr4"]);
+        assert_eq!(seen, ["mvfg", "ditto", "fsr", "fsr4"]);
 
-        // AMD RX 500: DLSS and Frame Gen greyed out, FG Type locked to Auto.
+        // AMD RX 500: DLSS greyed out, default FG Type Auto keeps Frame Gen off until MVFG/DittoSR is picked.
         let mut rx580 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series"));
         rx580.values[Menu::item_idx(FRAMEGEN).unwrap()] = "2".to_owned();
         rx580.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr".to_owned();
@@ -3689,45 +3721,57 @@ mod tests {
         assert_eq!(rx580.value(FRAMEGEN), "0");
         assert_eq!(rx580.value(FG_TYPE), "auto");
         assert!(rx580.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
-        assert!(rx580.disabled_reason(Menu::item_idx(FG_TYPE).unwrap()).is_some());
+        assert!(rx580.disabled_reason(fg_type_idx).is_none());
 
-        // NVIDIA RTX 30: DLSS upscaling only, FG Type locked to Auto, Frame Gen always Off.
+        // NVIDIA RTX 30: native FG stays off on Auto (no DLSS-G/MFG mod), while opting into MVFG unlocks 2x-4x and DittoSR unlocks 2x.
         let mut rtx30 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080"));
-        rtx30.values[Menu::item_idx(FRAMEGEN).unwrap()] = "2".to_owned();
-        rtx30.values[Menu::item_idx(FG_TYPE).unwrap()] = "dlss".to_owned();
+        let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
+        rtx30.values[fg_idx] = "2".to_owned();
+        rtx30.values[fg_type_idx] = "dlss".to_owned();
         rtx30.values[Menu::item_idx(MFG).unwrap()] = "1".to_owned();
         rtx30.clamp_for_caps();
         assert_eq!(rtx30.value(FG_TYPE), "auto");
         assert_eq!(rtx30.value(FRAMEGEN), "0");
         assert_eq!(rtx30.value(MFG), "");
-        assert!(rtx30.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
-        assert!(rtx30.disabled_reason(fg_type_idx).is_some());
+        assert!(rtx30.disabled_reason(fg_idx).is_some());
+        assert!(rtx30.disabled_reason(fg_type_idx).is_none());
         assert!(rtx30.disabled_reason(Menu::item_idx(MFG).unwrap()).is_some());
+        assert!(rtx30.change(fg_type_idx, 1));
+        assert_eq!(rtx30.value(FG_TYPE), "mvfg");
+        assert!(rtx30.disabled_reason(fg_idx).is_none());
+        let mut mvfg_mults = Vec::new();
+        for _ in 0..4 {
+            assert!(rtx30.change(fg_idx, 1));
+            mvfg_mults.push(rtx30.value(FRAMEGEN).to_owned());
+        }
+        assert_eq!(mvfg_mults, ["2", "3", "4", "0"]);
+        rtx30.values[fg_idx] = "4".to_owned();
+        assert!(rtx30.change(fg_type_idx, 1));
+        assert_eq!(rtx30.value(FG_TYPE), "ditto");
+        assert_eq!(rtx30.value(FRAMEGEN), "2");
 
-        // NVIDIA RTX 40: FG Type locked to DLSS, Frame Gen capped strictly at 2x.
+        // NVIDIA RTX 40: defaults to DLSS capped strictly at 2x (FORCE 3X blocked); MVFG/DittoSR remain opt-in choices.
         let mut rtx40 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080"));
-        rtx40.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr".to_owned();
-        rtx40.values[Menu::item_idx(FRAMEGEN).unwrap()] = "4".to_owned();
+        rtx40.values[fg_type_idx] = "fsr".to_owned();
+        rtx40.values[fg_idx] = "4".to_owned();
         rtx40.values[Menu::item_idx(FORCE_MFG).unwrap()] = "1".to_owned();
         rtx40.clamp_for_caps();
         assert_eq!(rtx40.value(FG_TYPE), "dlss");
         assert_eq!(rtx40.value(FRAMEGEN), "2");
         assert_eq!(rtx40.value(FORCE_MFG), "");
-        assert!(rtx40.disabled_reason(fg_type_idx).is_some());
+        assert!(rtx40.disabled_reason(fg_type_idx).is_none());
         assert!(rtx40.disabled_reason(Menu::item_idx(FORCE_MFG).unwrap()).is_some());
 
-        // NVIDIA RTX 50: FSR greyed out, DLSS active, FG Type locked to DLSS, Frame Gen cycles 0, 2, 3, 4, 5, 6.
+        // NVIDIA RTX 50: FSR greyed out, DLSS active, defaults to DLSS cycling 0, 2, 3, 4, 5, 6.
         let mut rtx50 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti"));
         rtx50.values[Menu::item_idx(FSR).unwrap()] = "quality".to_owned();
-        rtx50.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr4".to_owned();
+        rtx50.values[fg_type_idx] = "fsr4".to_owned();
         rtx50.clamp_for_caps();
         assert_eq!(rtx50.value(FSR), "off");
         assert_eq!(rtx50.value(FG_TYPE), "dlss");
         assert!(rtx50.disabled_reason(Menu::item_idx(FSR).unwrap()).is_some());
         assert!(rtx50.disabled_reason(Menu::item_idx(DLSS).unwrap()).is_none());
-        assert!(rtx50.disabled_reason(fg_type_idx).is_some());
-        assert!(!rtx50.change(fg_type_idx, 1));
-        let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
+        assert!(rtx50.disabled_reason(fg_type_idx).is_none());
         rtx50.values[fg_idx] = "0".to_owned();
         let mut mults = Vec::new();
         for _ in 0..6 {

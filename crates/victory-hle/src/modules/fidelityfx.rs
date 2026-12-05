@@ -54,6 +54,19 @@ pub fn init_pc(dir: &std::path::Path) -> bool {
     }
 }
 
+/// Loads user-supplied DittoSR (`amd_fidelityfx_dx12.dll`) from
+/// `VICTORY_DITTOSR_PATH` or `dittosr\` beside `victory.exe` as the host
+/// FidelityFX upscaler (`VICTORY_PC_FSR=ditto`).
+pub fn init_ditto() -> bool {
+    match pc::init_ditto() {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "DittoSR upscaler is unavailable; retaining the title renderer");
+            false
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Header {

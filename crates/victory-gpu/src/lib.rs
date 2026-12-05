@@ -29,6 +29,10 @@ mod barstat;
 mod ambient;
 #[cfg(windows)]
 mod mirror;
+#[cfg(windows)]
+mod mvfg;
+#[cfg(windows)]
+pub mod softfg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

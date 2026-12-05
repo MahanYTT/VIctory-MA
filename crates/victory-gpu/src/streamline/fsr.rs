@@ -412,11 +412,23 @@ pub(crate) fn ml_requested() -> bool {
     *ENABLED.get_or_init(|| std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "4"))
 }
 
-/// `VICTORY_PC_FSR=1`: AMD's own upscaler for PCs (the FidelityFX SDK's) takes
-/// the title's upscaling where DLSS does not run. FSR 3 frame generation then needs no DLSS.
+/// `VICTORY_PC_FSR=1` (AMD's PC upscaler) or `VICTORY_PC_FSR=ditto` (DittoSR's
+/// drop-in `amd_fidelityfx_dx12.dll`). Takes the title's upscaling where DLSS
+/// does not run.
 pub(crate) fn pc_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("VICTORY_PC_FSR").is_ok_and(|v| v.trim() == "1"))
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_PC_FSR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "ditto"))
+    })
+}
+
+/// `VICTORY_PC_FSR=ditto` (DittoSR selected as the host FidelityFX upscaler).
+pub(crate) fn ditto_upscale_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_PC_FSR").is_ok_and(|v| v.trim().eq_ignore_ascii_case("ditto"))
+    })
 }
 
 pub(crate) fn loaded() -> bool {
@@ -1321,7 +1333,7 @@ fn ffx_state(state: u32) -> u32 {
 }
 
 /// `ffxApiGetSurfaceFormatDX12`.
-fn surface_format(format: DXGI_FORMAT) -> u32 {
+pub(super) fn surface_format(format: DXGI_FORMAT) -> u32 {
     match format {
         DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
         DXGI_FORMAT_R32G32B32A32_UINT => 2,

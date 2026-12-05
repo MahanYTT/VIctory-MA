@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
 
 const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
@@ -189,6 +190,91 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
         selected = picked.map(|(_, name)| name).unwrap_or("default"),
         dll = %path.display(),
         "PC FidelityFX upscaling available"
+    );
+    Ok(())
+}
+
+pub(super) fn init_ditto() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let raw = streamline::ditto::dll_path();
+    if !raw.is_file() {
+        return Err(format!(
+            "{} is missing (place DittoSR's amd_fidelityfx_dx12.dll in dittosr\\ beside victory.exe or set VICTORY_DITTOSR_PATH)",
+            raw.display()
+        ));
+    }
+    let path = std::path::absolute(&raw).map_err(|e| e.to_string())?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: user-opted absolute DLL path; altered search lets DittoSR load optional
+    // companion DLLs (`amd_fidelityfx_dx12.orig.dll`) and `dittosr.ini` from its folder.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let library = Module(module as usize);
+    let export = |name: &CStr| {
+        // SAFETY: valid module handle and nul-terminated export name.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            .map(|f| f as *const ())
+            .ok_or_else(|| format!("missing {}", name.to_string_lossy()))
+    };
+    let device = streamline::host_upscale_device().ok_or("no host D3D12 device")?;
+    let device_ptr = device.as_raw();
+    // SAFETY: DittoSR implements the published FidelityFX API v2 entry points.
+    let mut api = unsafe {
+        Api {
+            _library: library,
+            create: std::mem::transmute::<*const (), Create>(export(c"ffxCreateContext")?),
+            destroy: std::mem::transmute::<*const (), Destroy>(export(c"ffxDestroyContext")?),
+            configure: std::mem::transmute::<*const (), Call>(export(c"ffxConfigure")?),
+            query: std::mem::transmute::<*const (), Call>(export(c"ffxQuery")?),
+            dispatch: std::mem::transmute::<*const (), Call>(export(c"ffxDispatch")?),
+            device,
+            provider_id: None,
+        }
+    };
+    let mut count = 0u64;
+    let mut versions = Versions {
+        header: Header { kind: GET_VERSIONS, next: null_mut() },
+        effect: CREATE_UPSCALE,
+        device: device_ptr,
+        count: &mut count,
+        ids: null_mut(),
+        names: null_mut(),
+    };
+    let mut offered = Vec::new();
+    // SAFETY: optional version enumeration on null context; DittoSR may return 0 and still
+    // accept default provider creation.
+    if unsafe { (api.query)(null_mut(), &mut versions.header) } == OK && count > 0 && count <= 256 {
+        let mut ids = vec![0u64; count as usize];
+        let mut names = vec![null::<c_char>(); count as usize];
+        versions.ids = ids.as_mut_ptr();
+        versions.names = names.as_mut_ptr();
+        // SAFETY: buffers match `count` returned above.
+        if unsafe { (api.query)(null_mut(), &mut versions.header) } == OK {
+            let n = (count as usize).min(ids.len());
+            offered = (0..n)
+                .map(|i| {
+                    let name = if names[i].is_null() {
+                        String::new()
+                    } else {
+                        // SAFETY: static nul-terminated string returned by provider.
+                        unsafe { CStr::from_ptr(names[i]) }.to_string_lossy().into_owned()
+                    };
+                    (ids[i], name)
+                })
+                .collect();
+        }
+    }
+    let picked = pick_provider(&offered);
+    api.provider_id = picked.map(|(id, _)| id);
+    let _ = API.set(api);
+    let list: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+    tracing::info!(
+        offered = ?list,
+        selected = picked.map(|(_, name)| name).unwrap_or("default"),
+        dll = %path.display(),
+        "DittoSR FidelityFX upscaling loaded"
     );
     Ok(())
 }
