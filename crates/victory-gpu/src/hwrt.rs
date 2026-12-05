@@ -1166,10 +1166,13 @@ impl<T> LeasePool<T> {
 }
 
 /// Releases excess idle RT build/scratch lease buffers outside the pool lock.
-/// Uses `try_lock` so periodic background sweeps never block active BLAS/TLAS
-/// recording.
+/// Uses `manager_if_ready` so background sweeps never initialize DXR 1.1 when
+/// hardware RT is off or unused (which also avoids building a zero-instance
+/// empty TLAS on `d3d10warp.dll` 10.0.26100.33648, where
+/// `UMContext::BuildAccelerationStructure` faults with `0xc0000094`). Uses
+/// `try_lock` so periodic sweeps never block active BLAS/TLAS recording.
 pub(crate) fn trim_leases(pressured: bool) {
-    let Some(mgr) = manager() else { return };
+    let Some(mgr) = manager_if_ready() else { return };
     let keep = lease_keep_bytes(pressured);
     let evicted = match mgr.leases.try_lock() {
         Ok(mut pool) => pool.trim_to(keep),
@@ -5727,8 +5730,16 @@ impl HwRtManager {
     }
 }
 
+static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
+
+/// Returns the DXR 1.1 manager only if it has already been initialized,
+/// avoiding lazy queue/PSO/empty-TLAS creation from background sweeps or
+/// memory-free hooks.
+fn manager_if_ready() -> Option<&'static HwRtManager> {
+    MGR.get().and_then(Option::as_ref)
+}
+
 fn manager() -> Option<&'static HwRtManager> {
-    static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
         if !supported(&host.device) {
@@ -6215,7 +6226,7 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     if spans.is_empty() {
         return;
     }
-    let Some(mgr) = manager() else { return };
+    let Some(mgr) = manager_if_ready() else { return };
     let gone = |va: u64| in_spans(&spans, va);
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
@@ -7001,5 +7012,20 @@ mod tests {
         assert_eq!(super::readable_len(0x8000_0000_0000_0000, 48), 0, "not canonical");
         // SAFETY: our reservation.
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn trim_leases_stays_inert_when_manager_uninitialized() {
+        if super::requested() {
+            return;
+        }
+        assert!(super::MGR.get().is_none(), "precondition: DXR manager uninitialized");
+        super::trim_leases(false);
+        super::trim_leases(true);
+        super::title_memory_freed_many(&[(0x1000, 0x2000)]);
+        assert!(
+            super::MGR.get().is_none(),
+            "sweep/free hooks must not lazily initialize HwRtManager"
+        );
     }
 }
