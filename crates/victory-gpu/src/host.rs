@@ -1163,6 +1163,13 @@ fn memory_now(video: Option<[u64; 4]>) {
     );
 }
 
+/// Whether `victory-sweep` should accelerate to 1 s cadence instead of waiting
+/// the normal 5 s pressed interval (covers VRAM over-budget, FG pause, full
+/// shared parked-texture pool, and tight host RAM/commit).
+fn sweep_ahead_urgent(framegen_paused: bool, over_budget: bool, park_blocked: bool, host_low: bool) -> bool {
+    framegen_paused || over_budget || park_blocked || host_low
+}
+
 /// Effective cadence for waking the background `victory-sweep` worker thread:
 /// drain queued eviction victims promptly (250 ms) or recover faster under
 /// VRAM pressure (1,000 ms) without forcing extra synchronous settles.
@@ -11458,9 +11465,15 @@ impl Host {
             let last = SWEPT.load(Ordering::Relaxed);
             let has_ready = crate::resource::slot_evict_has_ready();
             let (base, over_budget) = self.sweep_cadence();
+            let park_blocked = crate::pool::park_on() && !crate::pool::park_shared_room();
             let urgent = !has_ready
                 && now > last + 1_000
-                && (crate::streamline::framegen_vram_paused() || over_budget);
+                && sweep_ahead_urgent(
+                    crate::streamline::framegen_vram_paused(),
+                    over_budget,
+                    park_blocked,
+                    crate::residency::host_room_low(),
+                );
             let due = sweep_ahead_due_ms(base, has_ready, urgent);
             if now > last + due {
                 SWEPT.store(now, Ordering::Relaxed);
@@ -21426,6 +21439,11 @@ mod spare {
         assert_eq!(super::sweep_ahead_due_ms(5_000, false, true), 1_000);
         assert_eq!(super::sweep_ahead_due_ms(500, false, true), 500);
         assert_eq!(super::sweep_ahead_due_ms(15_000, false, false), 15_000);
+        assert!(!super::sweep_ahead_urgent(false, false, false, false));
+        assert!(super::sweep_ahead_urgent(true, false, false, false));
+        assert!(super::sweep_ahead_urgent(false, true, false, false));
+        assert!(super::sweep_ahead_urgent(false, false, true, false));
+        assert!(super::sweep_ahead_urgent(false, false, false, true));
     }
 
     /// A trim frees only what stayed kept through the whole window since the

@@ -439,6 +439,11 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Acquire)
 }
 
+/// Human-readable generation name for runtime log messages.
+fn gen_label(ml: bool) -> &'static str {
+    if ml { "FSR 4" } else { "FSR 3" }
+}
+
 /// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
     match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
@@ -730,7 +735,8 @@ fn make_swap_chain(
         height = desc.Height,
         format = desc.Format.0,
         api = %format_args!("{}.{}.{}", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
-        "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
+        "{} frame generation: our swap chain is FidelityFX's frame interpolation swap chain",
+        gen_label(ml.is_some())
     );
     Some(swap_chain)
 }
@@ -948,7 +954,12 @@ pub(crate) fn before_present(
             if !retire(ffx, live) {
                 return;
             }
-            tracing::info!(display = ?size, max_render = ?render, "FSR 3 frame generation: its context is made again for other sizes");
+            tracing::info!(
+                display = ?size,
+                max_render = ?render,
+                "{} frame generation: its context is made again for other sizes",
+                gen_label(live.ml.is_some())
+            );
         }
         if live.framegen.is_none() && live.refused != Some((size, render)) {
             match create_context(ffx, device, size, render, (format, hudless_format), flags, live.ml) {
@@ -959,7 +970,8 @@ pub(crate) fn before_present(
                         format = format.0,
                         hudless_format = hudless_format.0,
                         flags = format_args!("{flags:#x}"),
-                        "FSR 3 frame generation: its context was made"
+                        "{} frame generation: its context was made",
+                        gen_label(live.ml.is_some())
                     );
                     live.framegen = Some((context, size, render, format, flags, hudless_format));
                     live.refused = None;
@@ -1042,11 +1054,12 @@ pub(crate) fn before_present(
                 jitter = ?camera.jitter,
                 mvec_scale = ?camera.motion_scale,
                 frame_ms = inputs.frame_ms,
-                "FSR 3 frame generation: first frame prepared from depth and motion vectors"
+                "{} frame generation: first frame prepared from depth and motion vectors",
+                gen_label(live.ml.is_some())
             );
         } else {
             FAILED.fetch_add(1, Relaxed);
-            once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
+            once!(warn, code, "{} frame generation: the prepare dispatch failed", gen_label(live.ml.is_some()));
         }
     }
     if prepared && wanted && let Some((ref h, _)) = hudless {
@@ -1105,7 +1118,7 @@ pub(crate) fn configure_for_present() {
     // `live.presented_hudless` through `Present`.
     let code = unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) };
     if code != OK {
-        once!(warn, code, "FSR 3 frame generation: the configuration failed");
+        once!(warn, code, "{} frame generation: the configuration failed", gen_label(live.ml.is_some()));
     }
     let on = pending.on && code == OK;
     let had_hudless = pending.hudless.is_some();
@@ -1120,13 +1133,18 @@ pub(crate) fn configure_for_present() {
         }
     }
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id = pending.frame_id, "FSR 3 frame generation switched");
+        tracing::info!(on, frame_id = pending.frame_id, "{} frame generation switched", gen_label(live.ml.is_some()));
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
         if had_hudless {
             HUDLESS_GIVEN.fetch_add(1, Relaxed);
-            once!(info, two_planes = pending.two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
+            once!(
+                info,
+                two_planes = pending.two_planes,
+                "{} frame generation: first frame with the colour without the interface",
+                gen_label(live.ml.is_some())
+            );
         }
     } else {
         PRESENTS_OFF.fetch_add(1, Relaxed);

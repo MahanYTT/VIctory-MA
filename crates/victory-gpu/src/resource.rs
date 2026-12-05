@@ -4525,6 +4525,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
             // Once only `REPLACED` holds `Arc<HostTexture>` (+ any `Twin`) and a descriptor slot
             // holds its own COM ref past 30 s (e.g., an unflipped slot), retire `REPLACED`'s Arc.
             if !replaced.is_empty() {
+                let replaced_deadline = deadline.sub_budget(called, time_budget, 1, 4);
                 let limit = if bounded_walks { REPLACED_BATCH.min(replaced.len()) } else { replaced.len() };
                 let mut cursor = if bounded_walks { REPLACED_FROM.load(Relaxed) % replaced.len() } else { 0 };
                 let mut checked = 0usize;
@@ -4532,7 +4533,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                     if bounded_walks
                         && checked > 0
                         && checked.is_multiple_of(crate::sweeping::CLOCK_EVERY)
-                        && deadline.expired()
+                        && replaced_deadline.expired()
                     {
                         crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
                         break;
@@ -4631,9 +4632,10 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     // made and uploaded again). A part of the table at each look.
     if sweep_unmapped_on() && !deadline.expired() {
         const PART: usize = 1024;
-        const UNMAPPED_CLOCK_EVERY: usize = 8;
+        const UNMAPPED_CLOCK_EVERY: usize = 4;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unmapped_deadline = deadline.sub_budget(std::time::Instant::now(), time_budget, 1, 3);
+        let mut unmapped_cut: Option<usize> = None;
         let walked = crate::sweeping::walk_every(
             all.range(FROM.load(Relaxed)..).copied(),
             PART,
@@ -4649,8 +4651,14 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                     used,
                     used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
                     crate::texture::host_wrote(at),
-                ) || crate::texture::committed(r.data().cast_const(), 1)
-                {
+                ) {
+                    return false;
+                }
+                if bounded_walks && unmapped_deadline.expired() {
+                    unmapped_cut = Some(at);
+                    return true;
+                }
+                if crate::texture::committed(r.data().cast_const(), 1) {
                     return false;
                 }
                 let gone = {
@@ -4688,9 +4696,14 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                 false
             },
         );
-        FROM.store(walked.resume, Relaxed);
-        if walked.timed_out {
+        if let Some(cut) = unmapped_cut {
+            FROM.store(cut, Relaxed);
             crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
+        } else {
+            FROM.store(walked.resume, Relaxed);
+            if walked.timed_out {
+                crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
+            }
         }
     }
     // Then, whatever the card's use and the PC's: host copies of placed
@@ -4702,6 +4715,17 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         bytes += gone_bytes;
     }
     let began = std::time::Instant::now();
+    // Guarantee the main idle-texture walk a minimum time slice even when earlier
+    // pre-steps (`REPLACED`, `textures()` lock wait, or `VirtualQuery` inside the
+    // unmapped pass after a working-set trim) already consumed `called + time_budget`.
+    // Without this floor, an RTX 5070 Ti (32 GB RAM, HW RT) run starved the main walk
+    // to 0.017 ms/sweep across 118 consecutive sweeps (10 min), stranding ~205k
+    // unreferenced textures in 9.3 GB of parked blocks and halting city streaming.
+    let evict_pressured = park_blocked || host_idle.is_some() || most != u64::MAX;
+    let evict_deadline = deadline.at_least(
+        began,
+        if evict_pressured { time_budget } else { time_budget / 2 },
+    );
     const PART: usize = 8192;
     const IDLE_CLOCK_EVERY: usize = 16;
     const MAX_SWEEP_US: u128 = 4_000;
@@ -4840,21 +4864,21 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     };
 
     if limited {
-        if !deadline.expired() {
+        if !evict_deadline.expired() {
             let mut pending = PENDING_IDLE.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() && bytes_cell.get() < most {
                 let drained = crate::sweeping::evict_window_drain(
                     &mut pending,
                     most.saturating_sub(bytes_cell.get()),
-                    || deadline.expired(),
+                    || evict_deadline.expired(),
                     |at| all.contains(&at).then(|| try_evict_candidate(at)).flatten(),
                 );
                 if drained.timed_out {
                     crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
                 }
             }
-            if pending.is_empty() && bytes_cell.get() < most && !deadline.expired() {
-                let half_deadline = deadline.sub_budget(std::time::Instant::now(), time_budget, 1, 2);
+            if pending.is_empty() && bytes_cell.get() < most && !evict_deadline.expired() {
+                let half_deadline = evict_deadline.sub_budget(std::time::Instant::now(), time_budget, 1, 2);
                 let walked = crate::sweeping::walk(
                     all.range(WINDOW_FROM.load(Relaxed)..).copied(),
                     crate::sweeping::PART,
@@ -4879,11 +4903,11 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
                 WINDOW_FROM.store(walked.resume, Relaxed);
                 by_age.sort_unstable();
                 pending.extend(by_age.iter().map(|&(_, at)| at));
-                if !pending.is_empty() && !deadline.expired() {
+                if !pending.is_empty() && !evict_deadline.expired() {
                     let drained = crate::sweeping::evict_window_drain(
                         &mut pending,
                         most.saturating_sub(bytes_cell.get()),
-                        || deadline.expired(),
+                        || evict_deadline.expired(),
                         try_evict_candidate,
                     );
                     if drained.timed_out {
@@ -4912,14 +4936,14 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         for &at in all.iter() {
             let _ = try_evict_candidate(at);
         }
-    } else if !deadline.expired() {
+    } else if !evict_deadline.expired() {
         let mut budget_expired = false;
         let walked = crate::sweeping::walk_every(
             all.range(from..).copied(),
             PART,
             IDLE_CLOCK_EVERY,
             || {
-                if bounded_walks && deadline.expired() {
+                if bounded_walks && evict_deadline.expired() {
                     budget_expired = true;
                     return true;
                 }
@@ -4939,8 +4963,8 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     bytes = bytes_cell.get();
     first = first_cell.get();
     if let Some(sparse) = sparse
-        && !deadline.expired()
-        && compact_sparse(&all, &sparse, bounded_walks, deadline)
+        && !evict_deadline.expired()
+        && compact_sparse(&all, &sparse, bounded_walks, evict_deadline)
     {
         clear_active_compact_plan();
     }
@@ -6445,7 +6469,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     } else {
         PROTECT_MS
     };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush, park_only };
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, cold_cutoff, protect_ms, flush, park_only, park_blocked };
     if !forced && slot_evict_aside() {
         let worked = slot_look_aside(job, video, bounded);
         return (0, 0, worked);
@@ -6530,6 +6554,7 @@ struct SlotJob {
     protect_ms: u64,
     flush: u8,
     park_only: bool,
+    park_blocked: bool,
 }
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
@@ -6730,7 +6755,7 @@ fn slot_look_aside(job: SlotJob, video: Option<[u64; 4]>, bounded: bool) -> bool
             let backoff_ms = crate::sweeping::backoff_ms();
             if backoff_ms > 0 {
                 let [_, used, ..] = video.unwrap_or_default();
-                let has_room = room(video);
+                let has_room = room(video) && !job.park_blocked;
                 *SLOT_EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(crate::sweeping::BackOff::new(crate::host::now_ms(), backoff_ms, used, has_room));
             }
@@ -9262,6 +9287,7 @@ mod tests {
             protect_ms: super::PROTECT_MS,
             flush: 0,
             park_only: false,
+            park_blocked: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -9301,6 +9327,7 @@ mod tests {
             protect_ms: 0,
             flush: 0,
             park_only: false,
+            park_blocked: false,
         };
         let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
             let _busy = host.lock_made_for_test(0);
@@ -9356,7 +9383,7 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, cold_cutoff: None, protect_ms: 0, flush: 0, park_only: false };
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, cold_cutoff: None, protect_ms: 0, flush: 0, park_only: false, park_blocked: false };
                 let result = super::slot_apply(vec![victim], &job, false, None);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)

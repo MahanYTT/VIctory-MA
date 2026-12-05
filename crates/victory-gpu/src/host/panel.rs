@@ -233,13 +233,8 @@ fn reflex_row(reading: crate::streamline::ReflexReading) -> StatRow {
     }
 }
 
-fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<StatRow> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    let fps = 1e3 / ms.max(0.001);
-    let (fg_lbl, fg_val, fg_col) = match crate::streamline::framegen_reading() {
+fn framegen_display(reading: crate::streamline::FramegenReading, fsr_ml_active: bool, fps: f64) -> (&'static str, String, Rgb) {
+    match reading {
         crate::streamline::FramegenReading::Off => ("FG", "OFF".to_owned(), theme::MUTED),
         crate::streamline::FramegenReading::Dlss(None) => ("FG", "WAIT".to_owned(), theme::AMBER),
         crate::streamline::FramegenReading::Dlss(Some(per)) => {
@@ -253,7 +248,10 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
             };
             (lbl, format!("{:.1} FPS", fps * f64::from(per)), theme::MINT)
         }
-        crate::streamline::FramegenReading::Fsr => ("FSR3", "2X ON".to_owned(), theme::MINT),
+        crate::streamline::FramegenReading::Fsr => {
+            let lbl = if fsr_ml_active { "FSR4 2X" } else { "FSR3 2X" };
+            (lbl, format!("{:.1} FPS", fps * 2.0), theme::MINT)
+        }
         crate::streamline::FramegenReading::Mvfg(per) => {
             let lbl = match per {
                 2 => "MVFG 2X",
@@ -264,12 +262,76 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
             (lbl, format!("{:.1} FPS", fps * f64::from(per)), theme::MINT)
         }
         crate::streamline::FramegenReading::Ditto => ("DITTO 2X", format!("{:.1} FPS", fps * 2.0), theme::MINT),
-    };
-    let dlss_val = match crate::streamline::upscaled_lately() {
+    }
+}
+
+fn upscaler_label(ditto: bool, pc_fsr: bool, provider: Option<&str>) -> &'static str {
+    if ditto {
+        "DITTO"
+    } else if pc_fsr {
+        match provider {
+            Some(v) if v.starts_with("4.") => "FSR4",
+            Some(v) if v.starts_with("3.") => "FSR3",
+            _ => "FSR",
+        }
+    } else {
+        "DLSS"
+    }
+}
+
+fn upscaler_value(
+    last: Option<(&'static str, [u32; 2], [u32; 2], Option<char>)>,
+    output: (u32, u32),
+    ditto: bool,
+    pc_fsr: bool,
+    provider: Option<&str>,
+) -> String {
+    match last {
         Some((mode, _, _, Some(preset))) => format!("{} ({preset})", mode.to_ascii_uppercase()),
-        Some((mode, _, _, None)) => mode.to_ascii_uppercase(),
+        Some((mode, _, _, None)) => {
+            let upper = if (pc_fsr || ditto) && mode.eq_ignore_ascii_case("DLAA") {
+                "NATIVE AA".to_owned()
+            } else {
+                mode.to_ascii_uppercase()
+            };
+            if pc_fsr && !ditto && let Some(ver) = provider.filter(|v| !v.is_empty()) && upper.len() <= 12 {
+                format!("{upper} ({ver})")
+            } else {
+                upper
+            }
+        }
         None => format!("OFF {}P", output.1),
-    };
+    }
+}
+
+/// Per-frame copy-back duration in milliseconds (`c[5]` is `COPY_BACK[0]` in microseconds;
+/// `c[6]` is `COPY_BACK[1]` in bytes).
+fn copy_back_ms(c: &[f64; COUNTERS]) -> f64 {
+    c[5] / 1e3
+}
+
+fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<StatRow> {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let (_, private) = process_memory();
+    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let idle = (c[1] / 1e3).min(ms);
+    let fps = 1e3 / ms.max(0.001);
+    let (fg_lbl, fg_val, fg_col) = framegen_display(
+        crate::streamline::framegen_reading(),
+        crate::streamline::fsr::ml_active(),
+        fps,
+    );
+    let ditto = crate::streamline::fsr::ditto_upscale_asked();
+    let pc_fsr = crate::streamline::fsr::pc_asked();
+    let provider = crate::streamline::host_upscale_provider();
+    let dlss_lbl = upscaler_label(ditto, pc_fsr, provider.as_deref());
+    let dlss_val = upscaler_value(
+        crate::streamline::upscaled_lately(),
+        output,
+        ditto,
+        pc_fsr,
+        provider.as_deref(),
+    );
     let ray_mode = crate::hwrt::active_mode();
     let (rt_val, rt_col, rt_bold) = match ray_mode {
         crate::hwrt::Mode::Hardware => ("HARDWARE (DXR)".to_owned(), theme::PINK, true),
@@ -280,13 +342,6 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
     let drop_col = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
     let free_col = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
 
-    let dlss_lbl = if crate::streamline::fsr::ditto_upscale_asked() {
-        "DITTO"
-    } else if crate::streamline::fsr::pc_asked() {
-        "FSR"
-    } else {
-        "DLSS"
-    };
     vec![
         StatRow::Metric { label: "FPS", value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
         StatRow::Metric { label: "FRAME", value: format!("{ms:.1} ms"), color: theme::TEXT, bold: false, small: false },
@@ -301,7 +356,7 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         StatRow::Metric { label: "SUBMIT BUSY", value: format!("{:.1} ms", c[0] / 1e3), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "WAITS FOR GPU", value: format!("{:.1} ms", c[3] / 1e3), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "GPU BUSY", value: format!("{:.1} ms", ms - idle), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "COPY BACK", value: format!("{:.1} ms", c[6] / 1e3), color: theme::MUTED, bold: false, small: false },
+        StatRow::Metric { label: "COPY BACK", value: format!("{:.1} ms", copy_back_ms(c)), color: theme::MUTED, bold: false, small: false },
         StatRow::Divider,
         StatRow::Metric { label: "RAM", value: format!("{:.1} GB", gb(private)), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "FREE RAM", value: format!("{:.1}/{:.0}G", gb(pc.free), gb(pc.total)), color: free_col, bold: false, small: false },
@@ -1327,5 +1382,44 @@ mod tests {
             lv(reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(18_700) })),
             ("REFLEX", "ON + BOOST  18.7 MS".to_owned())
         );
+    }
+
+    #[test]
+    fn fsr4_telemetry_and_copy_back_units_are_accurate() {
+        use crate::streamline::FramegenReading;
+        let (lbl3, val3, _) = framegen_display(FramegenReading::Fsr, false, 27.0);
+        assert_eq!((lbl3, val3.as_str()), ("FSR3 2X", "54.0 FPS"));
+        let (lbl4, val4, _) = framegen_display(FramegenReading::Fsr, true, 27.0);
+        assert_eq!((lbl4, val4.as_str()), ("FSR4 2X", "54.0 FPS"));
+
+        assert_eq!(upscaler_label(false, true, Some("4.1.2")), "FSR4");
+        assert_eq!(upscaler_label(false, true, Some("3.1.6")), "FSR3");
+        assert_eq!(upscaler_label(false, true, None), "FSR");
+        assert_eq!(upscaler_label(true, true, Some("4.1.2")), "DITTO");
+        assert_eq!(upscaler_label(false, false, None), "DLSS");
+
+        assert_eq!(
+            upscaler_value(Some(("quality", [1706, 960], [2560, 1440], None)), (2560, 1440), false, true, Some("4.1.2")),
+            "QUALITY (4.1.2)"
+        );
+        assert_eq!(
+            upscaler_value(Some(("DLAA", [2560, 1440], [2560, 1440], None)), (2560, 1440), false, true, Some("4.1.2")),
+            "NATIVE AA (4.1.2)"
+        );
+        assert_eq!(
+            upscaler_value(Some(("ultra performance", [853, 480], [2560, 1440], None)), (2560, 1440), false, true, Some("4.1.2")),
+            "ULTRA PERFORMANCE"
+        );
+        assert_eq!(
+            upscaler_value(Some(("quality", [1706, 960], [2560, 1440], Some('K'))), (2560, 1440), false, false, None),
+            "QUALITY (K)"
+        );
+        assert_eq!(upscaler_value(None, (2560, 1440), false, true, Some("4.1.2")), "OFF 1440P");
+
+        // c[5] is microseconds (6.9 ms), c[6] is bytes (~893 KB); regression for printing 893.1 ms.
+        let mut c = [0.0; COUNTERS];
+        c[5] = 6_900.0;
+        c[6] = 893_100.0;
+        assert!((copy_back_ms(&c) - 6.9).abs() < 1e-6);
     }
 }

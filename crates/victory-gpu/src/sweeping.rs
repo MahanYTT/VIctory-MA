@@ -83,6 +83,16 @@ impl Deadline {
         Self { until: Some((from + slice).min(outer)) }
     }
 
+    /// Extends a bounded deadline to at least `from + floor` so an earlier
+    /// sub-step overshoot or lock wait cannot starve a later walk to 0 ms.
+    /// Unbounded deadlines remain unbounded.
+    pub(crate) fn at_least(self, from: std::time::Instant, floor: std::time::Duration) -> Self {
+        let Some(outer) = self.until else {
+            return Self::unbounded();
+        };
+        Self { until: Some(outer.max(from + floor)) }
+    }
+
     pub(crate) fn expired(self) -> bool {
         self.until.is_some_and(|u| std::time::Instant::now() >= u)
     }
@@ -492,6 +502,20 @@ mod tests {
     fn a_walk_that_is_done_goes_on_after_the_last_key() {
         let w = walk([3usize, 9, 20], usize::MAX, || false, |k| k == 9);
         assert_eq!(w, Walked { looked: 2, resume: 10, wrapped: false, timed_out: false });
+    }
+
+    #[test]
+    fn deadline_at_least_grants_floor_when_outer_is_expired() {
+        let now = std::time::Instant::now();
+        let floor = std::time::Duration::from_millis(3);
+        let past = Deadline::at(now - std::time::Duration::from_millis(2));
+        let extended = past.at_least(now, floor);
+        assert_eq!(extended.until, Some(now + floor));
+
+        let generous = Deadline::at(now + std::time::Duration::from_millis(10));
+        assert_eq!(generous.at_least(now, floor).until, Some(now + std::time::Duration::from_millis(10)));
+
+        assert_eq!(Deadline::unbounded().at_least(now, floor).until, None);
     }
 
     #[test]

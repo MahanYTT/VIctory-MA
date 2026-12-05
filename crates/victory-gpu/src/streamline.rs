@@ -1871,6 +1871,41 @@ pub fn host_upscaler(on: bool) {
 
 static HOST_UPSCALER: AtomicBool = AtomicBool::new(false);
 
+/// Version string reported by the active PC FidelityFX upscaler provider (e.g. `"4.1.2"`).
+static HOST_UPSCALE_PROVIDER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Records the version string reported by the PC FidelityFX / DittoSR upscaler context.
+pub fn set_host_upscale_provider(version: Option<&str>) {
+    *HOST_UPSCALE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) =
+        version.filter(|v| !v.is_empty()).map(str::to_owned);
+}
+
+/// Latest provider version reported for the host FidelityFX upscaler, if any.
+pub(crate) fn host_upscale_provider() -> Option<String> {
+    HOST_UPSCALE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Resolves the `sl::DLSSMode` code matching a host FidelityFX / DittoSR dispatch's
+/// render and output sizes (for `LAST_UPSCALE`, F3 telemetry, and the movie gate).
+fn host_upscale_sl_mode(render: [u32; 2], output: [u32; 2], env_mode: Option<&str>) -> u32 {
+    if output[0] > 0 && output[1] > 0 {
+        if let Some(m) = plan::Mode::of_size(render, output) {
+            return m.sl_mode();
+        }
+        if let Some(m) = plan::pick_mode(render, output, |m| plan::standard_size(m, output)) {
+            return m;
+        }
+    }
+    if let Some(m) = env_mode.and_then(plan::Mode::from_name) {
+        return m.sl_mode();
+    }
+    if render == output && output[0] > 0 {
+        abi::DLSS_DLAA
+    } else {
+        abi::DLSS_MAX_QUALITY
+    }
+}
+
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || crate::softfg::noting()
 }
@@ -2632,7 +2667,19 @@ pub fn record_host_upscale(
             }
             textures[i] = Some(texture);
         }
+        let output_size = textures[OUTPUT]
+            .as_ref()
+            .map(|t| {
+                // SAFETY: `t` is a live host `ID3D12Resource` pinned for this closure.
+                let desc = unsafe { t.GetDesc() };
+                [desc.Width as u32, desc.Height]
+            })
+            .unwrap_or([0, 0]);
         if record(&host.list, textures) {
+            let env_mode = std::env::var("VICTORY_DLSS_MODE").ok();
+            let mode = host_upscale_sl_mode(up.camera.render, output_size, env_mode.as_deref());
+            *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((mode, up.camera.render, output_size, 0, std::time::Instant::now()));
             crate::external::output_written(up.resources[OUTPUT].0);
             if fsr::noting() || crate::softfg::noting() {
                 note(host, &up, id, false);
