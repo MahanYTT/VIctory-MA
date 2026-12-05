@@ -734,10 +734,23 @@ pub(crate) fn framegen_available() -> bool {
     FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
 }
 
+/// Whether the frame-generation VRAM reserve lifts once frame generation runs
+/// (`VICTORY_FRAMEGEN_LIVE_ROOM`, on unless `"0"`).
+fn framegen_live_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_LIVE_ROOM").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Whether DLSS Frame Generation has buffers in the card's memory.
 /// A normal off transition keeps them; a VRAM pause or resize releases them.
-pub(crate) fn framegen_made() -> bool {
+fn dlssg_resources_made() -> bool {
     FG_RESOURCES_MADE.load(Relaxed)
+}
+
+/// Whether a running frame-generation backend (DLSS-G or FSR 3/4) already holds
+/// its buffers in the card's memory, so VRAM room is not reserved a second time.
+pub(crate) fn framegen_made() -> bool {
+    framegen_live_room() && (dlssg_resources_made() || fsr::live_swap_chain())
 }
 
 /// Whether DLSS Frame Generation is currently paused by the VRAM pressure guard.
@@ -1038,9 +1051,20 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    let repeat = if kind == abi::LOG_ERROR || (kind == abi::LOG_WARN && !noise) {
+        log_repeat(text)
+    } else {
+        Some(1)
+    };
     match kind {
         abi::LOG_ERROR => {
-            tracing::error!(target: "streamline", "{text}");
+            if let Some(times) = repeat {
+                if times == 1 {
+                    tracing::error!(target: "streamline", "{text}");
+                } else {
+                    tracing::error!(target: "streamline", "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)");
+                }
+            }
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
@@ -1048,9 +1072,45 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
                 ngx_evaluate_failed(text);
             }
         }
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        abi::LOG_WARN if !noise => match repeat {
+            Some(1) => tracing::warn!(target: "streamline", "{text}"),
+            Some(times) => tracing::warn!(target: "streamline", "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)"),
+            None => {}
+        },
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
+}
+
+/// A message Streamline repeats is logged the first time and then every this many times: on
+/// Proton "setDynamicMFGParams failed" came every frame, 68,876 lines of a 73 MB log (#111).
+const LOG_REPEAT_EVERY: u64 = 1000;
+
+/// How many times this message has been said (`Some`) when it is to be logged, `None` when not.
+/// Messages are told apart without Streamline's own leading `[time][tid]...` marks.
+fn log_repeat(text: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let key = message_key(text);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    // A bound on distinct messages kept: past it, new ones are logged without counting.
+    if seen.len() >= 4096 && !seen.contains_key(key) {
+        return Some(1);
+    }
+    let times = seen.entry(key.to_owned()).or_insert(0);
+    *times += 1;
+    (*times == 1 || (*times).is_multiple_of(LOG_REPEAT_EVERY)).then_some(*times)
+}
+
+/// `text` without its leading bracketed marks, which change with every message.
+fn message_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('[') {
+        match after.find(']') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -3723,7 +3783,7 @@ impl FgVram {
 pub(crate) fn sample_framegen_vram(host: &crate::host::Host) {
     if !FG_READY.load(Acquire)
         || !SWAP_CHAIN_PROXIED.load(Acquire)
-        || (framegen_wanted() == 0 && !framegen_made())
+        || (framegen_wanted() == 0 && !dlssg_resources_made())
     {
         return;
     }
@@ -3804,7 +3864,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     // Drain in-flight GPU work before locking `calls()` to release DLSS-G buffers.
     let vram_paused = FG_VRAM_PAUSED.load(Relaxed);
     let pacer_failed = FG_PACER_FAILED.load(Relaxed);
-    if fg_active && vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed) {
+    if fg_active && vram_paused && dlssg_resources_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed) {
         crate::host::settle_now(crate::host::WHY_SYNC);
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
@@ -4007,7 +4067,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, _video: bool) -> Op
     if fg_active && let Some(set_options) = functions.dlssg_set_options {
         let recompose_ui = on && recompose_ui;
         let times = if on { wanted } else { 0 };
-        let release_buffers = vram_paused && framegen_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed);
+        let release_buffers = vram_paused && dlssg_resources_made() && !FG_RELEASE_ATTEMPTED.load(Relaxed);
         if !pacer_failed
             && (on != calls.framegen_on || times != calls.framegen_times || (on && recompose_ui != calls.recompose_ui) || release_buffers)
         {
@@ -4505,7 +4565,7 @@ pub(crate) fn resizing() -> Result<(), FrameGenStopError> {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return Ok(()) };
     let mut calls = calls();
-    if calls.framegen_on || framegen_made() {
+    if calls.framegen_on || dlssg_resources_made() {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let timeouts = FG_PACER_TIMEOUTS.load(Relaxed);
@@ -5044,6 +5104,16 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_first_then_every_thousandth() {
+        let line = |ms: u32| format!("[14-16-19][streamline][error][tid:1460][2s:{ms}ms:799us]rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key(&line(714)), "rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key("no marks here"), "no marks here");
+        assert_eq!(message_key("[unclosed mark"), "[unclosed mark");
+        let logged: Vec<u64> = (0..2500).filter_map(|i| log_repeat(&line(i))).collect();
+        assert_eq!(logged, [1, 1000, 2000]);
+    }
 
     #[test]
     fn an_unreadable_dll_is_not_called_badly_signed() {

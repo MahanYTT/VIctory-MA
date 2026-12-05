@@ -17,12 +17,14 @@ impl Random {
 /// as it notes it. Kept: the journal of what was written (`crate::watch`)
 /// knows its addresses, which must not become another test's fresh memory.
 struct Title {
+    _one: crate::watch::ViewTest,
     at: usize,
     len: usize,
 }
 
 impl Title {
     fn new(len: usize) -> Title {
+        let _one = crate::watch::one_view_test();
         // SAFETY: a pagefile section of our own and a view of it.
         unsafe {
             let section =
@@ -33,7 +35,7 @@ impl Title {
             crate::inplace::title_memory_section(section as usize, len as u64, true);
             crate::title_memory_remapped(at, len);
             crate::inplace::title_memory_view(at, len, section as usize, 0);
-            Title { at, len }
+            Title { _one, at, len }
         }
     }
 
@@ -219,6 +221,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    let _one = crate::watch::one_view_test();
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;

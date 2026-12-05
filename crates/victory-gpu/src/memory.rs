@@ -73,8 +73,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -2204,6 +2204,444 @@ pub(crate) fn release_heap(key: usize) {
     FAST.remove_heap_run(key);
 }
 
+// ---------------------------------------------------------------------------
+// Background single-flight working-set trim worker (`victory-ws-trim`)
+// ---------------------------------------------------------------------------
+//
+// Synchronous `EmptyWorkingSet` / `SetProcessWorkingSetSizeEx` calls walk the
+// entire multi-dozen-GiB process page table under the kernel working-set lock,
+// freezing render/submit/sweep threads for 1.79-2.14 s at a time. All Win32
+// working-set trims are dispatched non-blockingly onto a single background
+// worker (`victory-ws-trim`) guarded by an `AtomicBool` in-flight flag and
+// yield-aware cooldown hysteresis.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WsTrimKind {
+    Incremental,
+    EmergencyFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WsTrimRequest {
+    pub(crate) kind: WsTrimKind,
+    pub(crate) force: bool,
+}
+
+const WS_INCREMENTAL_COOLDOWN_MS: u64 = 30_000;
+const WS_LOW_YIELD_COOLDOWN_MS: u64 = 90_000;
+const WS_EMERGENCY_COOLDOWN_MS: u64 = 15_000;
+const WS_EMERGENCY_LOW_YIELD_COOLDOWN_MS: u64 = 60_000;
+const WS_LOW_YIELD_BYTES: u64 = 512 << 20;
+const WS_EMERGENCY_MIN_BYTES: u64 = 3 << 30;
+const WS_PHASE_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+const WS_CHUNK_BYTES: usize = 64 << 20;
+
+/// Pure cooldown and hysteresis controller for [`request_ws_trim`].
+#[derive(Clone, Copy, Debug)]
+struct WsTrimController {
+    completed_runs: u64,
+    completed_emergency_runs: u64,
+    last_end_ms: u64,
+    last_emergency_end_ms: u64,
+    last_yield_bytes: u64,
+    last_emergency_yield_bytes: u64,
+}
+
+impl WsTrimController {
+    const fn new() -> Self {
+        Self {
+            completed_runs: 0,
+            completed_emergency_runs: 0,
+            last_end_ms: 0,
+            last_emergency_end_ms: 0,
+            last_yield_bytes: 0,
+            last_emergency_yield_bytes: 0,
+        }
+    }
+
+    fn cooldown_ms(&self, kind: WsTrimKind) -> u64 {
+        match kind {
+            WsTrimKind::Incremental => {
+                if self.completed_runs > 0 && self.last_yield_bytes < WS_LOW_YIELD_BYTES {
+                    WS_LOW_YIELD_COOLDOWN_MS
+                } else {
+                    WS_INCREMENTAL_COOLDOWN_MS
+                }
+            }
+            WsTrimKind::EmergencyFull => {
+                if self.completed_emergency_runs > 0
+                    && self.last_emergency_yield_bytes < WS_LOW_YIELD_BYTES
+                {
+                    WS_EMERGENCY_LOW_YIELD_COOLDOWN_MS
+                } else {
+                    WS_EMERGENCY_COOLDOWN_MS
+                }
+            }
+        }
+    }
+
+    fn can_schedule(
+        &self,
+        req: WsTrimRequest,
+        in_flight: bool,
+        enabled: bool,
+        now_ms: u64,
+    ) -> bool {
+        if in_flight {
+            return false;
+        }
+        if req.force {
+            return true;
+        }
+        if !enabled {
+            return false;
+        }
+        match req.kind {
+            WsTrimKind::Incremental => {
+                self.completed_runs == 0
+                    || now_ms.saturating_sub(self.last_end_ms) >= self.cooldown_ms(WsTrimKind::Incremental)
+            }
+            WsTrimKind::EmergencyFull => {
+                self.completed_emergency_runs == 0
+                    || now_ms.saturating_sub(self.last_emergency_end_ms)
+                        >= self.cooldown_ms(WsTrimKind::EmergencyFull)
+            }
+        }
+    }
+
+    fn record_completion(&mut self, kind: WsTrimKind, end_ms: u64, yielded_bytes: u64) {
+        let stamped = end_ms.max(1);
+        self.completed_runs = self.completed_runs.saturating_add(1);
+        self.last_end_ms = stamped;
+        self.last_yield_bytes = yielded_bytes;
+        if kind == WsTrimKind::EmergencyFull {
+            self.completed_emergency_runs = self.completed_emergency_runs.saturating_add(1);
+            self.last_emergency_end_ms = stamped;
+            self.last_emergency_yield_bytes = yielded_bytes;
+        }
+    }
+}
+
+/// Coalesces free 64 KiB arena slots into sorted `(base_addr, byte_len)` spans
+/// for `VirtualUnlock` outside [`MEMORY`].
+fn coalesce_free_arena_spans(free_slots: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if free_slots.is_empty() {
+        return Vec::new();
+    }
+    let page_bytes = PAGE as usize;
+    let mut addrs: Vec<usize> = free_slots.iter().map(|&(_, at)| at).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for at in addrs {
+        if let Some(last) = spans.last_mut()
+            && last.0.checked_add(last.1) == Some(at)
+        {
+            last.1 = last.1.saturating_add(page_bytes);
+        } else {
+            spans.push((at, page_bytes));
+        }
+    }
+    spans
+}
+
+static WS_TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WS_TRIM_TX: OnceLock<Option<std::sync::mpsc::SyncSender<WsTrimRequest>>> = OnceLock::new();
+static WS_TRIM_CTRL: Mutex<WsTrimController> = Mutex::new(WsTrimController::new());
+
+struct ResetWsTrimFlag;
+
+impl Drop for ResetWsTrimFlag {
+    fn drop(&mut self) {
+        WS_TRIM_IN_FLIGHT.store(false, Release);
+    }
+}
+
+fn ws_trim_enabled() -> bool {
+    crate::toggled!("VICTORY_WS_TRIM") && crate::toggled!("VICTORY_TRIM")
+}
+
+#[cfg(windows)]
+fn current_working_set_bytes() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    // SAFETY: standard Win32 kernel32 export.
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: windows_sys::Win32::Foundation::HANDLE,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc = ProcessMemoryCounters {
+        cb: size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: current process pseudo-handle and properly sized local struct.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &raw mut pmc,
+            pmc.cb,
+        )
+    };
+    if ok != 0 { pmc.working_set_size as u64 } else { 0 }
+}
+
+#[cfg(windows)]
+fn unlock_virtual_regions(target_type: u32, min_region: usize, deadline: std::time::Instant) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        VirtualUnlock,
+    };
+    let mut at = 0x1_0000usize;
+    while std::time::Instant::now() < deadline {
+        let mut info: MEMORY_BASIC_INFORMATION = Default::default();
+        // SAFETY: `VirtualQuery` inspects our own virtual address space into a stack struct.
+        let queried = unsafe {
+            VirtualQuery(
+                at as *const _,
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let base = info.BaseAddress as usize;
+        let size = info.RegionSize;
+        if info.State == MEM_COMMIT
+            && info.Type == target_type
+            && size >= min_region
+            && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+        {
+            let mut offset = 0usize;
+            while offset < size && std::time::Instant::now() < deadline {
+                let chunk = (size - offset).min(WS_CHUNK_BYTES);
+                // SAFETY: `VirtualUnlock` softly hints the OS that unlocked pages in our
+                // committed region may leave the working set without invalidating contents.
+                unsafe {
+                    let _ = VirtualUnlock((base + offset) as *mut _, chunk);
+                }
+                offset += chunk;
+                std::thread::yield_now();
+            }
+        }
+        let Some(next) = base.checked_add(size.max(0x1000)) else { break };
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+}
+
+#[cfg(windows)]
+fn run_ws_trim_job(req: WsTrimRequest) {
+    #[link(name = "kernel32")]
+    // SAFETY: standard Win32 kernel32 exports.
+    unsafe extern "system" {
+        fn K32EmptyWorkingSet(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+        fn SetProcessWorkingSetSizeEx(
+            process: windows_sys::Win32::Foundation::HANDLE,
+            min_ws: usize,
+            max_ws: usize,
+            flags: u32,
+        ) -> i32;
+    }
+    const MEM_MAPPED_TYPE: u32 = 0x0004_0000;
+    const MEM_PRIVATE_TYPE: u32 = 0x0002_0000;
+
+    let _reset = ResetWsTrimFlag;
+    let started = std::time::Instant::now();
+    let before = current_working_set_bytes();
+
+    // First unlock free 64 KiB pages inside our by-address arenas without blocking `MEMORY`.
+    let free_spans = match MEMORY.try_lock() {
+        Ok(mut guard) => {
+            if let Some(m) = guard.as_mut() {
+                m.reclaim_retired();
+                coalesce_free_arena_spans(&m.free)
+            } else {
+                Vec::new()
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut guard = e.into_inner();
+            if let Some(m) = guard.as_mut() {
+                m.reclaim_retired();
+                coalesce_free_arena_spans(&m.free)
+            } else {
+                Vec::new()
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+    };
+    for (addr, len) in free_spans {
+        // SAFETY: `VirtualUnlock` on our committed arena reservation only hints residency.
+        unsafe {
+            let _ = windows_sys::Win32::System::Memory::VirtualUnlock(addr as *mut _, len);
+        }
+    }
+
+    // Incremental bounded region unlock (mapped views first, then large private regions).
+    unlock_virtual_regions(MEM_MAPPED_TYPE, 1 << 20, std::time::Instant::now() + WS_PHASE_BUDGET);
+    unlock_virtual_regions(MEM_PRIVATE_TYPE, 4 << 20, std::time::Instant::now() + WS_PHASE_BUDGET);
+
+    let mut full_trimmed = false;
+    if req.kind == WsTrimKind::EmergencyFull
+        && (req.force || current_working_set_bytes() > WS_EMERGENCY_MIN_BYTES)
+    {
+        // SAFETY: returns the pseudo-handle for the current process.
+        let proc = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        // SAFETY: current process pseudo-handle; `(usize::MAX, usize::MAX)` requests a working-set flush
+        // strictly on this background thread so render/submit threads never stall.
+        let ok = unsafe { SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, 0) != 0 };
+        if !ok {
+            // SAFETY: current process pseudo-handle fallback on background worker thread.
+            let _ = unsafe { K32EmptyWorkingSet(proc) };
+        }
+        full_trimmed = true;
+    }
+
+    let after = current_working_set_bytes();
+    let yielded = before.saturating_sub(after);
+    let end_ms = crate::host::now_ms();
+    WS_TRIM_CTRL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_completion(req.kind, end_ms, yielded);
+    tracing::info!(
+        kind = ?req.kind,
+        force = req.force,
+        full_trimmed,
+        before_mib = before >> 20,
+        after_mib = after >> 20,
+        yielded_mib = yielded >> 20,
+        took_ms = started.elapsed().as_millis() as u64,
+        "background working-set trim finished on victory-ws-trim"
+    );
+}
+
+#[cfg(not(windows))]
+fn run_ws_trim_job(req: WsTrimRequest) {
+    let _reset = ResetWsTrimFlag;
+    WS_TRIM_CTRL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_completion(req.kind, 1, 0);
+}
+
+fn ws_trim_sender() -> Option<&'static std::sync::mpsc::SyncSender<WsTrimRequest>> {
+    WS_TRIM_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WsTrimRequest>(1);
+            std::thread::Builder::new()
+                .name("victory-ws-trim".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    {
+                        #[link(name = "kernel32")]
+                        // SAFETY: standard Win32 thread priority exports.
+                        unsafe extern "system" {
+                            fn GetCurrentThread() -> windows_sys::Win32::Foundation::HANDLE;
+                            fn SetThreadPriority(
+                                thread: windows_sys::Win32::Foundation::HANDLE,
+                                priority: i32,
+                            ) -> i32;
+                        }
+                        const BELOW_NORMAL: i32 = -1;
+                        // SAFETY: lowers only this background worker thread's priority.
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+                        }
+                    }
+                    while let Ok(req) = rx.recv() {
+                        run_ws_trim_job(req);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Non-blockingly schedules a background working-set trim on `victory-ws-trim`.
+/// Returns `true` if queued, or `false` if a trim is already in flight, cooling
+/// down, or disabled (`VICTORY_WS_TRIM=0` / `VICTORY_TRIM=0`).
+pub(crate) fn request_ws_trim(kind: WsTrimKind, force: bool) -> bool {
+    if WS_TRIM_IN_FLIGHT.load(Relaxed) {
+        return false;
+    }
+    let req = WsTrimRequest { kind, force };
+    let now_ms = crate::host::now_ms();
+    let enabled = ws_trim_enabled();
+    {
+        let ctrl = WS_TRIM_CTRL.lock().unwrap_or_else(|e| e.into_inner());
+        if !ctrl.can_schedule(req, WS_TRIM_IN_FLIGHT.load(Relaxed), enabled, now_ms) {
+            return false;
+        }
+    }
+    if WS_TRIM_IN_FLIGHT
+        .compare_exchange(false, true, AcqRel, Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tx) = ws_trim_sender() else {
+        WS_TRIM_IN_FLIGHT.store(false, Release);
+        return false;
+    };
+    if tx.try_send(req).is_err() {
+        WS_TRIM_IN_FLIGHT.store(false, Release);
+        return false;
+    }
+    true
+}
+
+/// Non-blockingly reclaims idle non-pinned by-address arena pages and schedules
+/// an incremental (or emergency) background working-set trim on `victory-ws-trim`.
+pub(crate) fn trim_under_pressure(critical: bool) -> bool {
+    match MEMORY.try_lock() {
+        Ok(mut guard) => {
+            if let Some(m) = guard.as_mut() {
+                m.reclaim_retired();
+                if critical || m.pages.len() > SPARE {
+                    m.evict_lru_bounded(EVICT_BATCH);
+                }
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut guard = e.into_inner();
+            if let Some(m) = guard.as_mut() {
+                m.reclaim_retired();
+                if critical || m.pages.len() > SPARE {
+                    m.evict_lru_bounded(EVICT_BATCH);
+                }
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    let kind = if critical {
+        WsTrimKind::EmergencyFull
+    } else {
+        WsTrimKind::Incremental
+    };
+    request_ws_trim(kind, false)
+}
+
 #[cfg(test)]
 pub(crate) fn has_heap(key: usize) -> bool {
     let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -2887,6 +3325,56 @@ mod tests {
         unsafe { clear_directory_entry(dir.as_mut_ptr().add(2)) };
         assert_eq!((dir[2], dir[3]), (0, 0));
         assert_eq!((dir[4], dir[5]), (6, 0x2_0000));
+    }
+
+    #[test]
+    fn ws_trim_controller_enforces_single_flight_cooldowns_and_emergency_escalation() {
+        let mut ctrl = WsTrimController::new();
+        let inc = WsTrimRequest { kind: WsTrimKind::Incremental, force: false };
+        let emg = WsTrimRequest { kind: WsTrimKind::EmergencyFull, force: false };
+        let forced = WsTrimRequest { kind: WsTrimKind::EmergencyFull, force: true };
+
+        // Disabled blocks automatic trims, while explicit forced trim still schedules unless in flight.
+        assert!(!ctrl.can_schedule(inc, false, false, 1_000));
+        assert!(ctrl.can_schedule(forced, false, false, 1_000));
+        assert!(!ctrl.can_schedule(forced, true, true, 1_000));
+
+        // First incremental run is allowed immediately when idle.
+        assert!(ctrl.can_schedule(inc, false, true, 1_000));
+        assert!(!ctrl.can_schedule(inc, true, true, 1_000));
+
+        // High-yield completion (>= 512 MiB) applies normal 30 s incremental cooldown.
+        ctrl.record_completion(WsTrimKind::Incremental, 2_000, WS_LOW_YIELD_BYTES);
+        assert!(!ctrl.can_schedule(inc, false, true, 2_000 + WS_INCREMENTAL_COOLDOWN_MS - 1));
+        assert!(ctrl.can_schedule(inc, false, true, 2_000 + WS_INCREMENTAL_COOLDOWN_MS));
+        // Emergency full trim can still escalate immediately when commit turns critical.
+        assert!(ctrl.can_schedule(emg, false, true, 5_000));
+
+        // Low-yield emergency completion (< 512 MiB) enforces 60 s emergency anti-thrash cooldown
+        // and 90 s incremental low-yield cooldown.
+        ctrl.record_completion(WsTrimKind::EmergencyFull, 10_000, 64 << 20);
+        assert!(!ctrl.can_schedule(emg, false, true, 10_000 + WS_EMERGENCY_COOLDOWN_MS));
+        assert!(!ctrl.can_schedule(emg, false, true, 10_000 + WS_EMERGENCY_LOW_YIELD_COOLDOWN_MS - 1));
+        assert!(ctrl.can_schedule(emg, false, true, 10_000 + WS_EMERGENCY_LOW_YIELD_COOLDOWN_MS));
+        assert!(!ctrl.can_schedule(inc, false, true, 10_000 + WS_LOW_YIELD_COOLDOWN_MS - 1));
+        assert!(ctrl.can_schedule(inc, false, true, 10_000 + WS_LOW_YIELD_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn coalesce_free_arena_spans_merges_adjacent_pages() {
+        let p = PAGE as usize;
+        let slots = vec![
+            (0, 0x1000_0000 + 2 * p),
+            (0, 0x1000_0000),
+            (0, 0x1000_0000 + p),
+            (1, 0x2000_0000),
+            (0, 0x1000_0000 + p),
+        ];
+        assert_eq!(
+            coalesce_free_arena_spans(&slots),
+            vec![(0x1000_0000, 3 * p), (0x2000_0000, p)]
+        );
+        assert!(coalesce_free_arena_spans(&[]).is_empty());
     }
 
     #[test]

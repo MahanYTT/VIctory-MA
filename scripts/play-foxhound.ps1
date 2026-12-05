@@ -185,7 +185,7 @@ $settings = @{
     # Textures (aligned with apps/victory/src/play.rs to prevent foliage flicker and flashing trees)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
     VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
+    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = 'auto'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'; VICTORY_DUE_INDEX = '1'
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
@@ -198,7 +198,7 @@ $settings = @{
     # Hold the title's [4 GiB, 128 GiB) address window while DLSS/CUDA load
     VICTORY_DLSS_WINDOW_HOLD = '1'
     # Big card copies compared only where written lately, table entries a list brought up to date left as they are.
-    # (VICTORY_SUBMIT_SPLIT left off by default: distant tree flicker in Darner ebfbb7dc.)
+    # (VICTORY_SUBMIT_SPLIT left off by default: distant tree flicker in upstream ebfbb7dc.)
     VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
@@ -211,11 +211,11 @@ $settings = @{
     # a face needs is dropped.
     VICTORY_PIPELINE_WORKERS = $pipelineWorkers
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '0'; VICTORY_SAMPLED_EVICT = '0'; VICTORY_KEEP_SHOWN = '2'
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLED_MARKS = '0'; VICTORY_SAMPLED_EVICT = '0'; VICTORY_KEEP_SHOWN = 'checked'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
     # Native 1440p route performance stack (aligned with apps/victory/src/play.rs; VICTORY_UAV_FOLD left off: #4081)
-    VICTORY_CARD_ALL = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
+    VICTORY_CARD_ALL = 'auto'; VICTORY_WAIT_SHARE = '1'; VICTORY_QUIET_WAITS = '1'
     VICTORY_TEXTURE_SOFT_MB = '3000'; VICTORY_CARD_CPU_FILE = '1'
     # Phase 2 CPU/GPU ports (cost-fitted watch gap, free affinity, noncoherent no-back, heap twin + CBV align L1 + write sites)
     # (VICTORY_ALIAS_SHARE stays off by default: removed the device 0x887A0001 on Win11 23H2 and some 4080 SUPER setups.)
@@ -482,7 +482,7 @@ if ($env:GTA6_ADA_MFG -eq '1') {
 # in apps\victory\src\play.rs.
 $paths = @(
     'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR',
-    'VICTORY_KEEP_OLD_SHADERS', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR',
+    'VICTORY_KEEP_OLD_SHADERS', 'VICTORY_PRELOAD_KEEP_MARKS', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR',
     'VICTORY_LOG', 'VICTORY_ALLOW_MODDED', 'VICTORY_MENU_PAD', 'VICTORY_NATIVE_MOUSE',
     'VICTORY_MOUSE_SENS', 'VICTORY_MOUSE_INVERT_Y', 'VICTORY_WHEEL_SENS', 'VICTORY_WHEEL_SCROLL_INVERT',
     'VICTORY_MAP_DRAG_SENS', 'VICTORY_MAP_DRAG_INVERT', 'VICTORY_MENU_MOUSE',
@@ -515,7 +515,7 @@ try {
         Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
         $began = Get-Date
         if (-not $NoPreloadWindow) {
-            $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash) -Icon (Get-SplashIcon $Exe) `
+            $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash $homeDir) -Icon (Get-SplashIcon $Exe) `
                 -StateFile (Join-Path $homeDir 'preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)

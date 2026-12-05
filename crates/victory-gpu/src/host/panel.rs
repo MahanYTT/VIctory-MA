@@ -835,6 +835,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full:
@@ -866,6 +869,7 @@ impl Default for Sample {
             commit_left: None,
             shared: 0.0,
             shared_budget: 0.0,
+            ram_slow: None,
         }
     }
 }
@@ -932,6 +936,13 @@ fn advice(s: &Sample) -> Vec<String> {
         let idle = (s.ms - s.gpu_ms).max(0.0);
         add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help.to_owned());
     }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(
+            format!("NOTE: YOUR RAM RUNS AT {running} MT/S, ITS STICKS ARE MADE FOR {made_for}"),
+            "TURN ON XMP OR EXPO IN YOUR PC'S BIOS, IF THE BOARD HAS IT".to_owned(),
+        );
+    }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
             format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
@@ -997,6 +1008,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1093,6 +1106,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1204,6 +1218,16 @@ mod tests {
         let shared = advice(&Sample { shared: 7.4, shared_budget: 7.9, ..base });
         assert!(shared[1].starts_with("WARNING: GPU SHARED MEMORY NEARLY FULL (7.4 OF 7.9 GB)"), "{shared:?}");
         assert!(!advice(&Sample { shared: 4.0, shared_budget: 7.9, ..base }).iter().any(|l| l.contains("SHARED MEMORY")));
+    }
+
+    #[test]
+    fn advisor_notes_slow_desktop_ram() {
+        let base = Sample { fps: 30.0, ms: 33.3, gpu_ms: 20.0, vram: 5.0, budget: 10.0, dlss: Some("quality"), ..Sample::default() };
+        let slow = advice(&Sample { ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
     }
 
     #[test]

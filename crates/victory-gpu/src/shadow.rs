@@ -180,6 +180,7 @@ pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU mirror folder must be absolute"));
     }
     std::fs::create_dir_all(&folder)?;
+    crate::fileback::remove_leftovers(&folder);
     CPU_MIRROR_FILES.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
 }
 
@@ -888,17 +889,27 @@ fn card_for_counted(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
 }
 
 /// Whether every title buffer's copy has two sides, however small
-/// (`VICTORY_CARD_ALL=1`; off by default).
+/// (`VICTORY_CARD_ALL=1|auto|0`; off by default).
 ///
-/// A copy with one side, in the PC's memory, is what the card reads while
-/// our refreshes write it: a submission that is prepared changes it under
-/// the ones in the air ahead of it. The title's CPU does not write what they
-/// still read, but its own buffer copies are done by us at preparing
-/// (`crate::host::send` has the order of those right for copies with two
-/// sides), and so are the bytes put in beside shaders' writes.
-fn card_all() -> bool {
+/// `auto` enables two-sided refused copies when `!crate::residency::limited_host_ram()`
+/// (`> 32 GiB` physical RAM) and disables system-memory second sides on `<= 32 GiB`
+/// PCs (where `"1"` pushed PC commit past 70 GB).
+fn card_all_from(val: Option<&str>, limited_ram: bool) -> bool {
+    match val.map(str::trim) {
+        Some("1") => true,
+        Some(v) if v.eq_ignore_ascii_case("auto") => !limited_ram,
+        _ => false,
+    }
+}
+
+pub(crate) fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        card_all_from(
+            std::env::var("VICTORY_CARD_ALL").ok().as_deref(),
+            crate::residency::limited_host_ram(),
+        )
+    })
 }
 
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
@@ -9292,6 +9303,7 @@ mod land_tests {
     /// behind the fetch, or have not gone up, left out.
     #[test]
     fn pieces_land_as_the_merge_one_by_one_lands_them() {
+        let _one = crate::watch::one_view_test();
         assert!(crate::safecopy::on());
         const LEN: usize = 3 * PIECE;
         let mut seed = 0x1234_5678_9abcu64;
@@ -12238,6 +12250,17 @@ mod exact_tests {
         }
         assert_eq!(store.snapshot().0, 8);
         assert_eq!(store.stats[1].load(Ordering::Relaxed) + store.stats[2].load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn card_all_auto_follows_host_ram_and_honours_explicit_values() {
+        assert!(!super::card_all_from(None, false));
+        assert!(!super::card_all_from(Some("0"), false));
+        assert!(super::card_all_from(Some("1"), true));
+        assert!(super::card_all_from(Some("1"), false));
+        assert!(!super::card_all_from(Some("auto"), true), "<= 32 GiB RAM disables CARD_ALL=auto");
+        assert!(super::card_all_from(Some("auto"), false), "> 32 GiB RAM enables CARD_ALL=auto");
+        assert!(super::card_all_from(Some(" AUTO "), false));
     }
 }
 

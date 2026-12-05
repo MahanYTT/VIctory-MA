@@ -65,6 +65,11 @@ pub(crate) struct Staging {
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
+    /// Set when [`ahead::listed`] times out waiting on an in-flight COPY-queue
+    /// upload: draw lists allocate a fresh [`Staging`] buffer rather than
+    /// racing CPU `detile` against `CopyTextureRegion`, and late completion of
+    /// the timed-out job cannot clear `dirty` or overwrite `holds`.
+    superseded: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
@@ -2380,11 +2385,28 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// Marks this staging buffer superseded after an in-flight upload-ahead
+    /// wait timed out, retiring it from `STAGING` reuse and `holds` updates.
+    pub(crate) fn mark_superseded(&self) {
+        self.superseded.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this staging buffer was retired by a timed-out upload-ahead wait.
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        if self.is_superseded() {
+            return;
+        }
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_superseded() {
+            return;
+        }
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = last.hash.map(|hash| (self.first, hash));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2893,22 +2915,34 @@ impl Drop for DetileTimed {
     }
 }
 
-/// Lets go of a title texture's staging buffer (lists that recorded an
-/// upload from it hold it until they have run); the next upload makes one
-/// anew.
+/// Lets go of a one-shot title texture staging buffer (lists that recorded an
+/// upload from it hold it until they have run); table-sampled (`once == false`)
+/// entries stay so subsequent draws do not re-stage and re-upload unchanged data.
 pub(crate) fn unstage(resource: This) {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
+    if let Some(map) = map.as_mut()
+        && map.get(&(resource as usize)).is_some_and(|s| s.once.load(Relaxed))
+    {
         map.remove(&(resource as usize));
     }
 }
 
-/// Removes `resource`'s staging buffer and returns its title memory `(at, len)`
+/// Removes `resource`'s one-shot (`once == true`) staging buffer while keeping
+/// table-sampled (`once == false`) entries, and returns its title memory `(at, len)`
 /// in a single write lock, avoiding a separate read lock before [`unstage`].
 pub(crate) fn unstage_memory(resource: This) -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
-    let removed = map.as_mut()?.remove(&(resource as usize))?;
-    let (at, len) = removed.memory();
+    let map = map.as_mut()?;
+    let (at, len, remove) = {
+        let existing = map.get(&(resource as usize))?;
+        let (at, len) = existing.memory();
+        (at, len, existing.once.load(Relaxed))
+    };
+    if remove {
+        map.remove(&(resource as usize));
+    }
     Some((at as u64, len as u64))
 }
 
@@ -3026,6 +3060,7 @@ fn staged_from(resource: This) -> u32 {
     let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
+        .filter(|s| !s.is_superseded())
         .map_or(u32::MAX, |s| s.first)
 }
 
@@ -3123,7 +3158,9 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| !s.is_superseded())
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -3383,7 +3420,7 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
 /// memory, with neither its first nor its last page mapped yet: then the
 /// host's regions are walked (one query a region, a few for a texture that is
 /// away), so the pages between are counted. After TaynanGT's fix in
-/// TaynanGT/Vice-Tay (af7a9ed) / ProjectLeonida/mandy#3046.
+/// TaynanGT/Vice-Tay (af7a9ed, upstream PR #3046).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     if len == 0 {
@@ -3444,6 +3481,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     {
         let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize)))
+            && !s.is_superseded()
             && s.first <= first.max(copy.base)
             && s.serial == copy.serial
         {
@@ -3585,6 +3623,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         if let Some(existing) = map.get(&(resource as usize))
+            && !existing.is_superseded()
             && existing.first <= first.max(copy.base)
             && existing.serial == copy.serial
         {
@@ -3610,6 +3649,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 serial: copy.serial,
                 holds: copy.holds.clone(),
                 once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+                superseded: std::sync::atomic::AtomicBool::new(false),
                 bytes: upload_bytes,
                 memory,
                 last: Mutex::default(),
@@ -3683,6 +3723,7 @@ mod title_memory_tests {
     #[test]
     fn all_there_asks_the_views_where_they_lie() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _one = crate::watch::one_view_test();
         const BLOCK: usize = 64 << 10;
         // SAFETY: a reservation of our own, its first two blocks committed.
         let at = unsafe {
@@ -3707,6 +3748,7 @@ mod title_memory_tests {
     #[test]
     fn sparse_read_keeps_committed_bytes_outside_registered_views() {
         use windows_sys::Win32::System::Memory::*;
+        let _one = crate::watch::one_view_test();
         const BLOCK: usize = 64 << 10;
         // SAFETY: this test owns the reservation and only writes committed blocks.
         unsafe {
@@ -4635,6 +4677,66 @@ mod spare_linear_tests {
         assert!(live_staging_bytes() < (1u64 << 60), "STAGED[1] underflowed: {}", live_staging_bytes());
         let count = STAGED[0].load(std::sync::atomic::Ordering::Relaxed);
         assert!(count < (1u64 << 60), "STAGED[0] underflowed: {count}");
+    }
+
+    #[test]
+    fn unstage_keeps_non_once_entries_and_superseded_allocates_fresh_staging() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: test-owned virtual memory for placing the synthetic texture.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // SAFETY: committed allocation of `whole` bytes.
+        unsafe { std::ptr::write_bytes(at, 0x33, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+
+        PICKING.set(Some(u64::MAX));
+        let one_shot = staging(texture, &copy, 0).unwrap();
+        PICKING.set(None);
+        if one_shot.once.load(Relaxed) {
+            let mem = unstage_memory(texture);
+            assert!(mem.is_some());
+            assert!(!is_staged(texture));
+        }
+
+        let table_sampled = staging(texture, &copy, 0).unwrap();
+        table_sampled.once.store(false, Relaxed);
+        unstage(texture);
+        assert!(is_staged(texture));
+        let mem = unstage_memory(texture);
+        assert!(mem.is_some());
+        assert!(is_staged(texture));
+        let reused = staging(texture, &copy, 0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&table_sampled, &reused));
+
+        // Marking a staging buffer superseded forces a fresh allocation and blocks stale holds updates.
+        table_sampled.refresh();
+        table_sampled.mark_superseded();
+        assert!(!is_staged(texture));
+        // SAFETY: committed allocation of `whole` bytes.
+        unsafe { std::ptr::write_bytes(at, 0x77, whole) };
+        let fresh = staging(texture, &copy, 0).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&table_sampled, &fresh));
+        fresh.refresh();
+        fresh.note_held();
+        let expected_holds = *copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(expected_holds.is_some());
+        table_sampled.note_held();
+        assert_eq!(*copy.holds.lock().unwrap_or_else(|e| e.into_inner()), expected_holds);
+
+        forget(texture as usize);
+        drop(one_shot);
+        drop(table_sampled);
+        drop(reused);
+        drop(fresh);
+        drop(copy);
+        // SAFETY: test-owned virtual memory is no longer referenced.
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

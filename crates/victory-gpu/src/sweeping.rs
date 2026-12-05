@@ -46,6 +46,48 @@ pub(crate) const HELD_MS: u64 = 30_000;
 /// the budget) to end its rest early.
 pub(crate) const RISE_PERCENT: u64 = 5;
 
+/// Shared wall-clock deadline threaded across all sub-steps of a bounded sweep
+/// (`None` when unbounded, such as an explicit flush or `VICTORY_SWEEP_BOUNDED=0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Deadline {
+    until: Option<std::time::Instant>,
+}
+
+impl Deadline {
+    pub(crate) fn bounded(from: std::time::Instant) -> Self {
+        Self { until: Some(from + budget()) }
+    }
+
+    pub(crate) const fn unbounded() -> Self {
+        Self { until: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn at(until: std::time::Instant) -> Self {
+        Self { until: Some(until) }
+    }
+
+    /// Returns a sub-deadline `from + total * num / den`, clamped to `self` so
+    /// an earlier sub-step can never push later sub-steps past the sweep deadline.
+    pub(crate) fn sub_budget(
+        self,
+        from: std::time::Instant,
+        total: std::time::Duration,
+        num: u32,
+        den: u32,
+    ) -> Self {
+        let Some(outer) = self.until else {
+            return Self::unbounded();
+        };
+        let slice = (total / den.max(1)).saturating_mul(num);
+        Self { until: Some((from + slice).min(outer)) }
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.until.is_some_and(|u| std::time::Instant::now() >= u)
+    }
+}
+
 /// Where a [`walk`] stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Walked {
@@ -67,16 +109,29 @@ pub(crate) struct Walked {
 pub(crate) fn walk(
     keys: impl IntoIterator<Item = usize>,
     most: usize,
+    out_of_time: impl FnMut() -> bool,
+    visit: impl FnMut(usize) -> bool,
+) -> Walked {
+    walk_every(keys, most, CLOCK_EVERY, out_of_time, visit)
+}
+
+/// As [`walk`], checking `out_of_time` every `clock_every` entries (for walks
+/// whose per-entry check touches OS page mappings or mutexes).
+pub(crate) fn walk_every(
+    keys: impl IntoIterator<Item = usize>,
+    most: usize,
+    clock_every: usize,
     mut out_of_time: impl FnMut() -> bool,
     mut visit: impl FnMut(usize) -> bool,
 ) -> Walked {
+    let step = clock_every.max(1);
     let mut w = Walked { looked: 0, resume: 0, wrapped: false, timed_out: false };
     for key in keys {
         if w.looked >= most {
             w.resume = key;
             return w;
         }
-        if w.looked > 0 && w.looked.is_multiple_of(CLOCK_EVERY) && out_of_time() {
+        if w.looked > 0 && w.looked.is_multiple_of(step) && out_of_time() {
             w.resume = key;
             w.timed_out = true;
             return w;
@@ -89,6 +144,34 @@ pub(crate) fn walk(
     }
     w.wrapped = true;
     w
+}
+
+/// Drains up to `most` items from the front of `queue`, checking `out_of_time`
+/// every `check_every` items (never before the first) so any unprocessed tail
+/// stays queued in order for the next sweep. Returns `(processed, timed_out)`.
+pub(crate) fn drain_bounded<T>(
+    queue: &mut std::collections::VecDeque<T>,
+    most: usize,
+    check_every: usize,
+    mut out_of_time: impl FnMut() -> bool,
+    mut visit: impl FnMut(T),
+) -> (usize, bool) {
+    let step = check_every.max(1);
+    let mut processed = 0usize;
+    while processed < most {
+        if queue.is_empty() {
+            return (processed, false);
+        }
+        if processed > 0 && processed.is_multiple_of(step) && out_of_time() {
+            return (processed, true);
+        }
+        let Some(item) = queue.pop_front() else {
+            return (processed, false);
+        };
+        processed += 1;
+        visit(item);
+    }
+    (processed, false)
 }
 
 /// Runs the `parts` extra parts of a sweep in turn, from `start`: `run(part)`
@@ -576,5 +659,87 @@ mod tests {
         assert!(!b.over(2_000, 12 << 30, 0, false));
         assert!(!b.over(2_000, 10 << 30, 99, false));
         assert!(b.over(31_000, 10 << 30, 0, false));
+    }
+
+    #[test]
+    fn walk_every_resumes_across_multiple_deadline_bounded_sweeps() {
+        let table: std::collections::BTreeSet<usize> = (0..25usize).map(|i| 100 + i * 4).collect();
+        let mut cursor = 0usize;
+        let mut visited = Vec::new();
+        let mut sweeps = 0usize;
+        loop {
+            sweeps += 1;
+            let mut checks = 0usize;
+            let w = walk_every(
+                table.range(cursor..).copied(),
+                12,
+                4,
+                || {
+                    checks += 1;
+                    // Exhaust deadline after 2 clock checks (8 entries) per sweep.
+                    checks >= 2
+                },
+                |k| {
+                    visited.push(k);
+                    false
+                },
+            );
+            if w.wrapped {
+                cursor = 0;
+                break;
+            }
+            assert!(w.timed_out, "sweep {sweeps} should stop on deadline before 12 entries");
+            assert_eq!(w.looked, 8);
+            cursor = w.resume;
+        }
+        assert_eq!(sweeps, 4);
+        assert_eq!(cursor, 0);
+        assert_eq!(visited, table.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn drain_bounded_stops_on_deadline_and_finishes_remaining_tail_next_sweep() {
+        let mut queue: std::collections::VecDeque<usize> = (1..=10).collect();
+        let mut seen = Vec::new();
+
+        // Sweep 1: clock expires after 3 items (check_every = 3).
+        let (n1, timed_out1) = drain_bounded(&mut queue, 100, 3, || true, |v| seen.push(v));
+        assert_eq!((n1, timed_out1), (3, true));
+        assert_eq!(seen, [1, 2, 3]);
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), [4, 5, 6, 7, 8, 9, 10]);
+
+        // Sweep 2: capped by `most = 4` before deadline expires.
+        let (n2, timed_out2) = drain_bounded(&mut queue, 4, 3, || false, |v| seen.push(v));
+        assert_eq!((n2, timed_out2), (4, false));
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7]);
+
+        // Sweep 3: drains remaining 3 items without reporting timeout at exhaustion.
+        let (n3, timed_out3) = drain_bounded(&mut queue, 100, 3, || true, |v| seen.push(v));
+        assert_eq!((n3, timed_out3), (3, false));
+        assert!(queue.is_empty());
+        assert_eq!(seen, (1..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sub_budget_never_exceeds_shared_sweep_deadline() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let outer = Deadline::at(t0 + Duration::from_millis(3));
+        // Even if a later sub-step starts at t0 + 2.5 ms and asks for 2/3 of 3 ms (= 2 ms),
+        // `sub_budget` clamps to `outer` (t0 + 3 ms).
+        let clamped = outer.sub_budget(
+            t0 + Duration::from_millis(2) + Duration::from_micros(500),
+            Duration::from_millis(3),
+            2,
+            3,
+        );
+        assert_eq!(clamped, outer);
+
+        let early = outer.sub_budget(t0, Duration::from_millis(3), 1, 3);
+        assert_eq!(early, Deadline::at(t0 + Duration::from_millis(1)));
+        assert_eq!(
+            Deadline::unbounded().sub_budget(t0, Duration::from_millis(3), 1, 2),
+            Deadline::unbounded()
+        );
     }
 }

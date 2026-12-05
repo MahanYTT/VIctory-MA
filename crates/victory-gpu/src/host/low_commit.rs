@@ -45,6 +45,14 @@ fn low(free_commit: u64, floor: u64) -> bool {
     floor > 0 && free_commit < floor
 }
 
+/// Proactive early pressure band (`1.5x` commit floor or `< 3 GiB` free physical
+/// RAM when watching is on) where cold file-backed views and background working-set
+/// trims engage before commit crosses `floor`.
+fn proactive_low(free_commit: u64, free_phys: u64, floor: u64) -> bool {
+    const PHYS_PROACTIVE_BYTES: u64 = 3 << 30;
+    floor > 0 && (free_commit < floor.saturating_add(floor / 2) || free_phys < PHYS_PROACTIVE_BYTES)
+}
+
 /// What is watched, and the notice once it is due.
 #[derive(Default)]
 pub(super) struct Watch {
@@ -54,8 +62,9 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    /// Reads the figures when they are due, releases idle spare pool blocks
-    /// whenever commit is below the floor, and gives the notice once per run.
+    /// Reads the figures when they are due, proactively demotes cold file-backed
+    /// mirrors and schedules off-thread working-set trims as headroom tightens,
+    /// releases idle spare pool blocks below the floor, and gives the notice once.
     pub(super) fn due(&mut self) -> Option<&mut Notice> {
         let floor = floor();
         if floor > 0 {
@@ -67,6 +76,8 @@ impl Watch {
                     if low(free_commit, floor) {
                         crate::pool::release_spares_under_pressure();
                         crate::tiles::reclaim_spare_heaps();
+                        crate::fileback::sweep_pressure();
+                        let _ = crate::memory::trim_under_pressure(free_commit < floor / 2);
                         if !self.said {
                             self.said = true;
                             tracing::warn!(
@@ -77,6 +88,9 @@ impl Watch {
                             );
                             self.notice = Some(Notice::of(&LINES));
                         }
+                    } else if proactive_low(free_commit, m.ullAvailPhys, floor) {
+                        crate::fileback::sweep_pressure();
+                        let _ = crate::memory::trim_under_pressure(false);
                     }
                 }
             }
@@ -89,7 +103,7 @@ impl Watch {
 
 #[cfg(test)]
 mod tests {
-    use super::{FLOOR_MB, LINES, floor_of, low};
+    use super::{FLOOR_MB, LINES, floor_of, low, proactive_low};
 
     #[test]
     fn the_floor_is_the_switch_or_the_default() {
@@ -110,5 +124,19 @@ mod tests {
     #[test]
     fn the_lines_fit() {
         assert!(LINES.iter().all(|l| l.len() <= 52));
+    }
+
+    #[test]
+    fn proactive_low_engages_before_hard_floor_and_respects_zero_floor() {
+        let floor = 2u64 << 30;
+        // 2.5 GiB commit free (> 2 GiB floor, < 3 GiB proactive band): proactive engages.
+        assert!(!low(2560 << 20, floor));
+        assert!(proactive_low(2560 << 20, 8 << 30, floor));
+        // Plenty of commit, but < 3 GiB physical RAM free: proactive engages.
+        assert!(proactive_low(10 << 30, 2 << 30, floor));
+        // Plenty of both: neither engages.
+        assert!(!proactive_low(4 << 30, 6 << 30, floor));
+        // Disabled (`floor == 0`): never engages.
+        assert!(!proactive_low(0, 0, 0));
     }
 }

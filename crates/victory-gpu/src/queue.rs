@@ -1608,6 +1608,8 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
+    // Diagnostics: `VICTORY_DIAG_SUBMIT_DELAY_US` spins here, once per shown frame.
+    crate::copystat::submit_delay();
     let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
@@ -2338,8 +2340,8 @@ mod tests {
         wait(q, gate, 1);
         let line = queue(q).held.clone();
         assert_eq!(lock(&line.commands).len(), 1);
-        crate::fence::set(gate, 1);
         line.retired.store(true, Ordering::Release);
+        crate::fence::set(gate, 1);
         // The line is on the list still (the queue is not released): the wait
         // is met, but a retired line is not looked at.
         release_held(false);

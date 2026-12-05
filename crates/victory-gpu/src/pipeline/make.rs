@@ -824,15 +824,19 @@ fn wait_all() -> bool {
 /// Skinned pipelines seen ([`character_wait`]).
 static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
-/// when the title creates it, not only once a draw asks for it, so it is not
-/// queued behind the slow list or behind the requests of other draws. Screen
-/// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
-/// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
-/// it. Off by default.
+/// `VICTORY_SCREEN_EARLY=0` disables: a pass over the screen goes in the screen
+/// list when the title creates it (default on), not only once a draw asks for
+/// it, so it is not queued behind the slow list or behind the requests of other
+/// draws. Screen passes had sat 104 s in the queue behind about 2,100 slow-list
+/// creates, their waits ran out 10 s at a time, and the title's 30 s watchdog
+/// killed it.
+fn screen_early_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 fn screen_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| screen_early_from(std::env::var_os("VICTORY_SCREEN_EARLY").as_deref()))
 }
 
 /// Pipelines queued and not made yet.
@@ -3525,5 +3529,30 @@ mod tests {
         assert_eq!(c.queue_state.load(Ordering::Relaxed), REQUESTED);
         // Repeating the same batch is a no-op.
         assert_eq!(queue.push_prefetch_batch(&[a, b, c]), (0, false));
+    }
+
+    #[test]
+    fn screen_early_is_on_by_default_and_promotes_without_duplicating() {
+        use std::ffi::OsStr;
+        assert!(screen_early_from(None));
+        assert!(screen_early_from(Some(OsStr::new("1"))));
+        assert!(screen_early_from(Some(OsStr::new("auto"))));
+        assert!(!screen_early_from(Some(OsStr::new("0"))));
+
+        if !screens_first() || !screen_early() {
+            return;
+        }
+        let mut queue = Queue::new();
+        let mut p_raw = Pending::new(Vec::new(), None);
+        p_raw.screen = true;
+        let p = Arc::new(p_raw);
+        // Queued at creation into `screen`, then promoted to REQUESTED without duplicating.
+        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        assert_eq!(queue.screen.len(), 1);
+        assert!(queue.slow.is_empty());
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+        assert_eq!(queue.screen.len(), 1, "promoting an early screen pass must not push a second copy");
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &p));
+        assert!(queue.pop(true, 1).is_none());
     }
 }

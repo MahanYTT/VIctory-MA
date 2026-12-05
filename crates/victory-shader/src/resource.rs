@@ -67,6 +67,13 @@ fn raw_high() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_HIGH").is_some_and(|v| v == "1"))
 }
 
+/// Whether waterfall loops over an M0 register index are proven and run once
+/// per lane (`VICTORY_MOVREL_WATERFALL`, on unless `0`).
+fn movrel_waterfalls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOVREL_WATERFALL").is_none_or(|v| v != "0"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -390,6 +397,45 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index (12-02): the compiler loops
+    // `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI; s_and_saveexec;
+    // s_mov m0, sX; v_movreld/v_movrels; exec ^= vcc` until every lane wrote
+    // (or read) its own register. Lowered per lane, M0 can be each lane's own
+    // index: proven like a descriptor's loop, one pass serves every lane
+    // instead of one pass per distinct index, each pass a select over the
+    // whole register range (CS_ShadowTileBalanceRTCost: 7 such loops over 87
+    // registers). Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -4082,6 +4128,36 @@ pub(crate) mod tests {
         assert_eq!(r.waterfall.compares.len(), 1);
         assert_eq!(r.waterfall.reads.len(), 1);
         assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// A waterfall loop over an M0 register index (`v_movreld_b32`): proven like a
+    /// descriptor's loop so one pass serves every lane; outside a waterfall loop it
+    /// is left unproven without erroring.
+    #[test]
+    fn a_movrel_waterfall_over_m0_is_proven() {
+        let words: &[u32] = &[
+            0x360E_0081, // 0x00: v_and_b32 v7, 1, v0
+            0xBE97_037E, // 0x04: s_mov_b32 s23, exec_lo
+            0xBE95_037E, // 0x08: s_mov_b32 s21, exec_lo
+            0x7E28_0507, // 0x0C: v_readfirstlane_b32 s20, v7
+            0x7DA4_0E14, // 0x10: v_cmpx_eq_u32 exec_lo, s20, v7
+            0xBEFC_0314, // 0x14: s_mov_b32 m0, s20
+            0x7E28_8501, // 0x18: v_movreld_b32 v20, v1
+            0xBE95_4715, // 0x1C: s_andn2_wrexec_b32 s21, s21
+            0xBF89_FFFA, // 0x20: s_cbranch_execnz -> 0x0C
+            0xBEFE_0317, // 0x24: s_mov_b32 exec_lo, s23
+            0xBF81_0000, // 0x28: s_endpgm
+        ];
+        let r = waterfall(words, false).unwrap();
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert!(r.waterfall.loads.is_empty());
+
+        // Outside a waterfall loop (no back-edge branch), tracking still succeeds with no proof.
+        let mut no_loop = words.to_vec();
+        no_loop[8] = 0xBF80_0000; // s_nop 0
+        let r = waterfall(&no_loop, false).unwrap();
+        assert_eq!(r.waterfall, Waterfall::default());
     }
 
     /// [`WATERFALL_INDEXED_WAVE32`] as a wave of 64 runs it: EXEC saved

@@ -40,6 +40,25 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Without diagnostics the timing wrappers of [`copystat`] just run the call.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[allow(dead_code)]
+mod copystat {
+    #[inline(always)]
+    pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn copied<R>(_descs: u64, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn submit_delay() {}
+}
 
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
@@ -276,7 +295,9 @@ mod fetchmem;
 mod memguard;
 mod compilemem;
 pub mod resource;
+pub mod log_zip;
 pub mod save_share;
+pub mod zip;
 pub mod root;
 #[cfg(windows)]
 mod rootcache;
@@ -446,7 +467,7 @@ pub use shadow::{
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
+    title_memory_by_range, title_memory_freed_gathered, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,

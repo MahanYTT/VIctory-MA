@@ -401,13 +401,13 @@ impl FrontState {
     }
 
     fn heaps(&mut self, items: &[This]) -> bool {
-        if items.len() > MAX_CACHED_HEAPS {
+        let len = items.len();
+        let Some(cached_len) = u8::try_from(len).ok().filter(|_| len <= MAX_CACHED_HEAPS) else {
             self.heaps_set = false;
             return true;
-        }
-        let len = items.len();
+        };
         if self.heaps_set
-            && self.heaps_len as usize == len
+            && self.heaps_len == cached_len
             && self.heaps[..len].iter().zip(items).all(|(&a, &b)| a == b as usize)
         {
             return false;
@@ -415,7 +415,7 @@ impl FrontState {
         for (dst, &src) in self.heaps[..len].iter_mut().zip(items) {
             *dst = src as usize;
         }
-        self.heaps_len = len as u8;
+        self.heaps_len = cached_len;
         self.heaps_set = true;
         true
     }
@@ -423,15 +423,15 @@ impl FrontState {
     #[inline]
     fn viewports(&mut self, bytes: &[u8]) -> bool {
         let len = bytes.len();
-        if len > MAX_CACHED_VIEWPORT_BYTES {
+        let Some(cached_len) = u16::try_from(len).ok().filter(|_| len <= MAX_CACHED_VIEWPORT_BYTES) else {
             self.viewports_set = false;
             return true;
-        }
-        if self.viewports_set && self.viewports_len as usize == len && &self.viewports[..len] == bytes {
+        };
+        if self.viewports_set && self.viewports_len == cached_len && &self.viewports[..len] == bytes {
             return false;
         }
         self.viewports[..len].copy_from_slice(bytes);
-        self.viewports_len = len as u16;
+        self.viewports_len = cached_len;
         self.viewports_set = true;
         true
     }
@@ -439,15 +439,15 @@ impl FrontState {
     #[inline]
     fn scissors(&mut self, bytes: &[u8]) -> bool {
         let len = bytes.len();
-        if len > MAX_CACHED_SCISSOR_BYTES {
+        let Some(cached_len) = u16::try_from(len).ok().filter(|_| len <= MAX_CACHED_SCISSOR_BYTES) else {
             self.scissors_set = false;
             return true;
-        }
-        if self.scissors_set && self.scissors_len as usize == len && &self.scissors[..len] == bytes {
+        };
+        if self.scissors_set && self.scissors_len == cached_len && &self.scissors[..len] == bytes {
             return false;
         }
         self.scissors[..len].copy_from_slice(bytes);
-        self.scissors_len = len as u16;
+        self.scissors_len = cached_len;
         self.scissors_set = true;
         true
     }
@@ -707,7 +707,18 @@ impl Front {
             self.repeats += 1;
             return;
         }
-        self.words.reserve(1 + args.len());
+        const MAX_PAYLOAD_WORDS: usize = if (u64::MAX >> 16) < usize::MAX as u64 {
+            (u64::MAX >> 16) as usize
+        } else {
+            usize::MAX
+        };
+        if args.len() > MAX_PAYLOAD_WORDS {
+            return;
+        }
+        let Some(total) = args.len().checked_add(1) else {
+            return;
+        };
+        self.words.reserve(total);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -722,11 +733,24 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        const MAX_PAYLOAD_WORDS: usize = if (u64::MAX >> 16) < usize::MAX as u64 {
+            (u64::MAX >> 16) as usize
+        } else {
+            usize::MAX
+        };
         let mut payload_words = args.len();
         for blob in blobs {
-            payload_words += blob.len().div_ceil(8);
+            let Some(next) = payload_words.checked_add(blob.len().div_ceil(8)) else {
+                return;
+            };
+            payload_words = next;
         }
-        let total = 1 + payload_words;
+        if payload_words > MAX_PAYLOAD_WORDS {
+            return;
+        }
+        let Some(total) = payload_words.checked_add(1) else {
+            return;
+        };
         let at = self.words.len();
         self.words.reserve(total);
         // SAFETY: `reserve(total)` guarantees `capacity >= at + total`; we write
@@ -1387,16 +1411,25 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     Ok(())
 }
 
-/// The bytes of `count` things at `items` (none if null).
-fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
-    if items.is_null() || count == 0 {
-        return &[];
+/// The bytes of `count` things at `items`, or `None` if `items` is null when
+/// `count > 0` or `count * size_of::<T>()` overflows `isize::MAX`.
+#[inline]
+fn try_bytes_of<'a, T>(items: *const T, count: usize) -> Option<&'a [u8]> {
+    if count == 0 {
+        return Some(&[]);
     }
-    let Some(bytes) = count.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize) else {
-        return &[];
-    };
+    if items.is_null() {
+        return None;
+    }
+    let bytes = count.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize)?;
     // SAFETY: `items` is non-null, `bytes <= isize::MAX`, and the title passes `count` items.
-    unsafe { std::slice::from_raw_parts(items.cast(), bytes) }
+    Some(unsafe { std::slice::from_raw_parts(items.cast(), bytes) })
+}
+
+/// The bytes of `count` things at `items` (none if null or overflow).
+/// Only for fixed-count payloads (`0` or `1`) where header counts cannot desynchronize.
+fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
+    try_bytes_of(items, if items.is_null() { 0 } else { count }).unwrap_or(&[])
 }
 
 /// `count` aligned items at `items`, or `None` if null, misaligned, or overflowing.
@@ -1415,9 +1448,23 @@ fn try_slice_of<'a, T>(items: *const T, count: usize) -> Option<&'a [T]> {
     Some(unsafe { std::slice::from_raw_parts(items, count) })
 }
 
-/// Where the things are in a stream (null for none).
+/// Where `count` things start in a stream (null for none or if `w[from..]`
+/// holds fewer words than `count * size_of::<T>()`).
 fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
-    if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
+    if count == 0 {
+        return std::ptr::null();
+    }
+    let Some(words) = count.checked_mul(size_of::<T>()).map(|b| b.div_ceil(8)) else {
+        return std::ptr::null();
+    };
+    let Some(end) = from.checked_add(words) else {
+        return std::ptr::null();
+    };
+    if end > w.len() {
+        std::ptr::null()
+    } else {
+        w[from..].as_ptr().cast()
+    }
 }
 
 /// [`at`] where an empty array is not null.
@@ -1501,10 +1548,136 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
     place
 }
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+impl Front {
+    fn record_barrier(&mut self, count: u32, barriers: *const Barrier) {
+        if barriers.is_null() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(barriers, count as usize) else {
+            return;
+        };
+        self.put_with(BARRIER, &[u64::from(count)], &[bytes]);
     }
+
+    fn record_viewports(&mut self, count: u32, items: *const D3D12_VIEWPORT) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() && !self.state.viewports(bytes) {
+            self.repeats += 1;
+            return;
+        }
+        self.put_with(VIEWPORTS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_scissors(&mut self, count: u32, items: *const RECT) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() && !self.state.scissors(bytes) {
+            self.repeats += 1;
+            return;
+        }
+        self.put_with(SCISSORS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_heaps(&mut self, count: u32, items: *const This) {
+        let count = if items.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(items, count as usize) else {
+            return;
+        };
+        if self.sync_state_cache() {
+            if let Some(slice) = try_slice_of(items, count as usize) {
+                if !self.state.heaps(slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else {
+                self.state.heaps_set = false;
+            }
+        }
+        self.put_with(HEAPS, &[u64::from(count)], &[bytes]);
+    }
+
+    fn record_constants(&mut self, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
+        let count = if values.is_null() { 0 } else { count };
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(bytes) = try_bytes_of(values, count as usize) else {
+            return;
+        };
+        let compute = op == COMPUTE_CONSTANTS;
+        if self.sync_state_cache() {
+            if let Some(slice) = try_slice_of(values, count as usize) {
+                if !self.state.constants(compute, slot, offset, slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else if (slot as usize) < ROOT_PARAMS {
+                self.state.roots[usize::from(compute)].known &= !(1u64 << slot);
+            }
+        }
+        self.put_with(
+            op,
+            &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
+            &[bytes],
+        );
+    }
+
+    fn record_vertex_buffers(&mut self, start: u32, count: u32, views: *const VertexView) {
+        if self.closed || self.recording.is_none() || start >= 32 || count == 0 {
+            return;
+        }
+        let count = count.min(32 - start);
+        let given = !views.is_null();
+        let bytes: &[u8] = if given {
+            let Some(bytes) = try_bytes_of(views, count as usize) else {
+                return;
+            };
+            bytes
+        } else {
+            &[]
+        };
+        if self.sync_state_cache() {
+            let slice = if given {
+                try_slice_of(views, count as usize)
+            } else {
+                None
+            };
+            if !given || slice.is_some() {
+                if !self.state.vertex_buffers(start, count, slice) {
+                    self.repeats += 1;
+                    return;
+                }
+            } else {
+                let first = start as usize;
+                let n = count as usize;
+                let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
+                self.state.vertex_known &= !mask;
+            }
+        }
+        self.put_with(
+            VERTEX_BUFFERS,
+            &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
+            &[bytes],
+        );
+    }
+}
+
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    front(this).record_barrier(count, barriers);
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -1517,12 +1690,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 return;
             }
             super::PackedGroups::Narrow(items) => {
-                front(this).put_with(
-                    BARRIER_GROUPS,
-                    &[u64::from(items.len() as u32) | (1u64 << 63)],
-                    &[bytes_of(items.as_ptr(), items.len())],
-                );
-                return;
+                if let Ok(narrow_count) = u32::try_from(items.len())
+                    && let Some(bytes) = try_bytes_of(items.as_ptr(), items.len())
+                {
+                    front(this).put_with(
+                        BARRIER_GROUPS,
+                        &[u64::from(narrow_count) | (1u64 << 63)],
+                        &[bytes],
+                    );
+                    return;
+                }
             }
             super::PackedGroups::Global => {}
         }
@@ -1530,30 +1707,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
-    let count = if items.is_null() { 0 } else { count };
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return;
-    }
-    let bytes = bytes_of(items, count as usize);
-    if front.sync_state_cache() && !front.state.viewports(bytes) {
-        front.repeats += 1;
-        return;
-    }
-    front.put_with(VIEWPORTS, &[u64::from(count)], &[bytes]);
+    front(this).record_viewports(count, items);
 }
 extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
-    let count = if items.is_null() { 0 } else { count };
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return;
-    }
-    let bytes = bytes_of(items, count as usize);
-    if front.sync_state_cache() && !front.state.scissors(bytes) {
-        front.repeats += 1;
-        return;
-    }
-    front.put_with(SCISSORS, &[u64::from(count)], &[bytes]);
+    front(this).record_scissors(count, items);
 }
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let front = front(this);
@@ -1570,45 +1727,10 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     front.put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
-    let count = if items.is_null() { 0 } else { count };
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return;
-    }
-    if front.sync_state_cache() {
-        if let Some(slice) = try_slice_of(items, count as usize) {
-            if !front.state.heaps(slice) {
-                front.repeats += 1;
-                return;
-            }
-        } else {
-            front.state.heaps_set = false;
-        }
-    }
-    front.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    front(this).record_heaps(count, items);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
-    let count = if values.is_null() { 0 } else { count };
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return;
-    }
-    let compute = op == COMPUTE_CONSTANTS;
-    if front.sync_state_cache() {
-        if let Some(slice) = try_slice_of(values, count as usize) {
-            if !front.state.constants(compute, slot, offset, slice) {
-                front.repeats += 1;
-                return;
-            }
-        } else if (slot as usize) < ROOT_PARAMS {
-            front.state.roots[usize::from(compute)].known &= !(1u64 << slot);
-        }
-    }
-    front.put_with(
-        op,
-        &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
-        &[bytes_of(values, count as usize)],
-    );
+    front(this).record_constants(op, slot, count, values, offset);
 }
 extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
     constants(this, COMPUTE_CONSTANTS, slot, count, values, offset);
@@ -1631,34 +1753,7 @@ extern "system" fn index_buffer(this: This, view: *const IndexView) {
     front.put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
-    let front = front(this);
-    if front.closed || front.recording.is_none() {
-        return;
-    }
-    let given = !views.is_null();
-    if front.sync_state_cache() {
-        let slice = if given {
-            try_slice_of(views, count as usize)
-        } else {
-            None
-        };
-        if !given || slice.is_some() {
-            if !front.state.vertex_buffers(start, count, slice) {
-                front.repeats += 1;
-                return;
-            }
-        } else if (start as usize) < 32 && count > 0 {
-            let first = start as usize;
-            let n = (count as usize).min(32 - first);
-            let mask = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << first };
-            front.state.vertex_known &= !mask;
-        }
-    }
-    front.put_with(
-        VERTEX_BUFFERS,
-        &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
-        &[bytes_of(views, count as usize)],
-    );
+    front(this).record_vertex_buffers(start, count, views);
 }
 /// Returns the `i`-th RTV handle in a single contiguous range starting at
 /// `base` (128-byte stride), keeping null (`0`) null and rejecting `u64`
@@ -1703,11 +1798,14 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
+    let Some(rect_bytes) = try_bytes_of(rects, count as usize) else {
+        return;
+    };
     let view = record(handle);
     front(this).put_with(
         CLEAR_RTV,
         &[u64::from(count)],
-        &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
+        &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), rect_bytes],
     );
 }
 extern "system" fn clear_dsv(
@@ -1723,11 +1821,14 @@ extern "system" fn clear_dsv(
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
+    let Some(rect_bytes) = try_bytes_of(rects, count as usize) else {
+        return;
+    };
     let view = record(handle);
     front(this).put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
-        &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
+        &[bytes_of(view.as_ptr(), RECORD), rect_bytes],
     );
 }
 extern "system" fn copy_texture_region(
@@ -1785,6 +1886,11 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         super::QUIET.set(None);
     }
+}
+
+#[inline]
+fn not_null<T>(p: *const T) -> bool {
+    !p.is_null()
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
@@ -1870,61 +1976,129 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 closed = true;
             }
             BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
+                let ptr = if n == 0 { at_or(w, 1) } else { at(w, 1, n) };
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    super::barrier(list, count, ptr);
+                }
             }
             BARRIER_GROUPS => {
                 if w[0] & (1u64 << 63) != 0 {
-                    super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
-                } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
+                    let count = (w[0] & 0xFFFF_FFFF) as usize;
+                    let ptr = if count == 0 { at_or(w, 1) } else { at(w, 1, count) };
+                    if count == 0 || not_null(ptr) {
+                        super::replay_narrow_barrier_groups(list, count, ptr);
+                    }
+                } else if let Ok(count) = u32::try_from(n) {
+                    super::barrier_groups(list, count, std::ptr::null());
                 }
             }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+            VIEWPORTS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::viewports(list, count, ptr);
+                }
+            }
+            SCISSORS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::scissors(list, count, ptr);
+                }
+            }
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            HEAPS => {
+                let ptr = at(w, 1, n);
+                if let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(ptr))
+                {
+                    state::heaps(list, count, ptr);
+                }
+            }
             COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                if w.len() >= 2
+                    && let Ok(count) = u32::try_from(w[1])
+                {
+                    let ptr = at(w, 2, count as usize);
+                    if count == 0 || not_null(ptr) {
+                        state::compute_constants(list, w[0] as u32, count, ptr, (w[0] >> 32) as u32);
+                    }
+                }
             }
             GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                if w.len() >= 2
+                    && let Ok(count) = u32::try_from(w[1])
+                {
+                    let ptr = at(w, 2, count as usize);
+                    if count == 0 || not_null(ptr) {
+                        state::graphics_constants(list, w[0] as u32, count, ptr, (w[0] >> 32) as u32);
+                    }
+                }
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                if w.len() >= 2 {
+                    let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                    if w[1] != 0 {
+                        let views = if count == 0 { at_or(w, 2) } else { at(w, 2, count as usize) };
+                        if not_null(views) {
+                            state::vertex_buffers(list, start, count, views);
+                        }
+                    } else {
+                        state::vertex_buffers(list, start, count, std::ptr::null());
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+            }
+            TARGETS => {
+                let n = n.min(8);
+                if w.len() >= 3 + (n + 1) * RECORD {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
             }
             MIRROR_FRAME => state::mirror_frame(list, w[0] as This, w[1]),
             CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
+                let rects = at(w, 1 + RECORD + 2, n);
+                if w.len() >= 1 + RECORD + 2
+                    && let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(rects))
+                {
+                    super::clear_rtv(
+                        list,
+                        w[1..].as_ptr() as u64,
+                        at_or(w, 1 + RECORD),
+                        count,
+                        rects,
+                    );
+                }
             }
             CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
+                let rects = at(w, 3 + RECORD, n);
+                if w.len() >= 3 + RECORD
+                    && let Ok(count) = u32::try_from(n)
+                    && (count == 0 || not_null(rects))
+                {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        count,
+                        rects,
+                    );
+                }
             }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
@@ -2386,6 +2560,46 @@ mod repeat_tests {
         assert_eq!(f.words[2].to_le_bytes(), [0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0]);
         assert_eq!(f.words[3].to_le_bytes(), aligned_blob);
     }
+
+    #[test]
+    fn vertex_buffers_and_slice_serializers_guard_counts_and_payloads() {
+        let mut f = detached_front(0);
+        f.words.clear();
+
+        // Out-of-range start or zero count emits nothing.
+        f.record_vertex_buffers(32, 4, std::ptr::dangling());
+        f.record_vertex_buffers(0, 0, std::ptr::dangling());
+        assert!(f.words.is_empty());
+
+        // Non-null `views` with `start = 30, count = 100` clamps header count
+        // to `2` (`32 - 30`) and writes only 2 `VertexView`s, keeping header
+        // count and payload words synchronized without reading past the 2 views.
+        let bytes = [0x5au8; size_of::<VertexView>()];
+        // SAFETY: `VertexView` consists of plain integer fields.
+        let v: VertexView = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        let two = [v, v];
+        f.record_vertex_buffers(30, 100, two.as_ptr());
+        let expected_words = 2 + (2 * size_of::<VertexView>()).div_ceil(8);
+        assert_eq!(f.words[0], VERTEX_BUFFERS | ((expected_words as u64) << 16));
+        assert_eq!(f.words[1], 30u64 | (2u64 << 32));
+        assert_eq!(f.words[2], 1);
+        assert_eq!(f.words.len(), 1 + expected_words);
+
+        // Null `views` clears bounded slots (`count` clamped to `32 - start`) with 0 blob words.
+        f.words.clear();
+        f.record_vertex_buffers(4, 100, std::ptr::null());
+        assert_eq!(f.words[0], VERTEX_BUFFERS | (2u64 << 16));
+        assert_eq!(f.words[1], 4u64 | (28u64 << 32));
+        assert_eq!(f.words[2], 0);
+        assert_eq!(f.words.len(), 3);
+
+        // Overflowed `try_bytes_of` and short streams in `at` return `None` / null
+        // so a truncated payload can never desynchronize from its header count.
+        assert!(try_bytes_of(std::ptr::NonNull::<u64>::dangling().as_ptr(), usize::MAX).is_none());
+        let short = [0u64; 3];
+        assert!(at::<VertexView>(&short, 2, 2).is_null());
+        assert!(at::<u64>(&short, 1, usize::MAX).is_null());
+    }
 }
 
 #[cfg(test)]
@@ -2562,7 +2776,8 @@ mod tests {
         let w = &w[5..];
         assert_eq!((w[0] & 0xffff, w[0] >> 16), (COMPUTE_CONSTANTS, 4));
         // SAFETY: as above.
-        assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
+        assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 1) }, [7, 8, 9]);
+        assert!(at::<[u32; 3]>(&w[1..], 2, 3).is_null());
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
     }
 

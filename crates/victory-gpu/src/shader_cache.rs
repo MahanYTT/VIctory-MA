@@ -25,6 +25,10 @@ pub(crate) const FORMAT: u32 = 1;
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations that were not kept: the cache write failed, or there is no cache.
+static UNSTORED: AtomicU64 = AtomicU64::new(0);
+/// The prune thread of `use_shader_cache`, for [`wait_for_prune`].
+static PRUNE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
 
 /// Keeps translated shaders in `dir` from now on.
 /// `VICTORY_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
@@ -39,11 +43,13 @@ pub fn use_shader_cache(dir: PathBuf) {
             if let Some(days) = days.filter(|&d| d > 0) {
                 let cache = cache.clone();
                 let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
-                let _ = std::thread::Builder::new()
+                let handle = std::thread::Builder::new()
                     .name("shader cache prune".into())
                     .spawn(move || {
                         cache.prune(max_age);
-                    });
+                    })
+                    .ok();
+                let _ = PRUNE.set(Mutex::new(handle));
             }
             let _ = CACHE.set(cache);
         }
@@ -51,11 +57,45 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Waits for the prune `use_shader_cache` started (`VICTORY_SHADER_CACHE_DAYS`), if any, so
+/// that [`cache_generation`] is read after it. `VICTORY_PRECOMPILE_SKIP_DONE` does.
+pub fn wait_for_prune() {
+    let handle = PRUNE.get().and_then(|h| h.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// Which generation of entries the cache folder holds: it changes whenever a prune removed
+/// some ([`Cache::pruned_at`]). `None` without a cache. A list that vouches for stored
+/// entries must be made and read under one generation.
+pub fn cache_generation() -> Option<String> {
+    CACHE.get().map(Cache::pruned_at)
+}
+
+/// How many translations since the start were not kept in the cache (the write failed, or
+/// there is no cache): the caller stored nothing for them.
+pub fn unstored() -> u64 {
+    UNSTORED.load(Ordering::Relaxed)
+}
+
 /// What this build translates shaders with: the hash of the translator's
 /// sources and the entry form. A cache made under another one holds nothing
 /// this build reads (every key differs), so play mode clears it at the start.
 pub fn translator_id() -> String {
     format!("{} {FORMAT}", env!("VICTORY_TRANSLATOR"))
+}
+
+/// The key every stored translation of this run is made under, before its
+/// container: the translator, the switches that pick the form of a translation
+/// and what the host told it (`build`), as hex. `victory shaders` stamps the
+/// files it finished with it (`VICTORY_PRECOMPILE_SKIP_DONE`), so a stamp from
+/// other switches, another translator or another GPU never counts.
+pub fn build_key() -> String {
+    // (The host's view limit is part of it: probed once the host is up.)
+    #[cfg(windows)]
+    let _ = crate::host::host();
+    blake3::Hash::from_bytes(build()).to_hex().to_string()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -71,7 +111,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 49] = [
+const KEYED: [&str; 53] = [
     "VICTORY_EXACT64",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -121,10 +161,14 @@ const KEYED: [&str; 49] = [
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_VMEM_ALIGN4",
+    "VICTORY_LEGACY_MIN",
+    "VICTORY_LEGACY_FINITE",
+    "VICTORY_MOVREL_WATERFALL",
+    "VICTORY_LICM_CBUF",
 ];
 
 /// Translation-affecting switches keyed outside [`KEYED`] in [`build`] / `host_settings`.
-const KEYED_ELSEWHERE: [&str; 12] = [
+const KEYED_ELSEWHERE: [&str; 13] = [
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_GROUP_SYNC",
     "VICTORY_EARLY_DEPTH",
@@ -135,6 +179,8 @@ const KEYED_ELSEWHERE: [&str; 12] = [
     "VICTORY_HOST_FLOAT",
     // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
     "VICTORY_PORT_CBV",
+    // Keyed only when set, as above (program_loop_limit: the named programs' own key).
+    "VICTORY_SHADER_LOOP_LIMIT_OF",
     // #2156: keyed only when set, beside the fixed part (`particle_knee`).
     "VICTORY_PARTICLE_KNEE",
     // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
@@ -205,6 +251,11 @@ fn build() -> [u8; 32] {
         }
         // (`VICTORY_NAN_SCRUB` and `VICTORY_SAMPLED_MARKS` are already hashed
         // above as part of `KEYED`.)
+        // (Programs with loop limits of their own are keyed apart, `shader_variant_as`.)
+        let named = victory_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::warn!(programs = ?named, "VICTORY_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
@@ -423,8 +474,22 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     };
     let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
-        None => translate(container),
+        // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has its own
+        // key, the variant's with the limit; every other program keeps the one it had.
+        Some(cache) => match victory_shader::emit::program_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&key);
+                named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &key, container, translate),
+        },
+        None => {
+            UNSTORED.fetch_add(1, Ordering::Relaxed);
+            translate(container)
+        }
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
@@ -490,7 +555,10 @@ fn cached(
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
             Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
-            Err(error) => tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed"),
+            Err(error) => {
+                UNSTORED.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed");
+            }
         }
         return Ok(shader);
     }
@@ -1247,5 +1315,45 @@ mod tests {
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    #[test]
+    fn the_new_translation_switches_move_the_shader_cache_key() {
+        const ME: &str = "the_new_translation_switches_move_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = [
+            "VICTORY_LEGACY_MIN",
+            "VICTORY_LEGACY_FINITE",
+            "VICTORY_MOVREL_WATERFALL",
+            "VICTORY_LICM_CBUF",
+        ];
+        let plain = key_with(ME, &clear, &[]);
+        assert_eq!(plain, key_with(ME, &clear, &[]));
+        assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_LEGACY_MIN", "1")]));
+        assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_LEGACY_FINITE", "31")]));
+        assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_MOVREL_WATERFALL", "0")]));
+        assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_LICM_CBUF", "0")]));
+    }
+
+    /// `VICTORY_PRECOMPILE_SKIP_DONE` keys its list by `build`: one keyed switch, and the loop
+    /// limit, must each move it.
+    #[test]
+    fn the_key_a_preload_list_is_made_under_follows_the_switches() {
+        const ME: &str = "the_key_a_preload_list_is_made_under_follows_the_switches";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["VICTORY_WAVE_WIDE", "VICTORY_SHADER_LOOP_LIMIT"];
+        let plain = key_with(ME, &clear, &[]);
+        assert_eq!(plain, key_with(ME, &clear, &[]), "the same run makes the same key");
+        assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_WAVE_WIDE", "0")]));
+        // (Only a build with diagnostics reads the limit from the switch.)
+        if cfg!(feature = "diagnostics") {
+            assert_ne!(plain, key_with(ME, &clear, &[("VICTORY_SHADER_LOOP_LIMIT", "77")]));
+        }
     }
 }

@@ -797,12 +797,17 @@ pub(crate) fn sync_heaps() {
             let began = std::time::Instant::now();
             crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
             spent[0] += since(began);
-            for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
-                let from = start as usize + first as usize * step as usize;
-                if from < mirror_end as usize {
-                    parts.push((from, (from + n as usize * step as usize).min(mirror_end as usize)));
-                }
-            }
+            let taken = hooked_runs_to_bytes(
+                crate::heap_hooks::take(start)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(first, n)| (first as usize, n as usize)),
+                start as usize,
+                mirror_end as usize,
+                step,
+            );
+            // Whole records, deduplicated and split at watch-page boundaries.
+            parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         } else if mirrored_count > 0 {
             let began = std::time::Instant::now();
             let watch_end = mirror_watch_end(start as usize, mirror_end as usize, end as usize);
@@ -1163,6 +1168,31 @@ fn mirror_watch_end(start: usize, mirror_end: usize, heap_end: usize) -> usize {
     mirror_end.checked_next_multiple_of(crate::watch::PAGE).unwrap_or(heap_end).min(heap_end)
 }
 
+/// Converts `(first, count)` slot runs from `heap_hooks::take` into clamped
+/// byte ranges `[from, to)` within `[start, mirror_end)` using checked arithmetic.
+#[cfg(windows)]
+fn hooked_runs_to_bytes(
+    runs: impl IntoIterator<Item = (usize, usize)>,
+    start: usize,
+    mirror_end: usize,
+    step: u64,
+) -> Vec<(usize, usize)> {
+    let Ok(step_bytes) = usize::try_from(step) else {
+        return Vec::new();
+    };
+    runs.into_iter()
+        .filter_map(|(first, n)| {
+            let from = start.checked_add(first.checked_mul(step_bytes)?)?;
+            if from >= mirror_end {
+                return None;
+            }
+            let span = n.checked_mul(step_bytes)?;
+            let to = from.saturating_add(span).min(mirror_end);
+            (from < to).then_some((from, to))
+        })
+        .collect()
+}
+
 /// The parts of a heap to look at for the written byte ranges `taken`: the
 /// records (of `step` bytes from `start`, the first `count`) any of them
 /// touches, each in exactly one part. A part is a run of whole records within
@@ -1178,16 +1208,28 @@ fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, co
     // The first record no part has yet: written ranges may overlap.
     let mut next = 0;
     for (from, to) in taken {
+        let from = from.max(start);
         if from >= to {
             continue;
         }
         let slots = changed_slots(from, to, start, step, count);
         let mut index = slots.start.max(next);
         while index < slots.end {
-            let at = start + (index * step) as usize;
+            let Some(off) = index.checked_mul(step).and_then(|b| usize::try_from(b).ok()) else {
+                break;
+            };
+            let Some(at) = start.checked_add(off) else {
+                break;
+            };
             let left = crate::watch::PAGE - at % crate::watch::PAGE;
             let n = (left as u64 / step).max(1).min(slots.end - index);
-            parts.push((at, at + (n * step) as usize));
+            let Some(span) = n.checked_mul(step).and_then(|b| usize::try_from(b).ok()) else {
+                break;
+            };
+            let Some(end_at) = at.checked_add(span) else {
+                break;
+            };
+            parts.push((at, end_at));
             index += n;
         }
         next = next.max(slots.end);
@@ -3925,6 +3967,28 @@ mod tests {
                 vec![(start, start + step)]
             );
         }
+        // Hooked slot runs: overlapping, multi-page, zero-length, and
+        // overflowed runs are deduplicated, page-split, and overflow-safe.
+        let step = 32usize;
+        let start = page - 16;
+        let count = (page / step + 4) as u32;
+        let mirror_end = start + count as usize * step;
+        let runs = vec![
+            (0usize, count as usize + 10),
+            (0, 3),
+            (2, 0),
+            (usize::MAX, 1),
+            (1, usize::MAX),
+        ];
+        let taken = hooked_runs_to_bytes(runs, start, mirror_end, step as u64);
+        let parts = sync_record_parts(taken, start, step as u64, count);
+        let mut seen = Vec::new();
+        for (a, b) in parts {
+            assert_eq!(((a - start) % step, (b - start) % step), (0, 0));
+            assert!(a / page == (b - 1) / page || b - a == step);
+            seen.extend((a - start) / step..(b - start) / step);
+        }
+        assert_eq!(seen, (0..count as usize).collect::<Vec<_>>());
     }
 
     #[test]
@@ -4011,6 +4075,65 @@ mod tests {
             assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A sampler written as bytes across a watch-page boundary (eight bytes
+    /// each side) is mirrored at the next sync, and its neighbour is not
+    /// (foxhound #504: before, the record was left to the unwritten first
+    /// page and never made). It needs a host GPU; without one it says it was
+    /// skipped.
+    #[cfg(windows)]
+    #[test]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // The global heap sync reads and resets the process's write-watch state.
+        const CHILD: &str = "VICTORY_CROSS_PAGE_DESCRIPTOR_SYNC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::tests::dirty_sampler_across_two_watch_pages_is_mirrored"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated cross-page descriptor sync test failed");
+            return;
+        }
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        // SAFETY: reserving and committing two private write-watched pages for the test.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * page,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two pages just allocated.
+        let at = unsafe { memory.cast::<u8>().add(page - 8) };
+        let desc = HeapDesc { kind: SAMPLERS, count: 2, flags: SHADER_VISIBLE, nodes: 1 };
+        let placement = Placement { address: at as u64, size: 32 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut source = [0u64; 2];
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+            // SAFETY: the heap's slot 0 and the source both hold 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+            assert!(!host.made(0));
+            sync_heaps();
+            assert_eq!((host.made(0), host.made(1)), (true, false));
+        } else {
+            // Without a host GPU the heap has no host side to mirror into, and the test has
+            // checked nothing (shown with `-- --nocapture`).
+            eprintln!("skipped: no hardware heap here");
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

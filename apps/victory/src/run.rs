@@ -893,6 +893,10 @@ pub fn run(
         let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
+        // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+        // 0xffff in is_free_node (+0xad52e2).
+        // SAFETY: as above.
+        unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

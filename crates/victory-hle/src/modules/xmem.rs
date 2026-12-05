@@ -70,7 +70,7 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
-/// Official `winnt.h` / Xbox GDK GPU page-protection bits in `XMemVirtualAlloc`'s
+/// Official `winnt.h` / console SDK GPU page-protection bits in `XMemVirtualAlloc`'s
 /// `protect` argument. Any region carrying a read-only GPU protection bit
 /// (`READONLY`, `EXECUTE`, `EXECUTE_READ`) and neither writable bit
 /// (`READWRITE`, `EXECUTE_READWRITE`) cannot be written by shaders on console
@@ -1145,7 +1145,7 @@ pub extern "system" fn XMemVirtualAlloc(
 /// `VICTORY_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
 /// `victory play` sets it): graphics memory (GPU read-only, or written by the GPU but not asked
 /// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
-/// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`VICTORY_WC_NO_BACK`): what
+/// console SDK's XMemVirtualAlloc) is treated as write-combined memory is (`VICTORY_WC_NO_BACK`): what
 /// shaders write there is not copied back into title memory. On the console the CPU cannot
 /// rely on reading such GPU writes without cache maintenance of its own; the memory where it
 /// does is marked coherent (the 1.16 GB block). Measured there: frame 42.4-43.6 -> 39.6-39.8 ms.
@@ -3344,6 +3344,12 @@ fn alias_runs() -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    victory_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `victory_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return one_after_another(ranges);
     }
@@ -4857,7 +4863,7 @@ fn title_memory_mode() -> TitleMemory {
 /// translated shaders, the driver: 30 to 70 GB in a long run) and passes the
 /// title's limit of 13.8 GB within minutes, so the title was told nothing was
 /// available and a load of 100, causing the title's own breakpoint self-abort
-/// (Darner `55722bd9`). A console never reports itself past its limit, so
+/// (upstream `55722bd9`). A console never reports itself past its limit, so
 /// neither do we.
 fn title_used(process_commit: usize, limit: usize, mode: TitleMemory) -> usize {
     match mode {
