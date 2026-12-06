@@ -1033,6 +1033,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        for part in &list.earlier {
+            clear_subresource_states(&part.host);
+        }
         list.earlier.clear();
         list.gate.clear();
         // Left without a host list at its submission (`lazy`): it takes one
@@ -1128,7 +1131,7 @@ fn host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrie
             }
             let subresource = (b.second & 0xffff_ffff) as u32;
             let wanted = crate::host::texture_state(b.last as u32);
-            transition_texture_subresource(list, b.first, subresource, wanted, out);
+            transition_texture_subresource(list, b.first, subresource, wanted, |b| out.push(b));
         }
         1 => {
             let first = if b.first.is_null() {
@@ -1502,6 +1505,7 @@ pub(crate) const ALL_SUBRESOURCES: u32 = 0xffff_ffff;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResourceState {
     Uniform(u32),
+    Inline { len: u8, subs: [u32; 16] },
     PerSubresource(Vec<u32>),
 }
 
@@ -1512,9 +1516,11 @@ impl ResourceState {
 
     #[allow(dead_code)]
     pub(crate) fn state_of(&self, subresource: u32) -> u32 {
+        let i = subresource as usize;
         match self {
             Self::Uniform(s) => *s,
-            Self::PerSubresource(subs) => subs.get(subresource as usize).copied().unwrap_or(0),
+            Self::Inline { len, subs } => if i < usize::from(*len) { subs[i] } else { 0 },
+            Self::PerSubresource(subs) => subs.get(i).copied().unwrap_or(0),
         }
     }
 
@@ -1523,71 +1529,110 @@ impl ResourceState {
         matches!(self, Self::Uniform(_))
     }
 
-    /// Transitions `subresource` (or all subresources when `ALL_SUBRESOURCES`)
-    /// to `wanted`, returning `(subresource, before, after)` barriers to emit.
+    /// Zero-allocation visitor transitioning `subresource` (or `ALL_SUBRESOURCES`)
+    /// to `wanted`. Out-of-range subresources (`>= total_subresources`) are dropped
+    /// so shrunken host textures (`copy.base > 0`) never emit invalid D3D12 barriers.
+    pub(crate) fn transition_each(
+        &mut self,
+        subresource: u32,
+        wanted: u32,
+        total_subresources: usize,
+        mut emit: impl FnMut(u32, u32, u32),
+    ) {
+        if subresource == ALL_SUBRESOURCES {
+            match self {
+                Self::Uniform(cur) => {
+                    let before = *cur;
+                    if before != wanted {
+                        *cur = wanted;
+                        emit(ALL_SUBRESOURCES, before, wanted);
+                    }
+                }
+                Self::Inline { len, subs } => {
+                    for (idx, &before) in subs[..usize::from(*len)].iter().enumerate() {
+                        if before != wanted {
+                            emit(idx as u32, before, wanted);
+                        }
+                    }
+                    *self = Self::Uniform(wanted);
+                }
+                Self::PerSubresource(subs) => {
+                    for (idx, &before) in subs.iter().enumerate() {
+                        if before != wanted {
+                            emit(idx as u32, before, wanted);
+                        }
+                    }
+                    *self = Self::Uniform(wanted);
+                }
+            }
+            return;
+        }
+        let idx = subresource as usize;
+        let count = total_subresources.max(1);
+        if idx >= count {
+            return;
+        }
+        match self {
+            Self::Uniform(cur) => {
+                let before = *cur;
+                if before == wanted {
+                    return;
+                }
+                if count == 1 {
+                    *cur = wanted;
+                } else if count <= 16 {
+                    let mut subs = [before; 16];
+                    subs[idx] = wanted;
+                    *self = Self::Inline { len: count as u8, subs };
+                } else {
+                    let mut subs = vec![before; count];
+                    subs[idx] = wanted;
+                    *self = Self::PerSubresource(subs);
+                }
+                emit(subresource, before, wanted);
+            }
+            Self::Inline { len, subs } => {
+                let n = usize::from(*len);
+                if idx >= n {
+                    return;
+                }
+                let before = subs[idx];
+                if before == wanted {
+                    return;
+                }
+                subs[idx] = wanted;
+                if subs[..n].iter().all(|&s| s == wanted) {
+                    *self = Self::Uniform(wanted);
+                }
+                emit(subresource, before, wanted);
+            }
+            Self::PerSubresource(subs) => {
+                if idx >= subs.len() {
+                    return;
+                }
+                let before = subs[idx];
+                if before == wanted {
+                    return;
+                }
+                subs[idx] = wanted;
+                if subs.iter().all(|&s| s == wanted) {
+                    *self = Self::Uniform(wanted);
+                }
+                emit(subresource, before, wanted);
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn transition(
         &mut self,
         subresource: u32,
         wanted: u32,
         total_subresources: usize,
     ) -> Vec<(u32, u32, u32)> {
-        if subresource == ALL_SUBRESOURCES {
-            match self {
-                Self::Uniform(cur) => {
-                    let before = *cur;
-                    if before == wanted {
-                        Vec::new()
-                    } else {
-                        *cur = wanted;
-                        vec![(ALL_SUBRESOURCES, before, wanted)]
-                    }
-                }
-                Self::PerSubresource(subs) => {
-                    let mut emitted = Vec::new();
-                    for (idx, &before) in subs.iter().enumerate() {
-                        if before != wanted {
-                            emitted.push((idx as u32, before, wanted));
-                        }
-                    }
-                    *self = Self::Uniform(wanted);
-                    emitted
-                }
-            }
-        } else {
-            let idx = subresource as usize;
-            let count = total_subresources.max(idx + 1);
-            match self {
-                Self::Uniform(cur) => {
-                    let before = *cur;
-                    if before == wanted {
-                        return Vec::new();
-                    }
-                    let mut subs = vec![before; count];
-                    subs[idx] = wanted;
-                    if subs.iter().all(|&s| s == wanted) {
-                        *self = Self::Uniform(wanted);
-                    } else {
-                        *self = Self::PerSubresource(subs);
-                    }
-                    vec![(subresource, before, wanted)]
-                }
-                Self::PerSubresource(subs) => {
-                    if idx >= subs.len() {
-                        let fill = subs.first().copied().unwrap_or(0);
-                        subs.resize(idx + 1, fill);
-                    }
-                    let before = subs[idx];
-                    if before == wanted {
-                        return Vec::new();
-                    }
-                    subs[idx] = wanted;
-                    if subs.iter().all(|&s| s == wanted) {
-                        *self = Self::Uniform(wanted);
-                    }
-                    vec![(subresource, before, wanted)]
-                }
-            }
-        }
+        let mut out = Vec::new();
+        self.transition_each(subresource, wanted, total_subresources, |s, b, a| out.push((s, b, a)));
+        out
     }
 }
 
@@ -1596,6 +1641,7 @@ struct SubresourceEntry {
     resource: This,
     texture_raw: usize,
     uniform_end: u32,
+    total_subs: u32,
     state: ResourceState,
 }
 
@@ -1605,11 +1651,27 @@ struct SubresourceEntry {
 unsafe impl Send for SubresourceEntry {}
 
 #[cfg(windows)]
-static SUBRESOURCE_STATES: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<usize, (u64, std::collections::HashMap<usize, SubresourceEntry>)>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type ListSubresourceMap = std::collections::HashMap<usize, (u64, std::collections::HashMap<usize, SubresourceEntry>)>;
+
+#[cfg(windows)]
+#[repr(align(64))]
+struct SubresourceShard(std::sync::Mutex<Option<ListSubresourceMap>>);
+
+#[cfg(windows)]
+const SUBRESOURCE_SHARDS: usize = 64;
+
+#[cfg(windows)]
+static SUBRESOURCE_STATES: [SubresourceShard; SUBRESOURCE_SHARDS] =
+    [const { SubresourceShard(std::sync::Mutex::new(None)) }; SUBRESOURCE_SHARDS];
+
+#[cfg(windows)]
+#[inline]
+fn lock_subresource_shard(list_key: usize) -> std::sync::MutexGuard<'static, Option<ListSubresourceMap>> {
+    SUBRESOURCE_STATES[(list_key >> 6) % SUBRESOURCE_SHARDS]
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 #[cfg(windows)]
 fn texture_subresource_count(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> usize {
@@ -1632,39 +1694,44 @@ fn texture_subresource_count(texture: &windows::Win32::Graphics::Direct3D12::ID3
 #[cfg(windows)]
 fn clear_subresource_states(list: &crate::host::HostList) {
     let key = std::ptr::from_ref(list) as usize;
-    SUBRESOURCE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+    let mut shard = lock_subresource_shard(key);
+    if let Some(lists) = shard.as_mut() {
+        if lists.len() > 16 {
+            lists.remove(&key);
+        } else if let Some((_, map)) = lists.get_mut(&key) {
+            map.clear();
+        }
+    }
 }
 
 #[cfg(windows)]
 fn reconcile_subresource_states(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
     let key = std::ptr::from_ref(list) as usize;
-    let removed = SUBRESOURCE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    let Some((_, entries)) = removed else {
-        return;
-    };
     let mut barriers: Vec<Barrier> = Vec::new();
-    for (_, mut entry) in entries {
-        if entry.state.is_uniform() {
-            continue;
-        }
-        let target = entry.uniform_end;
-        for (sub, before, after) in entry.state.transition(ALL_SUBRESOURCES, target, 1) {
-            barriers.push(Barrier {
-                kind: 0,
-                flags: 0,
-                first: entry.texture_raw as This,
-                second: u64::from(sub) | (u64::from(before) << 32),
-                last: u64::from(after),
+    {
+        let mut shard = lock_subresource_shard(key);
+        let Some((_, entries)) = shard.as_mut().and_then(|lists| lists.get_mut(&key)) else {
+            return;
+        };
+        for entry in entries.values_mut() {
+            if entry.state.is_uniform() {
+                continue;
+            }
+            let target = entry.uniform_end;
+            let raw = entry.texture_raw as This;
+            entry.state.transition_each(ALL_SUBRESOURCES, target, 1, |sub, before, after| {
+                barriers.push(Barrier {
+                    kind: 0,
+                    flags: 0,
+                    first: raw,
+                    second: u64::from(sub) | (u64::from(before) << 32),
+                    last: u64::from(after),
+                });
             });
+            let _ = entry.resource;
         }
-        let _ = entry.resource;
+        entries.clear();
     }
     if !barriers.is_empty() {
         // SAFETY: `Barrier` has identical layout to `D3D12_RESOURCE_BARRIER`;
@@ -1686,73 +1753,111 @@ fn transition_texture_subresource(
     resource: This,
     subresource: u32,
     wanted: u32,
-    out: &mut Vec<Barrier>,
+    mut emit_barrier: impl FnMut(Barrier),
 ) {
     use windows::core::Interface;
     let Some(texture) = crate::resource::host_resource(resource) else {
         return;
     };
+    let Some(subresource) = crate::resource::translate_host_subresource(resource, subresource, texture) else {
+        return;
+    };
     let legal = crate::host::legal_state(texture, wanted);
     let tex_raw = texture.as_raw() as usize;
+    let tex_ptr: This = texture.as_raw().cast_const().cast();
     let list_key = std::ptr::from_ref(list) as usize;
     let epoch = list.epoch();
-    let total_subs = if subresource == ALL_SUBRESOURCES {
-        1
-    } else {
-        texture_subresource_count(texture)
-    };
 
-    let mut guard = SUBRESOURCE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    let (stored_epoch, map) = guard.entry(list_key).or_insert_with(|| (epoch, Default::default()));
-    if *stored_epoch != epoch {
-        *stored_epoch = epoch;
-        map.clear();
-    }
-    if let Some(entry) = map.get_mut(&tex_raw) {
-        let emitted = entry.state.transition(subresource, legal, total_subs);
-        if subresource == ALL_SUBRESOURCES {
-            entry.uniform_end = legal;
+    {
+        let mut shard = lock_subresource_shard(list_key);
+        let lists = shard.get_or_insert_with(Default::default);
+        let (stored_epoch, map) = lists.entry(list_key).or_insert_with(|| (epoch, Default::default()));
+        if *stored_epoch != epoch {
+            *stored_epoch = epoch;
+            map.clear();
         }
-        drop(guard);
-        if subresource == ALL_SUBRESOURCES {
-            // Keep `HostList`'s end-of-list state synchronized with our uniform state.
-            let _ = list.transition(resource, legal);
-        }
-        for (sub, before, after) in emitted {
-            out.push(Barrier {
-                kind: 0,
-                flags: 0,
-                first: texture.as_raw().cast_const().cast(),
-                second: u64::from(sub) | (u64::from(before) << 32),
-                last: u64::from(after),
+        if let Some(entry) = map.get_mut(&tex_raw) {
+            let total_subs = if subresource == ALL_SUBRESOURCES {
+                1
+            } else if entry.total_subs != 0 {
+                entry.total_subs as usize
+            } else {
+                let n = texture_subresource_count(texture);
+                entry.total_subs = n as u32;
+                n
+            };
+            let mut local_buf = [Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0, last: 0 }; 16];
+            let mut local_len = 0usize;
+            let mut extra: Option<Vec<Barrier>> = None;
+            entry.state.transition_each(subresource, legal, total_subs, |sub, before, after| {
+                let b = Barrier {
+                    kind: 0,
+                    flags: 0,
+                    first: tex_ptr,
+                    second: u64::from(sub) | (u64::from(before) << 32),
+                    last: u64::from(after),
+                };
+                if local_len < local_buf.len() {
+                    local_buf[local_len] = b;
+                    local_len += 1;
+                } else {
+                    extra.get_or_insert_with(Vec::new).push(b);
+                }
             });
+            if subresource == ALL_SUBRESOURCES {
+                entry.uniform_end = legal;
+            }
+            drop(shard);
+            if subresource == ALL_SUBRESOURCES {
+                let _ = list.transition(resource, legal);
+            }
+            for b in &local_buf[..local_len] {
+                emit_barrier(*b);
+            }
+            if let Some(extra) = extra {
+                for b in extra {
+                    emit_barrier(b);
+                }
+            }
+            return;
         }
-        return;
     }
-    drop(guard);
 
     // First touch of this texture on `list`: register with `HostList::transition`
     // so its prelude brings the texture into the initial state.
-    let initial = if let Some((_, before)) = list.transition(resource, legal) {
-        out.push(Barrier {
-            kind: 0,
-            flags: 0,
-            first: texture.as_raw().cast_const().cast(),
-            second: u64::from(ALL_SUBRESOURCES) | (u64::from(before) << 32),
-            last: u64::from(legal),
-        });
+    let total_subs = if subresource == ALL_SUBRESOURCES {
+        0u32
+    } else {
+        texture_subresource_count(texture) as u32
+    };
+    let initial_target = if subresource == ALL_SUBRESOURCES {
         legal
     } else {
+        // Keep `uniform_end` and `HostList`'s end-of-list state aligned cleanly.
         legal
     };
-    let mut guard = SUBRESOURCE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, map) = guard.entry(list_key).or_insert_with(|| (epoch, Default::default()));
+    let initial = if let Some((_, before)) = list.transition(resource, initial_target) {
+        emit_barrier(Barrier {
+            kind: 0,
+            flags: 0,
+            first: tex_ptr,
+            second: u64::from(ALL_SUBRESOURCES) | (u64::from(before) << 32),
+            last: u64::from(initial_target),
+        });
+        initial_target
+    } else {
+        initial_target
+    };
+    let mut shard = lock_subresource_shard(list_key);
+    let lists = shard.get_or_insert_with(Default::default);
+    let (_, map) = lists.entry(list_key).or_insert_with(|| (epoch, Default::default()));
     map.insert(
         tex_raw,
         SubresourceEntry {
             resource,
             texture_raw: tex_raw,
             uniform_end: initial,
+            total_subs,
             state: ResourceState::new(initial),
         },
     );
@@ -1765,7 +1870,8 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
 }
 
 /// Moves a single subresource (or `ALL_SUBRESOURCES`) of a title texture's host
-/// copy to `state` in the list, preserving sibling subresource states.
+/// copy to `state` in the list, preserving sibling subresource states without
+/// heap allocation for common <=16-mip 2D textures.
 #[cfg(windows)]
 pub(crate) fn ensure_subresource_state(
     list: &crate::host::HostList,
@@ -1774,14 +1880,32 @@ pub(crate) fn ensure_subresource_state(
     state: u32,
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-    let mut barriers = Vec::new();
-    transition_texture_subresource(list, resource, subresource, state, &mut barriers);
-    if !barriers.is_empty() {
+    let mut stack = [Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0, last: 0 }; 16];
+    let mut len = 0usize;
+    let mut spill: Option<Vec<Barrier>> = None;
+    transition_texture_subresource(list, resource, subresource, state, |b| {
+        if let Some(v) = spill.as_mut() {
+            v.push(b);
+        } else if len < stack.len() {
+            stack[len] = b;
+            len += 1;
+        } else {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&stack);
+            v.push(b);
+            spill = Some(v);
+        }
+    });
+    let slice: &[Barrier] = match spill.as_deref() {
+        Some(v) => v,
+        None => &stack[..len],
+    };
+    if !slice.is_empty() {
         // SAFETY: `Barrier` matches `D3D12_RESOURCE_BARRIER`; resources are kept alive on `list`.
         let host = unsafe {
             std::slice::from_raw_parts(
-                barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                barriers.len(),
+                slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                slice.len(),
             )
         };
         // SAFETY: an open list and live texture(s).
@@ -3097,17 +3221,11 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
+        let _ = texture;
+        let rtv = host.rtv(crate::resource::host_resource(record.resource), record.desc().as_ref());
+        ensure_state(list, record.resource, RENDER_TARGET);
+        // SAFETY: an open list, a fresh view of a live texture transitioned via `ensure_state`.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                crate::barstat::rb(&list.list, &[crate::host::transition(
-                    texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -4526,7 +4644,7 @@ fn wait_for(
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value32_x(
+pub(super) extern "system" fn wait_value32_x(
     this: This,
     address: u64,
     comparison: u32,
@@ -4536,10 +4654,13 @@ extern "system" fn wait_value32_x(
 ) {
     wait_for(this, address, comparison, u64::from(reference), u64::from(mask), false);
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, u64::from(u32::MAX), false);
-}
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+pub(super) extern "system" fn wait_value64(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    _flags: u32,
+) {
     wait_for(this, address, comparison, reference, u64::MAX, true);
 }
 
@@ -5431,6 +5552,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        reconcile_subresource_states(current);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -6825,5 +6947,25 @@ mod bar_scratch_tests {
         assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+
+    #[test]
+    fn inline_subresource_state_drops_out_of_range_mip_and_reconverges() {
+        let mut st = super::ResourceState::new(0xC0);
+        // Out-of-bounds mip (6 >= 4) on a shrunken host copy emits nothing and stays Uniform.
+        assert!(st.transition(6, 0x400, 4).is_empty());
+        assert!(st.is_uniform());
+
+        // Mip 1 diverges into stack-backed Inline variant (`len == 4`).
+        assert_eq!(st.transition(1, 0x400, 4), vec![(1, 0xC0, 0x400)]);
+        assert!(matches!(st, super::ResourceState::Inline { len: 4, .. }));
+        assert_eq!(st.state_of(0), 0xC0);
+        assert_eq!(st.state_of(1), 0x400);
+
+        // Whole-resource transition (`clear_rtv` / `ensure_state`) transitions all 4 mips and collapses to Uniform.
+        let back = st.transition(super::ALL_SUBRESOURCES, 0x4, 4);
+        assert_eq!(back, vec![(0, 0xC0, 0x4), (1, 0x400, 0x4), (2, 0xC0, 0x4), (3, 0xC0, 0x4)]);
+        assert!(st.is_uniform());
+        assert_eq!(st.state_of(1), 0x4);
     }
 }

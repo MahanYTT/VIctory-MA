@@ -85,14 +85,20 @@ impl DynamicSlots {
         let end = (at as usize).saturating_add(n as usize).min(taken.len());
         let Some(slots) = taken.get_mut(at as usize..end) else { return 0 };
         let given = slots.iter().filter(|t| **t).count() as u32;
-        slots.fill(false);
-        self.free += given;
-        self.too_long = u32::MAX;
+        if given > 0 {
+            slots.fill(false);
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
         given
     }
 
     /// Creates an allocator managing `len` initially free slots (`0..len`).
     pub(crate) fn new(len: u32) -> Self {
+        Self::new_with_mode(len, plain())
+    }
+
+    fn new_with_mode(len: u32, use_plain: bool) -> Self {
         if len == 0 {
             return Self {
                 len: 0,
@@ -101,7 +107,18 @@ impl DynamicSlots {
                 too_long: u32::MAX,
                 bits: Vec::new(),
                 full: Vec::new(),
-                plain: plain().then(Vec::new),
+                plain: use_plain.then(Vec::new),
+            };
+        }
+        if use_plain {
+            return Self {
+                len,
+                cursor: 0,
+                free: len,
+                too_long: u32::MAX,
+                bits: Vec::new(),
+                full: Vec::new(),
+                plain: Some(vec![false; len as usize]),
             };
         }
         let words = (len as usize).div_ceil(64);
@@ -123,7 +140,7 @@ impl DynamicSlots {
             too_long: u32::MAX,
             bits,
             full,
-            plain: plain().then(|| vec![false; len as usize]),
+            plain: None,
         }
     }
 
@@ -1099,5 +1116,37 @@ mod tests {
         // Releasing a genuinely taken slot resets `too_long`.
         assert_eq!(s.release(8, 4), 4);
         assert_eq!(s.too_long, u32::MAX);
+    }
+    #[test]
+    fn plain_mode_skips_bitmaps_and_matches_reference_oracle() {
+        let mut s = DynamicSlots::new_with_mode(129, true);
+        let mut oracle = ReferenceSlots::new(129);
+        assert_eq!(s.bits.capacity(), 0);
+        assert_eq!(s.full.capacity(), 0);
+        assert!(s.plain.is_some());
+
+        let mut rng = Rng::new(0xA5A5_5A5A_F0F0_0F0F);
+        let mut live = Vec::new();
+        for _ in 0..2_000 {
+            if rng.range(100) < 60 {
+                let n = rng.range(36);
+                let got = s.alloc(n);
+                let exp = oracle.alloc(n);
+                assert_eq!(got, exp);
+                if let Some(first) = got {
+                    live.push((first, n));
+                }
+            } else {
+                let (at, n) = if !live.is_empty() && rng.range(3) != 0 {
+                    live.swap_remove(rng.range(live.len() as u32) as usize)
+                } else {
+                    (rng.range(140), rng.range(8))
+                };
+                assert_eq!(s.release(at, n), oracle.release(at, n));
+            }
+            assert_eq!(s.free, oracle.free);
+            assert_eq!(s.too_long, oracle.too_long);
+            assert_eq!(s.cursor, oracle.next);
+        }
     }
 }

@@ -1339,8 +1339,8 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value32_x = super::wait_value32_x, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
+    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
     BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
@@ -2192,7 +2192,7 @@ const MINE: [(usize, *const ()); 55] = [
     (68, depth_bounds as *const ()),
     (69, write32 as *const ()),
     (70, write64 as *const ()),
-    (71, wait_value as *const ()),
+    (71, wait_value32_x as *const ()),
     (72, wait_value64 as *const ()),
     (78, dispatch_x as *const ()),
     (83, copy_texture_region_x as *const ()),
@@ -2918,5 +2918,13 @@ mod tests {
         assert!(rec.done());
         rec.wait();
         rec.caught_up();
+    }
+
+    #[test]
+    fn thin_vtable_binds_masked_wait_value32_x_entry() {
+        let slot71 = MINE.iter().find(|&&(slot, _)| slot == 71).map(|&(_, f)| f);
+        assert_eq!(slot71, Some(wait_value32_x as *const ()));
+        assert_eq!(table(false)[71], wait_value32_x as *const ());
+        assert_eq!(table(true)[newer_slot(71)], wait_value32_x as *const ());
     }
 }

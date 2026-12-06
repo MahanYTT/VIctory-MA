@@ -8968,6 +8968,32 @@ pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u3
     (held < host_levels).then_some(held + slice_and_plane * host_levels)
 }
 
+/// Maps a title texture subresource (`ALL_SUBRESOURCES` or per-mip/slice) onto
+/// the active host texture's subresource space when `copy.base > 0` (`make_small`,
+/// `held_only`, or `VICTORY_DEMOTE=1`). Returns `None` if the title mip lies
+/// below `copy.base` and does not exist on the host texture.
+#[cfg(windows)]
+pub(crate) fn translate_host_subresource(
+    this: This,
+    sub: u32,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<u32> {
+    use windows::core::Interface;
+    if sub == u32::MAX {
+        return Some(u32::MAX);
+    }
+    let Some(copy) = made_copy(this) else {
+        return Some(sub);
+    };
+    if copy.texture.as_raw() != texture.as_raw() || copy.base == 0 {
+        return Some(sub);
+    }
+    let levels = u32::from(resource(this).desc.mip_levels).max(1);
+    // SAFETY: live D3D12 texture resource.
+    let host_levels = u32::from(unsafe { texture.GetDesc() }.MipLevels).max(1);
+    host_subresource(sub, levels, copy.base, host_levels)
+}
+
 /// Whether level `host_level` of a host texture of `host` (width, height)
 /// is as large as level `level` of a title texture of `title`: a copy the
 /// title made into that level then fits it as it fits the title's.

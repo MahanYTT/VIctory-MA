@@ -2887,11 +2887,87 @@ fn record(handle: u64, view: View) {
     #[cfg(not(windows))]
     let hooked = false;
     if !hooked {
+        let _writing = writing(handle);
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     }
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// 64 cache-line-aligned seqlock stripes guarding 12-byte `[VIEW_TAG, i, generation]`
+/// descriptor slot records (`gamingwithhomie/larp` f63a6f5 + 6ee6062, GPL-3.0-or-later)
+/// so concurrent `mirror` / `view` readers never observe a torn `(new_i, old_generation)` pair.
+#[repr(align(128))]
+struct Stripe(std::sync::atomic::AtomicU64);
+const STRIPES: usize = 64;
+static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+const STRIPE_DONE: u64 = 1 << 16;
+
+#[inline]
+fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    &STRIPE[(handle >> 5) as usize % STRIPES].0
+}
+
+pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0
+            .fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn writing(handle: u64) -> Writing {
+    let s = stripe(handle);
+    s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    Writing(s)
+}
+
+#[inline]
+fn read_words<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) {
+        let mut out = [0u32; N];
+        for (k, part) in out.chunks_mut(4).enumerate() {
+            // SAFETY: 16-byte aligned descriptor slot; one 128-bit volatile load per 16B chunk.
+            let four: [u32; 4] = unsafe {
+                std::mem::transmute(
+                    ((handle + 16 * k as u64) as *const core::arch::x86_64::__m128i).read_volatile(),
+                )
+            };
+            part.copy_from_slice(&four[..part.len()]);
+        }
+        return out;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; N]).read_unaligned() }
+}
+
+/// Reads `N` words at `handle` without tearing across concurrent `writing()` updates,
+/// backing off to a 1 ms sleep after 32 spins so a preempted writer can finish.
+pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    use std::sync::atomic::{Ordering, fence};
+    let s = stripe(handle);
+    let mut spins_left = 32u32;
+    loop {
+        let before = s.load(Ordering::Acquire);
+        if before.is_multiple_of(STRIPE_DONE) {
+            let out = read_words::<N>(handle);
+            fence(Ordering::Acquire);
+            if s.load(Ordering::Relaxed) == before {
+                return out;
+            }
+        }
+        if spins_left > 0 {
+            spins_left -= 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -3034,8 +3110,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = read_record::<3>(handle);
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -3044,8 +3119,7 @@ pub(crate) fn view(handle: u64) -> Option<PinnedView> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = read_record::<3>(handle);
     if tag != VIEW_TAG {
         return None;
     }
@@ -3290,6 +3364,11 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     for w in &mut desc[(start + used).min(10)..10] {
         *w = 0;
     }
+    // Clear trailing console-only words `desc[12..16]` (`gamingwithhomie/larp`
+    // a3e5531, GPL-3.0-or-later): nothing on the host reads them, while
+    // `shape_of` includes `desc[12..16]` in `Shape`, so uninitialized caller
+    // stack bytes would otherwise leak millions of duplicate `Shape` entries.
+    desc[12..16].fill(0);
     // A buffer view of a buffer: its first element into its address
     // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
     // clothing and caps changed to other variants of theirs for single frames
@@ -3379,18 +3458,34 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         {
             // SAFETY: both ranges are descriptor slots the title owns.
             // (Into the hooked view heap: through our view, and noted.)
-            unsafe {
-                if !crate::heap_hooks::copy(dst, src, len as usize) {
-                    crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
+            let hooked = unsafe { crate::heap_hooks::copy(dst, src, len as usize) };
+            if !hooked {
+                let back = dst > src && dst < src + len;
+                for k in 0..u64::from(count) {
+                    let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                    let _writing = writing(dst + at);
+                    // SAFETY: slot-sized range inside `dst` and `src`.
+                    unsafe {
+                        crate::titlewrite::put(
+                            (dst + at) as *mut u8,
+                            (src + at) as *const u8,
+                            step as usize,
+                        )
+                    };
                 }
-            };
+            }
         }
         #[cfg(not(windows))]
         {
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe {
-                std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
-            };
+            let back = dst > src && dst < src + len;
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe {
+                    std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize)
+                };
+            }
         }
         #[cfg(windows)]
         mirror_range(dst, count, step);
@@ -3434,18 +3529,37 @@ pub(crate) extern "system" fn copy(
         #[cfg(windows)]
         {
             // SAFETY: both ranges are descriptor slots the title owns.
-            // (Into the hooked view heap: through our view, and noted.)
-            unsafe {
-                if !crate::heap_hooks::copy(to, from, bytes) {
-                    crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
+            let hooked = unsafe { crate::heap_hooks::copy(to, from, bytes) };
+            if !hooked {
+                let slots = bytes / step as usize;
+                let back = to > from && to < from + bytes as u64;
+                for k in 0..slots {
+                    let at = (if back { slots - 1 - k } else { k }) as u64 * step;
+                    let _writing = writing(to + at);
+                    // SAFETY: slot-sized copy within `[to, to + bytes)`.
+                    unsafe {
+                        crate::titlewrite::put(
+                            (to + at) as *mut u8,
+                            (from + at) as *const u8,
+                            step as usize,
+                        )
+                    };
                 }
-            };
+            }
         }
-        // SAFETY: as above.
         #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(from as *const u8, to as *mut u8, bytes)
-        };
+        {
+            let slots = bytes / step as usize;
+            let back = to > from && to < from + bytes as u64;
+            for k in 0..slots {
+                let at = (if back { slots - 1 - k } else { k }) as u64 * step;
+                let _writing = writing(to + at);
+                // SAFETY: as above.
+                unsafe {
+                    std::ptr::copy((from + at) as *const u8, (to + at) as *mut u8, step as usize)
+                };
+            }
+        }
     };
     // The ranges as they are now: the title's arrays may lie in the slots this copy writes
     // (`general_path_snapshots_metadata_before_overwriting_it`).
@@ -4980,5 +5094,59 @@ mod sync_rounds_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn normal_placed_clears_trailing_words_and_preserves_tex1d_array_lod_clamp() {
+        let mut res = [0u32; 14];
+        res[1] = 0xDEAD_BEEF;
+        res[13] = 0xCAFE_BABE;
+        let mut a = [0xBAAD_F00D; 16];
+        a[0] = 28; // R8G8B8A8_UNORM
+        a[1] = 3;  // TEXTURE1DARRAY
+        a[2] = 0x1688;
+        a[4..8].copy_from_slice(&[0, 4, 1, 2]);
+        a[8] = 2.0f32.to_bits(); // ResourceMinLODClamp
+        a[10..12].copy_from_slice(&[0x1111_2222, 1]);
+        let mut b = a;
+        b[3] = 0x1234_5678;
+        b[9] = 0x8765_4321;
+        b[12..16].copy_from_slice(&[1, 2, 3, 4]);
+
+        let (ra, da) = super::normal_placed(false, res, a);
+        let (rb, db) = super::normal_placed(false, res, b);
+        assert_eq!(da[8], 2.0f32.to_bits());
+        assert_eq!(&da[12..16], &[0; 4]);
+        assert_eq!(super::shape_of(false, &ra, &da), super::shape_of(false, &rb, &db));
+    }
+
+    #[test]
+    fn stripe_seqlock_blocks_reader_across_odd_write_and_sleeps_safely() {
+        #[repr(align(16))]
+        struct AlignedSlot([u32; 8]);
+        let mut slot = AlignedSlot([super::VIEW_TAG, 10, 20, 0, 0, 0, 0, 0]);
+        let handle = slot.0.as_mut_ptr() as u64;
+        assert_eq!(super::read_record::<3>(handle), [super::VIEW_TAG, 10, 20]);
+
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready2 = ready.clone();
+        let done2 = done.clone();
+        let writer = std::thread::spawn(move || {
+            let _guard = super::writing(handle);
+            ready2.wait();
+            // Sleep > 1ms so reader exhausts 32 spins and exercises sleep backoff.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            // SAFETY: exclusive writer under `writing(handle)`.
+            unsafe {
+                (handle as *mut [u32; 3]).write_unaligned([super::VIEW_TAG, 99, 777]);
+            }
+            done2.store(true, std::sync::atomic::Ordering::Release);
+        });
+        ready.wait();
+        let observed = super::read_record::<3>(handle);
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(observed, [super::VIEW_TAG, 99, 777]);
+        writer.join().unwrap();
     }
 }

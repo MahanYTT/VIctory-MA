@@ -787,8 +787,7 @@ pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::syn
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
-    // SAFETY: the handle is a descriptor slot in title memory.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = super::read_record::<3>(handle);
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
@@ -4412,8 +4411,7 @@ impl HostHeap {
         if index >= self.count {
             return false;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = super::read_record::<3>(handle);
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag != VIEW_TAG {
             return false;
@@ -5072,6 +5070,22 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Writes a kind-preserving null SRV for `index` when its record is already
+    /// gone (`unmake` / `make_null`): TLAS slots keep a null RTAS SRV, buffer
+    /// slots keep a raw null buffer SRV, and everything else gets `null_view`.
+    fn null_released_slot(&self, index: u32) {
+        let at = self.at(index);
+        if self.has_tlas_slots.load(Ordering::Acquire)
+            && self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index)
+        {
+            null_tlas_view(at);
+        } else if self.buffers.contains(index) {
+            null_buffer_view(at);
+        } else {
+            null_view(at);
+        }
+    }
+
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -5084,13 +5098,15 @@ impl HostHeap {
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
-                null_view(self.at(index));
+                self.null_released_slot(index);
                 None
             }
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
+        if self.buffers.contains(index) || index >= self.count {
+            self.write_stride(index, 0);
+        }
         self.keep(index, kept);
     }
 
@@ -5872,9 +5888,11 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
+            self.null_released_slot(index);
             self.put(index);
-            self.write_stride(index, 0);
+            if self.buffers.contains(index) || index >= self.count {
+                self.write_stride(index, 0);
+            }
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -6375,8 +6393,7 @@ impl HostHeap {
         }
         let held = self.made.lock(index);
         // A competing mirror may have published a newer record while we waited.
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = super::read_record::<3>(handle);
         let key = u64::from(generation) << 32 | u64::from(i);
         let shown = self.made.get(index).unwrap_or(0);
         let record = (tag == VIEW_TAG)
@@ -6748,9 +6765,26 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
+fn sanitize_srv_lod_clamp(words: &mut [u32; 10]) {
+    let idx = match words[1] {
+        2 | 8 | 9 => Some(6),
+        4 => Some(7),
+        3 | 10 => Some(8),
+        5 => Some(9),
+        _ => None,
+    };
+    if let Some(i) = idx {
+        let clamp = f32::from_bits(words[i]);
+        if clamp.is_nan() || clamp < 0.0 {
+            words[i] = 0;
+        }
+    }
+}
+
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    sanitize_srv_lod_clamp(&mut words);
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -8544,8 +8578,16 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
-        // cubes), not always 2D.
+        // cubes), not always 2D — including default `pDesc == NULL` SRVs.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(r, None) => {
+            if let Some((dim, _)) = crate::resource::texture_view_defaults(*r as crate::object::This) {
+                let mut w = [0u32; 10];
+                w[1] = dim;
+                return null_like(&w, at);
+            }
+            return null_view(at);
+        }
         View::Placed(false, _, desc) => {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
@@ -8557,11 +8599,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -8641,7 +8679,50 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
+/// Whether the null unordered buffer view standing for `view` is raw (`gamingwithhomie/larp`
+/// eab4d21, GPL-3.0-or-later): raw and structured UAVs become raw on the host and
+/// translated shaders access untyped buffers through raw handles, so only typed
+/// (`stride == 0 && !raw && format != 0`) buffer UAVs use a typed `R32_UINT` null.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
+}
+
+fn null_tlas_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = tlas_srv(0);
+    // SAFETY: a slot of our heap; `Location = 0` is a valid null RTAS SRV.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+}
+
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if words[1] == 11 {
+        return null_tlas_view(at);
+    }
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
@@ -13278,5 +13359,64 @@ mod list_view_twin_tests {
         assert!(list_view_cache_compatible(true, true, true));
         assert!(list_view_cache_compatible(true, false, false));
         assert!(!list_view_cache_compatible(true, false, true));
+    }
+    #[test]
+    fn null_uav_buffer_desc_is_raw_for_raw_and_structured_and_typed_for_typed() {
+        let uav = |format, stride, flags| {
+            View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]))
+        };
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: buffer UAV union variant.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS);
+                assert_eq!(b.NumElements, 1);
+            } else {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_UINT);
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))));
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))));
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))));
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))));
+        assert!(is_raw(null_uav_buffer_desc(&View::Unordered(0, 0, None))));
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))));
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))));
+    }
+
+    #[test]
+    fn srv_desc_clamps_negative_and_nan_min_lod_across_dimensions() {
+        for (dim, idx) in [(2, 6), (3, 8), (4, 7), (5, 9), (8, 6), (9, 6), (10, 8)] {
+            let mut neg = [0u32; 10];
+            neg[0] = 28;
+            neg[1] = dim;
+            neg[idx] = (-1.5f32).to_bits();
+            sanitize_srv_lod_clamp(&mut neg);
+            assert_eq!(neg[idx], 0, "dim={dim} negative clamp");
+
+            let mut nan = [0u32; 10];
+            nan[0] = 28;
+            nan[1] = dim;
+            nan[idx] = f32::NAN.to_bits();
+            sanitize_srv_lod_clamp(&mut nan);
+            assert_eq!(nan[idx], 0, "dim={dim} NaN clamp");
+
+            let mut pos = [0u32; 10];
+            pos[0] = 28;
+            pos[1] = dim;
+            pos[idx] = 2.5f32.to_bits();
+            sanitize_srv_lod_clamp(&mut pos);
+            assert_eq!(pos[idx], 2.5f32.to_bits(), "dim={dim} positive preserved");
+        }
     }
 }
