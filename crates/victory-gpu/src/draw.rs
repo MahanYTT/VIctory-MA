@@ -465,7 +465,7 @@ struct BakeSync {
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 13] = [
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
     "b7cfd8dda91ebb6b",
@@ -473,6 +473,13 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
     "fa455c8a3c32577b",
     "d126bcae5d5d8d26",
     "fcee612943c008e0",
+    // One-time env BRDF / area-light / hair-phase LUT integration shaders (`gamingwithhomie/larp` c048b3a):
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
 ];
 
 /// Geometry stages shared by every ped texture compositor / decoration bake

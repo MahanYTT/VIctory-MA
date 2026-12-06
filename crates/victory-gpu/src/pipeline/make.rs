@@ -103,6 +103,9 @@ pub(crate) struct Pending {
     compile_at: AtomicU64,
     /// A wait for it ended at [`compile_grace`] (said once).
     cut_short: AtomicBool,
+    /// Set once a budgeted wait dropped a draw for this pipeline so the next
+    /// ask waits in full (`gamingwithhomie/larp` c048b3a) rather than dropping one-time passes forever.
+    dropped_once: AtomicBool,
 }
 
 /// Opt-in (`VICTORY_PIPELINE_SKIP_COMPILES=1`, off by default): ends draw waits
@@ -498,6 +501,7 @@ impl Pending {
             compiling: AtomicBool::new(false),
             compile_at: AtomicU64::new(0),
             cut_short: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -530,7 +534,11 @@ impl Pending {
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
-        (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
+        (self.screen
+            || self.character
+            || self.dropped_once.load(Ordering::Relaxed)
+            || (self.graphics.is_some() && wait_all()))
+            && screens_first()
     }
 
     fn make(&self) {
@@ -895,6 +903,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 }
                 if p.made.get().is_none() {
+                    p.dropped_once.store(true, Ordering::Relaxed);
                     dropped(p, frame);
                 }
             }

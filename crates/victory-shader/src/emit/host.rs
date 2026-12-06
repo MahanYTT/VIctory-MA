@@ -115,30 +115,39 @@ pub fn adapter_driver() -> i64 {
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
 const CARD_MEMORY: u64 = 2 << 30;
 
-/// Whether an adapter with up to 4 GiB of carved-out memory is an integrated APU/iGPU
-/// rather than a discrete graphics card (for example a laptop or Ryzen desktop with a
-/// 2–4 GiB UMA frame buffer in BIOS driving the built-in panel beside an 8–16 GiB RTX/RX card).
+/// Whether an adapter is an integrated APU/iGPU rather than a discrete GPU,
+/// including Ryzen AI `780M`/`880M`/`890M` laptops with >4 GiB BIOS UMA carveouts
+/// and Intel Core Ultra `Arc 130V`/`140V`/`130T`/`140T`/`Arc Graphics` iGPUs.
 fn looks_integrated(name: &str, own: u64) -> bool {
-    if own > (4 << 30) {
-        return false;
-    }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("intel") && !lower.contains("arc") {
-        return true;
-    }
-    if lower.contains("radeon(tm) graphics") || lower.contains("radeon graphics") {
-        return true;
-    }
     for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if let Some(digits) = word.strip_suffix('m')
+        // Radeon 680M / 780M / 880M / 890M & Intel Arc 130V / 140V / 130T / 140T iGPUs.
+        if let Some(digits) = word
+            .strip_suffix('m')
+            .or_else(|| word.strip_suffix('v'))
+            .or_else(|| word.strip_suffix('t'))
             && digits.len() == 3
             && digits.bytes().all(|b| b.is_ascii_digit())
         {
             return true;
         }
     }
+    if lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("arc(tm) graphics")
+        || lower.contains("arc graphics")
+    {
+        return own <= (8 << 30);
+    }
+    if own <= (4 << 30) && lower.contains("intel") && !lower.contains("arc") {
+        return true;
+    }
     false
 }
+
+/// Minimum dedicated VRAM (`5,500 MiB`, covering 6 GB `5,950 MiB` RTX 3060/4050
+/// laptop GPUs) for a discrete GPU to override an integrated panel adapter.
+const DISCRETE_OVERRIDE_MIN: u64 = 5_500 << 20;
 
 /// The adapter `hardware_adapter` takes from (adapter, name, own memory,
 /// whether a monitor is plugged into it).
@@ -154,13 +163,20 @@ fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Opt
         }
         if monitor && own >= CARD_MEMORY && shown.is_none() {
             shown = Some((adapter, name, own));
-        } else if best.as_ref().is_none_or(|b| own > b.2) {
+        } else if best.as_ref().is_none_or(|b| {
+            let b_igpu = looks_integrated(&b.1, b.2);
+            let cur_igpu = looks_integrated(&name, own);
+            (!cur_igpu && b_igpu) || (cur_igpu == b_igpu && own > b.2)
+        }) {
             best = Some((adapter, name, own));
         }
     }
     match (shown, best) {
         (Some(s), Some(b))
-            if looks_integrated(&s.1, s.2) && b.2 >= (6 << 30) && b.2 >= s.2.saturating_mul(2) =>
+            if looks_integrated(&s.1, s.2)
+                && !looks_integrated(&b.1, b.2)
+                && b.2 >= DISCRETE_OVERRIDE_MIN
+                && b.2 > s.2 =>
         {
             Some(b)
         }
@@ -251,9 +267,22 @@ mod adapter_tests {
 
         let hybrid_intel = vec![
             ((), "Intel(R) Iris(R) Xe Graphics".to_owned(), 2 << 30, true),
-            ((), "NVIDIA GeForce RTX 3060 Laptop GPU".to_owned(), 6 << 30, false),
+            ((), "NVIDIA GeForce RTX 3060 Laptop GPU".to_owned(), 5_950 << 20, false),
         ];
         assert_eq!(name(hybrid_intel, None), "NVIDIA GeForce RTX 3060 Laptop GPU");
+
+        // 8 GB laptop RTX 4060 (`7,949 MiB`) beats 4 GB / 6 GB Radeon 890M & Intel Arc 140V iGPUs.
+        let hybrid_890m = vec![
+            ((), "AMD Radeon 890M Graphics".to_owned(), 6 << 30, true),
+            ((), "NVIDIA GeForce RTX 4060 Laptop GPU".to_owned(), 7_949 << 20, false),
+        ];
+        assert_eq!(name(hybrid_890m, None), "NVIDIA GeForce RTX 4060 Laptop GPU");
+
+        let hybrid_arc_igpu = vec![
+            ((), "Intel(R) Arc(TM) 140V GPU".to_owned(), 4 << 30, true),
+            ((), "NVIDIA GeForce RTX 4070 Laptop GPU".to_owned(), 7_949 << 20, false),
+        ];
+        assert_eq!(name(hybrid_arc_igpu, None), "NVIDIA GeForce RTX 4070 Laptop GPU");
     }
 }
 

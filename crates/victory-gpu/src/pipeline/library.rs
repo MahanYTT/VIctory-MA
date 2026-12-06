@@ -737,7 +737,7 @@ fn library() -> Option<&'static Library> {
                 if scoped.is_none() {
                     tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
                 }
-                let keep_old = std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+                let keep_old = std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_none_or(|v| v != "0");
                 load_cache(root, scoped, keep_old)
             });
             let library = open(&pipeline_device, blob).map(|mut library| {

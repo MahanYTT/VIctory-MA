@@ -6980,7 +6980,7 @@ impl<'a> Lower<'a> {
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
-                self.s.heap_handle(c, idx, false, false, (16, 0))
+                self.s.heap_handle(c, idx, dynamic.is_some(), false, (16, 0))
             }
         };
 

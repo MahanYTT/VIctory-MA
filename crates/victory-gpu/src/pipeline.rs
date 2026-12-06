@@ -1332,17 +1332,30 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
+fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
+    let end = at.checked_add(size)?;
+    (end <= total).then_some(end)
+}
+
 pub(crate) extern "system" fn create_stream(
     _: This,
     desc: *const StreamDesc,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let zero_out = || {
+        if !out.is_null() {
+            // SAFETY: caller-supplied output pointer on failure.
+            unsafe { *out = std::ptr::null_mut() };
+        }
+    };
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
+        zero_out();
         return E_INVALIDARG;
     };
     if desc.stream.is_null() {
+        zero_out();
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
@@ -1366,16 +1379,18 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+        let Some(end) = subobject_end(at, size, desc.size) else {
             tracing::warn!(
                 kind,
                 at,
                 size,
                 stream = desc.size,
-                "truncated pipeline subobject; the rest is ignored"
+                "truncated pipeline subobject; rejecting stream description"
             );
-            break;
-        }
+            zero_out();
+            return E_INVALIDARG;
+        };
+        let _ = end;
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8, and `at + size <= desc.size`.
             let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
@@ -2079,5 +2094,19 @@ mod safety_tests {
         let mut p = PipelineGuard(raw);
         assert!(shaders(p.0).is_empty());
         assert_eq!(p.release_now(), 0);
+    }
+}
+
+#[cfg(test)]
+mod stream_subobject_tests {
+    use super::subobject_end;
+
+    #[test]
+    fn subobject_bounds_reject_truncation_and_overflow() {
+        assert_eq!(subobject_end(0, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 16), Some(16));
+        assert_eq!(subobject_end(8, 9, 16), None);
+        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
     }
 }
