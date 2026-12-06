@@ -166,7 +166,18 @@ impl RangeLock {
                 ticket: FAST_SLOT_TAG | idx as u64,
             });
         }
+        slot.end.store(0, Ordering::Relaxed);
+        slot.start.store(0, Ordering::Relaxed);
         slot.busy.store(false, Ordering::SeqCst);
+        // A writer may have observed `slot.busy == true` (including the
+        // conservative `end == 0 => ALL` window) and entered `writer_cv.wait`:
+        // synchronize on `state` and wake it so the abort never loses a signal.
+        let st = self.state();
+        let wake = st.waiting_writer;
+        drop(st);
+        if wake {
+            self.writer_cv.notify_one();
+        }
         None
     }
 
@@ -545,5 +556,44 @@ mod tests {
         assert!(reads > 600);
         assert!(during.load(Ordering::Relaxed) > 0, "no read went on during a change apart from it");
         assert_eq!(lock.readers(), 0);
+    }
+
+    #[test]
+    fn spinning_try_read_apart_and_read_meeting_never_lose_writer_wakeup() {
+        let lock = Arc::new(RangeLock::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicU64::new(0));
+        let apart = {
+            let (lock, stop, refused) = (lock.clone(), stop.clone(), refused.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let Some(_g) = lock.try_read((0, 3)) else {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let meeting = {
+            let (lock, stop) = (lock.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let _g = lock.read((4, 5));
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..4000 {
+            let _w = lock.write(&[(3, 6)]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(apart.join().unwrap() > 0);
+        assert!(meeting.join().unwrap() > 0);
+        assert_eq!(refused.load(Ordering::Relaxed), 0);
     }
 }

@@ -80,3 +80,10 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Fast iterative local release build (`cargo build --profile fast-release --locked -p victory`):
+# parallel 16-unit codegen + ThinLTO instead of single-unit FatLTO.
+[profile.fast-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
