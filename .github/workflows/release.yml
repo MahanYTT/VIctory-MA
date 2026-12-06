@@ -11,6 +11,10 @@ on:
         description: 'Optional version tag override (default: vYYYY.MM.DD-ma.N)'
         required: false
         type: string
+      title:
+        description: 'Optional release title override (default: VIctory-MA <version>)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -32,7 +36,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - name: Check whether commit already has a release and resolve version
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Check whether commit needs a release and resolve version
         id: plan
         shell: pwsh
         env:
@@ -43,47 +52,51 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:GITHUB_REPOSITORY
-          $sha = $env:TARGET_SHA
+          $sha = (git rev-parse $env:TARGET_SHA).Trim()
 
-          function Find-ExistingRelease([string]$targetSha) {
-            $relLines = @(gh api "repos/$repo/releases?per_page=30" --jq '.[] | select(.draft | not) | "\(.tag_name)\t\(.target_commitish)"')
-            if ($LASTEXITCODE -ne 0) { throw "gh api releases failed" }
-            if ($relLines.Count -eq 0) { return $null }
+          $relJson = gh api "repos/$repo/releases?per_page=30" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "gh api releases failed" }
+          $nonDraft = @($relJson | Where-Object { -not $_.draft })
 
-            $tagLines = @(gh api "repos/$repo/git/matching-refs/tags/" --paginate --jq '.[] | "\(.ref)\t\(.object.type)\t\(.object.sha)"')
-            if ($LASTEXITCODE -ne 0) { throw "gh api tags failed" }
-            $tagMap = @{}
-            foreach ($line in $tagLines) {
-              if (-not $line) { continue }
-              $parts = $line -split "`t", 3
-              $name = $parts[0] -replace '^refs/tags/', ''
-              $tagMap[$name] = @{ type = $parts[1]; sha = $parts[2] }
-            }
-
-            foreach ($line in $relLines) {
-              if (-not $line) { continue }
-              $parts = $line -split "`t", 2
-              $tagName = $parts[0]
-              $targetCommitish = $parts[1]
-              if ($targetCommitish -eq $targetSha) { return $tagName }
-              if ($tagMap.ContainsKey($tagName)) {
-                $obj = $tagMap[$tagName]
-                $resolved = $obj.sha
-                if ($obj.type -eq 'tag') {
-                  $resolved = (gh api "repos/$repo/git/tags/$($obj.sha)" --jq '.object.sha').Trim()
-                }
-                if ($resolved -eq $targetSha) { return $tagName }
-              }
-            }
-            return $null
+          $prevTag = ''
+          if ($nonDraft.Count -gt 0) {
+            $prevTag = [string]$nonDraft[0].tag_name
           }
 
           if ($env:EVENT_NAME -ne 'workflow_dispatch') {
-            $existing = Find-ExistingRelease $sha
-            if ($existing) {
-              Write-Host "Commit $sha already has GitHub Release '$existing'; skipping duplicate release."
+            $commitMsg = (git log -1 --pretty=%B $sha) -join "`n"
+            if ($commitMsg -match '\[(skip|no)[ -]release\]') {
+              Write-Host "Commit $sha carries [skip release]; skipping automatic release."
               "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
               exit 0
+            }
+
+            foreach ($rel in $nonDraft) {
+              $tag = [string]$rel.tag_name
+              $tagSha = (git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $tagSha -and $tagSha.Trim() -eq $sha) {
+                Write-Host "Commit $sha already has GitHub Release '$tag'; skipping duplicate release."
+                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                exit 0
+              }
+              if ([string]$rel.target_commitish -eq $sha) {
+                Write-Host "Commit $sha already has GitHub Release '$tag'; skipping duplicate release."
+                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                exit 0
+              }
+            }
+
+            if ($prevTag) {
+              $prevCommit = (git rev-parse -q --verify "refs/tags/$prevTag^{commit}" 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $prevCommit) {
+                $prevCommit = $prevCommit.Trim()
+                git diff --quiet "$prevCommit..$sha" -- apps crates Cargo.toml Cargo.lock scripts
+                if ($LASTEXITCODE -eq 0) {
+                  Write-Host "No runtime/code changes since release '$prevTag' ($prevCommit..$sha); skipping automatic release."
+                  "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                  exit 0
+                }
+              }
             }
           }
 
@@ -105,15 +118,10 @@ jobs:
             }
             $version = "$prefix$($maxN + 1)"
           }
-          Write-Host "Resolved release version: $version"
+          Write-Host "Resolved release version: $version (previous tag: '$prevTag')"
           "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - uses: actions/checkout@v5
-        if: steps.plan.outputs.skip != 'true'
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 1
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
         if: steps.plan.outputs.skip != 'true'
@@ -136,42 +144,22 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
           RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          PREV_TAG: ${{ steps.plan.outputs.prev_tag }}
+          TITLE_OVERRIDE: ${{ inputs.title || '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:GITHUB_REPOSITORY
-          $sha = $env:TARGET_SHA
+          $sha = (git rev-parse $env:TARGET_SHA).Trim()
 
-          # Re-check right before publishing in case a local release landed during the build.
+          # Re-check right before publishing in case another release landed while building.
           if ($env:EVENT_NAME -ne 'workflow_dispatch') {
-            $relLines = @(gh api "repos/$repo/releases?per_page=15" --jq '.[] | select(.draft | not) | "\(.tag_name)\t\(.target_commitish)"')
-            if ($LASTEXITCODE -eq 0 -and $relLines.Count -gt 0) {
-              $tagLines = @(gh api "repos/$repo/git/matching-refs/tags/" --paginate --jq '.[] | "\(.ref)\t\(.object.type)\t\(.object.sha)"')
-              $tagMap = @{}
-              foreach ($line in $tagLines) {
-                if (-not $line) { continue }
-                $parts = $line -split "`t", 3
-                $name = $parts[0] -replace '^refs/tags/', ''
-                $tagMap[$name] = @{ type = $parts[1]; sha = $parts[2] }
-              }
-              foreach ($line in $relLines) {
-                if (-not $line) { continue }
-                $parts = $line -split "`t", 2
-                $tagName = $parts[0]
-                $targetCommitish = $parts[1]
-                if ($targetCommitish -eq $sha) {
-                  Write-Host "Commit $sha was released as '$tagName' while building; skipping."
+            $relJson = gh api "repos/$repo/releases?per_page=15" | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0 -and $relJson) {
+              foreach ($rel in @($relJson | Where-Object { -not $_.draft })) {
+                $tag = [string]$rel.tag_name
+                if ([string]$rel.target_commitish -eq $sha) {
+                  Write-Host "Commit $sha was released as '$tag' while building; skipping."
                   exit 0
-                }
-                if ($tagMap.ContainsKey($tagName)) {
-                  $obj = $tagMap[$tagName]
-                  $resolved = $obj.sha
-                  if ($obj.type -eq 'tag') {
-                    $resolved = (gh api "repos/$repo/git/tags/$($obj.sha)" --jq '.object.sha').Trim()
-                  }
-                  if ($resolved -eq $sha) {
-                    Write-Host "Commit $sha was released as '$tagName' while building; skipping."
-                    exit 0
-                  }
                 }
               }
             }
@@ -181,24 +169,123 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe)) {
             throw "Release binary missing: $exe"
           }
+
           $version = $env:RELEASE_VERSION
+          $prevTag = $env:PREV_TAG.Trim()
           $now = [DateTime]::UtcNow
-          $dateStr = $now.ToString('yyyy-MM-dd')
-          $timeDisplay = $now.ToString('HH:mm:ss')
-          $title = "$version $dateStr $timeDisplay UTC"
+          $builtUtc = $now.ToString('yyyy-MM-dd HH:mm') + ' UTC'
           $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shortSha = $sha.Substring(0, [Math]::Min(7, $sha.Length))
-          $subject = (git log -1 --pretty=%s $sha).Trim()
-          $notes = @(
-            "## victory.exe $title"
-            ''
-            'Put `victory.exe` beside `game_scarlett_master.exe` and double-click it, or run `victory.exe play`.'
-            ''
-            "- Version: ``$version``"
-            "- Commit: ``$shortSha`` - $subject"
-            "- Built: $dateStr $timeDisplay UTC"
-            "- SHA-256 of ``victory.exe``: ``$sha256``"
-          ) -join "`n"
+          $shortSha = $sha.Substring(0, 7)
+
+          $title = $env:TITLE_OVERRIDE.Trim()
+          $curatedFile = Join-Path $PWD 'docs\release-notes-next.md'
+          $curatedBody = ''
+          if (Test-Path -LiteralPath $curatedFile) {
+            $rawCurated = [System.IO.File]::ReadAllText($curatedFile, [System.Text.Encoding]::UTF8).Trim()
+            if ($rawCurated) {
+              $lines = $rawCurated -split "`r?`n"
+              if ($lines[0] -match '^#\s+(.+)$') {
+                if (-not $title) { $title = $Matches[1].Trim() }
+                $curatedBody = (($lines | Select-Object -Skip 1) -join "`n").Trim()
+              } else {
+                $curatedBody = $rawCurated
+              }
+            }
+          }
+          if (-not $title) {
+            $title = "VIctory-MA $version"
+          }
+
+          function Format-Changelog([string]$fromTag, [string]$toSha, [string]$repoSlug) {
+            $range = if ($fromTag) { "refs/tags/$fromTag..$toSha" } else { "$toSha~15..$toSha" }
+            $rawLog = @(git log --no-merges --reverse --pretty="format:%H`t%h`t%s" $range 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $rawLog.Count -eq 0) {
+              $rawLog = @(git log -1 --pretty="format:%H`t%h`t%s" $toSha)
+            }
+
+            $features = [System.Collections.Generic.List[string]]::new()
+            $perf = [System.Collections.Generic.List[string]]::new()
+            $fixes = [System.Collections.Generic.List[string]]::new()
+            $other = [System.Collections.Generic.List[string]]::new()
+
+            foreach ($entry in $rawLog) {
+              if (-not $entry) { continue }
+              $cols = $entry -split "`t", 3
+              if ($cols.Count -lt 3) { continue }
+              $full = $cols[0]
+              $short = $cols[1]
+              $subj = $cols[2].Trim()
+              $link = "([``$short``](https://github.com/$repoSlug/commit/$full))"
+
+              if ($subj -match '^(?<kind>[a-zA-Z\+]+)(?:\((?<scope>[^\)]+)\))?!?:\s*(?<rest>.+)$') {
+                $kind = $Matches['kind'].ToLowerInvariant()
+                $scope = $Matches['scope']
+                $rest = $Matches['rest'].Trim()
+                $prefix = if ($scope) { "**${scope}:** " } else { '' }
+                $bullet = "- $prefix$rest $link"
+                switch -Regex ($kind) {
+                  '^(feat|ui|feat\+fix)' { $features.Add($bullet); break }
+                  '^perf'                { $perf.Add($bullet); break }
+                  '^fix'                 { $fixes.Add($bullet); break }
+                  default                { $other.Add($bullet); break }
+                }
+              } else {
+                $other.Add("- $subj $link")
+              }
+            }
+
+            $sections = [System.Collections.Generic.List[string]]::new()
+            $sections.Add('## What Changed')
+            if ($features.Count -gt 0) {
+              $sections.Add('')
+              $sections.Add('### Features & UI')
+              $sections.AddRange($features)
+            }
+            if ($perf.Count -gt 0) {
+              $sections.Add('')
+              $sections.Add('### Performance & Memory')
+              $sections.AddRange($perf)
+            }
+            if ($fixes.Count -gt 0) {
+              $sections.Add('')
+              $sections.Add('### Fixes & Compatibility')
+              $sections.AddRange($fixes)
+            }
+            if ($other.Count -gt 0) {
+              $sections.Add('')
+              $sections.Add('### Maintenance & Docs')
+              $sections.AddRange($other)
+            }
+            return ($sections -join "`n")
+          }
+
+          $changelogSection = if ($curatedBody) {
+            $curatedBody
+          } else {
+            Format-Changelog -fromTag $prevTag -toSha $sha -repoSlug $repo
+          }
+
+          $out = [System.Collections.Generic.List[string]]::new()
+          $out.Add('> **Quick Start:** Put `victory.exe` beside `game_scarlett_master.exe` and double-click it (or run `victory.exe play`).')
+          $out.Add('')
+          $out.Add('| Build | Commit | Built (UTC) | `victory.exe` SHA-256 |')
+          $out.Add('| --- | --- | --- | --- |')
+          $out.Add("| ``$version`` | [``$shortSha``](https://github.com/$repo/commit/$sha) | ``$builtUtc`` | ``$sha256`` |")
+          $out.Add('')
+          $out.Add($changelogSection)
+          $out.Add('')
+          $out.Add('---')
+          $out.Add('')
+          $out.Add('### Recommended Setup Checklist')
+          $out.Add('1. Enable **Resizable BAR + Above 4G Decoding** in BIOS.')
+          $out.Add('2. *(NVIDIA)* Click **F1 -> `NVIDIA SHADER HEAP`** in-game (or run `.\victory.exe nv-profile --mb 2048` as Administrator) and use driver **621.01+** — AMD Radeon users can use **FSR 3 / FSR 4** directly.')
+          $out.Add('3. Keep Windows virtual memory **System managed** on an SSD with **40+ GB free** (or **32,768 MB+** custom).')
+          $out.Add('4. Use **Series S** on 16 GB RAM or 8 GB VRAM GPUs.')
+          if ($prevTag) {
+            $out.Add('')
+            $out.Add("**Full Changelog:** https://github.com/$repo/compare/$prevTag...$version")
+          }
+
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8 -NoNewline
+          [System.IO.File]::WriteAllText($notesFile, ($out -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
           gh release create $version $exe --target $sha --title $title --notes-file $notesFile --latest
