@@ -485,15 +485,48 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
-/// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
-fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
-    TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+/// Whether DXGI format number `format` is an sRGB colour format.
+///
+/// Using an `R8G8B8A8_UNORM_SRGB` stand-in for sRGB albedo views makes `0x80`
+/// decode to `0.216` linear (perceptual mid-grey) instead of `0.502` linear
+/// (`~74%` sRGB — a chalky white flash on dark asphalt streets), while linear
+/// formats (including BC5 normal maps and roughness/AO masks) stay exact
+/// `0.502` linear `R8G8B8A8_UNORM`.
+#[inline]
+fn is_srgb_dxgi_format(format: u32) -> bool {
+    matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
+/// Whether `view`'s shader resource format is sRGB for neutral stand-in selection.
+#[inline]
+fn view_neutral_srgb(view: &View) -> bool {
+    let format = match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] != 0 { desc[0] } else { resource[8] }
+        }
+        _ => 0,
+    };
+    is_srgb_dxgi_format(format)
+}
+
+/// The gray (0x80 in every channel) stand-in texture of `kind` (`srgb` picks a
+/// concrete `R8G8B8A8_UNORM_SRGB` texture so no typeless copy rules apply), made once.
+fn neutral_of(kind: Neutral, srgb: bool) -> Option<&'static ID3D12Resource> {
+    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] =
+        [const { std::sync::OnceLock::new() }; 8];
+    let slot = kind as usize + if srgb { 4 } else { 0 };
+    TEXTURES[slot].get_or_init(|| make_neutral(kind, srgb)).as_ref()
 }
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
-fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+/// R8G8B8A8 0x80 (`UNORM` or `UNORM_SRGB`), every face of a cube filled.
+fn make_neutral(kind: Neutral, srgb: bool) -> Option<ID3D12Resource> {
+    let format = if srgb {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    };
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
         Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
@@ -518,7 +551,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                     Height: 1,
                     DepthOrArraySize: depth_or_array,
                     MipLevels: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     ..Default::default()
                 },
@@ -537,7 +570,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: format,
                 Width: 1,
                 Height: 1,
                 Depth: 1,
@@ -591,8 +624,14 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         _ => 0,
     };
     let all = neutral_all_kinds();
+    let srgb = view_neutral_srgb(view);
+    let srv_format = if srgb {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    };
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: srv_format,
         ViewDimension: dimension,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: anonymous,
@@ -658,7 +697,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
+    let (Some(texture), Some(host)) = (neutral_of(kind, srgb), host()) else {
         null_for(view, at);
         return None;
     };
@@ -8761,6 +8800,29 @@ mod tests {
             }
             // Multisampled views never.
             assert!(neutral_for(&view(6), at).is_none());
+            // sRGB colour views get an sRGB mid-grey stand-in (`0.216` linear),
+            // linear views stay `UNORM` (`0.502` linear, exact flat BC5 normal).
+            for fmt in [29u32, 72, 75, 78, 91, 93, 99] {
+                assert!(is_srgb_dxgi_format(fmt), "sRGB format {fmt}");
+            }
+            for fmt in [0u32, 28, 71, 74, 77, 80, 83, 87, 98] {
+                assert!(!is_srgb_dxgi_format(fmt), "linear format {fmt}");
+            }
+            let srgb_view = View::Shader(0, Some([99, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+            let lin_tex = neutral_for(&view(4), at).unwrap();
+            let srgb_tex = neutral_for(&srgb_view, at).unwrap();
+            assert_eq!(lin_tex.GetDesc().Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+            assert_eq!(srgb_tex.GetDesc().Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+            let mut placed_res = [0u32; 14];
+            placed_res[0] = 3;
+            placed_res[8] = 72; // BC1_UNORM_SRGB fallback when SRV format is 0
+            let mut placed_desc = [0u32; 16];
+            placed_desc[1] = 4;
+            placed_desc[2] = 5768;
+            placed_desc[5] = 1;
+            placed_desc[7] = 1;
+            let placed_srgb = View::Placed(false, placed_res, placed_desc);
+            assert!(view_neutral_srgb(&placed_srgb));
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }

@@ -3436,12 +3436,25 @@ fn dynamic_texture_cap_for(
     Some(budget.saturating_sub(keep).saturating_sub(others))
 }
 
+/// Local-VRAM texture bytes with parked PC-memory copies excluded so shared
+/// spillover does not trigger false local-VRAM caps or `FilledCeiling` refusals.
+#[cfg(any(windows, test))]
+fn card_filled_bytes(total: u64, parked: Option<u64>) -> u64 {
+    total.saturating_sub(parked.unwrap_or(0))
+}
+
+#[cfg(windows)]
+fn card_host_texture_bytes() -> u64 {
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    card_filled_bytes(total, crate::pool::park_on().then(|| crate::pool::parked_now()[1]))
+}
+
 #[cfg(windows)]
 fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     dynamic_texture_cap_for(
         memory,
         keep_free_bytes(),
-        HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed),
+        card_host_texture_bytes(),
         crate::pool::texture_room(),
     )
 }
@@ -3466,7 +3479,7 @@ fn dynamic_texture_cap_allows(
 
 #[cfg(windows)]
 pub(crate) fn dynamic_texture_cap_fits(memory: Option<[u64; 4]>, reserve: u64) -> bool {
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    let total = card_host_texture_bytes();
     dynamic_texture_cap(memory).is_none_or(|cap| total.saturating_add(reserve) <= cap)
 }
 
@@ -3568,7 +3581,11 @@ pub(crate) fn room_for_first_upload(
     widest_free: &mut Option<(u64, Option<u64>)>,
 ) -> bool {
     let mb = first_upload_allowance_mb();
-    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
+    let parked = crate::pool::park_on().then(|| crate::pool::parked_now()[1]);
+    let filled = card_filled_bytes(
+        KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
+        parked,
+    );
     // `VICTORY_TEXTURE_BUDGET_MB` was checked only once the normal room line
     // had refused, so a card with room took textures past it. An explicit
     // budget is a hard limit: no first upload may take the host copies past
@@ -3595,7 +3612,7 @@ pub(crate) fn room_for_first_upload(
     // host copies is what the budget leaves after the other card bytes
     // (render targets, buffers, scratch) and that reserve, so it moves with
     // the scene instead of a fixed byte count.
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    let total = card_filled_bytes(HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed), parked);
     if !dynamic_texture_cap_allows(
         memory,
         keep_free_bytes(),
@@ -4594,16 +4611,23 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
-    let park_blocked = flush == 0
-        && crate::toggled!("VICTORY_PARK_EVICT")
-        && crate::pool::park_on()
-        && !crate::pool::park_shared_room();
-    let park_idle = park_evict_idle_ms(park_blocked, host_idle);
+    let parked_bytes = crate::pool::park_on().then(|| crate::pool::parked_now()[1]);
+    let park_evict_on = flush == 0 && crate::toggled!("VICTORY_PARK_EVICT") && parked_bytes.is_some();
+    let park_blocked = park_evict_on && !crate::pool::park_shared_room();
+    let park_over_soft = park_evict_on
+        && parked_bytes.is_some_and(|bytes| bytes >= park_soft_cap(host_idle.is_some()));
+    let park_idle = park_evict_idle_ms(park_blocked || park_over_soft, host_idle);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
-        Some(soft) => {
-            let filled = HOST_TEXTURES[1].load(Relaxed);
+    // `soft_budget()` (`VICTORY_TEXTURE_SOFT_MB`) covers all host copies (including
+    // parked PC-RAM copies); the fallback `dynamic_texture_cap` is local-VRAM only.
+    let (idle_ms, most) = match soft_budget()
+        .map(|soft| (soft, HOST_TEXTURES[1].load(Relaxed)))
+        .or_else(|| {
+            dynamic_texture_cap(memory)
+                .map(|soft| (soft, card_filled_bytes(HOST_TEXTURES[1].load(Relaxed), parked_bytes)))
+        }) {
+        Some((soft, filled)) => {
             let kept = soft_keep(filled, soft, (idle_ms, most));
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
@@ -4613,7 +4637,6 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
         None => (idle_ms, most),
     };
     let free_blocks = crate::pool::texture_room();
-    let parked_bytes = crate::pool::park_on().then(|| crate::pool::parked_now()[1]);
     let over_card_budget = memory.is_some_and(|[budget, used, ..]| {
         texture_pool_over_budget(budget, used, free_blocks)
     });
@@ -4732,7 +4755,7 @@ pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     // Without this floor, an RTX 5070 Ti (32 GB RAM, HW RT) run starved the main walk
     // to 0.017 ms/sweep across 118 consecutive sweeps (10 min), stranding ~205k
     // unreferenced textures in 9.3 GB of parked blocks and halting city streaming.
-    let evict_pressured = park_blocked || over_card_budget || critical_commit;
+    let evict_pressured = park_blocked || park_over_soft || over_card_budget || critical_commit;
     let evict_deadline = deadline.at_least(
         began,
         if evict_pressured { time_budget } else { time_budget / 2 },
@@ -5266,17 +5289,48 @@ fn park_evict_idle_ms(park_blocked: bool, host_idle: Option<u64>) -> Option<u64>
     park_blocked.then_some(if host_idle.is_some() { 5_000 } else { 10_000 })
 }
 
+/// Soft byte target for parked PC-memory textures before the background sweep
+/// accelerates to 1 s and lowers mapped parked idle age back to `base_ms`
+/// (`2.5 GiB` when host RAM headroom is tight, `4.0 GiB` otherwise).
+/// Measured across RTX 5070 Ti (32 GB) runs: keeping `parked` in `1.6–3.2 GiB`
+/// avoids both `442`-texture cold thrashing (`233650`, 5 s @ permanent 1 s)
+/// and `9.38 GiB` city-driving runaway with 4 emergency 2.5 s trims (`001107`,
+/// 45 s floor @ 5 s cadence).
+#[cfg(any(windows, test))]
+pub(crate) fn park_soft_cap(host_low: bool) -> u64 {
+    if host_low { 2560 << 20 } else { 4096 << 20 }
+}
+
+/// Burst byte target (`soft_cap + 1 GiB`) where background `victory-sweep`
+/// accelerates to 500 ms so fast city streaming (`~1,600 tex/s`) cannot outrun
+/// idle drain and hit emergency full trims.
+#[cfg(any(windows, test))]
+pub(crate) fn park_fast_cap(host_low: bool) -> u64 {
+    park_soft_cap(host_low) + (1024 << 20)
+}
+
+/// Current parked-pool pressure tiers `(over_soft, over_fast)` for `victory-sweep`.
+#[cfg(windows)]
+pub(crate) fn park_pressure() -> (bool, bool) {
+    if !crate::pool::park_on() {
+        return (false, false);
+    }
+    let bytes = crate::pool::parked_now()[1];
+    let host_low = crate::residency::host_room_low();
+    (bytes >= park_soft_cap(host_low), bytes >= park_fast_cap(host_low))
+}
+
 /// Minimum idle age before [`let_go_idle`] evicts a still-mapped, unreferenced
 /// texture copy (`EvictMode::Any`). Under genuine pressure (`emergency`: flush,
 /// local VRAM over budget, parked shared memory refused, or critical Windows
-/// commit) returns `base_ms` unchanged. Otherwise avoids 5 s cache thrashing
-/// (brief neutral/white flashes while rotated street slots re-upload):
-/// - Parked PC-memory copies free zero local VRAM, so they stay warm for 45 s
-///   below their soft cap (3 GiB when host RAM is tight, 5 GiB otherwise), and
-///   15 s above it (unmapped streamed-out textures are still swept at 6 s).
+/// commit) returns `base_ms` unchanged. Otherwise avoids brief cache thrashing
+/// while holding parked PC-memory inside [`park_soft_cap`]:
+/// - Parked PC-memory copies stay warm for 15 s below [`park_soft_cap`]
+///   (`2.5 GiB` tight host / `4.0 GiB` roomy host) and drop straight to `base_ms`
+///   at or above it (unmapped streamed-out textures are still swept at 6 s).
 /// - Pooled on-card copies cannot shrink DXGI `used` until a 64 MiB block
-///   empties, so they stay warm for 30 s while `>= 192 MiB` of card-block holes
-///   are already free, 15 s while `>= 64 MiB` are free, and 10 s while texture
+///   empties, so they stay warm for 20 s while `>= 192 MiB` of card-block holes
+///   are already free, 12 s while `>= 64 MiB` are free, and 8 s while texture
 ///   parking (`parked_bytes.is_some()`) still has shared spillover room (stops
 ///   1.5 s `SHORT_MS` churn on active vehicle/street textures when card holes
 ///   hover near 0–49 MiB).
@@ -5294,15 +5348,17 @@ fn mapped_evict_idle_ms(
         return base_ms;
     }
     if is_parked {
-        let soft_cap = if host_low { 3u64 << 30 } else { 5u64 << 30 };
-        let floor = if parked_bytes.unwrap_or(0) >= soft_cap { 15_000 } else { 45_000 };
-        base_ms.max(floor)
+        if parked_bytes.unwrap_or(0) >= park_soft_cap(host_low) {
+            base_ms
+        } else {
+            base_ms.max(15_000)
+        }
     } else if card_free >= (192 << 20) {
-        base_ms.max(30_000)
+        base_ms.max(20_000)
     } else if card_free >= (64 << 20) {
-        base_ms.max(15_000)
+        base_ms.max(12_000)
     } else if parked_bytes.is_some() {
-        base_ms.max(10_000)
+        base_ms.max(8_000)
     } else {
         base_ms
     }
@@ -12377,25 +12433,36 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[test]
     fn park_eviction_unlocks_mapped_parked_textures_when_shared_room_runs_out() {
-        use super::{EvictMode, evict_mode, mapped_evict_idle_ms, park_evict_idle_ms, slot_need_with_park, superseded_start_index};
+        use super::{
+            EvictMode, card_filled_bytes, evict_mode, mapped_evict_idle_ms, park_evict_idle_ms, park_fast_cap,
+            park_soft_cap, slot_need_with_park, superseded_start_index,
+        };
 
         assert_eq!(park_evict_idle_ms(false, None), None);
         assert_eq!(park_evict_idle_ms(false, Some(1_000)), None);
         assert_eq!(park_evict_idle_ms(true, None), Some(10_000));
         assert_eq!(park_evict_idle_ms(true, Some(5_000)), Some(5_000));
 
-        // Warm cache floors prevent 5 s street-texture thrashing while reuse room exists,
-        // yet immediately drop to `base_ms` under genuine VRAM/park/commit emergencies.
+        // Self-regulating parked caps and warm cache floors: warm below soft cap,
+        // straight back to `base_ms` at/above soft cap so city driving cannot balloon.
         const MB: u64 = 1 << 20;
         const GB: u64 = 1 << 30;
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 45_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), true), 15_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(4 * GB), false), 45_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(5 * GB), false), 15_000);
+        assert_eq!(park_soft_cap(true), 2560 * MB);
+        assert_eq!(park_soft_cap(false), 4096 * MB);
+        assert_eq!(park_fast_cap(true), 3584 * MB);
+        assert_eq!(park_fast_cap(false), 5120 * MB);
+        assert_eq!(card_filled_bytes(13 * GB, Some(9 * GB)), 4 * GB);
+        assert_eq!(card_filled_bytes(4 * GB, Some(9 * GB)), 0);
+        assert_eq!(card_filled_bytes(4 * GB, None), 4 * GB);
+
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(2560 * MB), true), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), false), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(4 * GB), false), 5_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, Some(500 * MB), false), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, Some(0), true), 30_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, Some(0), true), 15_000);
-        assert_eq!(mapped_evict_idle_ms(1_500, false, false, true, 32 * MB, Some(3 * GB), false), 10_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, Some(0), true), 20_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, Some(0), true), 12_000);
+        assert_eq!(mapped_evict_idle_ms(1_500, false, false, true, 32 * MB, Some(3 * GB), false), 8_000);
         assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 32 * MB, None, true), 5_000);
         assert_eq!(mapped_evict_idle_ms(1_500, false, true, true, 32 * MB, Some(3 * GB), false), 1_500);
         assert_eq!(mapped_evict_idle_ms(5_000, false, true, true, 512 * MB, Some(0), false), 5_000);

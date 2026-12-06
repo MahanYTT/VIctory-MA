@@ -978,8 +978,24 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
+/// Caps idle lifetime of cached table-bound staging buffers once live staging
+/// memory grows large so high-RAM (64 GiB+) hosts with plenty of physical RAM
+/// do not hoard ~1.5 GiB of old-district staging blocks for 5 minutes
+/// (`KEPT_MS`) against a tight Windows commit limit.
+fn staging_idle_ms(base_idle_ms: u64, live_bytes: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if live_bytes >= 1024 * MIB {
+        base_idle_ms.min(5_000)
+    } else if live_bytes >= 512 * MIB {
+        base_idle_ms.min(10_000)
+    } else {
+        base_idle_ms
+    }
+}
+
 pub(crate) fn let_go_idle() {
-    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    let base = crate::host::ram_idle_ms(crate::residency::headroom());
+    let_go_staging(staging_idle_ms(base, live_staging_bytes()));
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.
@@ -1357,57 +1373,115 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Edge-probe size (`4 KiB` = `64` × 64-byte chunks) and minimum texture size
+/// (`32 KiB`) for [`Digest`]'s head+tail fast-reject in [`unchanged_with_fingerprint`].
+/// Smaller textures (and 16 KiB `fingerprint` windows) skip the probe entirely.
+const PROBE_LEN: usize = 4096;
+const PROBE_BLOCKS: usize = PROBE_LEN / 64;
+const PROBE_MIN: usize = 32 << 10;
+
+#[inline]
+fn fold_probe_lanes(lanes: [u64; 4]) -> u32 {
+    let mixed = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(33) ^ lanes[3].rotate_left(49);
+    (mixed as u32) ^ ((mixed >> 32) as u32)
+}
+
+const DIGEST_K: [u64; 8] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+    0xeb44_acca_b455_d165,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+];
+
+#[inline]
+fn digest_fold(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    p as u64 ^ (p >> 64) as u64
+}
+
+#[inline]
+fn digest_step(lanes: &mut [u64; 4], block: &[u8; 64]) {
+    for (i, lane) in lanes.iter_mut().enumerate() {
+        let mut wa = [0u8; 8];
+        let mut wb = [0u8; 8];
+        wa.copy_from_slice(&block[16 * i..16 * i + 8]);
+        wb.copy_from_slice(&block[16 * i + 8..16 * i + 16]);
+        let a = u64::from_le_bytes(wa);
+        let b = u64::from_le_bytes(wb);
+        // (What went in is added again: a product with a factor of zero
+        // forgets neither the lane nor the block.)
+        *lane = digest_fold(a ^ DIGEST_K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+    }
+}
+
+#[inline]
+fn digest_probe32(slice: &[u8]) -> u32 {
+    let mut lanes = [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]];
+    for block in slice.chunks_exact(64).take(PROBE_BLOCKS) {
+        digest_step(&mut lanes, block.try_into().unwrap_or(&[0; 64]));
+    }
+    fold_probe_lanes(lanes)
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
+///
+/// For buffers `>= 32 KiB`, also packs 32-bit digests of the first and last
+/// `4 KiB` so [`unchanged_with_fingerprint`] can reject changed textures (and
+/// soft-view textures under `VICTORY_SOFT_VIEWS=copies`) after reading 4–8 KiB
+/// instead of copying and hashing the entire multi-megabyte surface.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
-    const K: [u64; 8] = [
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-        0x5899_65cc_7537_4cc3,
-        0x1d8e_4e27_c47d_124f,
-        0xeb44_acca_b455_d165,
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-    ];
-    let fold = |a: u64, b: u64| {
-        let p = u128::from(a) * u128::from(b);
-        p as u64 ^ (p >> 64) as u64
-    };
-    let word = |b: &[u8]| {
-        let mut w = [0; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
-    let mut step = |block: &[u8; 64]| {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let a = word(&block[16 * i..16 * i + 8]);
-            let b = word(&block[16 * i + 8..16 * i + 16]);
-            // (What went in is added again: a product with a factor of zero
-            // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
-        }
-    };
+    let mut lanes = [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]];
     let mut blocks = bytes.chunks_exact(64);
+    let mut head_probe = 0u32;
+    if bytes.len() >= PROBE_MIN {
+        for block in (&mut blocks).take(PROBE_BLOCKS) {
+            digest_step(&mut lanes, block.try_into().unwrap_or(&[0; 64]));
+        }
+        head_probe = fold_probe_lanes(lanes);
+    }
     for block in &mut blocks {
-        step(block.try_into().unwrap_or(&[0; 64]));
+        digest_step(&mut lanes, block.try_into().unwrap_or(&[0; 64]));
     }
     let rest = blocks.remainder();
     let mut last = [0u8; 64];
     last[..rest.len()].copy_from_slice(rest);
-    step(&last);
+    digest_step(&mut lanes, &last);
     let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    let low = digest_fold(lanes[0] ^ DIGEST_K[1], lanes[1] ^ len)
+        ^ digest_fold(lanes[2] ^ DIGEST_K[3], lanes[3] ^ DIGEST_K[5]);
+    let high = digest_fold(lanes[0].rotate_left(32) ^ DIGEST_K[6], lanes[2] ^ len)
+        ^ digest_fold(lanes[1].rotate_left(32) ^ DIGEST_K[7], lanes[3] ^ DIGEST_K[2]);
+    let probe = if bytes.len() >= PROBE_MIN {
+        let tail_probe = digest_probe32(&bytes[bytes.len() - PROBE_LEN..]);
+        u64::from(head_probe) | (u64::from(tail_probe) << 32)
+    } else {
+        0
+    };
+    Digest(u128::from(low) << 64 | u128::from(high), probe)
 }
 
 /// See [`digest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Digest(u128);
+pub(crate) struct Digest(u128, u64);
+
+impl Digest {
+    #[inline]
+    fn head_probe(self) -> u32 {
+        self.1 as u32
+    }
+
+    #[inline]
+    fn tail_probe(self) -> u32 {
+        (self.1 >> 32) as u32
+    }
+}
 
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
@@ -3152,6 +3226,12 @@ pub(crate) fn unchanged_with_fingerprint(
         // SAFETY: `all_there` verified the range is committed and `_mapped`
         // keeps title mappings pinned for the duration of the read.
         let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
+        if size >= PROBE_MIN
+            && (digest_probe32(&tiled[..PROBE_LEN]) != held.head_probe()
+                || digest_probe32(&tiled[size - PROBE_LEN..]) != held.tail_probe())
+        {
+            return (false, None);
+        }
         if digest(tiled) != held {
             return (false, None);
         }
@@ -3164,6 +3244,23 @@ pub(crate) fn unchanged_with_fingerprint(
             (at, span_len as u64, print)
         });
         return (true, fp);
+    }
+    // Fast-reject changed large textures (including `VICTORY_SOFT_VIEWS=copies`
+    // soft-mapped surfaces) with two 4 KiB reads before copying and hashing the
+    // full multi-megabyte range. Only reject when all 4 KiB were read cleanly so
+    // partially-unmapped edges preserve `read_there`'s exact zero-fill rules.
+    if size >= PROBE_MIN {
+        let mut probe_buf = [0u8; PROBE_LEN];
+        if crate::host::read_there(memory, &mut probe_buf) == PROBE_LEN
+            && digest_probe32(&probe_buf) != held.head_probe()
+        {
+            return (false, None);
+        }
+        if crate::host::read_there(memory.wrapping_add(size - PROBE_LEN), &mut probe_buf) == PROBE_LEN
+            && digest_probe32(&probe_buf) != held.tail_probe()
+        {
+            return (false, None);
+        }
     }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
@@ -4817,6 +4914,53 @@ mod spare_linear_tests {
         dirty.store(true, Relaxed);
         assert!(suppress_host_written_upload(&uploaded, &dirty));
         assert!(!dirty.load(Relaxed));
+    }
+
+    #[test]
+    fn digest_head_and_tail_probes_reject_edge_mutations_and_match_unchanged() {
+        let mut buf = vec![0u8; 64 << 10];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131)) ^ (i >> 7)) as u8;
+        }
+        let base = digest(&buf);
+        assert_eq!(digest_probe32(&buf[..PROBE_LEN]), base.head_probe());
+        assert_eq!(digest_probe32(&buf[buf.len() - PROBE_LEN..]), base.tail_probe());
+
+        // Mutating the first 4 KiB flips the head probe without touching the tail.
+        let mut head_mod = buf.clone();
+        head_mod[17] ^= 0x55;
+        assert_ne!(digest_probe32(&head_mod[..PROBE_LEN]), base.head_probe());
+        assert_eq!(digest_probe32(&head_mod[head_mod.len() - PROBE_LEN..]), base.tail_probe());
+        assert_ne!(digest(&head_mod), base);
+
+        // Mutating the last 4 KiB flips the tail probe without touching the head.
+        let mut tail_mod = buf.clone();
+        let last = tail_mod.len() - 9;
+        tail_mod[last] ^= 0xaa;
+        assert_eq!(digest_probe32(&tail_mod[..PROBE_LEN]), base.head_probe());
+        assert_ne!(digest_probe32(&tail_mod[tail_mod.len() - PROBE_LEN..]), base.tail_probe());
+        assert_ne!(digest(&tail_mod), base);
+
+        // Mutating only the middle keeps both edge probes equal, caught by full digest.
+        let mut mid_mod = buf.clone();
+        mid_mod[32 << 10] ^= 0x0f;
+        assert_eq!(digest_probe32(&mid_mod[..PROBE_LEN]), base.head_probe());
+        assert_eq!(digest_probe32(&mid_mod[mid_mod.len() - PROBE_LEN..]), base.tail_probe());
+        assert_ne!(digest(&mid_mod), base);
+
+        // Buffers below PROBE_MIN leave the packed probe zeroed.
+        let small = vec![0x3cu8; 16 << 10];
+        assert_eq!(digest(&small).1, 0);
+    }
+
+    #[test]
+    fn staging_idle_ms_caps_large_high_ram_staging_pools() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(staging_idle_ms(300_000, 128 * MIB), 300_000);
+        assert_eq!(staging_idle_ms(300_000, 511 * MIB), 300_000);
+        assert_eq!(staging_idle_ms(300_000, 512 * MIB), 10_000);
+        assert_eq!(staging_idle_ms(300_000, 1024 * MIB), 5_000);
+        assert_eq!(staging_idle_ms(2_000, 2048 * MIB), 2_000);
     }
 
     #[test]

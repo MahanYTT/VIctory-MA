@@ -1020,7 +1020,14 @@ fn sweep(background: bool) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let fast_bg = background
+        && sweep_ahead_fast(
+            crate::pool::park_on() && !crate::pool::park_shared_room(),
+            crate::resource::park_pressure().1,
+            crate::residency::critical_commit(),
+        );
+    let min_gap = sweep_min_gap_ms(fast_bg);
+    if now < last + min_gap
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -1081,7 +1088,15 @@ fn sweep(background: bool) {
     }
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
-    memory_now(video);
+    static LAST_MEM_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last_log = LAST_MEM_LOG.load(Ordering::Relaxed);
+    if now >= last_log + 1_000
+        && LAST_MEM_LOG
+            .compare_exchange(last_log, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        memory_now(video);
+    }
     took(Part::Light, began);
     let at = std::time::Instant::now();
     crate::pipeline::trim_library();
@@ -1165,19 +1180,41 @@ fn memory_now(video: Option<[u64; 4]>) {
 
 /// Whether `victory-sweep` should accelerate to 1 s cadence instead of waiting
 /// the normal 5 s pressed interval (covers VRAM over-budget, FG pause, full
-/// shared parked-texture pool, and critical Windows commit — not merely low
-/// free physical RAM, which stays permanently true on 32 GB hosts and turns
-/// the sweep into a 1 s thrashing loop).
-fn sweep_ahead_urgent(framegen_paused: bool, over_budget: bool, park_blocked: bool, critical_commit: bool) -> bool {
-    framegen_paused || over_budget || park_blocked || critical_commit
+/// shared parked-texture pool, parked textures at/above their soft cap, and
+/// critical Windows commit — not merely low free physical RAM, which stays
+/// permanently true on 32 GB hosts and turns the sweep into a 1 s thrashing loop).
+fn sweep_ahead_urgent(
+    framegen_paused: bool,
+    over_budget: bool,
+    park_blocked: bool,
+    park_over_soft: bool,
+    critical_commit: bool,
+) -> bool {
+    framegen_paused || over_budget || park_blocked || park_over_soft || critical_commit
+}
+
+/// Whether the off-thread `victory-sweep` worker should accelerate further to
+/// 500 ms during heavy city-streaming bursts so idle drain keeps pace without
+/// lengthening each sweep's bounded lock hold or hitting emergency full trims.
+fn sweep_ahead_fast(park_blocked: bool, park_over_fast: bool, critical_commit: bool) -> bool {
+    park_blocked || park_over_fast || critical_commit
+}
+
+/// Minimum spacing inside [`sweep`]'s `LAST` gate (`500 ms` only for fast
+/// off-thread burst recovery; `1,000 ms` everywhere else).
+fn sweep_min_gap_ms(fast_background: bool) -> u64 {
+    if fast_background { 500 } else { 1_000 }
 }
 
 /// Effective cadence for waking the background `victory-sweep` worker thread:
-/// drain queued eviction victims promptly (250 ms) or recover faster under
-/// VRAM pressure (1,000 ms) without forcing extra synchronous settles.
-fn sweep_ahead_due_ms(base_ms: u64, has_ready: bool, urgent: bool) -> u64 {
+/// drain queued eviction victims promptly (250 ms), match fast city bursts
+/// (500 ms), or recover faster under VRAM / parked soft-cap pressure (1,000 ms)
+/// without forcing extra synchronous settles.
+fn sweep_ahead_due_ms(base_ms: u64, has_ready: bool, urgent: bool, fast: bool) -> u64 {
     if has_ready {
         250
+    } else if fast {
+        base_ms.min(500)
     } else if urgent {
         base_ms.min(1_000)
     } else {
@@ -11467,16 +11504,23 @@ impl Host {
             let last = SWEPT.load(Ordering::Relaxed);
             let has_ready = crate::resource::slot_evict_has_ready();
             let (base, over_budget) = self.sweep_cadence();
+            let (park_over_soft, park_over_fast) = crate::resource::park_pressure();
             let park_blocked = crate::pool::park_on() && !crate::pool::park_shared_room();
+            let critical = crate::residency::critical_commit();
+            let fast = !has_ready
+                && now > last + 500
+                && sweep_ahead_fast(park_blocked, park_over_fast, critical);
             let urgent = !has_ready
+                && !fast
                 && now > last + 1_000
                 && sweep_ahead_urgent(
                     crate::streamline::framegen_vram_paused(),
                     over_budget,
                     park_blocked,
-                    crate::residency::critical_commit(),
+                    park_over_soft,
+                    critical,
                 );
-            let due = sweep_ahead_due_ms(base, has_ready, urgent);
+            let due = sweep_ahead_due_ms(base, has_ready, urgent, fast);
             if now > last + due {
                 SWEPT.store(now, Ordering::Relaxed);
                 sweep_background();
@@ -21436,16 +21480,26 @@ mod spare {
 
     #[test]
     fn sweep_ahead_cadence_accelerates_queued_and_urgent_reclaim() {
-        assert_eq!(super::sweep_ahead_due_ms(5_000, true, false), 250);
-        assert_eq!(super::sweep_ahead_due_ms(5_000, true, true), 250);
-        assert_eq!(super::sweep_ahead_due_ms(5_000, false, true), 1_000);
-        assert_eq!(super::sweep_ahead_due_ms(500, false, true), 500);
-        assert_eq!(super::sweep_ahead_due_ms(15_000, false, false), 15_000);
-        assert!(!super::sweep_ahead_urgent(false, false, false, false));
-        assert!(super::sweep_ahead_urgent(true, false, false, false));
-        assert!(super::sweep_ahead_urgent(false, true, false, false));
-        assert!(super::sweep_ahead_urgent(false, false, true, false));
-        assert!(super::sweep_ahead_urgent(false, false, false, true));
+        assert_eq!(super::sweep_ahead_due_ms(5_000, true, false, false), 250);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, true, true, true), 250);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, false, false, true), 500);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, false, true, true), 500);
+        assert_eq!(super::sweep_ahead_due_ms(250, false, false, true), 250);
+        assert_eq!(super::sweep_ahead_due_ms(5_000, false, true, false), 1_000);
+        assert_eq!(super::sweep_ahead_due_ms(500, false, true, false), 500);
+        assert_eq!(super::sweep_ahead_due_ms(15_000, false, false, false), 15_000);
+        assert_eq!(super::sweep_min_gap_ms(false), 1_000);
+        assert_eq!(super::sweep_min_gap_ms(true), 500);
+        assert!(!super::sweep_ahead_urgent(false, false, false, false, false));
+        assert!(super::sweep_ahead_urgent(true, false, false, false, false));
+        assert!(super::sweep_ahead_urgent(false, true, false, false, false));
+        assert!(super::sweep_ahead_urgent(false, false, true, false, false));
+        assert!(super::sweep_ahead_urgent(false, false, false, true, false));
+        assert!(super::sweep_ahead_urgent(false, false, false, false, true));
+        assert!(!super::sweep_ahead_fast(false, false, false));
+        assert!(super::sweep_ahead_fast(true, false, false));
+        assert!(super::sweep_ahead_fast(false, true, false));
+        assert!(super::sweep_ahead_fast(false, false, true));
     }
 
     /// A trim frees only what stayed kept through the whole window since the
