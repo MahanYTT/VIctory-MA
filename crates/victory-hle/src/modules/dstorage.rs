@@ -2139,14 +2139,17 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination (`gamingwithhomie/larp` af51f8f,
-/// GPL-3.0-or-later). Plain file reads bounce through an owned scratch
-/// buffer, physical page sources gather into one, and `ZLIB | BCPACK`
-/// holds the inflated intermediate stream alongside the compressed source.
+/// the file and the destination. Raw file reads land directly in their
+/// destination under [`victory_gpu::kernel_writing`] (preserving Win32
+/// guarded-page retry semantics), while buffered file reads, physical page
+/// sources, and two-stage `ZLIB | BCPACK` intermediate streams (`af51f8f`,
+/// GPL-3.0-or-later) charge their scratch footprints.
 fn staging_bytes(request: &Request) -> u64 {
-    let file_or_paged = request.options & MEMORY_SOURCE == 0 || request.options & PAGE_SOURCE != 0;
+    let buffered_file =
+        request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0 && request.options & MEMORY_SOURCE == 0;
+    let paged_source = request.options & PAGE_SOURCE != 0;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
-    u64::from(file_or_paged) * u64::from(request.source_size)
+    u64::from(buffered_file || paged_source) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
@@ -2967,25 +2970,11 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         if swizzle != SWIZZLE_NONE && !size.is_multiple_of(swizzle_tile_size(swizzle)) {
             return Err(fail(E_INVALIDARG, "unaligned swizzle size"));
         }
-        // Bounce plain file reads through `Scratch` before touching title
-        // pages (`af51f8f`): kernel `ReadFile` does not enter our VEH page
-        // guard if a concurrent GPU sweep re-protects a block mid-I/O, and
-        // unreading title memory across blocking disk I/O avoids `&mut [u8]`
-        // aliasing with GPU upload readers. `read_into` keeps `GUEST_WIN32_READS`
-        // semantics intact.
-        let bounce = if options & MEMORY_SOURCE == 0 {
-            let mut data = Scratch::reused(size);
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            landed();
-            Some(data)
-        } else {
-            None
-        };
+        let mut landed = Some(landed);
         return into_destination(request, size, |out| {
-            if let Some(data) = &bounce {
-                out[..size].copy_from_slice(&data[..size]);
-            } else {
-                read_into(request, out)?;
+            read_into(request, out)?;
+            if let Some(f) = landed.take() {
+                f();
             }
             if swizzle != SWIZZLE_NONE {
                 unswizzle_in_place(swizzle, &mut out[..size])?;
@@ -4567,19 +4556,21 @@ mod tests {
             "raw guest destination must never use native memcpy");
         assert!(GUEST_WIN32_READS.load(Ordering::Relaxed) > guest_reads);
         assert!(files.native.get().is_none(), "raw guest read must not initialize native bridge");
-        // Verify staging_bytes charges plain file bounce, physical page source, and ZLIB+BCPACK intermediate.
+        // Verify staging_bytes keeps raw reads zero-copy while charging buffered, paged-source, and ZLIB+BCPACK intermediate stages.
         let mut base_req = r;
         base_req.source_size = 8 << 20;
         base_req.intermediate_size = 24 << 20;
         base_req.options = 0;
+        assert_eq!(staging_bytes(&base_req), 0);
+        base_req.options = ZLIB;
         assert_eq!(staging_bytes(&base_req), 8 << 20);
         base_req.options = MEMORY_SOURCE;
         assert_eq!(staging_bytes(&base_req), 0);
         base_req.options = MEMORY_SOURCE | PAGE_SOURCE;
         assert_eq!(staging_bytes(&base_req), 8 << 20);
-        base_req.options = ZLIB | 2;
+        base_req.options = ZLIB | BCPACK;
         assert_eq!(staging_bytes(&base_req), 32 << 20);
-        base_req.options = MEMORY_SOURCE | ZLIB | 2;
+        base_req.options = MEMORY_SOURCE | ZLIB | BCPACK;
         assert_eq!(staging_bytes(&base_req), 24 << 20);
         let mut inflated = vec![0u8; plain.len()];
         let r = request(ZLIB, inflated.as_mut_ptr().cast(), inflated.len(), source,
