@@ -39,6 +39,9 @@ mod capture;
 mod cardmeter;
 #[cfg(windows)]
 pub mod screenshot;
+pub mod hdr;
+pub mod hud_layout;
+pub mod title_settings;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -110,7 +113,7 @@ pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-pub use host::{set_before_restart, settings_pad_capture, settings_pad_key};
+pub use host::{borderless_avoids_direct_flip, physical_monitor_rect, set_before_restart, settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPadMode {

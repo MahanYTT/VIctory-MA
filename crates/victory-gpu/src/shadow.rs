@@ -943,6 +943,9 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     if !host.card_ready() {
         return Err(Fallback::HostUnavailable);
     }
+    if !host_ram_allows_card_copy(size) {
+        return Err(Fallback::Budget);
+    }
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
@@ -955,13 +958,39 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     Ok(())
 }
 
+/// Minimum free physical host RAM (`VICTORY_HOST_RAM_FLOOR_MB`, default 768 MiB;
+/// `0` disables) required before promoting optional dual-sided shadow/window
+/// copies to device-local VRAM (`gamingwithhomie/larp` e15cd81). Prevents WDDM
+/// driver/staging allocations from exhausting physical RAM while pagefile commit
+/// still appears available on 16–32 GiB hosts.
+fn host_ram_floor_bytes() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_HOST_RAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(768)
+            .saturating_mul(1024 * 1024)
+    })
+}
+
+#[inline]
+fn host_ram_allows_card_copy(size: u64) -> bool {
+    let floor = host_ram_floor_bytes();
+    if floor == 0 {
+        return true;
+    }
+    let free = crate::residency::physical_free();
+    free == 0 || free.saturating_sub(size) >= floor
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if !card_copy_size_allowed(size, least) {
+    if !card_copy_size_allowed(size, least) || !host_ram_allows_card_copy(size) {
         return None;
     }
     let host = host()?;
@@ -1127,6 +1156,9 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     };
     if !host.card_ready() {
         return Err(Fallback::HostUnavailable);
+    }
+    if !host_ram_allows_card_copy(size) {
+        return Err(Fallback::Budget);
     }
     let memory = host.video_memory();
     if let Some([budget, used, ..]) = memory
@@ -1330,7 +1362,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
-    if !host.card_ready() {
+    if !host.card_ready() || !host_ram_allows_card_copy(size) {
         return None;
     }
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
@@ -4488,14 +4520,76 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
+/// byte is. Runtime-detected AVX2 (`gamingwithhomie/larp` 6f1b3f4) scans 32
+/// bytes per vector in both equal and differing runs.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was verified above and `n <= now.len().min(was.len())`.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
+    changed_runs_scalar(&now[..n], &was[..n])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let n = now.len();
+    let np = now.as_ptr();
+    let wp = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` lies within both `now` and `was`.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(np.add(i).cast());
+                let b = _mm256_loadu_si256(wp.add(i).cast());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` lies within both `now` and `was`.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(np.add(i).cast());
+                let b = _mm256_loadu_si256(wp.add(i).cast());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
-        // Equal bytes, many at a time while they last (a page looked at
-        // under a flight's writes hardly ever differs at all).
         while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
             i += 512;
         }
@@ -4894,7 +4988,20 @@ mod unified_class_tests {
 /// every split fragment of an allocation while partial `VirtualProtect` or
 /// `MEM_DECOMMIT` (`len > 0`) carves out only `[at, at + len)` instead of
 /// wiping an entire multi-gigabyte graphics pool.
-static WRITE_COMBINED: RwLock<Vec<(u64, u64, u64)>> = RwLock::new(Vec::new());
+static WRITE_COMBINED: RwLock<Option<Arc<[(u64, u64, u64)]>>> = RwLock::new(None);
+static WRITE_COMBINED_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITE_COMBINED_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn publish_write_combined(slot: &mut Option<Arc<[(u64, u64, u64)]>>, next: Vec<(u64, u64, u64)>) {
+    let (lo, hi) = match (next.first(), next.last()) {
+        (Some(&(first, _, _)), Some(&(_, last, _))) => (first, last),
+        _ => (0, 0),
+    };
+    *slot = (!next.is_empty()).then(|| next.into());
+    WRITE_COMBINED_BOUNDS[0].store(lo, Ordering::Relaxed);
+    WRITE_COMBINED_BOUNDS[1].store(hi, Ordering::Relaxed);
+    WRITE_COMBINED_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 /// The title asked for `[at, at + len)` write-combined or non-coherent: its
 /// CPU writes the memory and does not rely on coherent reads (console SDK
@@ -4908,11 +5015,12 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     if start >= end {
         return;
     }
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<(u64, u64, u64)> = guard.as_deref().map_or_else(Vec::new, |s| s.to_vec());
     all.push((start, end, start));
     all.sort_unstable_by_key(|&(from, to, origin)| (from, to, origin));
     let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(all.len());
-    for (from, to, origin) in all.drain(..) {
+    for (from, to, origin) in all {
         if let Some(last) = merged.last_mut()
             && last.2 == origin
             && from <= last.1
@@ -4922,7 +5030,7 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
             merged.push((from, to, origin));
         }
     }
-    *all = merged;
+    publish_write_combined(&mut guard, merged);
 }
 
 /// The title let go of or re-protected `[at, at + len)` (`len == 0`: full
@@ -4932,14 +5040,22 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 /// write-combined / non-coherent state.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let start = at as u64;
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let Some(cur) = guard.as_deref() else {
+        return;
+    };
     if len == 0 {
-        all.retain(|&(from, _, origin)| origin != start && from != start);
+        let next: Vec<_> = cur
+            .iter()
+            .copied()
+            .filter(|&(from, _, origin)| origin != start && from != start)
+            .collect();
+        publish_write_combined(&mut guard, next);
         return;
     }
     let end = start.saturating_add(len as u64);
-    let mut next = Vec::with_capacity(all.len());
-    for (from, to, origin) in all.drain(..) {
+    let mut next = Vec::with_capacity(cur.len());
+    for &(from, to, origin) in cur {
         if to <= start || from >= end {
             next.push((from, to, origin));
         } else {
@@ -4951,7 +5067,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
             }
         }
     }
-    *all = next;
+    publish_write_combined(&mut guard, next);
 }
 
 /// Whether all of `[start, start + len)` is continuously covered by
@@ -4960,23 +5076,41 @@ fn is_write_combined(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return false;
     };
-    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    if len == 0 {
-        return all.iter().any(|&(from, to, _)| from <= start && start <= to);
+    let lo = WRITE_COMBINED_BOUNDS[0].load(Ordering::Relaxed);
+    let hi = WRITE_COMBINED_BOUNDS[1].load(Ordering::Relaxed);
+    if (lo == 0 && hi == 0) || start < lo || end > hi {
+        return false;
     }
-    let mut cursor = start;
-    for &(from, to, _) in all.iter() {
-        if from > cursor {
-            break;
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, Option<Arc<[(u64, u64, u64)]>>)> =
+            const { std::cell::RefCell::new((0, None)) };
+    }
+    CACHE.with(|cell| {
+        let epoch = WRITE_COMBINED_EPOCH.load(Ordering::Acquire);
+        let mut cached = cell.borrow_mut();
+        if cached.0 != epoch {
+            let snap = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).clone();
+            *cached = (epoch, snap);
         }
-        if to > cursor {
-            cursor = to;
-            if cursor >= end {
-                return true;
+        let Some(all) = cached.1.as_deref() else { return false };
+        if len == 0 {
+            return all.iter().any(|&(from, to, _)| from <= start && start <= to);
+        }
+        let mut cursor = start;
+        let idx = all.partition_point(|&(_, to, _)| to <= start);
+        for &(from, to, _) in &all[idx..] {
+            if from > cursor {
+                break;
+            }
+            if to > cursor {
+                cursor = to;
+                if cursor >= end {
+                    return true;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 /// Title memory the title asked for with read-only GPU page protection
@@ -6380,7 +6514,23 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let card_ms = card_windows_idle_ms();
+        let configured_card_ms = card_windows_idle_ms();
+        let vram_tight = host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| used >= crate::resource::room_line(budget))
+            || {
+                let most = window_card_most();
+                most > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= most / 10 * 9
+            }
+            || {
+                let most = window_mapped_most();
+                most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= most / 10 * 9
+            };
+        let card_ms = match (configured_card_ms, vram_tight) {
+            (0, true) => 2_000,
+            (c, true) => c.min(2_000),
+            (c, false) => c,
+        };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

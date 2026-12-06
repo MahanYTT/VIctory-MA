@@ -157,6 +157,73 @@ pub unsafe fn detour(
     Ok(())
 }
 
+/// Replaces the function at `target` outright with `hook` without creating an
+/// original-function trampoline (`expected` may contain short branches such as
+/// `74 xx` because displaced bytes are verified and overwritten, never copied).
+///
+/// # Safety
+/// `target` is the start of a function in mapped code whose first
+/// `expected.len()` bytes (`>= 5`) match `expected`; `hook` matches the
+/// function's calling contract and lives for the process; no thread is
+/// executing those bytes yet.
+pub unsafe fn replace(
+    target: usize,
+    expected: &[u8],
+    hook: usize,
+) -> Result<(), DetourError> {
+    let len = expected.len();
+    if !(5..=MAX_DISPLACED).contains(&len) {
+        return Err(DetourError::Length(len));
+    }
+    // SAFETY: mapped code, by caller's contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != expected {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let relay_slot = JUMP_LEN.next_multiple_of(16);
+    let serves = |&(page, used): &(usize, usize)| {
+        page.abs_diff(target) <= REACH && used + relay_slot <= PAGE
+    };
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
+        }
+    };
+    let (page, used) = pages[index];
+    let relay = page + used;
+    let mut code = [0u8; JUMP_LEN];
+    code[..JUMP.len()].copy_from_slice(&JUMP);
+    code[JUMP.len()..].copy_from_slice(&(hook as u64).to_le_bytes());
+    let jump = i32::try_from(relay as i64 - (target + 5) as i64)
+        .map_err(|_| DetourError::Reach(relay))?;
+
+    // SAFETY: writes relay jump into our executable page and patches `target`.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        pages[index].1 = used + relay_slot;
+
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
+        entry[0] = 0xE9;
+        entry[1..5].copy_from_slice(&jump.to_le_bytes());
+        entry[5..].fill(0xCC);
+        VirtualProtect(target as *const _, len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DetourError, detour};

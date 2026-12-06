@@ -890,18 +890,35 @@ impl<'a> ShaderResolver<'a> {
 /// whose keys `wanted` holds (as the early list writes them), in the file's
 /// order, invoking `on_recipe` as each entry is decoded so background workers
 /// can begin immediately without waiting for the entire scan.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn for_each_recipe(
     dir: &Path,
     wanted: &HashSet<String>,
     mut on_recipe: impl FnMut(Vec<Arc<Shader>>, Option<Box<GraphicsState>>),
 ) {
-    if wanted.is_empty() {
-        return;
-    }
-    let mut wanted_ids: HashSet<[u8; 16]> = wanted.iter().filter_map(|k| parse_hex_16(k)).collect();
-    if wanted_ids.is_empty() {
-        return;
-    }
+    for_each_recipe_matching(dir, Some(wanted), |shaders, graphics| {
+        on_recipe(shaders, graphics);
+        true
+    });
+}
+
+pub(super) fn for_each_recipe_matching(
+    dir: &Path,
+    wanted: Option<&HashSet<String>>,
+    mut on_recipe: impl FnMut(Vec<Arc<Shader>>, Option<Box<GraphicsState>>) -> bool,
+) {
+    let mut wanted_ids: Option<HashSet<[u8; 16]>> = match wanted {
+        Some(w) if w.is_empty() => return,
+        Some(w) => {
+            let ids: HashSet<[u8; 16]> = w.iter().filter_map(|k| parse_hex_16(k)).collect();
+            if ids.is_empty() {
+                return;
+            }
+            Some(ids)
+        }
+        None => None,
+    };
+    let mut seen_all: HashSet<[u8; 16]> = HashSet::new();
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -913,11 +930,17 @@ pub(super) fn for_each_recipe(
         let Some(id) = bytes.first_chunk::<16>() else {
             return std::ops::ControlFlow::Continue(());
         };
-        if wanted_ids.remove(id) {
-            if let Some((shaders, graphics)) = parse_with(bytes, |stage, hash| resolver.get(stage, hash)) {
-                on_recipe(shaders, graphics);
+        let matched = match wanted_ids.as_mut() {
+            Some(ids) => ids.remove(id),
+            None => seen_all.insert(*id),
+        };
+        if matched {
+            if let Some((shaders, graphics)) = parse_with(bytes, |stage, hash| resolver.get(stage, hash))
+                && !on_recipe(shaders, graphics)
+            {
+                return std::ops::ControlFlow::Break(());
             }
-            if wanted_ids.is_empty() {
+            if wanted_ids.as_ref().is_some_and(HashSet::is_empty) {
                 return std::ops::ControlFlow::Break(());
             }
         }

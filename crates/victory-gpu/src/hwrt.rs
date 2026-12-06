@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
-use crate::host::{HostList, host, retire, retire_resource};
+use crate::host::{HostList, host, references, retire, retire_resource, retire_sync};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 /// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
@@ -1189,6 +1189,10 @@ pub(crate) fn trim_leases(pressured: bool) {
         Ok(mut pool) => pool.trim_to(keep),
         Err(_) => Vec::new(),
     };
+    let evicted_as = match mgr.as_pool.try_lock() {
+        Ok(mut pool) => pool.trim_to(keep),
+        Err(_) => Vec::new(),
+    };
     let evicted_rb = if pressured {
         match mgr.readbacks.try_lock() {
             Ok(mut pool) => pool.trim_to(LEASE_KEEP_PRESSURED),
@@ -1197,7 +1201,7 @@ pub(crate) fn trim_leases(pressured: bool) {
     } else {
         Vec::new()
     };
-    for buffer in evicted.into_iter().chain(evicted_rb) {
+    for buffer in evicted.into_iter().chain(evicted_as).chain(evicted_rb) {
         retire_resource(buffer);
     }
 }
@@ -1234,6 +1238,8 @@ impl Drop for Lease {
 struct BlasRefs {
     #[allow(dead_code)]
     held: Vec<ID3D12Resource>,
+    #[allow(dead_code)]
+    pooled: Vec<Arc<PooledAsBuffer>>,
     /// Their memory ([`BlasMemory`]): counted pinned while a TLAS or a
     /// table in flight holds it.
     #[allow(dead_code)]
@@ -1263,10 +1269,17 @@ unsafe impl Sync for BlasRefs {}
 // once the list is reset after its last execution ([`Feedback`]). (Point of
 // akimfomin on #3706: never free under a TLAS still in flight.)
 
-/// The BLAS budget: this share (percent) of the card's local budget (DXGI)...
+/// The BLAS budget on <= 12 GB cards: this share (percent) of the card's local budget (DXGI)...
 const BLAS_BUDGET_SHARE: u64 = 10;
-/// ...at most...
+/// Share (percent) of the card's local budget on >= 16 GB cards (`local >= 12_000 MiB`),
+/// where dense city streaming holds ~1.6–1.9 GiB of active BLASes (#3706).
+const BLAS_BUDGET_SHARE_HIGH: u64 = 15;
+/// ...at most on <= 12 GB cards...
 const BLAS_BUDGET_MOST: u64 = 1536 << 20;
+/// ...at most on 16 GB cards (`12_000 MiB <= local < 20_000 MiB`)...
+const BLAS_BUDGET_MOST_16G: u64 = 2240 << 20;
+/// ...at most on 24 GB cards (`20_000 MiB <= local < 28 GiB`)...
+const BLAS_BUDGET_MOST_24G: u64 = 3072 << 20;
 /// ...and at least (before the budget is known too).
 const BLAS_BUDGET_LEAST: u64 = 256 << 20;
 /// Past the budget, BLASes go until live is this share (percent) of it.
@@ -1289,23 +1302,35 @@ const BUDGET_LOOK_FRAMES: u64 = 300;
 const BLAS_BUDGET_MOST_BIG: u64 = 4096 << 20;
 /// See [`BLAS_BUDGET_MOST_BIG`].
 const BLAS_BUDGET_BIG_CARD: u64 = 28 << 30;
+const BLAS_BUDGET_24G_CARD: u64 = 20_000 << 20;
+const BLAS_BUDGET_16G_CARD: u64 = 12_000 << 20;
 
 /// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
-/// `VICTORY_HW_RT_BLAS_BUDGET_MB` sets it outright.
+/// `VICTORY_HW_RT_BLAS_BUDGET_MB` (or `VICTORY_HW_RT_BLAS_MB`) sets it outright.
 fn blas_budget(local: u64) -> u64 {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_HW_RT_BLAS_BUDGET_MB")
             .ok()
+            .or_else(|| std::env::var("VICTORY_HW_RT_BLAS_MB").ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
             .map(|mb| mb << 20)
     });
     asked.unwrap_or_else(|| blas_budget_for(local))
 }
 
 fn blas_budget_for(local: u64) -> u64 {
-    let most = if local >= BLAS_BUDGET_BIG_CARD { BLAS_BUDGET_MOST_BIG } else { BLAS_BUDGET_MOST };
-    (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, most)
+    let (share, most) = if local >= BLAS_BUDGET_BIG_CARD {
+        (BLAS_BUDGET_SHARE_HIGH, BLAS_BUDGET_MOST_BIG)
+    } else if local >= BLAS_BUDGET_24G_CARD {
+        (BLAS_BUDGET_SHARE_HIGH, BLAS_BUDGET_MOST_24G)
+    } else if local >= BLAS_BUDGET_16G_CARD {
+        (BLAS_BUDGET_SHARE_HIGH, BLAS_BUDGET_MOST_16G)
+    } else {
+        (BLAS_BUDGET_SHARE, BLAS_BUDGET_MOST)
+    };
+    (local / 100 * share).clamp(BLAS_BUDGET_LEAST, most)
 }
 
 /// Extra local VRAM held alongside [`blas_budget`] for Hardware RT scratch,
@@ -1892,9 +1917,21 @@ fn table_entries(cap: u32, live: &[(u64, u64)], waiting: &std::collections::Hash
         }
     }
     if !waiting.is_empty() {
-        let known: std::collections::HashSet<u64> = live.iter().map(|&(k, _)| k).collect();
+        let already_in = |entries: &[[u64; 2]], key: u64| -> bool {
+            let slot = (hash_u64(key) as usize) & mask;
+            for step in 0..64 {
+                let k = entries[(slot + step) & mask][0];
+                if k == 0 {
+                    return false;
+                }
+                if k == key {
+                    return true;
+                }
+            }
+            false
+        };
         for &key in waiting {
-            if key != 0 && !known.contains(&key) {
+            if key != 0 && !already_in(&entries, key) {
                 put(&mut entries, key, 0);
             }
         }
@@ -2152,11 +2189,62 @@ struct ReadyBlas<'a> {
     postbuild: &'a [(u64, u32)],
 }
 
+/// Reference-counted wrapper for pooled committed `RAYTRACING_ACCELERATION_STRUCTURE`
+/// buffers (`AsKind::Tlas` and committed `AsKind::Blas`). Shared across `HostAs`,
+/// `Shown`, `ShownTlas`, and `BlasRefs` so the underlying `ID3D12Resource` only
+/// returns to `HwRtManager::as_pool` after the very last holder drops AND
+/// `retire_sync` waits past every in-flight GPU submission (`bury_lag`).
+struct PooledAsBuffer {
+    buffer: ID3D12Resource,
+    bucket: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PooledAsBuffer {}
+// SAFETY: as above.
+unsafe impl Sync for PooledAsBuffer {}
+
+struct ReturnPooledAs {
+    buffer: Option<ID3D12Resource>,
+    bucket: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for ReturnPooledAs {}
+
+impl Drop for ReturnPooledAs {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        if references(&buffer) != 1 {
+            retire_resource(buffer);
+            return;
+        }
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtLeaseSpare);
+        let over = match manager_if_ready() {
+            Some(mgr) => mgr.as_pool.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
+            None => Some(buffer),
+        };
+        if let Some(buffer) = over {
+            retire_resource(buffer);
+        }
+    }
+}
+
+impl Drop for PooledAsBuffer {
+    fn drop(&mut self) {
+        retire_sync(ReturnPooledAs {
+            buffer: Some(self.buffer.clone()),
+            bucket: self.bucket,
+        });
+    }
+}
+
 impl HostAs {
     fn shown(&self) -> Shown {
         Shown {
             gpu_va: self.gpu_va,
             buffer: self.buffer.clone(),
+            pooled: self.pooled.clone(),
             memory: self.memory.clone(),
         }
     }
@@ -2165,6 +2253,7 @@ impl HostAs {
 struct HostAs {
     kind: AsKind,
     buffer: ID3D12Resource,
+    pooled: Option<Arc<PooledAsBuffer>>,
     gpu_va: u64,
     size: u64,
     allow_update: bool,
@@ -2200,12 +2289,19 @@ impl Drop for HostAs {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions; a BLAS's
         // bytes are counted freed then too.
-        match self.memory.take() {
-            Some(memory) => retire((self.buffer.clone(), memory)),
-            None => retire_resource(self.buffer.clone()),
+        if let Some(pooled) = self.pooled.take() {
+            match self.memory.take() {
+                Some(memory) => retire_sync((pooled, memory)),
+                None => drop(pooled),
+            }
+        } else {
+            match self.memory.take() {
+                Some(memory) => retire((self.buffer.clone(), memory)),
+                None => retire_resource(self.buffer.clone()),
+            }
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            retire(refs);
+            retire_sync(refs);
         }
     }
 }
@@ -2392,6 +2488,7 @@ impl Drop for DecodedIb {
 struct Shown {
     gpu_va: u64,
     buffer: ID3D12Resource,
+    pooled: Option<Arc<PooledAsBuffer>>,
     memory: Option<Arc<BlasMemory>>,
 }
 
@@ -2405,6 +2502,8 @@ unsafe impl Sync for Shown {}
 struct ShownTlas {
     gpu_va: u64,
     buffer: ID3D12Resource,
+    #[allow(dead_code)]
+    pooled: Option<Arc<PooledAsBuffer>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2436,8 +2535,15 @@ struct HwRtManager {
     copy_vb_pso: ID3D12PipelineState,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a geometry that
     /// cannot be given is built from, inactive, in its place.
+    #[allow(dead_code)]
     inactive: ID3D12Resource,
+    inactive_gpu_va: u64,
+    stats_buf: ID3D12Resource,
+    stats_gpu_va: u64,
     leases: Mutex<LeasePool<ID3D12Resource>>,
+    /// Size-bucketed pool of retired committed `RAYTRACING_ACCELERATION_STRUCTURE`
+    /// buffers (`VICTORY_HW_RT_AS_POOL`, default on) for TLAS and dynamic BLAS reuse.
+    as_pool: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
     /// Bottom structures whose build list has been submitted ([`HostList::at_submit`]),
@@ -3179,12 +3285,14 @@ fn refit_committed() -> bool {
 
 /// A BLAS buffer of `bytes`: placed in a shared heap when it fits one and
 /// the switch is on, unless it is `refittable` and [`refit_committed`] is on;
-/// else committed ([`create_default_buffer`]).
+/// else taken from `as_pool` or committed ([`create_default_buffer`]), returning
+/// `(buffer, Some(bucket))` when pooled.
 fn create_blas_buffer(
     device: &ID3D12Device,
+    as_pool: &Mutex<LeasePool<ID3D12Resource>>,
     bytes: u64,
     refittable: bool,
-) -> windows::core::Result<ID3D12Resource> {
+) -> windows::core::Result<(ID3D12Resource, Option<u64>)> {
     let started = std::time::Instant::now();
     let width = bytes.max(256).next_multiple_of(256);
     let placed = if width <= BLAS_HEAP_LARGEST
@@ -3198,16 +3306,31 @@ fn create_blas_buffer(
     let res = match placed {
         Some(res) => {
             BLAS_HEAP_STATS[0].fetch_add(1, Ordering::Relaxed);
-            Ok(res)
+            Ok((res, None))
         }
         None => {
             BLAS_HEAP_STATS[1].fetch_add(1, Ordering::Relaxed);
-            create_default_buffer(
-                device,
-                width,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            )
+            if crate::toggled!("VICTORY_HW_RT_AS_POOL") {
+                let bucket = LeasePool::<ID3D12Resource>::bucket(width);
+                if let Some(reused) = as_pool.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+                    return Ok((reused, Some(bucket)));
+                }
+                create_default_buffer(
+                    device,
+                    bucket,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .map(|r| (r, Some(bucket)))
+            } else {
+                create_default_buffer(
+                    device,
+                    width,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .map(|r| (r, None))
+            }
         }
     };
     BLAS_HEAP_STATS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3536,6 +3659,12 @@ impl HwRtManager {
             "hardware DXR 1.1 RT manager initialized (VICTORY_HW_RT=1)"
         );
 
+        // SAFETY: live immutable resources created above.
+        let inactive_gpu_va = unsafe { inactive.GetGPUVirtualAddress() };
+        // SAFETY: live immutable resource created above.
+        let stats_gpu_va = unsafe { stats.GetGPUVirtualAddress() };
+        let stats_buf = stats.clone();
+
         Ok(HwRtManager {
             device: device.clone(),
             device5,
@@ -3545,7 +3674,11 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             inactive,
+            inactive_gpu_va,
+            stats_buf,
+            stats_gpu_va,
             leases: Mutex::new(LeasePool::new()),
+            as_pool: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
             shown: RwLock::new(HashMap::new()),
@@ -3631,6 +3764,7 @@ impl HwRtManager {
         Ok(Arc::new(HostAs {
             kind: AsKind::Tlas,
             buffer,
+            pooled: None,
             gpu_va,
             size,
             allow_update: false,
@@ -3835,8 +3969,7 @@ impl HwRtManager {
     /// or box), so the geometries after it keep their `GeometryIndex`.
     fn inactive_geometry(&self, triangles: bool, flags: u32) -> D3D12_RAYTRACING_GEOMETRY_DESC {
         SANITY[2].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: live resource.
-        let at = unsafe { self.inactive.GetGPUVirtualAddress() };
+        let at = self.inactive_gpu_va;
         if triangles {
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -3911,8 +4044,21 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = if kind == AsKind::Blas {
-            create_blas_buffer(&self.device, alloc_size, allow_update)
+        let (buffer, pooled_bucket) = if kind == AsKind::Blas {
+            create_blas_buffer(&self.device, &self.as_pool, alloc_size, allow_update)
+        } else if crate::toggled!("VICTORY_HW_RT_AS_POOL") {
+            let bucket = LeasePool::<ID3D12Resource>::bucket(alloc_size);
+            if let Some(reused) = self.as_pool.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+                Ok((reused, Some(bucket)))
+            } else {
+                create_default_buffer(
+                    &self.device,
+                    bucket,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .map(|r| (r, Some(bucket)))
+            }
         } else {
             create_default_buffer(
                 &self.device,
@@ -3920,16 +4066,21 @@ impl HwRtManager {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             )
+            .map(|r| (r, None))
         }
         .ok()?;
         crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
         crate::host::name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let pooled = pooled_bucket.map(|bucket| {
+            Arc::new(PooledAsBuffer { buffer: buffer.clone(), bucket })
+        });
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
             buffer,
+            pooled,
             gpu_va,
             size: alloc_size,
             allow_update,
@@ -3985,8 +4136,8 @@ impl HwRtManager {
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
             let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::new();
-            let mut entries_of = Vec::new();
+            let mut live = Vec::with_capacity(map.len());
+            let mut entries_of = Vec::with_capacity(map.len());
             for (&c_va, entry) in map.iter() {
                 if c_va != 0 {
                     live.push((c_va, entry.gpu_va));
@@ -3995,9 +4146,13 @@ impl HwRtManager {
             }
             let (entries, named) = table_entries(cap, &live, &waiting);
             let mut held = Vec::with_capacity(named.len());
+            let mut pooled = Vec::with_capacity(named.len());
             let mut memory = Vec::with_capacity(named.len());
             for i in named {
                 held.push(entries_of[i].buffer.clone());
+                if let Some(p) = &entries_of[i].pooled {
+                    pooled.push(p.clone());
+                }
                 if let Some(m) = &entries_of[i].memory {
                     memory.push(m.clone());
                 }
@@ -4010,8 +4165,8 @@ impl HwRtManager {
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
             // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots })) {
-                retire(old);
+            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, pooled, memory, slots })) {
+                retire_sync(old);
             }
         }
         // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
@@ -4045,7 +4200,7 @@ impl HwRtManager {
                 mgr.as_map_version.fetch_add(1, Ordering::Release);
             }
             if !old.is_empty() {
-                retire(old);
+                retire_sync(old);
             }
         });
     }
@@ -4064,7 +4219,7 @@ impl HwRtManager {
             drop(shown);
             mgr.as_map_version.fetch_add(1, Ordering::Release);
             if let Some(old) = old {
-                retire(old);
+                retire_sync(old);
             }
         });
     }
@@ -4075,6 +4230,7 @@ impl HwRtManager {
         let shown = ShownTlas {
             gpu_va: dest_as.gpu_va,
             buffer: dest_as.buffer.clone(),
+            pooled: dest_as.pooled.clone(),
         };
         list.at_submit(move || {
             let Some(mgr) = manager() else { return };
@@ -4087,7 +4243,11 @@ impl HwRtManager {
             };
             crate::descriptor::refresh_tlas_views(console_va, shown.gpu_va, &shown.buffer);
             if let Some(old) = old {
-                retire_resource(old.buffer);
+                if old.pooled.is_some() {
+                    retire_sync(old);
+                } else {
+                    retire_resource(old.buffer);
+                }
             }
         });
     }
@@ -4109,7 +4269,11 @@ impl HwRtManager {
             };
             crate::descriptor::refresh_tlas_views(dest, new.gpu_va, &new.buffer);
             if let Some(old) = old {
-                retire_resource(old.buffer);
+                if old.pooled.is_some() {
+                    retire_sync(old);
+                } else {
+                    retire_resource(old.buffer);
+                }
             }
         });
     }
@@ -4121,14 +4285,18 @@ impl HwRtManager {
         drop(shown);
         let removed = !old.is_empty();
         if removed {
-            retire(old);
+            retire_sync(old);
         }
         let mut shown_tlas = self.shown_tlas.write().unwrap_or_else(|e| e.into_inner());
         let tlas_keys: Vec<u64> = shown_tlas.keys().copied().filter(|&k| gone(k)).collect();
         let old_tlas: Vec<ShownTlas> = tlas_keys.iter().filter_map(|k| shown_tlas.remove(k)).collect();
         drop(shown_tlas);
         for item in old_tlas {
-            retire_resource(item.buffer);
+            if item.pooled.is_some() {
+                retire_sync(item);
+            } else {
+                retire_resource(item.buffer);
+            }
         }
         removed
     }
@@ -5412,7 +5580,7 @@ impl HwRtManager {
                         }
                     };
                     if let Some(old) = old {
-                        retire(old);
+                        retire_sync(old);
                     }
                     STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }) else {
@@ -5423,11 +5591,7 @@ impl HwRtManager {
                 list.keep(&readback);
                 list.hold(Box::new(Feedback { stamp, cap, readback: Some(readback.clone()), bucket: rb_bucket, table: given }));
 
-                let stats_buf = {
-                    let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    list.keep(&pool.stats);
-                    pool.stats.clone()
-                };
+                list.keep(&self.stats_buf);
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
@@ -5458,7 +5622,7 @@ impl HwRtManager {
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
-                    list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+                    list4.SetComputeRootUnorderedAccessView(4, self.stats_gpu_va);
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
                     list4.ResourceBarrier(&[
@@ -6716,9 +6880,11 @@ mod tests {
     #[test]
     fn the_budget_is_a_tenth_of_the_cards_capped_by_its_size() {
         assert_eq!(blas_budget_for(0), 256 << 20, "unknown: the least");
-        assert_eq!(blas_budget_for(10_000 << 20), 1000 << 20);
-        assert_eq!(blas_budget_for(22_000 << 20), 1536 << 20, "RTX 4090: capped");
-        assert_eq!(blas_budget_for(30_500 << 20), 3050 << 20, "RTX 5090: a tenth");
+        assert_eq!(blas_budget_for(10_000 << 20), 1000 << 20, "<= 12 GB: 10%");
+        assert_eq!(blas_budget_for(14_090 << 20), (14_090u64 << 20) / 100 * 15, "16 GB: 15%");
+        assert_eq!(blas_budget_for(16_000 << 20), 2240 << 20, "16 GB: capped at 2240 MiB");
+        assert_eq!(blas_budget_for(22_000 << 20), 3072 << 20, "24 GB: capped at 3072 MiB");
+        assert_eq!(blas_budget_for(30_500 << 20), 4096 << 20, "32 GB: 15% capped at 4096 MiB");
         assert_eq!(blas_budget_for(64_000 << 20), 4096 << 20, "larger: capped higher");
     }
 

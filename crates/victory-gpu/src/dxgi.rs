@@ -303,7 +303,21 @@ const DEFAULT_DISPLAY_FORMAT: u32 = 28;
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
+static OVERRIDE_DISPLAY_MODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Overrides the display mode reported to the title (e.g. for native ultrawide outputs).
+pub fn set_display_mode((w, h): (u32, u32)) {
+    OVERRIDE_DISPLAY_MODE.store(
+        u64::from(w) | (u64::from(h) << 32),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
 fn display_size() -> (u32, u32) {
+    let ovr = OVERRIDE_DISPLAY_MODE.load(std::sync::atomic::Ordering::Acquire);
+    if ovr != 0 {
+        return (ovr as u32, (ovr >> 32) as u32);
+    }
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {

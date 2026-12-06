@@ -109,15 +109,16 @@ const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
 const FORCE_MFG: &str = "VICTORY_FORCE_MFG_RTX40";
+const PERF_PRESET: &str = "VICTORY_PERF_PRESET";
 const ABOUT_FORCE_MFG: [&str; 3] = [
-    "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD).",
-    "NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X.",
+    "RTX 40: LEGACY 3X FRAME GEN FLAG (PREFER MFG UNLOCKER ABOVE",
+    "FOR BUILT-IN IN-PROCESS 2X-6X MULTI-FRAME GEN ON RTX 40).",
     "IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.",
 ];
 const ABOUT_MFG: [&str; 3] = [
-    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
-    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+    "RTX 40: BUILT-IN IN-PROCESS 2X-6X DLSS MULTI-FRAME GEN",
+    "(PATCHES LOADED DLSS-G IN MEMORY, NO EXTERNAL DLLS NEEDED).",
+    "TURN ON, SAVE AND RESTART, THEN PICK 3X-6X ABOVE.",
 ];
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const FSR: &str = "VICTORY_MENU_FSR";
@@ -172,11 +173,11 @@ const CVV: &str = "VICTORY_CVV";
 const NV_HEAP: &str = "VICTORY_MENU_NV_HEAP";
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS";
-const BINDS_HELP: &str = "UP/DOWN PICK   ENTER, THEN A KEY OR MOUSE BUTTON";
+const BINDS_HELP: &str = "UP/DOWN PICK   ENTER: BIND KEY   DEL: UNBIND";
 const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
 const ABOUT_BINDS: [&str; 3] = [
-    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
+    "PRESS ANY KEY OR MOUSE BUTTON TO BIND, OR DELETE TO CLEAR.",
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
@@ -238,9 +239,15 @@ fn label_of(item: &Item) -> &'static str {
 
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
+const DEFAULT_ON_OFF: &[(&str, &str)] = &[("", "ON (DEFAULT)"), ("0", "OFF")];
 /// Screen effects: the game's own (ON) unless its `VICTORY_NO_*` switch is `1`.
 const EFFECT: &[(&str, &str)] = &[("", "ON"), ("1", "OFF")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
+const GAME_BOOL_ON_OFF: &[(&str, &str)] = &[("", "GAME DEFAULT"), ("1", "ON"), ("0", "OFF")];
+const GAME_BOOL_OFF_ON: &[(&str, &str)] = &[("", "GAME DEFAULT"), ("0", "OFF"), ("1", "ON")];
+const GAME_QUALITY_4: &[(&str, &str)] = &[("", "GAME DEFAULT"), ("0", "LOW"), ("1", "MEDIUM"), ("2", "HIGH"), ("3", "ULTRA")];
+const GAME_QUALITY_3: &[(&str, &str)] = &[("", "GAME DEFAULT"), ("0", "LOW"), ("1", "MEDIUM"), ("2", "HIGH")];
+const GAME_OFF_LOW_HIGH: &[(&str, &str)] = &[("", "GAME DEFAULT"), ("0", "OFF"), ("1", "LOW"), ("2", "HIGH")];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
     "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
@@ -254,6 +261,7 @@ const ABOUT_EXPOSURE: [&str; 3] = [
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    // --- DISPLAY & FRAME GENERATION ---
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FSR", label: "FSR", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("native", "NATIVE AA"), ("off", "OFF")], live: false },
@@ -261,32 +269,74 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3"), ("fsr4", "FSR 4"), ("mvfg", "MVFG (ANY GPU)"), ("ditto", "DITTOSR (DLL)")], live: false },
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: "VICTORY_FRAMEGEN_HUDLESS", label: "FRAME GEN HUDLESS UI", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_FG_PACE_MADE", label: "FRAME GEN CADENCE PACER", values: &[("", "AUTO"), ("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_FG_LIMIT_FPS", label: "FRAME GEN FPS LIMIT", values: &[("", "AUTO"), ("0", "UNCAPPED"), ("60", "60"), ("90", "90"), ("120", "120"), ("144", "144"), ("165", "165"), ("240", "240")], live: false },
+    Item { var: MFG, label: "MFG UNLOCKER (RTX 40 6X)", values: UNSET_ON, live: false },
+    Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (LEGACY)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("240", "240"), ("165", "165"), ("144", "144"), ("120", "120"), ("90", "90"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: "VICTORY_GAME_SYNC_INTERVAL", label: "GAME VSYNC INTERVAL", values: &[("", "GAME DEFAULT"), ("0", "OFF"), ("1", "FULL RATE"), ("2", "HALF RATE")], live: true },
     Item { var: REFLEX, label: "NVIDIA REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
+    Item { var: "VICTORY_REFLEX_SLEEP", label: "REFLEX FRAME SLEEP", values: DEFAULT_ON_OFF, live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: HUD_SIDE, label: "FPS AND STATS POSITION", values: &[("left", "TOP LEFT"), ("right", "TOP RIGHT")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
-    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
-    Item { var: FIRST_PERSON, label: "FIRST PERSON VIEW (F5)", values: UNSET_ON, live: true },
-    Item { var: "VICTORY_KEY_STICK_MENU", label: "MAP KEY SPEED", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "0.5 (DEFAULT)"), ("0.75", "0.75"), ("1", "1 (FULL)")], live: true },
-    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_UI_PCT", label: "MENU UI SCALE", values: &[("", "AUTO"), ("85", "85%"), ("100", "100%"), ("115", "115%"), ("130", "130%"), ("150", "150%"), ("175", "175%"), ("200", "200%")], live: true },
+    Item { var: "VICTORY_MENU_OPACITY", label: "MENU BACKDROP TINT", values: &[("", "OBSIDIAN (DEFAULT)"), ("100", "SOLID OLED"), ("85", "SOFT PLUM"), ("75", "MIDNIGHT")], live: true },
+    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: &[("", "OFF (WINDOWED)"), ("1", "BORDERLESS FIT"), ("stretch", "BORDERLESS STRETCH")], live: false },
+    Item { var: "VICTORY_FULLSCREEN_BARS", label: "ULTRAWIDE BLACK BARS", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_TEARING", label: "ALLOW TEARING (VRR / LOW LAG)", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_DARK_TITLE", label: "DARK WINDOW TITLE BAR", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_KEEP_AWAKE", label: "KEEP SCREEN AWAKE", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_HDR", label: "HDR10 OUTPUT (PQ / BT.2020)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_HDR_MAX_NITS", label: "HDR PEAK BRIGHTNESS", values: &[("", "AUTO (DISPLAY)"), ("400", "400 NITS"), ("600", "600 NITS"), ("800", "800 NITS"), ("1000", "1000 NITS"), ("1400", "1400 NITS"), ("2000", "2000 NITS"), ("4000", "4000 NITS")], live: false },
+    Item { var: "VICTORY_HDR_PAPER_WHITE", label: "HDR UI PAPER WHITE", values: &[("", "150 NITS (DEFAULT)"), ("80", "80 NITS"), ("100", "100 NITS"), ("120", "120 NITS"), ("200", "200 NITS"), ("250", "250 NITS"), ("300", "300 NITS"), ("400", "400 NITS")], live: true },
+    Item { var: "VICTORY_HUD_PLACEMENT", label: "ULTRAWIDE HUD PLACEMENT", values: &[("", "CENTERED 16:9"), ("edges", "SCREEN EDGES")], live: true },
+    Item { var: "VICTORY_HUD_SCALE", label: "GAME HUD SCALE", values: &[("", "100% (DEFAULT)"), ("0.75", "75%"), ("0.85", "85%"), ("1.15", "115%"), ("1.25", "125%")], live: true },
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("3440", "3440X1440 (ULTRAWIDE)"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("3440", "3440X1440 (21:9)"), ("5120", "5120X1440 (32:9)"), ("wide", "AUTO ULTRAWIDE"), ("1080", "1920X1080"), ("936", "1664X936"), ("720", "1280X720"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
-    // Series S's picture above 1920x1080 (VICTORY_NATIVE_1440P, VICTORY_NATIVE_SIZE): needs DLSS.
     Item { var: S_OUT, label: "PICTURE SIZE", values: &[("", "1920X1080 (THE GAME)"), ("1440", "2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    // Sharpening of the DLSS picture (crate::sharpen); nothing without DLSS.
     Item { var: SHARPEN, label: "SHARPEN AMOUNT", values: &[("0", "OFF"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.35", "0.35"), ("0.4", "0.4"), ("0.45", "0.45"), ("0.5", "0.5"), ("0.55", "0.55"), ("0.6", "0.6"), ("0.65", "0.65"), ("0.7", "0.7"), ("0.75", "0.75"), ("0.8", "0.8"), ("0.85", "0.85"), ("0.9", "0.9"), ("0.95", "0.95"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2", "2.0 (MAX)")], live: true },
     Item { var: SHARPENER, label: "SHARPENER", values: &[("", "NIS"), ("cas", "CAS")], live: true },
+
+    // --- CONTROLS & CONTROLLERS ---
+    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
+    Item { var: "VICTORY_PROMPTS", label: "BUTTON PROMPTS", values: &[("", "AUTO"), ("xbox", "XBOX"), ("ps", "PLAYSTATION"), ("kb", "KEYBOARD")], live: false },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE (F9)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_NATIVE_MOUSE", label: "NATIVE 1:1 MOUSE AIM", values: DEFAULT_ON_OFF, live: false },
+    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "VICTORY_KEYBOARD_DRIVING", label: "KEYBOARD DRIVING HELPERS", values: DEFAULT_ON_OFF, live: true },
+    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER (F8)", values: &[("", "OFF"), ("auto", "AUTO (1.5S DELAY)"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_LMB_MELEE", label: "LEFT CLICK MELEE (UNARMED)", values: UNSET_ON, live: true },
+    Item { var: FIRST_PERSON, label: "FIRST PERSON VIEW (F5)", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_MOUSE_SENS", label: "NATIVE MOUSE SENSITIVITY", values: &[("", "0.0015 (DEFAULT)"), ("0.0005", "0.0005"), ("0.0008", "0.0008"), ("0.001", "0.001"), ("0.002", "0.002"), ("0.003", "0.003"), ("0.0045", "0.0045"), ("0.006", "0.006")], live: true },
+    Item { var: "VICTORY_ADS_SENS", label: "AIM (ADS) SENSITIVITY SCALE", values: &[("", "1.0X (DEFAULT)"), ("0.4", "0.4X"), ("0.5", "0.5X"), ("0.6", "0.6X"), ("0.7", "0.7X"), ("0.8", "0.8X"), ("0.9", "0.9X"), ("1.25", "1.25X"), ("1.5", "1.5X")], live: true },
+    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "INVERT MOUSE LOOK Y", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_WALK_SCALE", label: "WALK KEY STICK SPEED", values: &[("", "0.40 (DEFAULT)"), ("0.25", "0.25 (SLOW)"), ("0.55", "0.55"), ("0.7", "0.70 (BRISK)")], live: true },
+    Item { var: "VICTORY_MENU_MOUSE", label: "MOUSE IN GAME MENUS & MAP", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_WHEEL_SENS", label: "RADIAL WHEEL SENSITIVITY", values: &[("", "0.008 (DEFAULT)"), ("0.004", "0.004"), ("0.012", "0.012"), ("0.016", "0.016")], live: true },
+    Item { var: "VICTORY_WHEEL_SCROLL_INVERT", label: "INVERT WHEEL SCROLL", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_MAP_DRAG_SENS", label: "MAP DRAG SENSITIVITY", values: &[("", "2.5 (DEFAULT)"), ("1.0", "1.0"), ("1.75", "1.75"), ("3.5", "3.5"), ("5.0", "5.0")], live: true },
+    Item { var: "VICTORY_MAP_DRAG_INVERT", label: "INVERT MAP DRAG", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_KEY_STICK_MENU", label: "MAP KEY SPEED", values: &[("0.25", "0.25"), ("0.4", "0.4"), ("", "0.5 (DEFAULT)"), ("0.75", "0.75"), ("1", "1 (FULL)")], live: true },
+    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD (NO IME)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_DUALSENSE", label: "DUALSENSE HID READER", values: &[("", "AUTO"), ("1", "ALONGSIDE XINPUT"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_DS_TRIGGERS", label: "DUALSENSE ADAPTIVE TRIGGERS", values: &[("", "OFF"), ("subtle", "SUBTLE"), ("medium", "MEDIUM"), ("1", "FULL"), ("3", "PRESET DEMO")], live: true },
+    Item { var: "VICTORY_DS_LIGHTBAR", label: "DUALSENSE LIGHTBAR COLOUR", values: &[("", "DEFAULT"), ("vice", "VICE PINK"), ("cyan", "NEON CYAN"), ("amber", "AMBER"), ("red", "RED"), ("green", "MINT GREEN"), ("purple", "PURPLE"), ("white", "WHITE"), ("off", "OFF")], live: true },
+    Item { var: "VICTORY_GENERIC_PADS", label: "GENERIC HID GAMEPADS", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_MENU_PAD", label: "CONTROLLER F1 MENU ACCESS", values: &[("", "OFF"), ("menu", "WHILE OPEN ONLY"), ("1", "L3 + R3 & OPEN")], live: false },
+
+    // --- VISUALS & LIVE GAME GRAPHICS ---
+    Item { var: PERF_PRESET, label: "FAST CITY PERFORMANCE PRESET", values: &[("", "OFF"), ("1", "ON (REVERSIBLE)")], live: true },
+    Item { var: "VICTORY_TEXTURE_DROP", label: "STREAMED TEXTURE MIP DROP", values: &[("", "FULL QUALITY"), ("1", "-1 MIP (FAST)"), ("2", "-2 MIPS (LOW VRAM)")], live: true },
+    Item { var: "VICTORY_TEXTURE_MAX", label: "MAX TEXTURE SIZE (TEXELS)", values: &[("", "UNLIMITED"), ("4096", "4096"), ("2048", "2048"), ("1024", "1024")], live: false },
+    Item { var: "VICTORY_KEEP_GAME_TAA", label: "KEEP GAME TAA WITH DLSS/FSR", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_FSR_AUTO_EXPOSURE", label: "FSR AUTO-EXPOSURE", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_FSR_PRE_EXPOSURE", label: "FSR PRE-EXPOSURE OVERRIDE", values: &[("", "GAME DEFAULT"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0"), ("1.5", "1.5"), ("2.0", "2.0")], live: true },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_EXPOSURE", label: "EXPOSURE", values: &[("-1", "-1 EV"), ("-0.5", "-0.5 EV"), ("0", "0 (OFF)"), ("0.5", "+0.5 EV"), ("1", "+1 EV")], live: true },
@@ -294,16 +344,69 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: RT, label: "RAY TRACING", values: &[("off", "OFF"), ("software", "SOFTWARE"), ("hardware", "HARDWARE")], live: false },
-    Item { var: NV_HEAP, label: "NVIDIA SHADER HEAP", values: &[("", "")], live: false },
-    Item { var: CVV, label: "NVAPI CPU-VISIBLE VRAM", values: UNSET_ON, live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
-    // Screen effects: read at startup (`shader_cache`, `victory_loader::vi_patch`).
     Item { var: "VICTORY_NO_VIGNETTE", label: "VIGNETTE", values: EFFECT, live: false },
     Item { var: "VICTORY_NO_AIM_VIGNETTE", label: "AIM AND SPEED VIGNETTE", values: EFFECT, live: false },
     Item { var: "VICTORY_NO_SCREEN_GRADIENT", label: "DARK SCREEN EDGES", values: EFFECT, live: false },
     Item { var: "VICTORY_NO_SCREEN_OVERLAY", label: "SCREEN OVERLAY", values: EFFECT, live: false },
     Item { var: "VICTORY_NO_LENS_FLARE", label: "LENS FLARE", values: EFFECT, live: false },
     Item { var: "VICTORY_NO_DOF", label: "DEPTH OF FIELD", values: EFFECT, live: false },
+    Item { var: "VICTORY_SKIP_BINK", label: "SKIP INTRO VIDEOS", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_SKIP_TO_IIS", label: "SKIP TO TITLE SCREEN", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_GAME_TAA", label: "GAME ANTI-ALIASING (TAA)", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_RENDER_SCALE", label: "GAME INTERNAL RENDER SCALE", values: &[("", "GAME DEFAULT"), ("50", "50%"), ("67", "67%"), ("75", "75%"), ("85", "85%"), ("100", "100%")], live: true },
+    Item { var: "VICTORY_GAME_GAMMA", label: "GAME GAMMA", values: &[("", "GAME DEFAULT"), ("18", "1.8"), ("20", "2.0"), ("22", "2.2"), ("24", "2.4")], live: true },
+    Item { var: "VICTORY_GAME_MOTION_BLUR", label: "GAME MOTION BLUR", values: GAME_BOOL_OFF_ON, live: true },
+    Item { var: "VICTORY_GAME_MOTION_BLUR_LIMIT", label: "GAME MOTION BLUR LIMIT", values: &[("", "GAME DEFAULT"), ("0", "0.0 (OFF)"), ("0.5", "0.5"), ("1", "1.0")], live: true },
+    Item { var: "VICTORY_GAME_MOTION_BLUR_SCALE", label: "GAME MOTION BLUR STRENGTH", values: &[("", "GAME DEFAULT"), ("0", "0.0 (OFF)"), ("0.25", "0.25"), ("0.5", "0.5"), ("1", "1.0")], live: true },
+    Item { var: "VICTORY_GAME_SUN_SHADOWS", label: "GAME SUN SHADOWS", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_LOCAL_SHADOWS", label: "GAME LOCAL SHADOWS", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_SOFT_SHADOWS", label: "GAME SOFT SHADOWS", values: &[("", "GAME DEFAULT"), ("0", "SHARP"), ("1", "SOFT"), ("2", "SOFTER"), ("3", "ULTRA")], live: true },
+    Item { var: "VICTORY_GAME_GI", label: "GAME GLOBAL ILLUMINATION", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_LIGHTING", label: "GAME LIGHTING QUALITY", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_REFLECTIONS", label: "GAME REFLECTIONS", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_MIRRORS", label: "GAME MIRROR QUALITY", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_VOLUMETRICS", label: "GAME VOLUMETRIC FOG & CLOUDS", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_WATER", label: "GAME WATER QUALITY", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_WATER_SSR", label: "GAME WATER REFLECTIONS (SSR)", values: GAME_BOOL_ON_OFF, live: true },
+    Item { var: "VICTORY_GAME_PARTICLES", label: "GAME PARTICLES", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_SSS", label: "GAME SUBSURFACE SCATTERING", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_TESSELLATION", label: "GAME TESSELLATION", values: &[("", "GAME DEFAULT"), ("0", "OFF"), ("1", "MEDIUM"), ("2", "HIGH"), ("3", "ULTRA")], live: true },
+    Item { var: "VICTORY_GAME_SSRO_SAMPLES", label: "GAME SCREEN-SPACE SAMPLES", values: GAME_QUALITY_3, live: true },
+    Item { var: "VICTORY_GAME_LOD_SCALE", label: "GAME WORLD LOD DISTANCE", values: &[("", "GAME DEFAULT"), ("0.5", "0.5X (FAST CITY)"), ("0.75", "0.75X"), ("1", "1.0X"), ("1.25", "1.25X"), ("1.5", "1.5X"), ("2", "2.0X")], live: true },
+    Item { var: "VICTORY_GAME_GRASS_LOD", label: "GAME GRASS DENSITY / LOD", values: &[("", "GAME DEFAULT"), ("0.25", "0.25X (FAST)"), ("0.5", "0.5X"), ("0.75", "0.75X"), ("1", "1.0X"), ("1.5", "1.5X"), ("2", "2.0X")], live: true },
+    Item { var: "VICTORY_GAME_SMALL_CULL", label: "GAME SMALL OBJECT CULLING", values: &[("", "GAME DEFAULT"), ("0.5", "0.5X (MORE DETAIL)"), ("0.75", "0.75X"), ("1", "1.0X"), ("1.5", "1.5X (FASTER)"), ("2", "2.0X (FAST CITY)")], live: true },
+    Item { var: "VICTORY_GAME_TREES", label: "GAME TREE QUALITY", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_IMPOSTERS", label: "GAME DISTANT IMPOSTERS", values: GAME_QUALITY_3, live: true },
+    Item { var: "VICTORY_GAME_VEHICLE_LOD", label: "GAME VEHICLE LOD DISTANCE", values: &[("", "GAME DEFAULT"), ("0.5", "0.5X (FAST CITY)"), ("0.75", "0.75X"), ("1", "1.0X"), ("1.5", "1.5X"), ("2", "2.0X")], live: true },
+    Item { var: "VICTORY_GAME_VEHICLE_HD", label: "GAME HD TRAFFIC VEHICLES", values: &[("", "GAME DEFAULT"), ("0", "OFF (FAST CITY)"), ("1", "MEDIUM"), ("2", "HIGH")], live: true },
+    Item { var: "VICTORY_GAME_DECALS", label: "GAME DECAL QUALITY", values: GAME_QUALITY_4, live: true },
+    Item { var: "VICTORY_GAME_DEEP_SURFACE", label: "GAME DEEP SURFACE DETAIL", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_POM", label: "GAME PARALLAX OCCLUSION", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_MIP_BIAS", label: "GAME TEXTURE MIP BIAS", values: &[("", "GAME DEFAULT"), ("-1", "-1.0 (SHARPER)"), ("-0.5", "-0.5"), ("0", "0.0"), ("0.5", "+0.5"), ("1", "+1.0 (FASTER)")], live: true },
+
+    // --- ENGINE, MEMORY & RAY TRACING ---
+    Item { var: NV_HEAP, label: "NVIDIA SHADER HEAP", values: &[("", "")], live: false },
+    Item { var: CVV, label: "NVAPI CPU-VISIBLE VRAM", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_GAME_RT_SUN_SHADOWS", label: "GAME RT SUN SHADOWS", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_RT_LOCAL_SHADOWS", label: "GAME RT LOCAL SHADOWS", values: GAME_OFF_LOW_HIGH, live: true },
+    Item { var: "VICTORY_GAME_RT_MOVING_SHADOWS", label: "GAME RT MOVING SHADOWS", values: GAME_BOOL_OFF_ON, live: true },
+    Item { var: "VICTORY_GAME_BVH_QUALITY", label: "GAME RT BVH QUALITY", values: GAME_QUALITY_3, live: true },
+    Item { var: "VICTORY_GAME_ASYNC_COMPUTE", label: "GAME ASYNC COMPUTE", values: GAME_BOOL_ON_OFF, live: true },
+    Item { var: "VICTORY_GAME_VRS", label: "GAME VARIABLE RATE SHADING", values: GAME_BOOL_ON_OFF, live: true },
+    Item { var: "VICTORY_HW_RT_BLAS_MB", label: "HW RT BLAS VRAM BUDGET (MB)", values: &[("", "AUTO TIER"), ("1536", "1536"), ("2048", "2048"), ("2560", "2560"), ("3072", "3072"), ("4096", "4096")], live: false },
+    Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VRAM BUDGET OVERRIDE (MB)", values: &[("", "AUTO (DXGI)"), ("6144", "6144 (8 GB)"), ("8192", "8192 (10 GB)"), ("10240", "10240 (12 GB)"), ("12288", "12288 (16 GB)"), ("16384", "16384 (20+ GB)"), ("20480", "20480 (24 GB)")], live: false },
+    Item { var: "VICTORY_TEXTURE_SOFT_MB", label: "TEXTURE SOFT CACHE (MB)", values: &[("", "3000 (DEFAULT)"), ("2000", "2000"), ("4000", "4000"), ("6000", "6000"), ("8000", "8000")], live: false },
+    Item { var: "VICTORY_HOST_RAM_FLOOR_MB", label: "FREE SYSTEM RAM FLOOR (MB)", values: &[("", "768 (DEFAULT)"), ("512", "512"), ("1024", "1024"), ("1536", "1536"), ("2048", "2048")], live: false },
+    Item { var: "VICTORY_REAPER_MB", label: "VRAM REAPER BUDGET (MB/FRAME)", values: &[("", "512 (DEFAULT)"), ("192", "192"), ("256", "256"), ("1024", "1024")], live: false },
+    Item { var: "VICTORY_LOW_MEMORY", label: "SYSTEM RAM TRIMMING", values: &[("", "AUTO"), ("1", "AGGRESSIVE (LOW RAM)"), ("0", "KEEP ALL")], live: false },
+    Item { var: "VICTORY_KEEP_GRAPHICS_PIPELINES", label: "KEEP GRAPHICS PIPELINES", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_LIBRARY_KEEP_MB", label: "PIPELINE LIBRARY CAP (MB)", values: &[("", "DEFAULT"), ("1024", "1024"), ("2048", "2048"), ("4096", "4096")], live: false },
+    Item { var: "VICTORY_DSTORAGE_WORKERS", label: "DIRECTSTORAGE WORKERS", values: &[("", "AUTO"), ("2", "2"), ("4", "4"), ("6", "6"), ("8", "8")], live: false },
+    Item { var: "VICTORY_AUDIO_LOCK", label: "LOCK AUDIO HEAP IN RAM", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_AUDIO_MIX_GUARD", label: "AUDIO STREAM-LOCK GUARD", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_TRAINER", label: "EXTERNAL TRAINER PAGE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MODS", label: "LOAD MOD DLLS / ASI", values: DEFAULT_ON_OFF, live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
@@ -316,8 +419,6 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
-    // Unset is on on an AMD card only (`crate::port::on`): OFF stores "0", which is what turns it
-    // off (an empty value, the OFF this row had, left it on on such a card).
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: &[("", "AUTO (ON ON AMD CARDS)"), ("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
@@ -348,11 +449,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         FRAMEGEN => [
             "ADDS FRAMES BETWEEN REAL FRAMES: 2X-6X DLSS (RTX 40/50),",
-            "2X FSR 3/4 (AMD), 2X-4X MVFG (ANY GPU, NO SDK NEEDED),",
+            "2X FSR 3/4 (AMD), 2X-6X MVFG (ANY GPU, NO SDK NEEDED),",
             "OR 2X DITTOSR (EXTERNAL DLL). LIVE ONCE ARMED.",
         ],
         "VICTORY_MENU_FG_TYPE" => [
-            "DLSS (RTX 40/50), FSR 3/4 (AMD), MVFG (2X-4X ON ANY GPU,",
+            "DLSS (RTX 40/50), FSR 3/4 (AMD), MVFG (2X-6X ON ANY GPU,",
             "NO DLLS), OR DITTOSR (2X, DITTOSR\\AMD_FIDELITYFX_DX12.DLL",
             "WITH FRAME_GEN=1 & MENU_KEY=0 IN DITTOSR.INI).",
         ],
@@ -412,9 +513,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "SOMETHING OF ITS OWN ON THE LEFT.",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
-            "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
-            "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
-            "",
+            "OFF: CAMERA STAYS WHERE YOU AIMED IT IN VEHICLES.",
+            "AUTO: HOLDS CAMERA FOR 1.5S AFTER MOUSE MOVE, THEN CENTERS.",
+            "ON: STOCK AUTO-CENTER. ALSO CYCLED LIVE WITH F8.",
         ],
         FIRST_PERSON => [
             "THE GAME'S NATIVE FIRST-PERSON CAMERA (ON FOOT AND IN",
@@ -621,6 +722,286 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "IS SHARPEN AMOUNT. CAS ONLY WORKS ON A PICTURE OF 8-BIT",
             "COLOUR (THE PRESENTED SCENE); ELSE NIS. LIVE, SAVED.",
         ],
+        "VICTORY_FRAMEGEN_HUDLESS" => [
+            "ON: SEPARATES THE SCENE BEFORE THE INTERFACE SO GENERATED",
+            "FRAMES DO NOT WARP HUD TEXT OR MINIMAP EDGES.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_FG_PACE_MADE" => [
+            "PACES SYNTHESIZED FRAMES EVENLY ACROSS EACH RENDERED",
+            "INTERVAL TO PREVENT BURST DELIVERY.",
+            "AUTO: ENABLED WHEN HELPFUL FOR THE ACTIVE BACKEND.",
+        ],
+        "VICTORY_FG_LIMIT_FPS" => [
+            "TARGET DISPLAYED FPS CEILING WHEN FRAME GENERATION IS ON.",
+            "AUTO FOLLOWS BASE WORKLOAD; UNCAPPED LETS IT RUN FREE.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_GAME_SYNC_INTERVAL" => [
+            "OVERRIDES THE ENGINE'S OWN PRESENT SYNC INTERVAL LIVE:",
+            "OFF (0), FULL REFRESH (1), OR HALF REFRESH (2).",
+            "APPLIES IMMEDIATELY IN-GAME.",
+        ],
+        "VICTORY_REFLEX_SLEEP" => [
+            "WHEN ON, CALLS SLREFLEXSLEEP EACH FRAME WHILE REFLEX IS",
+            "ACTIVE. TURN OFF IF DRIVER SLEEP CAPS FPS BELOW REFRESH.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_UI_PCT" => [
+            "SCALES THIS F1 MENU, F2 ADVISOR, AND F3 STATS OVERLAY.",
+            "AUTO SCALES BY DISPLAY HEIGHT. APPLIES IMMEDIATELY.",
+            "",
+        ],
+        "VICTORY_MENU_OPACITY" => [
+            "SETS THE F1 MENU SURFACE TINT: DEFAULT OBSIDIAN, SOLID",
+            "OLED BLACK, SOFT PLUM, OR MIDNIGHT.",
+            "APPLIES IMMEDIATELY.",
+        ],
+        "VICTORY_FULLSCREEN_BARS" => [
+            "ON: MASKS UNUSED PILLARBOX / LETTERBOX MARGINS CLEANLY",
+            "IN BORDERLESS FIT MODE. OFF: LEAVES EDGES UNMASKED.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_TEARING" => [
+            "ON: ENABLES DXGI ALLOW_TEARING FOR VRR / G-SYNC / FREESYNC",
+            "AND LOWEST INPUT LATENCY. OFF: ENFORCES VSYNC.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_DARK_TITLE" => [
+            "ON: USES WINDOWS DARK MODE CHROME ON THE WINDOW BORDER.",
+            "APPLIES AT THE NEXT START.",
+            "",
+        ],
+        "VICTORY_KEEP_AWAKE" => [
+            "ON: PREVENTS WINDOWS FROM DIMMING THE DISPLAY OR SLEEPING",
+            "DURING CUTSCENES AND GAMEPAD PLAY.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_HDR" => [
+            "ENABLES NATIVE HDR10 OUTPUT (ST.2084 PQ / BT.2020) ON",
+            "WINDOWS HDR DISPLAYS WITH PAPER-WHITE UI COMPOSITION.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_HDR_MAX_NITS" => [
+            "PEAK LUMINANCE REPORTED TO THE GAME'S HDR TONEMAPPER.",
+            "AUTO QUERIES YOUR MONITOR'S DXGI HDR METADATA.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_HDR_PAPER_WHITE" => [
+            "BRIGHTNESS IN NITS OF THE GAME INTERFACE AND OVERLAYS",
+            "WHEN HDR10 IS ON (150 NITS DEFAULT).",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_HUD_PLACEMENT" => [
+            "ON ULTRAWIDE DISPLAYS: CENTERED KEEPS THE HUD IN A 16:9",
+            "SAFE ZONE; SCREEN EDGES PINS ELEMENTS TO OUTER CORNERS.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_HUD_SCALE" => [
+            "SCALES THE GAME'S HUD ELEMENTS AROUND THEIR ANCHORS.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+            "",
+        ],
+        "VICTORY_PROMPTS" => [
+            "WHICH CONTROLLER / KEYBOARD ICONS THE GAME DISPLAYS.",
+            "AUTO FOLLOWS ACTIVE DEVICE (XBOX, PLAYSTATION, KEYBOARD).",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_NATIVE_MOUSE" => [
+            "ON: DIRECT 1:1 RADIAN CAMERA AIMING WITHOUT STICK DEADZONE",
+            "OR ACCELERATION CURVES (NEEDS MOUSE AND KEYBOARD ON).",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_KEYBOARD_DRIVING" => [
+            "ENABLES DEDICATED DRIVER-ONLY HORN, RADIO, AND HEADLIGHT",
+            "KEYS WHILE DRIVING A VEHICLE.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_LMB_MELEE" => [
+            "ON: LEFT MOUSE CLICK THROWS PUNCHES / MELEE WHEN ON FOOT",
+            "AND UNARMED, WHILE SHOOTING NORMALLY WHEN ARMED.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_MOUSE_SENS" => [
+            "RAW RADIAN-PER-COUNT SENSITIVITY FOR NATIVE 1:1 MOUSE",
+            "LOOK ([ AND ] ALSO STEP THIS IN-GAME).",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_ADS_SENS" => [
+            "MULTIPLIER APPLIED TO MOUSE LOOK WHILE AIMING DOWN SIGHTS",
+            "WITH A WEAPON (1.0X = SAME AS HIPFIRE).",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_MOUSE_INVERT_Y" => [
+            "INVERTS VERTICAL MOUSE CAMERA PITCH.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+            "",
+        ],
+        "VICTORY_WALK_SCALE" => [
+            "LEFT-STICK DEFLECTION WHEN HOLDING THE WALK KEY ON FOOT",
+            "(0.40 DEFAULT = NATURAL WALKING PACE).",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_MENU_MOUSE" => [
+            "ON: LETS THE MOUSE HOVER, CLICK, DRAG, AND SCROLL INSIDE",
+            "THE PAUSE MENU, PHONE, AND WORLD MAP.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_WHEEL_SENS" => [
+            "MOUSE SENSITIVITY FOR SELECTING SLOTS ON THE WEAPON AND",
+            "RADIO RADIAL WHEELS. APPLIES LIVE.",
+            "",
+        ],
+        "VICTORY_WHEEL_SCROLL_INVERT" => [
+            "INVERTS SCROLL-WHEEL DIRECTION IN RADIAL WHEELS & MENUS.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+            "",
+        ],
+        "VICTORY_MAP_DRAG_SENS" => [
+            "PAN SPEED WHEN DRAGGING THE INTERACTIVE WORLD MAP WITH",
+            "THE MOUSE. APPLIES LIVE WITHOUT RESTARTING.",
+            "",
+        ],
+        "VICTORY_MAP_DRAG_INVERT" => [
+            "INVERTS WORLD MAP MOUSE DRAG DIRECTION.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+            "",
+        ],
+        "VICTORY_DUALSENSE" => [
+            "READS PLAYSTATION DUALSENSE / DUALSHOCK 4 PADS OVER USB",
+            "OR BLUETOOTH HID. ALONGSIDE XINPUT READS BOTH TOGETHER.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_DS_TRIGGERS" => [
+            "ADAPTIVE L2/R2 RESISTANCE AND RECOIL ON DUALSENSE PADS",
+            "DRIVEN BY WEAPONS AND VEHICLES.",
+            "APPLIES LIVE WITHOUT RESTARTING.",
+        ],
+        "VICTORY_DS_LIGHTBAR" => [
+            "CUSTOM LED COLOUR ON DUALSENSE AND DUALSHOCK 4 PADS.",
+            "DEFAULT LETS THE PAD / GAME DECIDE. APPLIES LIVE.",
+            "",
+        ],
+        "VICTORY_GENERIC_PADS" => [
+            "READS DIRECTINPUT / GENERIC USB & BLUETOOTH CONTROLLERS",
+            "NOT LISTED BY XINPUT. APPLIES AT THE NEXT START.",
+            "",
+        ],
+        "VICTORY_MENU_PAD" => [
+            "ALLOWS D-PAD / A / B CONTROLLER NAVIGATION IN THIS MENU,",
+            "AND OPTIONALLY L3 + R3 TO OPEN OR CLOSE IT.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        PERF_PRESET => [
+            "ONE-CLICK CITY FPS BOOST: SETS UPSCALER TO PERFORMANCE",
+            "AND DROPS STREAMED TEXTURES BY 1 MIP LIVE. TURNING IT",
+            "OFF RESTORES YOUR EXACT PREVIOUS CHOICES.",
+        ],
+        "VICTORY_TEXTURE_DROP" => [
+            "DROPS STREAMED WORLD TEXTURES BY 1 OR 2 MIP LEVELS LIVE:",
+            "MAJOR VRAM AND STAGING RELIEF WHEN DRIVING FAST IN CITY.",
+            "APPLIES IMMEDIATELY IN-GAME.",
+        ],
+        "VICTORY_TEXTURE_MAX" => [
+            "CAPS MAXIMUM GPU TEXTURE DIMENSION AT STARTUP TO SAVE",
+            "VRAM ON 8-12 GB CARDS (2048 OR 1024).",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_KEEP_GAME_TAA" => [
+            "BY DEFAULT THE GAME'S BUILT-IN TAA IS BYPASSED WHEN DLSS",
+            "OR PC FSR IS ON TO PREVENT DOUBLE-BLUR AND SAVE GPU TIME.",
+            "ON RE-ENABLES IT LIVE.",
+        ],
+        "VICTORY_FSR_AUTO_EXPOSURE" => [
+            "CONTROLS FIDELITYFX AUTO-EXPOSURE ON PC FSR UPSCALING.",
+            "TURN OFF IF BRIGHT HIGHLIGHTS FLICKER.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_FSR_PRE_EXPOSURE" => [
+            "OVERRIDES THE PRE-EXPOSURE SCALAR PASSED TO PC FSR.",
+            "GAME DEFAULT USES THE ENGINE'S VALUE. APPLIES LIVE.",
+            "",
+        ],
+        "VICTORY_SKIP_BINK" => [
+            "SKIPS STARTUP BINK INTRO VIDEOS FOR FASTER BOOT.",
+            "APPLIES AT THE NEXT START.",
+            "",
+        ],
+        "VICTORY_SKIP_TO_IIS" => [
+            "JUMPS STRAIGHT TO THE INITIAL INTERACTIVE TITLE SCREEN.",
+            "APPLIES AT THE NEXT START.",
+            "",
+        ],
+        "VICTORY_HW_RT_BLAS_MB" => [
+            "CAPS DEVICE-LOCAL VRAM USED BY HARDWARE RAY TRACING BLAS",
+            "GEOMETRY BEFORE SPILLING OLDER STRUCTURES.",
+            "AUTO SCALES BY GPU VRAM TIER. NEXT START.",
+        ],
+        "VICTORY_VRAM_BUDGET_MB" => [
+            "OVERRIDES THE DXGI VIDEO MEMORY BUDGET USED FOR TEXTURE",
+            "AND POOL EVICTION DECISIONS.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_TEXTURE_SOFT_MB" => [
+            "SOFT TARGET IN MB FOR RESIDENT GPU TEXTURE POOLS.",
+            "LOWER TRIMS IDLE TEXTURES SOONER IN DENSE CITY AREAS.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_HOST_RAM_FLOOR_MB" => [
+            "MINIMUM FREE PHYSICAL RAM KEPT BEFORE EXPANDING SHADOW",
+            "AND MIRROR ALLOCATIONS (PREVENTS PAGEFILE THRASHING).",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_REAPER_MB" => [
+            "PER-FRAME DEFERRED D3D12 RESOURCE REAPER BUDGET.",
+            "512 MB/FRAME DRAINS STREAMING CHURN WITHOUT STALLING.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_LOW_MEMORY" => [
+            "CONTROLS WORKING-SET AND UNTOUCHED HEAP TRIMMING.",
+            "AGGRESSIVE HELPS 16-32 GB PCS; KEEP ALL AVOIDS RE-FAULTS.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_KEEP_GRAPHICS_PIPELINES" => [
+            "ON: NEVER EVICTS COMPILED D3D12 GRAPHICS PIPELINE STATES",
+            "DURING LONG DRIVES ACROSS THE MAP.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_LIBRARY_KEEP_MB" => [
+            "MAXIMUM DISK/RAM SIZE FOR CACHED HOST PIPELINE LIBRARIES.",
+            "APPLIES AT THE NEXT START.",
+            "",
+        ],
+        "VICTORY_DSTORAGE_WORKERS" => [
+            "DECOMPRESSION WORKER THREAD COUNT FOR ZLIB AND BCPACK",
+            "ASSET STREAMING WHEN DRIVING FAST.",
+            "AUTO SCALES TO CPU CORES. NEXT START.",
+        ],
+        "VICTORY_AUDIO_LOCK" => [
+            "VIRTUALLOCKS THE APU AUDIO HEAP IN PHYSICAL RAM SO OS",
+            "PAGING NEVER CAUSES AUDIO CRACKLE UNDER HEAVY STREAMING.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_AUDIO_MIX_GUARD" => [
+            "RELEASES STUCK NO-OUTPUT AUDIO STREAM LOCKS SO MIXING",
+            "NEVER STALLS EARLY BOOT OR CUTSCENES.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_TRAINER" => [
+            "EXPOSES THE SHARED CONTROLLER PAGE AT 0X5A524F580000 FOR",
+            "COMPATIBLE EXTERNAL TRAINER TOOLS.",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_MODS" => [
+            "LOADS .DLL AND .ASI MODS FROM MODS\\ BESIDE VICTORY.EXE",
+            "AND %LOCALAPPDATA%\\VICTORY\\MODS AT STARTUP.",
+            "TURN OFF TO DIAGNOSE UNMODDED RUNS.",
+        ],
+        v if v.starts_with("VICTORY_GAME_") => [
+            "LIVE ENGINE GRAPHICS SETTING INJECTED INTO THE GAME'S",
+            "OWN SETTINGSMANAGER BLOCK (GAME DEFAULT LEAVES IT UNCHANGED).",
+            "APPLIES IMMEDIATELY ON THE NEXT FRAME AND SAVES.",
+        ],
         _ => [""; 3],
     }
 }
@@ -720,14 +1101,30 @@ fn item_tab(var: &str) -> MenuTab {
         | FRAMEGEN
         | FG_TYPE
         | "VICTORY_MOVIE_GATE"
+        | "VICTORY_FRAMEGEN_HUDLESS"
+        | "VICTORY_FG_PACE_MADE"
+        | "VICTORY_FG_LIMIT_FPS"
         | MFG
         | FORCE_MFG
         | "VICTORY_MENU_FPS"
+        | "VICTORY_GAME_SYNC_INTERVAL"
         | REFLEX
+        | "VICTORY_REFLEX_SLEEP"
         | "VICTORY_FPS_LINE"
         | HUD_SIDE
         | "VICTORY_PANEL"
+        | "VICTORY_UI_PCT"
+        | "VICTORY_MENU_OPACITY"
         | "VICTORY_FULLSCREEN"
+        | "VICTORY_FULLSCREEN_BARS"
+        | "VICTORY_TEARING"
+        | "VICTORY_DARK_TITLE"
+        | "VICTORY_KEEP_AWAKE"
+        | "VICTORY_HDR"
+        | "VICTORY_HDR_MAX_NITS"
+        | "VICTORY_HDR_PAPER_WHITE"
+        | "VICTORY_HUD_PLACEMENT"
+        | "VICTORY_HUD_SCALE"
         | ADAPTER
         | CONSOLE
         | X_RES
@@ -737,14 +1134,38 @@ fn item_tab(var: &str) -> MenuTab {
         | SHARPEN
         | SHARPENER => MenuTab::Display,
         "VICTORY_CONTROLS"
+        | "VICTORY_PROMPTS"
         | "VICTORY_MOUSE_CAPTURE"
         | "VICTORY_MNK"
+        | "VICTORY_NATIVE_MOUSE"
         | BINDS
+        | "VICTORY_KEYBOARD_DRIVING"
         | "VICTORY_VEHICLE_AUTO_CENTER"
+        | "VICTORY_LMB_MELEE"
         | FIRST_PERSON
+        | "VICTORY_MOUSE_SENS"
+        | "VICTORY_ADS_SENS"
+        | "VICTORY_MOUSE_INVERT_Y"
+        | "VICTORY_WALK_SCALE"
+        | "VICTORY_MENU_MOUSE"
+        | "VICTORY_WHEEL_SENS"
+        | "VICTORY_WHEEL_SCROLL_INVERT"
+        | "VICTORY_MAP_DRAG_SENS"
+        | "VICTORY_MAP_DRAG_INVERT"
         | "VICTORY_KEY_STICK_MENU"
-        | "VICTORY_IME_ENGLISH" => MenuTab::Controls,
-        "VICTORY_AMBIENT"
+        | "VICTORY_IME_ENGLISH"
+        | "VICTORY_DUALSENSE"
+        | "VICTORY_DS_TRIGGERS"
+        | "VICTORY_DS_LIGHTBAR"
+        | "VICTORY_GENERIC_PADS"
+        | "VICTORY_MENU_PAD" => MenuTab::Controls,
+        PERF_PRESET
+        | "VICTORY_TEXTURE_DROP"
+        | "VICTORY_TEXTURE_MAX"
+        | "VICTORY_KEEP_GAME_TAA"
+        | "VICTORY_FSR_AUTO_EXPOSURE"
+        | "VICTORY_FSR_PRE_EXPOSURE"
+        | "VICTORY_AMBIENT"
         | "VICTORY_SHADOW_LIFT"
         | "VICTORY_EXPOSURE"
         | "VICTORY_PROBE_NEUTRAL"
@@ -757,7 +1178,16 @@ fn item_tab(var: &str) -> MenuTab {
         | "VICTORY_NO_SCREEN_GRADIENT"
         | "VICTORY_NO_SCREEN_OVERLAY"
         | "VICTORY_NO_LENS_FLARE"
-        | "VICTORY_NO_DOF" => MenuTab::Visuals,
+        | "VICTORY_NO_DOF"
+        | "VICTORY_SKIP_BINK"
+        | "VICTORY_SKIP_TO_IIS" => MenuTab::Visuals,
+        "VICTORY_GAME_RT_SUN_SHADOWS"
+        | "VICTORY_GAME_RT_LOCAL_SHADOWS"
+        | "VICTORY_GAME_RT_MOVING_SHADOWS"
+        | "VICTORY_GAME_BVH_QUALITY"
+        | "VICTORY_GAME_ASYNC_COMPUTE"
+        | "VICTORY_GAME_VRS" => MenuTab::Engine,
+        v if v.starts_with("VICTORY_GAME_") => MenuTab::Visuals,
         _ => MenuTab::Engine,
     }
 }
@@ -821,6 +1251,48 @@ fn settings_file() -> Option<std::path::PathBuf> {
     set("VICTORY_MENU_FILE")
         .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
         .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
+}
+
+/// Decodes raw file bytes into a `String`, handling UTF-16 LE (`FF FE`),
+/// UTF-16 BE (`FE FF`), UTF-8 BOM (`EF BB BF`), and lossy UTF-8 fallback.
+fn decode_text_bytes(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    let decoded = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    decoded.trim_start_matches('\u{FEFF}').to_owned()
+}
+
+fn read_text_lossy(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| decode_text_bytes(&b))
+}
+
+fn current_auto_center_choice() -> String {
+    let raw = std::env::var("VICTORY_VEHICLE_MOUSE_AUTOCENTER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_VEHICLE_AUTO_CENTER").ok())
+        .unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => "1".to_owned(),
+        "auto" | "delay" | "pc" => "auto".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn menu_bg_color(opacity: &str) -> Rgb {
+    match opacity {
+        "100" => (4, 3, 8),
+        "85" => (22, 17, 36),
+        "75" => (30, 23, 48),
+        _ => theme::BG,
+    }
 }
 
 pub(crate) fn warmup_seconds() -> Option<u64> {
@@ -1599,8 +2071,8 @@ impl Menu {
                         crate::streamline::ReflexMode::On => "on".to_owned(),
                         crate::streamline::ReflexMode::Boost => "boost".to_owned(),
                     }
-                } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
-                    String::new()
+                } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" {
+                    current_auto_center_choice()
                 } else if i.var == FIRST_PERSON {
                     if crate::firstperson::on() || v == "1" { "1" } else { "" }.to_owned()
                 } else if matches!(i.var, CVV | DITTO_UPSCALE) && v != "1" {
@@ -1675,12 +2147,17 @@ impl Menu {
                     _ => "UNAVAILABLE: ONLY AUTO IS SUPPORTED ON THIS GPU",
                 })
             }
-            MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx20_30 => {
-                Some("UNAVAILABLE: RTX 20 / 30 USES DLSS UPSCALING ONLY (FRAME GEN OFF)")
+            MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx50 => {
+                Some("UNAVAILABLE: RTX 50 HAS NATIVE 6X DLSS MULTI-FRAME GEN")
             }
-            MFG if !self.caps.is_rtx_20_30() => Some("UNAVAILABLE: MFG UNLOCKER IS FOR RTX 20 / 30 ONLY"),
+            MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx20_30 => {
+                Some("UNAVAILABLE: RTX 20 / 30 USES MVFG OR FSR 3 FOR FRAME GEN")
+            }
+            MFG if !self.caps.is_rtx_40() => {
+                Some("UNAVAILABLE: BUILT-IN 6X MFG UNLOCKER IS FOR RTX 40 CARDS")
+            }
             FORCE_MFG if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx40 => {
-                Some("UNAVAILABLE: RTX 40 IS LOCKED TO 2X DLSS FRAME GEN")
+                Some("UNAVAILABLE: USE MFG UNLOCKER (RTX 40 6X) ABOVE INSTEAD")
             }
             FORCE_MFG if !self.caps.is_rtx_40() => Some("UNAVAILABLE: FORCE 3X IS FOR RTX 40 ONLY"),
             _ => None,
@@ -1720,7 +2197,7 @@ impl Menu {
         {
             "off".clone_into(&mut self.values[idx]);
         }
-        if self.caps.tier == crate::streamline::GpuTier::NvidiaRtx20_30
+        if !self.caps.is_rtx_40()
             && let Some(idx) = Self::item_idx(MFG)
         {
             self.values[idx].clear();
@@ -1902,7 +2379,7 @@ impl Menu {
         let list_h = row_h_u * (ROWS as u32);
 
         // Layered obsidian-plum frame, elevated header, and recessed tab strip.
-        c.clear(theme::BG);
+        c.clear(menu_bg_color(self.value("VICTORY_MENU_OPACITY")));
         c.fill_rect(border, bar_h, width.saturating_sub(border), hdr_bot, theme::SURFACE);
         c.fill_rect(border, hdr_bot, width.saturating_sub(border), hdr_bot + border, theme::DIVIDER);
         c.fill_rect(border, hdr_bot + border, width.saturating_sub(border), tab_bot, theme::WELL);
@@ -2440,8 +2917,9 @@ impl Menu {
         let Some(vk) = b.heard() else { return };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
+        let shown_key = if key.is_empty() { "NONE".to_owned() } else { key.to_ascii_uppercase() };
         self.note = if b.set(name, &key) {
-            format!("{label}: {}", key.to_ascii_uppercase())
+            format!("{label}: {shown_key}")
         } else {
             "COULD NOT SAVE BINDINGS.INI".to_owned()
         };
@@ -2473,6 +2951,9 @@ impl Menu {
             return false;
         }
         self.values[i] = item.values()[next as usize].0.to_owned();
+        if item.var == PERF_PRESET {
+            self.apply_perf_preset();
+        }
         self.clamp_for_caps();
         if live(item) {
             self.apply_live(i);
@@ -2516,6 +2997,64 @@ impl Menu {
         }
     }
 
+    fn apply_perf_preset(&mut self) {
+        let turning_on = self.value(PERF_PRESET) == "1";
+        if turning_on {
+            let prev_dlss = self.value(DLSS).to_owned();
+            let prev_fsr = self.value(FSR).to_owned();
+            let prev_drop = self.value("VICTORY_TEXTURE_DROP").to_owned();
+            // SAFETY: serialised menu updates on the presenter thread.
+            unsafe {
+                std::env::set_var("VICTORY_PERF_BACKUP_DLSS", &prev_dlss);
+                std::env::set_var("VICTORY_PERF_BACKUP_FSR", &prev_fsr);
+                std::env::set_var("VICTORY_PERF_BACKUP_DROP", &prev_drop);
+            }
+            if self.caps.dlss
+                && let Some(idx) = Self::item_idx(DLSS)
+            {
+                "performance".clone_into(&mut self.values[idx]);
+                self.match_series_s(DLSS);
+            } else if self.caps.fsr_upscale
+                && let Some(idx) = Self::item_idx(FSR)
+            {
+                "performance".clone_into(&mut self.values[idx]);
+                self.match_series_s(FSR);
+            }
+            if let Some(drop_idx) = Self::item_idx("VICTORY_TEXTURE_DROP") {
+                "1".clone_into(&mut self.values[drop_idx]);
+                self.apply_live(drop_idx);
+            }
+        } else {
+            let b_dlss = get("VICTORY_PERF_BACKUP_DLSS");
+            let b_fsr = get("VICTORY_PERF_BACKUP_FSR");
+            let b_drop = get("VICTORY_PERF_BACKUP_DROP");
+            if self.caps.dlss
+                && !b_dlss.is_empty()
+                && let Some(idx) = Self::item_idx(DLSS)
+            {
+                self.values[idx] = b_dlss;
+                self.match_series_s(DLSS);
+            }
+            if self.caps.fsr_upscale
+                && !b_fsr.is_empty()
+                && let Some(idx) = Self::item_idx(FSR)
+            {
+                self.values[idx] = b_fsr;
+                self.match_series_s(FSR);
+            }
+            if let Some(drop_idx) = Self::item_idx("VICTORY_TEXTURE_DROP") {
+                self.values[drop_idx] = b_drop;
+                self.apply_live(drop_idx);
+            }
+            // SAFETY: serialised menu updates on the presenter thread.
+            unsafe {
+                std::env::remove_var("VICTORY_PERF_BACKUP_DLSS");
+                std::env::remove_var("VICTORY_PERF_BACKUP_FSR");
+                std::env::remove_var("VICTORY_PERF_BACKUP_DROP");
+            }
+        }
+    }
+
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
         // SAFETY: live variables are read at each use; Windows serialises env block access.
@@ -2524,6 +3063,13 @@ impl Menu {
                 std::env::remove_var(var);
             } else {
                 std::env::set_var(var, value);
+            }
+            if var == "VICTORY_VEHICLE_AUTO_CENTER" {
+                if value.is_empty() {
+                    std::env::set_var("VICTORY_VEHICLE_MOUSE_AUTOCENTER", "0");
+                } else {
+                    std::env::set_var("VICTORY_VEHICLE_MOUSE_AUTOCENTER", value);
+                }
             }
         }
         match var {
@@ -2537,7 +3083,9 @@ impl Menu {
             FIRST_PERSON => crate::firstperson::set(value == "1"),
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
-            _ => {}
+            _ => {
+                let _ = crate::title_settings::set_live_env(var, value);
+            }
         }
     }
 
@@ -2549,7 +3097,7 @@ impl Menu {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
+        let mut kept: Vec<(String, String)> = read_text_lossy(&path)
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
@@ -2572,8 +3120,24 @@ impl Menu {
                 kept.push(("VICTORY_BVH_BUILDER".to_owned(), sw.to_owned()));
                 continue;
             }
+            if item.var == "VICTORY_VEHICLE_AUTO_CENTER" {
+                kept.retain(|(k, _)| k != "VICTORY_VEHICLE_AUTO_CENTER" && k != "VICTORY_VEHICLE_MOUSE_AUTOCENTER");
+                let v = self.values[i].as_str();
+                kept.push(("VICTORY_VEHICLE_AUTO_CENTER".to_owned(), if v == "1" { "1" } else { "" }.to_owned()));
+                kept.push(("VICTORY_VEHICLE_MOUSE_AUTOCENTER".to_owned(), if v.is_empty() { "" } else { v }.to_owned()));
+                continue;
+            }
             kept.retain(|(k, _)| k != item.var);
             kept.push((item.var.to_owned(), self.values[i].clone()));
+        }
+        kept.retain(|(k, _)| !k.starts_with("VICTORY_PERF_BACKUP_"));
+        if self.value(PERF_PRESET) == "1" {
+            for bkey in ["VICTORY_PERF_BACKUP_DLSS", "VICTORY_PERF_BACKUP_FSR", "VICTORY_PERF_BACKUP_DROP"] {
+                let bval = get(bkey);
+                if !bval.is_empty() {
+                    kept.push((bkey.to_owned(), bval));
+                }
+            }
         }
         let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
         for (k, v) in &kept {
@@ -2941,7 +3505,7 @@ impl Menu {
                 if !open {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
-                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                        self.values[i] = current_auto_center_choice();
                     }
                     if let Some(i) = ITEMS.iter().position(|item| item.var == FIRST_PERSON) {
                         self.values[i] = if crate::firstperson::on() { "1" } else { "" }.to_owned();
@@ -3315,11 +3879,12 @@ mod binds {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
-    pub(super) const ROWS: [(&str, &str); 21] = [
+    pub(super) const ROWS: [(&str, &str); 25] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
         ("MoveRight", "MOVE RIGHT"),
+        ("Walk", "WALK (HOLD)"),
         ("RT", "RT (SHOOT, ACCELERATE)"),
         ("LT", "LT (AIM, BRAKE)"),
         ("A", "A (CONFIRM)"),
@@ -3330,6 +3895,9 @@ mod binds {
         ("RB", "RB"),
         ("LS", "LEFT STICK CLICK"),
         ("RS", "RIGHT STICK CLICK"),
+        ("VehicleHorn", "VEHICLE HORN (DRIVER)"),
+        ("VehicleRadio", "VEHICLE RADIO (DRIVER)"),
+        ("VehicleHeadlights", "VEHICLE HEADLIGHTS (DRIVER)"),
         ("Menu", "MENU"),
         ("View", "VIEW"),
         ("DpadUp", "D-PAD UP"),
@@ -3349,7 +3917,7 @@ mod binds {
     impl Binds {
         pub(super) fn open() -> Option<Binds> {
             let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
-            let text = std::fs::read_to_string(&file).ok()?;
+            let text = super::read_text_lossy(&file)?;
             Some(Binds { file, text, at: 0, waiting: None })
         }
 
@@ -3425,6 +3993,7 @@ mod binds {
 
     pub(super) fn name(vk: u8) -> String {
         match vk {
+            0x2E => String::new(),
             b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
             1 => "Mouse1".into(),
             2 => "Mouse2".into(),
@@ -3437,11 +4006,36 @@ mod binds {
             16 => "Shift".into(),
             17 => "Ctrl".into(),
             18 => "Alt".into(),
+            20 => "CapsLock".into(),
             32 => "Space".into(),
+            33 => "PageUp".into(),
+            34 => "PageDown".into(),
+            35 => "End".into(),
+            36 => "Home".into(),
             37 => "Left".into(),
             38 => "Up".into(),
             39 => "Right".into(),
             40 => "Down".into(),
+            45 => "Insert".into(),
+            0x60..=0x69 => format!("Num{}", vk - 0x60),
+            0x71..=0x7B => format!("F{}", vk - 0x6F),
+            0xA0 => "LShift".into(),
+            0xA1 => "RShift".into(),
+            0xA2 => "LCtrl".into(),
+            0xA3 => "RCtrl".into(),
+            0xA4 => "LAlt".into(),
+            0xA5 => "RAlt".into(),
+            0xBA => ";".into(),
+            0xBB => "=".into(),
+            0xBC => ",".into(),
+            0xBD => "-".into(),
+            0xBE => ".".into(),
+            0xBF => "/".into(),
+            0xC0 => "`".into(),
+            0xDB => "[".into(),
+            0xDC => "\\".into(),
+            0xDD => "]".into(),
+            0xDE => "'".into(),
             _ => format!("0x{vk:02X}"),
         }
     }
@@ -3713,18 +4307,18 @@ mod tests {
         }
         assert_eq!(seen, ["mvfg", "ditto", "fsr", "fsr4"]);
 
-        // AMD RX 500: DLSS greyed out, default FG Type MVFG keeps Frame Gen selectable (2x-4x) instead of UNAVAILABLE.
+        // AMD RX 500: DLSS greyed out, default FG Type MVFG keeps Frame Gen selectable (2x-6x) instead of UNAVAILABLE.
         let mut rx580 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series"));
         let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
         rx580.values[fg_idx] = "6".to_owned();
         rx580.values[fg_type_idx] = "fsr".to_owned();
         rx580.clamp_for_caps();
         assert_eq!(rx580.value(FG_TYPE), "mvfg");
-        assert_eq!(rx580.value(FRAMEGEN), "4");
+        assert_eq!(rx580.value(FRAMEGEN), "6");
         assert!(rx580.disabled_reason(fg_idx).is_none());
         assert!(rx580.disabled_reason(fg_type_idx).is_none());
 
-        // NVIDIA RTX 30: defaults to MVFG (2x-4x) so FRAME GENERATION is immediately active (never UNAVAILABLE),
+        // NVIDIA RTX 30: defaults to MVFG (2x-6x) so FRAME GENERATION is immediately active (never UNAVAILABLE),
         // and cycles FSR 3 (2x over DLSS) and DittoSR (2x) cleanly.
         let mut rtx30 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080"));
         rtx30.values[fg_idx] = "0".to_owned();
@@ -3738,21 +4332,21 @@ mod tests {
         assert!(rtx30.disabled_reason(fg_type_idx).is_none());
         assert!(rtx30.disabled_reason(Menu::item_idx(MFG).unwrap()).is_some());
         let mut mvfg_mults = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
             assert!(rtx30.change(fg_idx, 1));
             mvfg_mults.push(rtx30.value(FRAMEGEN).to_owned());
         }
-        assert_eq!(mvfg_mults, ["2", "3", "4", "0"]);
-        rtx30.values[fg_idx] = "4".to_owned();
+        assert_eq!(mvfg_mults, ["2", "3", "4", "5", "6", "0"]);
+        rtx30.values[fg_idx] = "6".to_owned();
         assert!(rtx30.change(fg_type_idx, 1));
         assert_eq!(rtx30.value(FG_TYPE), "ditto");
         assert_eq!(rtx30.value(FRAMEGEN), "2");
-        rtx30.values[fg_idx] = "4".to_owned();
+        rtx30.values[fg_idx] = "6".to_owned();
         assert!(rtx30.change(fg_type_idx, 1));
         assert_eq!(rtx30.value(FG_TYPE), "fsr");
         assert_eq!(rtx30.value(FRAMEGEN), "2");
 
-        // NVIDIA RTX 40: defaults to DLSS capped strictly at 2x (FORCE 3X blocked); MVFG/DittoSR remain opt-in choices.
+        // NVIDIA RTX 40: defaults to 2x DLSS when MFG Unlocker is off; enabling built-in MFG Unlocker unlocks 2x-6x DLSS FG!
         let mut rtx40 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080"));
         rtx40.values[fg_type_idx] = "fsr".to_owned();
         rtx40.values[fg_idx] = "4".to_owned();
@@ -3762,7 +4356,17 @@ mod tests {
         assert_eq!(rtx40.value(FRAMEGEN), "2");
         assert_eq!(rtx40.value(FORCE_MFG), "");
         assert!(rtx40.disabled_reason(fg_type_idx).is_none());
+        assert!(rtx40.disabled_reason(Menu::item_idx(MFG).unwrap()).is_none());
         assert!(rtx40.disabled_reason(Menu::item_idx(FORCE_MFG).unwrap()).is_some());
+        assert!(rtx40.change(Menu::item_idx(MFG).unwrap(), 1));
+        assert_eq!(rtx40.value(MFG), "1");
+        rtx40.values[fg_idx] = "0".to_owned();
+        let mut rtx40_mults = Vec::new();
+        for _ in 0..6 {
+            assert!(rtx40.change(fg_idx, 1));
+            rtx40_mults.push(rtx40.value(FRAMEGEN).to_owned());
+        }
+        assert_eq!(rtx40_mults, ["2", "3", "4", "5", "6", "0"]);
 
         // NVIDIA RTX 50: FSR greyed out, DLSS active, defaults to DLSS cycling 0, 2, 3, 4, 5, 6.
         let mut rtx50 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti"));

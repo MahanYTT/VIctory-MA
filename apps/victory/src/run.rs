@@ -428,17 +428,19 @@ pub fn run(
     let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = victory_hle::streamline::init(&asked);
     if execute
-        && (std::env::var("VICTORY_HW_RT").as_deref() == Ok("1")
-            || std::env::var("VICTORY_BVH_BUILDER").as_deref() == Ok("1"))
         && victory_hle::streamline::adapter_name()
             .is_some_and(|n| n.to_ascii_lowercase().contains("nvidia"))
     {
+        let rt_on = std::env::var("VICTORY_HW_RT").as_deref() == Ok("1")
+            || std::env::var("VICTORY_BVH_BUILDER").as_deref() == Ok("1");
         let exe_name = crate::nvprofile::running_exe();
         let heap_status = crate::nvprofile::probe(std::slice::from_ref(&exe_name));
-        if let Some(warn) = crate::nvprofile::rt_warning(&heap_status, &exe_name) {
-            println!("nv-profile     WARNING: {warn}");
-        } else if let crate::nvprofile::HeapStatus::Set { ref profile, mb, .. } = heap_status {
-            println!("nv-profile     shader heap {mb} MiB (0x001ABC0F, profile '{profile}', exe '{exe_name}')");
+        if rt_on {
+            if let Some(warn) = crate::nvprofile::rt_warning(&heap_status, &exe_name) {
+                println!("nv-profile     WARNING: {warn}");
+            } else if let crate::nvprofile::HeapStatus::Set { ref profile, mb, .. } = heap_status {
+                println!("nv-profile     shader heap {mb} MiB (0x001ABC0F, profile '{profile}', exe '{exe_name}')");
+            }
         }
         if std::env::var_os("VICTORY_MENU_NV_HEAP").is_none()
             && let Some(label) = crate::nvprofile::menu_label(&heap_status)
@@ -475,6 +477,7 @@ pub fn run(
             && pc_fsr_env.trim() == "1"
             && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir));
     victory_hle::streamline::host_upscaler(pc_fsr);
+    victory_hle::title_settings::set_external_upscaler_active(available.dlss || pc_fsr);
     let pc_fg = pc_fsr
         && !ditto_upscale
         && asked.fsr_framegen
@@ -618,27 +621,31 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide, series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        let out_size = (native_1440p::width(), native_1440p::height());
+        let ultrawide_out = u64::from(out_size.0) * 9 > u64::from(out_size.1) * 16;
+        victory_hle::hud_layout::set_native_output(out_size);
+        if ultrawide_out {
+            victory_hle::dxgi::set_display_mode(out_size);
+        }
         // SAFETY: nothing else runs yet; the title and frontend projection fix read these later.
         unsafe {
-            std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{}x{}", native_1440p::width(), native_1440p::height()));
+            std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{}x{}", out_size.0, out_size.1));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
+        let sdr_tag = if ultrawide_out { "uw" } else { "sdr2" };
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                let [rw, rh] = mode.render_size([out_size.0, out_size.1]);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::width(),
-                    native_1440p::height(),
+                    out_size.0,
+                    out_size.1,
                     mode.name()
                 );
                 cfg.cache_subdir(&format!(
-                    "images/native-{}x{}-upscaler-{}-sdr{}",
-                    native_1440p::width(),
-                    native_1440p::height(),
+                    "images/native-{}x{}-upscaler-{}-{sdr_tag}{}",
+                    out_size.0,
+                    out_size.1,
                     mode.name(),
                     if series_s { "-s" } else { "" }
                 ))?
@@ -647,12 +654,12 @@ pub fn run(
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
+                println!("display        {}x{} SDR, scene {w}x{h}", out_size.0, out_size.1);
                 cfg.cache_subdir(&format!(
-                    "images/{}-{}x{}-sdr{}",
+                    "images/{}-{}x{}-{sdr_tag}{}",
                     if render_1080p { "1080p-to" } else { "native" },
-                    native_1440p::width(),
-                    native_1440p::height(),
+                    out_size.0,
+                    out_size.1,
                     if series_s { "-s" } else { "" }
                 ))?
             }

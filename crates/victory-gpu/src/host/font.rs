@@ -477,14 +477,22 @@ impl Canvas {
                 }
             }
             DXGI_FORMAT_R10G10B10A2_UNORM => {
+                let hdr_pq = crate::hdr::hdr_active();
+                let pw = crate::hdr::paper_white();
                 for y in 0..h {
                     let srow = y * w * 4;
                     let drow = y * pitch;
                     for x in 0..w {
                         let s = srow + x * 4;
-                        let r10 = (u32::from(src[s + 2]) * 1023 + 127) / 255;
-                        let g10 = (u32::from(src[s + 1]) * 1023 + 127) / 255;
-                        let b10 = (u32::from(src[s]) * 1023 + 127) / 255;
+                        let (r10, g10, b10) = if hdr_pq {
+                            srgb_to_hdr10_u10(src[s + 2], src[s + 1], src[s], pw)
+                        } else {
+                            (
+                                (u32::from(src[s + 2]) * 1023 + 127) / 255,
+                                (u32::from(src[s + 1]) * 1023 + 127) / 255,
+                                (u32::from(src[s]) * 1023 + 127) / 255,
+                            )
+                        };
                         let packed = r10 | (g10 << 10) | (b10 << 20) | (3u32 << 30);
                         let d = drow + x * 4;
                         out[d..d + 4].copy_from_slice(&packed.to_le_bytes());
@@ -529,6 +537,25 @@ impl Drop for Canvas {
 fn srgb_to_lin(c: u8) -> f32 {
     let x = f32::from(c) / 255.0;
     x * x
+}
+
+#[inline]
+fn linear_to_pq_u10(nits: f32) -> u32 {
+    let y = (nits / 10_000.0).clamp(0.0, 1.0);
+    let p = y.powf(0.159_301_76);
+    let pq = ((0.835_937_5 + 18.851_563 * p) / (1.0 + 18.687_5 * p)).powf(78.843_75);
+    (pq * 1023.0 + 0.5).clamp(0.0, 1023.0) as u32
+}
+
+#[inline]
+fn srgb_to_hdr10_u10(r: u8, g: u8, b: u8, paper_white: f32) -> (u32, u32, u32) {
+    let lr = (f32::from(r) / 255.0).powf(2.2);
+    let lg = (f32::from(g) / 255.0).powf(2.2);
+    let lb = (f32::from(b) / 255.0).powf(2.2);
+    let r2020 = (0.627_403_9 * lr + 0.329_283 * lg + 0.043_313_1 * lb) * paper_white;
+    let g2020 = (0.069_097_3 * lr + 0.919_540_4 * lg + 0.011_362_3 * lb) * paper_white;
+    let b2020 = (0.016_391_4 * lr + 0.088_013_3 * lg + 0.895_595_3 * lb) * paper_white;
+    (linear_to_pq_u10(r2020), linear_to_pq_u10(g2020), linear_to_pq_u10(b2020))
 }
 
 #[inline]

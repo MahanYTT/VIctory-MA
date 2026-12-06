@@ -1027,9 +1027,12 @@ fn sweep(background: bool) {
             trim_spare_uploads();
             trim_spare_chunks();
             crate::texback::sweep_read_backs();
-            send::trim();
             crate::texture::trim_spare_linear();
         }
+        // `send::trim` retains the recent window's busiest watermark plus free
+        // RAM headroom, so calling it outside pressure sheds one-time startup
+        // upload bursts without hurting steady-state sends (`larp` e159429).
+        send::trim();
         crate::shadow::trim_snapshot_pool(pressured);
         uav_pool::sweep_uav_spare();
         crate::hwrt::trim_leases(pressured);
@@ -1043,12 +1046,12 @@ fn sweep(background: bool) {
                 0 => pressured && idle_reclaim() && crate::list::trim_idle_bounded(now, light_deadline),
                 1 => pressured && trim_spare_uploads_bounded(light_deadline),
                 2 => pressured && trim_spare_chunks_bounded(light_deadline),
-                3 if pressured => { crate::texback::sweep_read_backs(); true }
-                4 if pressured => { send::trim(); true }
+                3 => pressured && !light_deadline.expired() && { crate::texback::sweep_read_backs(); true },
+                4 => !light_deadline.expired() && { send::trim(); true },
                 5 => pressured && crate::texture::trim_spare_linear_bounded(light_deadline),
-                6 => { crate::shadow::trim_snapshot_pool(pressured); true }
-                7 => { uav_pool::sweep_uav_spare(); true }
-                8 => { crate::hwrt::trim_leases(pressured); true }
+                6 => !light_deadline.expired() && { crate::shadow::trim_snapshot_pool(pressured); true },
+                7 => !light_deadline.expired() && { uav_pool::sweep_uav_spare(); true },
+                8 => !light_deadline.expired() && { crate::hwrt::trim_leases(pressured); true },
                 _ => false,
             },
         );
@@ -2824,6 +2827,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic recording generation bumped only in [`HostList::reset`] (never 0),
+    /// used by `draw::State` to fast-path `heap_buffers` / `heap_strides` without
+    /// locking `deferred` on every draw (`larp` 28df1ee).
+    reset_gen: std::sync::atomic::AtomicU64,
     /// Monotonic epoch bumped only when host pipeline / root / heap bindings
     /// on this list are reset or clobbered ([`HostList::changed_bindings`]).
     bindings_epoch: std::sync::atomic::AtomicU64,
@@ -3403,6 +3410,11 @@ fn record_plane_pass(
     let Some(host) = host() else { return };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
     // typeless one floats, read as R32_FLOAT (41). The depth view names
     // the depth-stencil format of the texture's family (44: 45, 19: 20).
@@ -3433,11 +3445,16 @@ fn record_plane_pass(
     // SAFETY: the list holds this twin and its immutable heap until reset.
     let base = unsafe {
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
         heap.GetGPUDescriptorHandleForHeapStart()
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
-            let slot = slice * u32::from(of.MipLevels) + mip;
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let slot = slice * mips + mip;
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -3455,8 +3472,6 @@ fn record_plane_pass(
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base.ptr + u64::from(slot) * u64::from(step) };
             // SAFETY: an open list, immutable SRV and live resources.
             unsafe {
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -3473,9 +3488,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -3519,23 +3531,10 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
+    let rows = &*twin.through_rows;
+    let planes = rows.len() as u32;
+    if planes == 0 {
+        return;
     }
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -4319,7 +4318,7 @@ fn trim_spare_uploads_bounded(deadline: crate::sweeping::Deadline) -> bool {
                 break;
             }
             did = true;
-            drop(freed); // Release D3D12 objects outside the lock.
+            bury::reap_async(0, freed);
             if deadline.expired() {
                 return true;
             }
@@ -4357,7 +4356,7 @@ fn trim_spare_chunks_bounded(deadline: crate::sweeping::Deadline) -> bool {
             ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
             ALIVE[3].fetch_sub(count, Ordering::Relaxed);
             ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-            drop(freed);
+            bury::reap_async(bytes as usize, freed);
             if deadline.expired() {
                 return true;
             }
@@ -4370,7 +4369,9 @@ fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
-        drop(freed); // Release D3D12 objects outside the lock.
+        if !freed.is_empty() {
+            bury::reap_async(0, freed);
+        }
     }
 }
 
@@ -4442,7 +4443,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    bury::reap_async(bytes as usize, freed);
     bytes
 }
 
@@ -7804,7 +7805,9 @@ struct RelayBack {
     found: Option<Vec<Vec<(usize, usize)>>>,
 }
 
-fn relay_hand_back(back: &[Declared]) -> RelayBack {
+fn relay_hand_back<'a>(
+    back: &[(&'a std::sync::Arc<crate::shadow::Shadow>, std::borrow::Cow<'a, [(usize, usize)]>)],
+) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -7815,7 +7818,7 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        work.extend(spans.into_iter().map(|(from, to)| ((*shadow).clone(), from, to)));
     }
     RelayBack { work, found: None }
 }
@@ -8417,7 +8420,7 @@ fn hand_back(back: &[Declared]) {
                     _ => spans.push((from, to)),
                 }
             }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+            work.extend(spans.into_iter().map(|(from, to)| ((*shadow).clone(), from, to)));
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
@@ -8636,6 +8639,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 bindings_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 open: std::sync::atomic::AtomicBool::new(true),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
@@ -10041,13 +10045,14 @@ impl Host {
                     }
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
-                // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
+                // (Each byte once: the ranges are joined without cloning single-flight slices, `larp` 4775a57.)
+                let mut back: Vec<(&std::sync::Arc<crate::shadow::Shadow>, std::borrow::Cow<'_, [(usize, usize)]>)> =
+                    Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
+                            Some((_, all)) => all.to_mut().extend_from_slice(ranges),
+                            None => back.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
                         }
                     }
                 }
@@ -12021,6 +12026,11 @@ mod made_once_tests {
 }
 
 impl HostList {
+    #[inline]
+    pub(crate) fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::Relaxed)
+    }
+
     /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
     /// enhanced barriers of `VICTORY_NARROW_BARRIERS` and of the placed copies
     /// would otherwise ask the host for the interface on every call.
@@ -12346,6 +12356,7 @@ impl HostList {
         }
         self.changed_something();
         self.changed_bindings();
+        self.reset_gen.store(next_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -17360,6 +17371,65 @@ struct Presenter {
     own: Option<present_aside::Own>,
 }
 
+/// True when the active swap chain exceeds the target monitor's physical
+/// resolution or tearing is off, requiring DWM-composed borderless geometry
+/// (`larp` 890da1d, 515b52a, 79b21d9, c33539a).
+static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SWAPCHAIN_TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Queries `(left, top, right, bottom)` of `hwnd`'s nearest monitor in true
+/// physical pixels by temporarily entering `PER_MONITOR_AWARE_V2` (`-4isize`).
+#[cfg(windows)]
+pub fn physical_monitor_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
+    }
+    const DPI_PER_MONITOR_AWARE_V2: isize = -4;
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: temporarily switches only the calling thread's DPI context, queries
+    // the monitor rect, and restores the prior context immediately.
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = !mon.is_invalid() && GetMonitorInfoW(mon, &mut info).as_bool();
+        if prev != 0 {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        ok.then_some((
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn physical_monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    let (l, t, r, b) = physical_monitor_rect(hwnd.0 as isize)?;
+    let w = (r - l).max(0) as u32;
+    let h = (b - t).max(0) as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Whether borderless fullscreen should avoid Direct Flip (`height - 1` +
+/// `HWND_TOPMOST` while focused) to prevent 240Hz+ DisplayPort DSC black
+/// "No Signal" scanout loss on oversized swapchains (`larp` 79b21d9, c33539a).
+pub fn borderless_avoids_direct_flip() -> bool {
+    if crate::asked_for!("VICTORY_BORDERLESS_EXACT") {
+        return false;
+    }
+    crate::asked_for!("VICTORY_BORDERLESS_COMPOSED")
+        || OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+        || !SWAPCHAIN_TEARING.load(Ordering::Relaxed)
+}
+
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
 /// next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`; `VICTORY_TEARING=0`: not). Without it a
 /// window in front, which Windows then shows without its compositor ("independent flip"), had
@@ -18727,6 +18797,21 @@ impl Host {
             return None;
         }
         let Presentation { presenter, retry } = &mut *presentation;
+        if let Some(p) = presenter.as_ref()
+            // SAFETY: plain Win32 window handle validity check (`larp` 95df338).
+            && unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() }
+        {
+            tracing::info!(
+                old_hwnd = ?p.hwnd,
+                "swap chain window was destroyed; recreating presenter on live window"
+            );
+            settle_now(WHY_SYNC);
+            let _ = crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
+            crate::softfg::resizing();
+            settle_now(WHY_SYNC);
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
                 Ok(p) => Some(p),
@@ -18778,6 +18863,10 @@ impl Host {
             crate::streamline::fsr::resizing();
             crate::softfg::resizing();
             settle_now(WHY_SYNC);
+            OVERSIZED_SWAPCHAIN.store(
+                physical_monitor_size(p.hwnd).is_some_and(|(mw, mh)| width > mw || height > mh),
+                Ordering::Relaxed,
+            );
             let resized = retry.attempt(Instant::now(), || {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
@@ -18791,6 +18880,7 @@ impl Host {
                         p.composer = None;
                         p.single = None;
                     }
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
@@ -19401,8 +19491,15 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let tearing = tearing(&factory);
-            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
+            let oversized = physical_monitor_size(hwnd).is_some_and(|(mw, mh)| width > mw || height > mh);
+            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            let tearing = tearing(&factory) && (!oversized || crate::asked_for!("VICTORY_FORCE_TEARING"));
+            SWAPCHAIN_TEARING.store(tearing, Ordering::Relaxed);
+            tracing::info!(
+                tearing,
+                oversized,
+                "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)"
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -19457,6 +19554,7 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
+            crate::hdr::apply_swap_chain(&swap_chain, format);
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list()?;
             copy.close();

@@ -44,6 +44,25 @@ pub struct KnownBuild {
     /// running without an active playback stream (`VICTORY_AUDIO_MIX_GUARD=0`
     /// disables; `gamingwithhomie/larp` 1822959, GPL-3.0-or-later).
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// Checked `SettingsManager` detours (`frame_settings_mgr_apply` +
+    /// `frame_settings_mgr_needs_update`) for automatic TAA bypass when an
+    /// external upscaler is active and live title graphics settings
+    /// (`gamingwithhomie/larp` b76c36c, GPL-3.0-or-later).
+    pub settings_manager: Option<SettingsManager>,
+    /// Checked replacement target for `tex_stream_band_from_thresholds`
+    /// (`VICTORY_TEXTURE_DROP`, `gamingwithhomie/larp`, GPL-3.0-or-later).
+    pub stream_band: Option<FunctionHook>,
+}
+
+/// Checked `SettingsManager` layout (`gamingwithhomie/larp`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsManager {
+    pub apply: FunctionHook,
+    pub needs_update: FunctionHook,
+    pub current_at: usize,
+    pub pending_flag_at: usize,
+    pub restart_flag_at: usize,
+    pub set_slot: usize,
 }
 
 /// Entry signature of a title function detoured before execution begins.
@@ -366,6 +385,27 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+    }),
+    settings_manager: Some(SettingsManager {
+        apply: FunctionHook {
+            rva: 0x1D7_0C40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        needs_update: FunctionHook {
+            rva: 0x4F_6C90,
+            entry: &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01],
+            rip_relative: &[],
+        },
+        current_at: 0x848,
+        pending_flag_at: 0x2488,
+        restart_flag_at: 0x248B,
+        set_slot: 0x40,
+    }),
+    stream_band: Some(FunctionHook {
+        rva: 0x4F5_0520,
+        entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C],
+        rip_relative: &[],
     }),
 }];
 

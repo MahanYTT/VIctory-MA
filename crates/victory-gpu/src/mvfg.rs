@@ -18,8 +18,8 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
-/// Maximum generated frames per rendered title frame (1 = 2x, 2 = 3x, 3 = 4x).
-pub(crate) const MOST: u32 = 3;
+/// Maximum generated frames per rendered title frame (1 = 2x .. 5 = 6x).
+pub(crate) const MOST: u32 = 5;
 
 /// Pyramid levels below the render size (7 textures in total).
 const LEVELS: usize = 6;

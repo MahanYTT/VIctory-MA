@@ -89,11 +89,12 @@ impl Placement {
 }
 
 /// Root constants: each plane's source and place (8 each), whether there
-/// is a second plane, the shadow lift, then the exposure scale (1 is off).
-const CONSTANTS: u32 = 19;
+/// is a second plane, the shadow lift, the exposure scale (1 is off), and
+/// HDR10 SDR paper-white nits (0 when presenting in SDR).
+const CONSTANTS: u32 = 20;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=19, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=20, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -101,8 +102,24 @@ cbuffer Planes : register(b0) {
     float4 scene_source; float4 scene_place;
     float4 over_source; float4 over_place;
     uint has_over; float shadow_lift;
-    float exposure;
+    float exposure; float paper_white;
 };
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -144,6 +161,19 @@ float4 ps(V v) : SV_Target {
     float4 o = (has_over & 1u) != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     if ((has_over & 2u) != 0) return float4(clean(o.rgb), clean1(o.a));
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    if (paper_white > 0.0) {
+        float3 scene_pq = clean(s.rgb);
+        if (exposure != 1.0) {
+            scene_pq = linear_to_pq(pq_to_linear(scene_pq) * exposure);
+        }
+        float a = clean1(o.a);
+        if (a <= 0.0 && all(clean(o.rgb) == 0.0)) {
+            return float4(scene_pq, 1);
+        }
+        float3 scene_nits = pq_to_linear(scene_pq);
+        float3 ui_nits = mul(BT709_TO_BT2020, pow(clean(o.rgb), 2.2)) * paper_white;
+        return float4(linear_to_pq(ui_nits + scene_nits * (1.0 - a)), 1);
+    }
     // VICTORY_EXPOSURE: scale linear light (gamma 2.2), before the lift and the interface.
     if (exposure != 1.0) {
         s.rgb = clean(pow(max(s.rgb, 0), 2.2) * exposure);
@@ -161,7 +191,11 @@ float4 ps(V v) : SV_Target {
 float4 ps_single(V v) : SV_Target {
     float3 c = scene.SampleLevel(smooth_, v.uv, 0).rgb;
     if (exposure != 1.0) {
-        c *= exposure;
+        if (paper_white > 0.0) {
+            c = linear_to_pq(pq_to_linear(clean(c)) * exposure);
+        } else {
+            c *= exposure;
+        }
     }
     return float4(c, 1);
 }
@@ -496,6 +530,10 @@ impl Composer {
         constants[16] = u32::from(overlay.is_some()) | (u32::from(interface_only) << 1);
         constants[17] = shadow_lift().to_bits();
         constants[18] = if interface_only { 1.0f32 } else { exposure_scale(exposure_ev()) }.to_bits();
+        let hdr_pq = !interface_only
+            && self.format == DXGI_FORMAT_R10G10B10A2_UNORM
+            && crate::hdr::hdr_active();
+        constants[19] = (if hdr_pq { crate::hdr::paper_white() } else { 0.0f32 }).to_bits();
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -622,8 +660,8 @@ mod exposure_tests {
     fn the_shader_scales_before_the_interface_and_only_for_a_real_offset() {
         assert!(SOURCE.contains("float exposure;"));
         assert!(SOURCE.contains("if (exposure != 1.0)"));
-        assert!(SOURCE.contains("num32BitConstants=19"));
-        assert_eq!(CONSTANTS, 19);
+        assert!(SOURCE.contains("num32BitConstants=20"));
+        assert_eq!(CONSTANTS, 20);
     }
 
     #[test]

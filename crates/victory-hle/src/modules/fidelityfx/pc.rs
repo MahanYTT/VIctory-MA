@@ -60,6 +60,7 @@ struct Api {
     dispatch: Call,
     device: ID3D12Device,
     provider_id: Option<u64>,
+    is_amd: bool,
 }
 
 // SAFETY: D3D12 devices are free-threaded; the loaded DLL exports and selected
@@ -138,6 +139,7 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
             dispatch: std::mem::transmute::<*const (), Call>(export(c"ffxDispatch")?),
             device,
             provider_id: None,
+            is_amd: true,
         }
     };
     let mut count = 0;
@@ -231,6 +233,7 @@ pub(super) fn init_ditto() -> Result<(), String> {
             dispatch: std::mem::transmute::<*const (), Call>(export(c"ffxDispatch")?),
             device,
             provider_id: None,
+            is_amd: false,
         }
     };
     let mut count = 0u64;
@@ -279,6 +282,57 @@ pub(super) fn init_ditto() -> Result<(), String> {
     Ok(())
 }
 
+const AUTO_EXPOSURE_FLAG: u32 = 1 << 5;
+static PRE_EXPOSURE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        parse_without_auto_exposure(std::env::var("VICTORY_FSR_AUTO_EXPOSURE").ok().as_deref())
+    })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+pub(super) fn set_pre_exposure(value: Option<f32>) {
+    let bits = value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, f32::to_bits);
+    PRE_EXPOSURE_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    let bits = PRE_EXPOSURE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != u32::MAX {
+        return (bits != 0).then(|| f32::from_bits(bits));
+    }
+    let init = parse_pre_exposure(std::env::var("VICTORY_FSR_PRE_EXPOSURE").ok().as_deref())
+        .map_or(0, f32::to_bits);
+    let _ = PRE_EXPOSURE_BITS.compare_exchange(
+        u32::MAX,
+        init,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let now = PRE_EXPOSURE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    (now != 0 && now != u32::MAX).then(|| f32::from_bits(now))
+}
+
 pub(super) fn active() -> bool {
     API.get().is_some()
 }
@@ -293,6 +347,9 @@ pub(super) fn create(
     };
     if context.is_null() {
         return PARAMETER;
+    }
+    if api.is_amd && without_auto_exposure() {
+        asked.flags &= !AUTO_EXPOSURE_FLAG;
     }
     let mut tail = asked.header.next;
     // SAFETY: the immediate extension, when present, is the title's borrowed descriptor.
@@ -441,6 +498,11 @@ impl Dispatch {
         for (desc, texture) in self.0.resources.iter_mut().zip(&textures) {
             desc.resource = texture.as_ref().map_or(null_mut(), Interface::as_raw);
         }
+        if api.is_amd
+            && let Some(pre) = pre_exposure_override()
+        {
+            self.0.pre_exposure = pre;
+        }
         let handle = context.handle.lock().unwrap_or_else(|e| e.into_inner());
         let mut handle = *handle as *mut c_void;
         // SAFETY: the descriptors contain live host resources, and the PC context is retained.
@@ -502,7 +564,28 @@ fn pick_provider(offered: &[(u64, String)]) -> Option<(u64, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_provider;
+    use super::{parse_pre_exposure, parse_without_auto_exposure, pick_provider};
+
+    #[test]
+    fn auto_exposure_override_only_disables_explicitly() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" off ")));
+        assert!(parse_without_auto_exposure(Some("FALSE")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_override_accepts_only_positive_finite_floats() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+    }
 
     #[test]
     fn picks_newest_fsr4_provider_then_fsr31() {

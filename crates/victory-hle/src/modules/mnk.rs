@@ -163,9 +163,18 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExtraBindings {
+    pub walk: Vec<u8>,
+    pub horn: Vec<u8>,
+    pub radio: Vec<u8>,
+    pub headlights: Vec<u8>,
+}
+
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
+    extra: ExtraBindings,
     sensitivity: f32,
 }
 
@@ -179,44 +188,89 @@ fn key(name: &str) -> Option<u8> {
             .ok()
             .filter(|v| *v > 0 && *v < 255);
     }
+    if let Some(fnum) = name.strip_prefix('F').and_then(|s| s.parse::<u8>().ok()).filter(|&n| (1..=12).contains(&n)) {
+        return Some(0x70 + fnum - 1);
+    }
+    if let Some(num) = name.strip_prefix("NUM").or_else(|| name.strip_prefix("NUMPAD")).and_then(|s| s.parse::<u8>().ok()).filter(|&n| n <= 9) {
+        return Some(0x60 + num);
+    }
     Some(match name.as_str() {
-        "MOUSE1" => 1,
-        "MOUSE2" => 2,
-        "MOUSE3" => 4,
-        "MOUSE4" => 5,
-        "MOUSE5" => 6,
+        "MOUSE1" | "LMB" => 1,
+        "MOUSE2" | "RMB" => 2,
+        "MOUSE3" | "MMB" => 4,
+        "MOUSE4" | "XBUTTON1" => 5,
+        "MOUSE5" | "XBUTTON2" => 6,
         "WHEELUP" => WHEEL_UP,
         "WHEELDOWN" => WHEEL_DOWN,
-        "BACKSPACE" => 8,
+        "BACKSPACE" | "BACK" => 8,
         "TAB" => 9,
-        "ENTER" => 13,
+        "ENTER" | "RETURN" => 13,
         "SHIFT" => 16,
-        "CTRL" => 17,
+        "LSHIFT" | "LEFTSHIFT" | "LEFT_SHIFT" => 0xA0,
+        "RSHIFT" | "RIGHTSHIFT" | "RIGHT_SHIFT" => 0xA1,
+        "CTRL" | "CONTROL" => 17,
+        "LCTRL" | "LEFTCTRL" | "LEFT_CTRL" => 0xA2,
+        "RCTRL" | "RIGHTCTRL" | "RIGHT_CTRL" => 0xA3,
         "ALT" => 18,
-        "ESC" => 27,
-        "SPACE" => 32,
-        "LEFT" => 37,
-        "UP" => 38,
-        "RIGHT" => 39,
-        "DOWN" => 40,
+        "LALT" | "LEFTALT" | "LEFT_ALT" => 0xA4,
+        "RALT" | "RIGHTALT" | "RIGHT_ALT" => 0xA5,
+        "CAPSLOCK" | "CAPS" => 20,
+        "ESC" | "ESCAPE" => 27,
+        "SPACE" | "SPACEBAR" => 32,
+        "PAGEUP" | "PGUP" => 33,
+        "PAGEDOWN" | "PGDN" => 34,
+        "END" => 35,
+        "HOME" => 36,
+        "LEFT" | "ARROW_LEFT" => 37,
+        "UP" | "ARROW_UP" => 38,
+        "RIGHT" | "ARROW_RIGHT" => 39,
+        "DOWN" | "ARROW_DOWN" => 40,
+        "INSERT" | "INS" => 45,
+        "DELETE" | "DEL" => 46,
+        "MINUS" | "-" => 0xBD,
+        "EQUALS" | "PLUS" | "=" => 0xBB,
+        "COMMA" | "," => 0xBC,
+        "PERIOD" | "DOT" | "." => 0xBE,
+        "SLASH" | "/" => 0xBF,
+        "SEMICOLON" | ";" => 0xBA,
+        "LBRACKET" | "[" => 0xDB,
+        "RBRACKET" | "]" => 0xDD,
+        "BACKSLASH" | "\\" => 0xDC,
+        "GRAVE" | "TILDE" | "`" => 0xC0,
+        "QUOTE" | "'" => 0xDE,
         _ => return None,
     })
+}
+
+pub(crate) fn decode_ini_bytes(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
+        extra: ExtraBindings::default(),
         sensitivity: 0.045,
     };
-    for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
             continue;
         }
         let err = || format!("Invalid binding on line {}: {}", i + 1, line);
         let (out, input) = line.split_once('=').ok_or_else(err)?;
-        let out = out.trim();
+        let out = out.trim().trim_start_matches('\u{FEFF}');
         if out.eq_ignore_ascii_case("Sensitivity") {
             b.sensitivity = input
                 .trim()
@@ -226,10 +280,38 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok_or_else(err)?;
             continue;
         }
-        let keys = input
-            .split(',')
-            .map(|k| key(k).ok_or_else(err))
-            .collect::<Result<Vec<_>, _>>()?;
+        let trimmed = input.trim();
+        let keys = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unbound")
+        {
+            Vec::new()
+        } else {
+            trimmed
+                .split(',')
+                .map(|k| key(k).ok_or_else(err))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let lower = out.to_ascii_lowercase();
+        match lower.as_str() {
+            "walk" => {
+                b.extra.walk.extend(keys);
+                continue;
+            }
+            "horn" | "vehiclehorn" | "vehicle_horn" => {
+                b.extra.horn.extend(keys);
+                continue;
+            }
+            "radio" | "vehicleradio" | "vehicle_radio" => {
+                b.extra.radio.extend(keys);
+                continue;
+            }
+            "headlights" | "vehicleheadlights" | "vehicle_headlights" => {
+                b.extra.headlights.extend(keys);
+                continue;
+            }
+            _ => {}
+        }
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
@@ -248,7 +330,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
 
 fn load() -> Option<Bindings> {
     let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
+    match std::fs::read(file)
+        .map(|bytes| decode_ini_bytes(&bytes))
         .map_err(|e| e.to_string())
         .and_then(|s| parse(&s))
     {
@@ -335,6 +418,10 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 /// is off or the file does not read.
 pub(crate) fn bound_profile() -> Option<(Vec<(u8, u32)>, [Vec<u8>; 6])> {
     config().map(|b| (b.buttons.clone(), b.axes.clone()))
+}
+
+pub(crate) fn extra_profile() -> Option<ExtraBindings> {
+    config().map(|b| b.extra.clone())
 }
 
 pub(crate) fn enabled() -> bool {

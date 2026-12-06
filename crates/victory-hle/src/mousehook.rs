@@ -52,7 +52,11 @@ const PED_COMP_MAP: usize = 0x0abb_eed8; // *const u16 (0xffff = absent)
 const PED_COMP_POOLS: usize = 0x0abb_eee8; // *const u8: +comp*16 = base ptr (u64), +comp*16+8 = elem size (u64)
 const PED_COMP_VEH_ALT: usize = 0x46; // fallback seated vehicle ptr (`+0xdb2 & 1`, `+0xda0`)
 const PED_COMP_VEHICLE: usize = 0x47; // primary ped-vehicle state (`+0x10 & 0x20`, `+0x898`)
+const PED_COMP_WEAPON: usize = 0x4b; // ped weapon inventory/equipped hash (`+0x1714`)
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
+const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 /// `CPed::ms_pPool` (`0x144eb3809`) & `ENTITY_POOLS[3]` (`0x0abb_e7c0 + 3 * 8`) fallback.
 const PED_POOL: usize = 0x0abb_6918;
@@ -147,9 +151,50 @@ static LOGGED_MAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP_ZOOM: AtomicBool = AtomicBool::new(false);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
+static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 
-static AUTO_CENTER_DISABLED: LazyLock<AtomicBool> =
-    LazyLock::new(|| AtomicBool::new(env_auto_center_disabled()));
+/// Vehicle camera auto-center mode (`VICTORY_VEHICLE_MOUSE_AUTOCENTER` / `VICTORY_VEHICLE_AUTO_CENTER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AutoCenterMode {
+    /// Stock title behavior: auto-center vehicle camera normally.
+    On = 0,
+    /// Hold camera free for 1.5 s after mouse motion, then allow smooth auto-center.
+    Auto = 1,
+    /// Never auto-center vehicle camera while in a vehicle (default).
+    #[default]
+    Off = 2,
+}
+
+impl AutoCenterMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::On,
+            1 => Self::Auto,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "1",
+            Self::Auto => "auto",
+            Self::Off => "0",
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(Self::On),
+            "auto" | "delay" | "pc" => Some(Self::Auto),
+            "0" | "off" | "false" | "no" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+static AUTO_CENTER_MODE: LazyLock<AtomicU8> =
+    LazyLock::new(|| AtomicU8::new(env_auto_center_mode() as u8));
 
 thread_local! {
     /// Active `look_pull` calls on this thread: `(ret_slot_rsp, (real_ret, look_block_ptr))`.
@@ -189,43 +234,90 @@ pub enum VehicleSeat {
     Passenger,
 }
 
-fn env_auto_center_disabled() -> bool {
-    std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER").is_none_or(|v| v != "1")
+fn env_auto_center_mode() -> AutoCenterMode {
+    if let Ok(v) = std::env::var("VICTORY_VEHICLE_MOUSE_AUTOCENTER")
+        && let Some(m) = AutoCenterMode::parse(&v)
+    {
+        return m;
+    }
+    if let Ok(v) = std::env::var("VICTORY_VEHICLE_AUTO_CENTER")
+        && let Some(m) = AutoCenterMode::parse(&v)
+    {
+        return m;
+    }
+    AutoCenterMode::Off
 }
 
-/// Returns `true` when vehicle camera auto-centering is bypassed (the default).
+pub fn vehicle_auto_center_mode() -> AutoCenterMode {
+    AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed))
+}
+
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+    match mode {
+        AutoCenterMode::Off => true,
+        AutoCenterMode::On => false,
+        AutoCenterMode::Auto => {
+            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
+        }
+    }
+}
+
+/// Records live mouse motion for `VICTORY_VEHICLE_MOUSE_AUTOCENTER=auto` (1.5 s hold).
+pub fn note_mouse_motion() {
+    if AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8 {
+        LAST_MOUSE_MOVE_US.store(gameinput::monotonic_us().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Returns `true` when vehicle camera auto-centering is currently bypassed.
 pub fn vehicle_auto_center_disabled() -> bool {
-    AUTO_CENTER_DISABLED.load(Ordering::Relaxed)
+    should_bypass_auto_center_at(
+        vehicle_auto_center_mode(),
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        gameinput::monotonic_us().max(1),
+    )
 }
 
-/// Re-reads `VICTORY_VEHICLE_AUTO_CENTER` into the fast atomic flag (called when
-/// the F1 settings menu changes live settings).
+/// Re-reads `VICTORY_VEHICLE_MOUSE_AUTOCENTER` / `VICTORY_VEHICLE_AUTO_CENTER` into the fast atomic mode.
 pub fn sync_vehicle_auto_center_from_env() {
-    AUTO_CENTER_DISABLED.store(env_auto_center_disabled(), Ordering::Relaxed);
+    AUTO_CENTER_MODE.store(env_auto_center_mode() as u8, Ordering::Relaxed);
 }
 
-/// Toggles vehicle camera auto-center bypass (`F8` hotkey) and syncs the
-/// environment variable so the F1 menu stays consistent. Returns the new
-/// `disabled` state (`true` = auto-center bypassed).
+/// Cycles vehicle camera auto-center mode (`F8` hotkey: `Off -> Auto -> On -> Off`)
+/// and syncs environment variables so the F1 menu stays consistent. Returns
+/// whether auto-center is disabled (`mode == Off`).
 pub fn toggle_vehicle_auto_center() -> bool {
-    let prev = AUTO_CENTER_DISABLED
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
-        .unwrap_or_else(|v| v);
-    let disabled = !prev;
-    // SAFETY: Windows environment block is synchronized by std's lock;
-    // `menu.rs` and `sync_vehicle_auto_center_from_env` follow the same contract.
+    let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
+    let next = loop {
+        let n = match AutoCenterMode::from_u8(cur) {
+            AutoCenterMode::Off => AutoCenterMode::Auto,
+            AutoCenterMode::Auto => AutoCenterMode::On,
+            AutoCenterMode::On => AutoCenterMode::Off,
+        };
+        match AUTO_CENTER_MODE.compare_exchange_weak(
+            cur,
+            n as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break n,
+            Err(obs) => cur = obs,
+        }
+    };
+    // SAFETY: Windows environment block is synchronized by std's lock.
     unsafe {
-        if disabled {
-            std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER");
-        } else {
+        std::env::set_var("VICTORY_VEHICLE_MOUSE_AUTOCENTER", next.as_str());
+        if next == AutoCenterMode::On {
             std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1");
+        } else {
+            std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER");
         }
     }
     tracing::info!(
-        auto_center_disabled = disabled,
-        "vehicle camera auto-center toggled (F8)"
+        mode = next.as_str(),
+        "vehicle camera auto-center cycled (F8)"
     );
-    disabled
+    next == AutoCenterMode::Off
 }
 
 /// Returns the title's current simulation millisecond clock (`ENGINE_TIME_MS`),
@@ -279,13 +371,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    note_mouse_motion();
 
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Acquire);
         if base == 0 {
             return;
         }
-        let sens = gameinput::mouse_sensitivity();
+        let sens = gameinput::mouse_sensitivity() * gameinput::effective_look_multiplier();
         if !sens.is_finite() {
             return;
         }
@@ -1554,13 +1647,13 @@ pub fn is_menu_or_paused() -> bool {
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
 ///
 /// Matches GTA 6 v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
-unsafe fn ecs_slot_ptr(
+unsafe fn ecs_slot_ptr_with_size(
     ent_idx: usize,
     stride: usize,
     map: u64,
     pools: u64,
     comp_id: usize,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     if ent_idx == INVALID_HANDLE_IDX as usize
         || !(1..=512).contains(&stride)
         || comp_id >= stride
@@ -1581,7 +1674,83 @@ unsafe fn ecs_slot_ptr(
             return None;
         }
         let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some(comp)
+        ptr_ok(comp).then_some((comp, elem_size))
+    }
+}
+
+unsafe fn ecs_slot_ptr(
+    ent_idx: usize,
+    stride: usize,
+    map: u64,
+    pools: u64,
+    comp_id: usize,
+) -> Option<u64> {
+    // SAFETY: delegates to `ecs_slot_ptr_with_size` under identical invariants.
+    unsafe { ecs_slot_ptr_with_size(ent_idx, stride, map, pools, comp_id).map(|(p, _)| p) }
+}
+
+unsafe fn equipped_weapon_hash_at(base: usize) -> Option<u32> {
+    // SAFETY: validates `LOCAL_PLAYER`, `CPed` entity type, handle, and `PED_COMP_WEAPON` size.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let ent_idx = (ped_handle & INVALID_HANDLE_IDX) as usize;
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, elem_size) = ecs_slot_ptr_with_size(ent_idx, stride, map, pools, PED_COMP_WEAPON)?;
+        if elem_size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
+/// `Some(false)` when holding a weapon, or `None` when out of play / unknown.
+pub fn is_player_unarmed() -> Option<bool> {
+    if is_menu_or_paused() {
+        return None;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; pointers and sizes are validated.
+    unsafe { equipped_weapon_hash_at(base).map(|h| h == WEAPON_UNARMED_HASH) }
+}
+
+fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
+    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
+    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
+    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
+    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
+    [
+        (point[0] * scale + ox) * output.0 as f32 / sw,
+        (point[1] * scale + oy) * output.1 as f32 / sh,
+    ]
+}
+
+unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers; `r8` holds temporary `[f32; 2]` stack point.
+    let at = unsafe { (*regs).r8 };
+    let Some(output) = victory_gpu::hud_layout::native_output() else { return };
+    let Some(stage) = victory_gpu::hud_layout::selected_virtual_size(output) else { return };
+    if !ptr_ok(at) {
+        return;
+    }
+    let point = at as *mut f32;
+    // SAFETY: `point` passed `ptr_ok` alignment and range checks.
+    unsafe {
+        let converted = map_stage_to_output([point.read(), point.add(1).read()], stage, output);
+        point.write(converted[0]);
+        point.add(1).write(converted[1]);
     }
 }
 
@@ -1893,6 +2062,16 @@ pub unsafe fn install(base: usize, image_size: usize) {
     };
 
     if map_update_ok {
+        if victory_gpu::hud_layout::virtual_hud() && victory_gpu::hud_layout::native_output().is_some() {
+            // SAFETY: checked call site in build 1.0.2.1 before title threads start.
+            if let Err(e) = unsafe {
+                callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates)
+            } {
+                tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
+            } else {
+                tracing::info!("virtual HUD: map hover coordinate hook installed");
+            }
+        }
         // SAFETY: `hook_entry` validates the 7-byte prologue of `MapInputHandler::BindInput`.
         if let Err(e) = unsafe {
             callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered)
@@ -2354,16 +2533,26 @@ mod tests {
 
     #[test]
     fn vehicle_auto_center_toggle_flips_state_and_syncs_env() {
-        let initial = vehicle_auto_center_disabled();
-        let toggled = toggle_vehicle_auto_center();
-        assert_eq!(toggled, !initial);
-        assert_eq!(vehicle_auto_center_disabled(), toggled);
-        assert_eq!(env_auto_center_disabled(), toggled);
+        let initial = vehicle_auto_center_mode();
+        AUTO_CENTER_MODE.store(AutoCenterMode::Off as u8, Ordering::SeqCst);
+        assert!(!toggle_vehicle_auto_center());
+        assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Auto);
+        assert!(!toggle_vehicle_auto_center());
+        assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::On);
+        assert!(toggle_vehicle_auto_center());
+        assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Off);
 
-        // Restore original state cleanly.
-        let restored = toggle_vehicle_auto_center();
-        assert_eq!(restored, initial);
-        assert_eq!(vehicle_auto_center_disabled(), initial);
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000, 1_000_000));
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000, 2_000_000));
+
+        AUTO_CENTER_MODE.store(initial as u8, Ordering::SeqCst);
+        // SAFETY: test-only env restore.
+        unsafe {
+            std::env::set_var("VICTORY_VEHICLE_MOUSE_AUTOCENTER", initial.as_str());
+        }
     }
 
     #[test]

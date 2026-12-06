@@ -54,6 +54,11 @@ pub fn init_pc(dir: &std::path::Path) -> bool {
     }
 }
 
+/// Live-updates the AMD PC FSR pre-exposure override (`None` = title default).
+pub fn set_pc_pre_exposure(value: Option<f32>) {
+    pc::set_pre_exposure(value);
+}
+
 /// Loads user-supplied DittoSR (`amd_fidelityfx_dx12.dll`) from
 /// `VICTORY_DITTOSR_PATH` or `dittosr\` beside `victory.exe` as the host
 /// FidelityFX upscaler (`VICTORY_PC_FSR=ditto`).

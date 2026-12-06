@@ -915,6 +915,76 @@ struct RetailPlane {
 }
 #[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
+/// PQ over BT.2020 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+#[cfg(any(windows, test))]
+const HDR10_COLOUR_SPACE: u32 = 12;
+
+/// Selects `(base_index, overlay_index)` for two-plane presents: in HDR10 mode
+/// with a legacy 4K UI stage, the title submits the 8-bit sRGB UI plane first
+/// and the 10-bit HDR10 PQ scene plane second (`color_space == 12`).
+#[cfg(any(windows, test))]
+fn plane_order_from_spaces(spaces_and_valid: &[(u32, bool)]) -> (usize, usize) {
+    if spaces_and_valid.len() >= 2
+        && spaces_and_valid[0].0 != HDR10_COLOUR_SPACE
+        && spaces_and_valid[1] == (HDR10_COLOUR_SPACE, true)
+    {
+        (1, 0)
+    } else {
+        (0, 1)
+    }
+}
+
+#[cfg(windows)]
+fn plane_indices(planes: u32, parameters: *const Plane) -> (usize, usize) {
+    if planes < 2 || parameters.is_null() {
+        return (0, 1);
+    }
+    let mut pair = [(0u32, false); 2];
+    for (i, slot) in pair.iter_mut().enumerate() {
+        let at = parameters.cast::<RetailPlane>().wrapping_add(i).cast::<u8>();
+        let mut bytes = [0u8; size_of::<RetailPlane>()];
+        if !crate::host::read_into(at, &mut bytes) {
+            return (0, 1);
+        }
+        // SAFETY: `bytes` holds a full `RetailPlane` copy.
+        let p = unsafe { bytes.as_ptr().cast::<RetailPlane>().read_unaligned() };
+        *slot = (p.color_space, p.prefix.count > 0 && !p.prefix.resources.is_null());
+    }
+    plane_order_from_spaces(&pair)
+}
+
+#[cfg(windows)]
+fn plane_resource_at(parameters: *const Plane, index: usize) -> Option<This> {
+    if parameters.is_null() {
+        return None;
+    }
+    if index == 0 {
+        // SAFETY: `parameters` was validated non-null by the caller (`planes > 0`).
+        let plane = unsafe { parameters.as_ref()? };
+        if plane.count == 0 || plane.resources.is_null() {
+            return None;
+        }
+        // SAFETY: `plane.count > 0` and `plane.resources` non-null.
+        let res = unsafe { *plane.resources };
+        return crate::resource::is_resource(res).then_some(res);
+    }
+    let nth = parameters.cast::<RetailPlane>().wrapping_add(index).cast::<u8>();
+    let mut prefix = [0; size_of::<Plane>()];
+    if !crate::host::read_into(nth, &mut prefix) {
+        return None;
+    }
+    // SAFETY: the prefix has the C layout above and its bytes were copied.
+    let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
+    let mut pointer = [0; size_of::<This>()];
+    if plane.count == 0
+        || plane.resources.is_null()
+        || !crate::host::read_into(plane.resources.cast(), &mut pointer)
+    {
+        return None;
+    }
+    let resource = usize::from_ne_bytes(pointer) as This;
+    crate::resource::is_resource(resource).then_some(resource)
+}
 
 /// Where plane `index` of a retail PresentX is shown: its first source
 /// rectangle (`pSrcViewRects`, a `D3D12_RECT` per resource) and its place
@@ -973,28 +1043,6 @@ fn dest_rect([l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
     let unit = |v: f32| (0.0..=1.0).contains(&v);
     let inside = [l, t, r, b].into_iter().all(unit) && l < r && t < b;
     inside.then_some([l, t, r, b])
-}
-
-#[cfg(windows)]
-fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
-    let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
-        return None;
-    }
-    // SAFETY: the prefix has the C layout above and its bytes were copied.
-    let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
-    let mut pointer = [0; size_of::<This>()];
-    if plane.count == 0
-        || plane.resources.is_null()
-        || !crate::host::read_into(plane.resources.cast(), &mut pointer)
-    {
-        return None;
-    }
-    let resource = usize::from_ne_bytes(pointer) as This;
-    crate::resource::is_resource(resource).then_some(resource)
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1411,14 +1459,9 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
-            // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
-            && plane.count > 0
-            && !plane.resources.is_null()
-        {
-            // SAFETY: the plane lists `count` resources.
-            Some(unsafe { *plane.resources })
+        let (base_idx, over_idx) = plane_indices(planes, plane_parameters);
+        let base_res = if planes > 0 {
+            plane_resource_at(plane_parameters, base_idx)
         } else {
             None
         };
@@ -1439,7 +1482,7 @@ extern "system" fn present(
         };
         let texture = base_res.and_then(take_copy);
         let over_res = (planes > 1 && !plane_parameters.is_null())
-            .then(|| overlay_resource(plane_parameters))
+            .then(|| plane_resource_at(plane_parameters, over_idx))
             .flatten()
             .filter(|&over_res| base_res != Some(over_res));
         let overlay = over_res.and_then(take_copy);
@@ -1449,7 +1492,7 @@ extern "system" fn present(
         // caused it, and carry the answer with the present.
         let video = crate::streamline::take_movie_plane(frame);
         let placement = base_res.map_or([crate::compose::Placement::WHOLE; 2], |base| {
-            placements(plane_parameters, base, over_res.filter(|_| overlay.is_some()))
+            placements(plane_parameters, (base_idx, base), over_res.filter(|_| overlay.is_some()).map(|o| (over_idx, o)))
         });
         behind::present(
             this,
@@ -1465,43 +1508,44 @@ extern "system" fn present(
         return S_OK;
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let overlay = (planes > 1)
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| over_res != resource)
-            .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
-            });
-        let video = crate::streamline::take_movie_plane(frame);
-        let placement = placements(plane_parameters, resource, overlay.as_ref().map(|(over_res, ..)| *over_res));
-        show_planes(
-            texture,
-            state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video, placement },
-        );
-        crate::resource::host_transition(resource, state);
-        if let Some((over_res, _, over_state)) = overlay {
-            crate::resource::host_transition(over_res, over_state);
+    if planes > 0 {
+        let (base_idx, over_idx) = plane_indices(planes, plane_parameters);
+        if let Some(resource) = plane_resource_at(plane_parameters, base_idx)
+            && let Some(texture) = crate::resource::host_resource(resource)
+            && let Some(host) = crate::host::host()
+        {
+            const COPY_SOURCE: u32 = 0x800;
+            let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                .map_or(COPY_SOURCE, |(_, before)| before);
+            let overlay = (planes > 1)
+                .then(|| plane_resource_at(plane_parameters, over_idx))
+                .flatten()
+                .filter(|&over_res| over_res != resource)
+                .and_then(|over_res| {
+                    crate::resource::host_resource(over_res).map(|over_tex| {
+                        let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
+                            .map_or(COPY_SOURCE, |(_, before)| before);
+                        (over_res, over_tex, over_state)
+                    })
+                });
+            let video = crate::streamline::take_movie_plane(frame);
+            let placement = placements(
+                plane_parameters,
+                (base_idx, resource),
+                overlay.as_ref().map(|(over_res, ..)| (over_idx, *over_res)),
+            );
+            show_planes(
+                texture,
+                state,
+                overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
+                Shown { frame, resource: resource as usize, video, placement },
+            );
+            crate::resource::host_transition(resource, state);
+            if let Some((over_res, _, over_state)) = overlay {
+                crate::resource::host_transition(over_res, over_state);
+            }
+            let _ = host;
         }
-        let _ = host;
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1587,10 +1631,14 @@ struct Shown {
 /// Where the base plane (`base`) and the overlay (`overlay`) of a present
 /// are shown.
 #[cfg(windows)]
-fn placements(parameters: *const Plane, base: This, overlay: Option<This>) -> [crate::compose::Placement; 2] {
+fn placements(
+    parameters: *const Plane,
+    (base_idx, base): (usize, This),
+    overlay: Option<(usize, This)>,
+) -> [crate::compose::Placement; 2] {
     [
-        placement(parameters, 0, base),
-        overlay.map_or(crate::compose::Placement::WHOLE, |o| placement(parameters, 1, o)),
+        placement(parameters, base_idx, base),
+        overlay.map_or(crate::compose::Placement::WHOLE, |(idx, o)| placement(parameters, idx, o)),
     ]
 }
 
@@ -2515,5 +2563,13 @@ mod tests {
             },
         ));
         assert_eq!(mapped, vec![(0x2000_0000, 0, PAGE)]);
+    }
+
+    #[test]
+    fn hdr10_second_plane_swaps_to_base_when_ui_comes_first() {
+        assert_eq!(plane_order_from_spaces(&[(0, true), (0, true)]), (0, 1));
+        assert_eq!(plane_order_from_spaces(&[(0, true), (HDR10_COLOUR_SPACE, true)]), (1, 0));
+        assert_eq!(plane_order_from_spaces(&[(HDR10_COLOUR_SPACE, true), (0, true)]), (0, 1));
+        assert_eq!(plane_order_from_spaces(&[(0, true), (HDR10_COLOUR_SPACE, false)]), (0, 1));
     }
 }

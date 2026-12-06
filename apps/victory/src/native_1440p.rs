@@ -89,7 +89,7 @@ const ULTRAWIDE: (u32, u32) = (3440, 1440);
 fn starts((w, h): (u32, u32)) -> bool {
     let wide = u64::from(w) * 9 >= u64::from(h) * 16;
     let sixteen_nine = u64::from(w) * 9 == u64::from(h) * 16;
-    wide && (h == DEFAULT.1 || (h > DEFAULT.1 && sixteen_nine))
+    wide && (h == DEFAULT.1 || sixteen_nine)
 }
 
 /// A shape wider than 16:9 with more than 1440 lines, held to 1440 lines
@@ -227,7 +227,7 @@ fn ui_pool_bytes(targets: (u32, u32)) -> Result<u32> {
 /// experimental, with DLSS) room for 3840x2160 targets, 0x8000000 (128 MiB),
 /// with which a Series S start reached the world (2026-12-02).
 fn ui_pool_s_bytes(output: (u32, u32)) -> Result<u32> {
-    ui_pool_bytes(if output == (3840, 2160) { output } else { DEFAULT })
+    ui_pool_bytes(output)
 }
 
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
@@ -257,31 +257,29 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
 
-    // The SDR mode stays at stock 3840x2160: the pause map's targets and the
-    // title's screen size follow the layout size, which stays 4K as on
-    // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    let out = size();
+    let ultrawide_out = u64::from(out.0) * 9 > u64::from(out.1) * 16;
+    // On 16:9 outputs the SDR mode stays at stock 3840x2160; on ultrawide
+    // outputs (`3440x1440`, `5120x1440`) patching the SDR mode alongside
+    // `dxgi::set_display_mode` sizes the title's UI and upscaler targets to
+    // the full width without a seam at column 2560.
+    {
+        let sdr = field::<16>(image, SDR_MODE)?;
+        ensure!(same(&sdr[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+        if ultrawide_out {
+            sdr[..4].copy_from_slice(&out.0.to_le_bytes());
+            sdr[4..8].copy_from_slice(&out.1.to_le_bytes());
+        }
+    }
 
-    // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`).
-    //
-    // The title takes as much of the pool for every output size: sized for
-    // the output instead of for 2560x1440, the pool was 106 MiB at
-    // 3440x1440 and 100 MiB at 3024x1440, the title used the same 93.75 MiB
-    // of it, and the 12.25 MiB (`rax` 0xC40000) or 6.25 MiB left over
-    // stopped it at that assert, in System Init (#2055, #2260, #2339, #2391).
-    let pool_size = ui_pool_bytes(DEFAULT)?;
+    let pool_size = ui_pool_bytes(out)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
     if series_s {
         let pool_s = field::<5>(image, UI_POOL_S)?;
         ensure!(*pool_s == [0xb8, 0, 0, 0x20, 5], "unexpected Series S UI pool size");
-        pool_s[1..].copy_from_slice(&ui_pool_s_bytes(size())?.to_le_bytes());
+        pool_s[1..].copy_from_slice(&ui_pool_s_bytes(out)?.to_le_bytes());
     }
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
@@ -498,14 +496,16 @@ mod tests {
         assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 0x520_0000);
         assert_eq!(ui_pool_bytes(DEFAULT).unwrap(), 0x5e0_0000);
         assert_eq!(ui_pool_s_bytes(DEFAULT).unwrap(), 0x5e0_0000);
-        assert_eq!(ui_pool_s_bytes((3440, 1440)).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes((3440, 1440)).unwrap(), 0x6a0_0000);
+        assert_eq!(ui_pool_s_bytes((5120, 1440)).unwrap(), 0x7c0_0000);
         assert_eq!(ui_pool_s_bytes((3840, 2160)).unwrap(), 0x800_0000);
     }
 
     #[test]
     fn held_to_1440_keeps_3440_and_clamps_taller_wider_sizes() {
         assert!(starts((2560, 1440)) && starts((3840, 2160)) && starts((3440, 1440)));
-        assert!(!starts((1920, 1080)) && !starts((3840, 1600)));
+        assert!(starts((1920, 1080)) && starts((1664, 936)) && starts((1280, 720)));
+        assert!(!starts((2560, 1080)) && !starts((3840, 1600)));
         assert_eq!(held_to_1440((3440, 1440)), None);
         assert_eq!(held_to_1440((3840, 1600)), Some((3456, 1440)));
     }

@@ -22,8 +22,10 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D
 use super::{FINISHED, STARTED, relay_timing, uav_pool};
 
 const RETIRED_SHARDS: usize = 16;
-const MAX_PENDING_BATCHES: usize = 64;
-const DEFAULT_REAPER_MB: usize = 64;
+const MAX_PENDING_BATCHES: usize = 256;
+const DEFAULT_REAPER_MB: usize = 512;
+const LIMITED_RAM_REAPER_MB: usize = 192;
+const REAPER_WORKERS: usize = 2;
 
 static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
     [const { Mutex::new(RetirementQueue::new()) }; RETIRED_SHARDS];
@@ -44,10 +46,15 @@ static REAPER_BYTES: AtomicUsize = AtomicUsize::new(0);
 fn reaper_byte_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
+        let default = if crate::residency::limited_host_ram() {
+            LIMITED_RAM_REAPER_MB
+        } else {
+            DEFAULT_REAPER_MB
+        };
         std::env::var("VICTORY_REAPER_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_REAPER_MB)
+            .unwrap_or(default)
             .saturating_mul(1024 * 1024)
     })
 }
@@ -77,6 +84,34 @@ impl Retired {
             Self::Any(b, _) | Self::Resource(b, _) => *b,
         }
     }
+}
+
+/// Dispatches an already-idle object (such as trimmed spare D3D12 upload/UAV
+/// buffers) directly onto `"victory-bury"` without waiting `bury_lag()`
+/// submissions, falling back to inline drop only if the reaper queue is full
+/// or over [`reaper_byte_budget`].
+pub(crate) fn reap_async<T: Send + 'static>(bytes: usize, object: T) {
+    let budget = reaper_byte_budget();
+    if budget > 0
+        && try_reserve_reaper_bytes(&REAPER_BYTES, bytes, budget)
+        && let Some(pool) = bury_pool()
+    {
+        let item = (0u64, Retired::Any(bytes, Box::new(object)));
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < MAX_PENDING_BATCHES {
+            q.push_back((bytes, vec![item]));
+            drop(q);
+            pool.ready.notify_one();
+            return;
+        }
+        drop(q);
+        if bytes != 0 {
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        drop(item);
+        return;
+    }
+    drop(object);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -168,35 +203,41 @@ fn bury_pool() -> Option<&'static BuryPool> {
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
         }));
-        std::thread::Builder::new()
-            .name("victory-bury".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                // SAFETY: lowers only this background reaper thread's priority.
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                loop {
-                    let item = {
-                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front()
-                    };
-                    if let Some((bytes, batch)) = item {
-                        drop(batch);
-                        if bytes != 0 {
-                            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        let mut spawned = 0usize;
+        for worker in 0..REAPER_WORKERS {
+            let ok = std::thread::Builder::new()
+                .name(format!("victory-bury-{worker}"))
+                .spawn(move || {
+                    #[cfg(windows)]
+                    // SAFETY: lowers only this background reaper thread's priority.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    loop {
+                        let item = {
+                            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front()
+                        };
+                        if let Some((bytes, batch)) = item {
+                            drop(batch);
+                            if bytes != 0 {
+                                REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                            }
                         }
                     }
-                }
-            })
-            .ok()
-            .map(|_| pool)
+                })
+                .is_ok();
+            if ok {
+                spawned += 1;
+            }
+        }
+        (spawned > 0).then_some(pool)
     })
 }
 
@@ -385,14 +426,14 @@ fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
     if done.is_empty() && timing.is_none() {
         return;
     }
-    let batch_bytes = done
-        .iter()
-        .fold(0usize, |acc, (_, r)| acc.saturating_add(r.bytes()));
-    if timing.is_none()
-        && !done.is_empty()
-        && try_reserve_reaper_bytes(&REAPER_BYTES, batch_bytes, reaper_byte_budget())
+    let budget = reaper_byte_budget();
+    if !done.is_empty() && budget > 0
+        && let Some(pool) = bury_pool()
     {
-        if let Some(pool) = bury_pool() {
+        let batch_bytes = done
+            .iter()
+            .fold(0usize, |acc, (_, r)| acc.saturating_add(r.bytes()));
+        if try_reserve_reaper_bytes(&REAPER_BYTES, batch_bytes, budget) {
             let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() < MAX_PENDING_BATCHES {
                 q.push_back((batch_bytes, done));
@@ -400,10 +441,49 @@ fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
                 pool.ready.notify_one();
                 return;
             }
+            drop(q);
+            if batch_bytes != 0 {
+                REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+            }
+        } else {
+            // Partial reaper admission: pack 0-byte view/descriptor resources
+            // and whatever buffer items fit under `budget` onto `"victory-bury"`
+            // so a temporary city burst never dumps hundreds of WDDM `Release`
+            // calls onto `victory-relay` synchronously.
+            let mut async_items = Vec::with_capacity(done.len());
+            let mut inline_items = Vec::new();
+            let mut reserved = 0usize;
+            for item in done {
+                let b = item.1.bytes();
+                if b == 0 || try_reserve_reaper_bytes(&REAPER_BYTES, b, budget) {
+                    reserved = reserved.saturating_add(b);
+                    async_items.push(item);
+                } else {
+                    inline_items.push(item);
+                }
+            }
+            if !async_items.is_empty() {
+                let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() < MAX_PENDING_BATCHES {
+                    q.push_back((reserved, async_items));
+                    drop(q);
+                    pool.ready.notify_one();
+                    done = inline_items;
+                } else {
+                    drop(q);
+                    if reserved != 0 {
+                        REAPER_BYTES.fetch_sub(reserved, Ordering::Relaxed);
+                    }
+                    async_items.extend(inline_items);
+                    done = async_items;
+                }
+            } else {
+                done = inline_items;
+            }
         }
-        if batch_bytes != 0 {
-            REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-        }
+    }
+    if done.is_empty() && timing.is_none() {
+        return;
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());

@@ -1181,6 +1181,29 @@ fn flush_prefetch_batch(batch: &mut Vec<Pending>, started: &mut usize) {
     }
 }
 
+/// Minimum system commit headroom (`4 GiB`, `gamingwithhomie/larp` 0ef11a7)
+/// required to keep pre-materializing drawn `ID3D12PipelineState`s into RAM
+/// during startup prefetch. Below this floor, remaining PSOs stay serialized
+/// in `ID3D12PipelineLibrary1` on disk/mapping until drawn, preventing 16–32 GiB
+/// hosts from hitting pagefile exhaustion on multi-hour `early-pipelines.txt`.
+const PREFETCH_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+
+fn prefetch_commit_allows() -> bool {
+    if crate::asked_for!("VICTORY_KEEP_GRAPHICS_PIPELINES") {
+        return true;
+    }
+    static CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if (CALLS.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+        let ok = crate::residency::memory_status().is_none_or(|s| {
+            crate::residency::effective_free_commit(&s) >= PREFETCH_LOW_COMMIT_HEADROOM_BYTES
+        });
+        CACHED.store(ok, Ordering::Relaxed);
+        return ok;
+    }
+    CACHED.load(Ordering::Relaxed)
+}
+
 /// At the title's first pipeline: the early list's pipelines are described
 /// from the book and started (once, on a thread of their own).
 fn prefetch() {
@@ -1193,22 +1216,32 @@ fn prefetch() {
         let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
+            let keep_all = crate::asked_for!("VICTORY_KEEP_GRAPHICS_PIPELINES");
             let dead_rt = DeadRtPolicy::current();
             let mut described = 0usize;
             let mut started = 0usize;
+            let mut paused_low_commit = false;
             let mut batch = Vec::with_capacity(PREFETCH_BATCH);
-            super::known::for_each_recipe(&dir, &wanted, |shaders, graphics| {
+            let filter = if keep_all { None } else { Some(&wanted) };
+            super::known::for_each_recipe_matching(&dir, filter, |shaders, graphics| {
+                if !prefetch_commit_allows() {
+                    paused_low_commit = true;
+                    return false;
+                }
                 described += 1;
                 batch.push(Pending::new_with(shaders, graphics, dead_rt));
                 if batch.len() >= PREFETCH_BATCH {
                     flush_prefetch_batch(&mut batch, &mut started);
                 }
+                true
             });
             flush_prefetch_batch(&mut batch, &mut started);
             tracing::info!(
                 wanted = wanted.len(),
+                keep_all,
                 described,
                 started,
+                paused_low_commit,
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
             );
@@ -1229,7 +1262,9 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    let wanted = super::library::wanted_early(&p.key)
+        || (crate::asked_for!("VICTORY_KEEP_GRAPHICS_PIPELINES") && prefetch_commit_allows());
+    if !p.shaders.is_empty() && (p.scene_input || screen || (wanted && prefetch_commit_allows())) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }

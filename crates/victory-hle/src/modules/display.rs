@@ -58,11 +58,29 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
+/// 1: enabled with host HDR10 luminance when `VICTORY_HDR=1` and the Windows
+/// display is in HDR10 mode; otherwise 2: disabled (SDR presentation).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
+    if let Some([min, max, max_full]) = victory_gpu::hdr::display_info() {
+        tracing::info!(
+            preference,
+            min_nits = min,
+            max_nits = max,
+            max_full_nits = max_full,
+            "HDR mode: enabled (HDR10 PQ / BT.2020 presentation)"
+        );
+        if !info.is_null() {
+            // SAFETY: the title passes room for the structure or null.
+            unsafe {
+                info.write(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
+            }
+        }
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     if !info.is_null() {
         // An SDR display's range, chosen rather than measured: 0 to 100 nits

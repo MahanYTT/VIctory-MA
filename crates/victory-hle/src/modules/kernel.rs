@@ -1069,14 +1069,122 @@ fn fast_first() -> Option<(&'static [u8], usize)> {
                 }
                 at += info.Size as usize;
             }
-            Some((order_fast_first(&cores), fastest(&cores)))
+            let l3 = query_l3_caches();
+            Some(order_fast_and_cache(&cores, &l3))
         })
         .as_ref()
         .map(|(order, fast)| (order.as_slice(), *fast))
 }
 
-/// Logical processor numbers ordered fastest first (stable by number), from
-/// `(number, efficiency class)` pairs.
+#[cfg(windows)]
+fn query_l3_caches() -> Vec<(usize, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: size query, then read into an aligned buffer of `bytes` bytes.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    if bytes == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: buffer holds `bytes` bytes aligned to `u64`.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let start = buffer.as_ptr().cast::<u8>();
+    let total = bytes as usize;
+    let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let mut caches = Vec::new();
+    let mut at = 0usize;
+    while at + body <= total {
+        // SAFETY: record header inside `buffer`.
+        let (rel, size) = unsafe {
+            (
+                start.add(at).cast::<i32>().read_unaligned(),
+                start.add(at + 4).cast::<u32>().read_unaligned() as usize,
+            )
+        };
+        if size == 0 || at + size > total {
+            break;
+        }
+        if rel == RelationCache && size >= body + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: full `CACHE_RELATIONSHIP` inside `buffer`.
+            let cache = unsafe { start.add(at + body).cast::<CACHE_RELATIONSHIP>().read_unaligned() };
+            // SAFETY: single-group `GroupMask` union member.
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if mask.Group == 0 && cache.Level == 3 {
+                caches.push((mask.Mask, cache.CacheSize));
+            }
+        }
+        at += size;
+    }
+    caches
+}
+
+/// Orders logical processors fastest efficiency class first, and within the
+/// fastest class prioritizes a single L3 cache domain (`>= 14` logical
+/// processors, `CONSOLE_PROCESSORS`) when either 3D V-Cache (`CacheSize`
+/// asymmetry) or symmetric multi-CCD (`7950X`/`9950X`, `larp` 5a81338) is
+/// present so the title's 14 workers stay inside one L3 domain without
+/// Infinity Fabric cross-CCD synchronization latency.
+fn order_fast_and_cache(cores: &[(u8, u8)], l3_caches: &[(usize, u32)]) -> (Vec<u8>, usize) {
+    const CONSOLE_PROCESSORS: usize = 14;
+    let Some(top) = cores.iter().map(|c| c.1).max() else {
+        return (Vec::new(), 0);
+    };
+    let fast_mask = cores
+        .iter()
+        .filter(|c| c.1 == top && u32::from(c.0) < usize::BITS)
+        .fold(0usize, |acc, c| acc | (1usize << c.0));
+    let fast_l3: Vec<(usize, u32)> = l3_caches
+        .iter()
+        .map(|&(m, sz)| (m & fast_mask, sz))
+        .filter(|&(m, _)| m != 0)
+        .collect();
+    let max_sz = fast_l3.iter().map(|&(_, sz)| sz).max().unwrap_or(0);
+    let best_l3_mask = if fast_l3.len() > 1 && max_sz > 0 {
+        let largest: Vec<usize> = fast_l3
+            .iter()
+            .filter(|&&(_, sz)| sz == max_sz)
+            .map(|&(m, _)| m)
+            .collect();
+        if let Some(&single) = largest.iter().find(|&&m| (m.count_ones() as usize) >= CONSOLE_PROCESSORS) {
+            single
+        } else {
+            let union = largest.into_iter().fold(0usize, |a, b| a | b);
+            if union != fast_mask && (union.count_ones() as usize) >= CONSOLE_PROCESSORS {
+                union
+            } else {
+                0
+            }
+        }
+    } else {
+        0
+    };
+
+    let in_best = |lp: u8| -> bool {
+        best_l3_mask != 0 && u32::from(lp) < usize::BITS && ((best_l3_mask >> lp) & 1) != 0
+    };
+    let mut sorted = cores.to_vec();
+    sorted.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| in_best(b.0).cmp(&in_best(a.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let fast_count = if best_l3_mask != 0 {
+        best_l3_mask.count_ones() as usize
+    } else {
+        fastest(cores)
+    };
+    (sorted.into_iter().map(|c| c.0).collect(), fast_count)
+}
+
+#[allow(dead_code)]
 fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
     let mut cores = cores.to_vec();
     cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

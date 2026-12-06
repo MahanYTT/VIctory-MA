@@ -486,19 +486,50 @@ fn fallback_with_bindings(
     keys: &[KeyState],
     seat: VehicleSeat,
     profile: Option<(&[(u8, u32)], &[Vec<u8>; 6])>,
+    extra: Option<&mnk::ExtraBindings>,
     only_bindings: bool,
 ) -> PadState {
     let bound_held = |vk: u8| {
         keys.iter()
             .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
     };
-    let driving = seat == VehicleSeat::Driver;
+    let driving = seat == VehicleSeat::Driver && keyboard_driving();
+    let veh_override_vk = |vk: u8| {
+        driving
+            && extra.is_some_and(|ex| {
+                ex.horn
+                    .iter()
+                    .chain(&ex.radio)
+                    .chain(&ex.headlights)
+                    .any(|&ov| same_key(ov, vk))
+            })
+    };
+    let apply_extra_vehicle_and_walk = |mut pad: PadState| -> PadState {
+        if let Some(ex) = extra {
+            if driving {
+                if ex.horn.iter().copied().any(bound_held) {
+                    pad.buttons |= LEFT_STICK;
+                }
+                if ex.radio.iter().copied().any(bound_held) {
+                    pad.buttons |= LEFT;
+                }
+                if ex.headlights.iter().copied().any(bound_held) {
+                    pad.buttons |= B;
+                }
+            } else if ex.walk.iter().copied().any(bound_held) {
+                let ws = walk_scale();
+                pad.left_x *= ws;
+                pad.left_y *= ws;
+            }
+        }
+        pad
+    };
     let driving_reserved = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x20 | 0xA0..=0xA3);
     let space_held = keys.iter().any(|k| k.virtual_key == 0x20);
     if only_bindings && let Some((bound_buttons, bound_axes)) = profile {
         let buttons = bound_buttons
             .iter()
-            .filter(|&&(vk, _)| !(driving && driving_reserved(vk)))
+            .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk))
             .fold(0u32, |all, &(vk, bit)| if bound_held(vk) { all | bit } else { all });
         let axis = |idx: usize| -> f32 {
             if bound_axes[idx].iter().copied().any(bound_held) {
@@ -513,7 +544,7 @@ fn fallback_with_bindings(
             (axis(0), axis(1), axis(5) - axis(4))
         };
         return scale_key_sticks_live(
-            PadState {
+            apply_extra_vehicle_and_walk(PadState {
                 buttons,
                 left_trigger,
                 right_trigger,
@@ -521,7 +552,7 @@ fn fallback_with_bindings(
                 left_y,
                 right_x: 0.0,
                 right_y: 0.0,
-            },
+            }),
             true,
         );
     }
@@ -533,24 +564,19 @@ fn fallback_with_bindings(
         }
     };
     let on = |control| on_key(fallback_key(control));
-    // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
-    // drives only what it binds there, not also the table's button (F was the left
-    // stick's click in the table and the Y button, get in a vehicle, in the file).
     let bound = profile.map(|(buttons, _)| buttons);
     let rebound = |vk: u8| bound.is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && driving_reserved(vk)) && !rebound(vk) && on_key(vk) != 0.0
+            !(driving && driving_reserved(vk)) && !veh_override_vk(vk) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
     let mut buttons = bound
         .iter()
         .flat_map(|b| b.iter())
-        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)))
+        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk))
         .fold(buttons, |all, &(vk, bit)| {
-            // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
-            // by their virtual key.
             if bound_held(vk) { all | bit } else { all }
         });
     if driving && space_held {
@@ -570,7 +596,7 @@ fn fallback_with_bindings(
         )
     };
     scale_key_sticks_live(
-        PadState {
+        apply_extra_vehicle_and_walk(PadState {
             buttons,
             left_trigger,
             right_trigger,
@@ -578,7 +604,7 @@ fn fallback_with_bindings(
             left_y,
             right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
             right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
-        },
+        }),
         true,
     )
 }
@@ -593,10 +619,15 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let profile = mnk::bound_profile();
     #[cfg(not(windows))]
     let profile: Option<(Vec<(u8, u32)>, [Vec<u8>; 6])> = None;
+    #[cfg(windows)]
+    let extra = mnk::extra_profile();
+    #[cfg(not(windows))]
+    let extra: Option<mnk::ExtraBindings> = None;
     fallback_with_bindings(
         keys,
         seat,
         profile.as_ref().map(|(buttons, axes)| (buttons.as_slice(), axes)),
+        extra.as_ref(),
         bindings_only(),
     )
 }
@@ -646,9 +677,10 @@ impl MouseLook {
         // them: eased, a poll without motion between two with it does not
         // drop the stick to the middle.
         let ease = |held: f32, wanted: f32| held * 0.6 + wanted * 0.4;
-        let up = if config.invert_y { 1.0 } else { -1.0 };
-        self.x = ease(self.x, dx as f32 * config.sens);
-        self.y = ease(self.y, dy as f32 * config.sens * up);
+        let up = if config.invert_y || mouse_invert_y() { 1.0 } else { -1.0 };
+        let sens = config.sens * effective_look_multiplier();
+        self.x = ease(self.x, dx as f32 * sens);
+        self.y = ease(self.y, dy as f32 * sens * up);
         let shape = |v: f32| {
             if v.abs() < 0.01 { 0.0 } else { v.signum() * (config.floor + (1.0 - config.floor) * v.abs().min(1.0)) }
         };
@@ -1386,13 +1418,83 @@ pub fn trainer_pad() -> Option<TrainerPad> {
 }
 
 #[cfg(any(windows, test))]
+mod trainer_page {
+    use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub const ADDRESS: usize = 0x5A52_4F58_0000;
+    const MAGIC: u32 = 0x5A52_4F58;
+    const MENU_BUTTONS: u32 = UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
+
+    #[repr(C)]
+    struct Page {
+        magic: AtomicU32,
+        version: AtomicU32,
+        buttons: AtomicU32,
+        menu_open: AtomicU32,
+        heartbeat: AtomicU32,
+    }
+
+    static PAGE: LazyLock<Option<&'static Page>> =
+        LazyLock::new(|| if super::trainer_enabled() { map() } else { None });
+    static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+    #[cfg(windows)]
+    fn map() -> Option<&'static Page> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: commits a single 4 KiB page at fixed trainer address, or null if unavailable.
+        let at = unsafe { VirtualAlloc(ADDRESS as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if at as usize != ADDRESS {
+            tracing::info!("trainer menu page not mapped (address taken)");
+            return None;
+        }
+        // SAFETY: page is committed, zeroed, and lives for the process lifetime.
+        let page = unsafe { &*(at as *const Page) };
+        page.version.store(1, Ordering::Relaxed);
+        page.magic.store(MAGIC, Ordering::Release);
+        tracing::info!("trainer menu page mapped at {:#x} (VICTORY_TRAINER=1)", ADDRESS);
+        Some(page)
+    }
+
+    #[cfg(not(windows))]
+    fn map() -> Option<&'static Page> {
+        None
+    }
+
+    pub fn exchange(buttons: u32) -> u32 {
+        let Some(page) = *PAGE else { return 0 };
+        page.buttons.store(buttons, Ordering::Release);
+        if page.menu_open.load(Ordering::Acquire) != 1 {
+            return 0;
+        }
+        let beat = page.heartbeat.load(Ordering::Acquire);
+        let mut last = BEAT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.0 != beat || last.1.is_none() {
+            *last = (beat, Some(now));
+        }
+        if last.1.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)) {
+            return 0;
+        }
+        MENU_BUTTONS
+    }
+}
+
+#[cfg(any(windows, test))]
 fn share_trainer_pad(pad: &mut Option<PadState>, enabled: bool, open: bool) {
     if !enabled {
         return;
     }
     *TRAINER_PAD.lock().unwrap_or_else(|e| e.into_inner()) = pad.map(TrainerPad::from);
-    if open && let Some(state) = pad.as_mut() {
-        *state = PadState::default();
+    let held_back = trainer_page::exchange(pad.map_or(0, |s| s.buttons));
+    if let Some(state) = pad.as_mut() {
+        if open {
+            *state = PadState::default();
+        } else if held_back != 0 {
+            state.buttons &= !held_back;
+        }
     }
 }
 
@@ -1879,12 +1981,14 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trig, right_trig] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    #[cfg(windows)]
+    playstation::set_levels(left_trig, right_trig);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -2165,12 +2269,35 @@ static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
 });
 static MENU_MOUSE_ON: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MENU_MOUSE").is_none_or(|v| v != "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
-static WHEEL_SCROLL_INVERT: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("VICTORY_WHEEL_SCROLL_INVERT").is_some_and(|v| v == "1"));
-static MAP_DRAG_INVERT: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("VICTORY_MAP_DRAG_INVERT").is_some_and(|v| v == "1"));
+static MOUSE_INVERT_Y: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1")));
+static WHEEL_SCROLL_INVERT: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var_os("VICTORY_WHEEL_SCROLL_INVERT").is_some_and(|v| v == "1")));
+static MAP_DRAG_INVERT: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var_os("VICTORY_MAP_DRAG_INVERT").is_some_and(|v| v == "1")));
+static KEYBOARD_DRIVING_ON: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var_os("VICTORY_KEYBOARD_DRIVING").is_none_or(|v| v != "0")));
+static LMB_MELEE_ON: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(std::env::var_os("VICTORY_LMB_MELEE").is_some_and(|v| v == "1")));
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+static ADS_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let sens = std::env::var("VICTORY_ADS_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 2.0);
+    AtomicU32::new(sens.to_bits())
+});
+static WALK_SCALE_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let scale = std::env::var("VICTORY_WALK_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.4)
+        .clamp(0.15, 0.85);
+    AtomicU32::new(scale.to_bits())
+});
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = std::env::var("VICTORY_MOUSE_SENS")
         .ok()
@@ -2871,15 +2998,106 @@ pub fn map_drag_sensitivity() -> f32 {
 }
 
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
 }
 
 pub fn wheel_scroll_invert() -> bool {
-    *WHEEL_SCROLL_INVERT
+    WHEEL_SCROLL_INVERT.load(Ordering::Relaxed)
 }
 
 pub fn map_drag_invert() -> bool {
-    *MAP_DRAG_INVERT
+    MAP_DRAG_INVERT.load(Ordering::Relaxed)
+}
+
+pub fn keyboard_driving() -> bool {
+    KEYBOARD_DRIVING_ON.load(Ordering::Relaxed)
+}
+
+pub fn lmb_melee() -> bool {
+    LMB_MELEE_ON.load(Ordering::Relaxed)
+}
+
+pub fn ads_sensitivity() -> f32 {
+    f32::from_bits(ADS_SENS_BITS.load(Ordering::Relaxed))
+}
+
+pub fn walk_scale() -> f32 {
+    f32::from_bits(WALK_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+pub fn effective_look_multiplier() -> f32 {
+    if ARMED_AIMING.load(Ordering::Relaxed) {
+        ads_sensitivity()
+    } else {
+        1.0
+    }
+}
+
+fn sync_live_controls_from_env() {
+    MOUSE_INVERT_Y.store(
+        std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    WHEEL_SCROLL_INVERT.store(
+        std::env::var_os("VICTORY_WHEEL_SCROLL_INVERT").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    MAP_DRAG_INVERT.store(
+        std::env::var_os("VICTORY_MAP_DRAG_INVERT").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    KEYBOARD_DRIVING_ON.store(
+        std::env::var_os("VICTORY_KEYBOARD_DRIVING").is_none_or(|v| v != "0"),
+        Ordering::Relaxed,
+    );
+    LMB_MELEE_ON.store(
+        std::env::var_os("VICTORY_LMB_MELEE").is_some_and(|v| v == "1"),
+        Ordering::Relaxed,
+    );
+    let ads = std::env::var("VICTORY_ADS_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| f.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 2.0);
+    ADS_SENS_BITS.store(ads.to_bits(), Ordering::Relaxed);
+    let walk = std::env::var("VICTORY_WALK_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| f.is_finite())
+        .unwrap_or(0.4)
+        .clamp(0.15, 0.85);
+    WALK_SCALE_BITS.store(walk.to_bits(), Ordering::Relaxed);
+    let mouse_sens = std::env::var("VICTORY_MOUSE_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| f.is_finite())
+        .unwrap_or(DEFAULT_MOUSE_SENS)
+        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
+    MOUSE_SENS_BITS.store(mouse_sens.to_bits(), Ordering::Relaxed);
+    let wheel_sens = std::env::var("VICTORY_WHEEL_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| f.is_finite())
+        .unwrap_or(DEFAULT_WHEEL_SENS)
+        .clamp(MIN_WHEEL_SENS, MAX_WHEEL_SENS);
+    WHEEL_SENS_BITS.store(wheel_sens.to_bits(), Ordering::Relaxed);
+    let map_sens = std::env::var("VICTORY_MAP_DRAG_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| f.is_finite())
+        .unwrap_or(DEFAULT_MAP_DRAG_SENS)
+        .clamp(MIN_MAP_DRAG_SENS, MAX_MAP_DRAG_SENS);
+    MAP_DRAG_SENS_BITS.store(map_sens.to_bits(), Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        playstation::sync_from_env();
+        let pre = std::env::var("VICTORY_FSR_PRE_EXPOSURE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0);
+        crate::modules::fidelityfx::set_pc_pre_exposure(pre);
+    }
 }
 
 pub fn is_map_dragging() -> bool {
@@ -3360,7 +3578,7 @@ fn notify_window_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
 pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
     if !mouse_captured() || hwnd.is_null() {
         return;
     }
@@ -3383,20 +3601,22 @@ pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
             return;
         }
     }
-    if br.x - tl.x > 4 && br.y - tl.y > 4 {
-        tl.x += 1;
-        tl.y += 1;
-        br.x -= 1;
-        br.y -= 1;
+    if br.x <= tl.x || br.y <= tl.y {
+        return;
     }
+    let cx = tl.x + (br.x - tl.x) / 2;
+    let cy = tl.y + (br.y - tl.y) / 2;
     let clip = RECT {
-        left: tl.x,
-        top: tl.y,
-        right: br.x,
-        bottom: br.y,
+        left: cx,
+        top: cy,
+        right: cx + 1,
+        bottom: cy + 1,
     };
-    // SAFETY: valid screen rectangle.
-    unsafe { ClipCursor(&clip) };
+    // SAFETY: center-locks the OS cursor to a 1x1 client midpoint so Raw Input never stalls at edges.
+    unsafe {
+        let _ = SetCursorPos(cx, cy);
+        ClipCursor(&clip);
+    }
 }
 
 #[cfg(windows)]
@@ -3991,10 +4211,13 @@ mod host {
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_XBUTTON1, VK_XBUTTON2};
 
+            static ONCE_SYNC: std::sync::Once = std::sync::Once::new();
+            ONCE_SYNC.call_once(super::sync_live_controls_from_env);
             let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
             if f1_open || prev_f1_open {
                 crate::mousehook::sync_vehicle_auto_center_from_env();
+                super::sync_live_controls_from_env();
             }
             let focused = focused_window();
             if let Some(hwnd) = focused {
@@ -4076,6 +4299,7 @@ mod host {
 
             match mode {
                 super::InputMode::F1Menu | super::InputMode::Idle => {
+                    super::ARMED_AIMING.store(false, Ordering::Relaxed);
                     super::clear_map_inputs();
                     PadOverlay {
                         seat,
@@ -4123,8 +4347,26 @@ mod host {
                     let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                     let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
                     let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
-                    let (buttons, left_trigger, right_trigger) =
+                    let unarmed = if seat == VehicleSeat::None && !wheel_active && (rmb || (lmb && super::lmb_melee())) {
+                        crate::mousehook::is_player_unarmed()
+                    } else {
+                        None
+                    };
+                    super::ARMED_AIMING.store(
+                        seat == VehicleSeat::None && !wheel_active && rmb && unarmed == Some(false),
+                        Ordering::Relaxed,
+                    );
+                    let (mut buttons, left_trigger, right_trigger) =
                         super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                    if seat == VehicleSeat::None
+                        && !wheel_active
+                        && lmb
+                        && !rmb
+                        && super::lmb_melee()
+                        && unarmed == Some(true)
+                    {
+                        buttons |= X;
+                    }
 
                     let wheel = {
                         let mut ws = super::lock(&super::WHEEL_STATE);
@@ -5250,6 +5492,7 @@ mod tests {
             &[key(0x20), key(b'I'), key(b'F'), key(b'W')],
             VehicleSeat::None,
             Some((&buttons, &axes)),
+            None,
             true,
         );
         assert_eq!(pad.buttons, Y);
@@ -5260,6 +5503,7 @@ mod tests {
             &[key(b'W'), key(0x20)],
             VehicleSeat::Driver,
             Some((&buttons, &axes)),
+            None,
             true,
         );
         assert_eq!(driving.buttons, 0);
@@ -5732,6 +5976,7 @@ mod tests {
             &[key(0x20)],
             VehicleSeat::Driver,
             Some((&bound_space_x, &empty_axes)),
+            None,
             false,
         );
         assert_eq!(driver_space.buttons & A, A);

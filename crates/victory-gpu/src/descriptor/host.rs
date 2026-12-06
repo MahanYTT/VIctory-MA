@@ -232,6 +232,9 @@ pub(crate) struct HostHeap {
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
     strides_wb: bool,
+    /// CPU-cached shadow of `SLOT_STRIDES` words (`larp` b65a2f4) so repeated
+    /// descriptor mirrors skip redundant mapped writes and WC buffer flushes.
+    strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -3674,6 +3677,14 @@ impl HostHeap {
             })
             .flatten()
             .map_or((None, false), |(s, wb)| (Some(s), wb));
+        let strides_cap = if strides.is_some() {
+            size.min(victory_shader::emit::SLOT_STRIDES_COUNT) as usize
+        } else {
+            0
+        };
+        let strides_held: Box<[std::sync::atomic::AtomicU32]> = (0..strides_cap)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3704,6 +3715,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             strides_wb,
+            strides_held,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -5536,10 +5548,17 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            let i = index as usize;
+            if let Some(slot) = self.strides_held.get(i) {
+                if slot.load(std::sync::atomic::Ordering::Relaxed) == word {
+                    return;
+                }
+                slot.store(word, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            unsafe { (*data as *mut u32).add(i).write_volatile(word) };
         }
     }
 

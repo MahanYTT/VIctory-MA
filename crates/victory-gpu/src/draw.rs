@@ -820,6 +820,11 @@ pub(crate) struct State {
     pub(crate) bar: crate::barstat::Track,
     /// Per-host-list cache of root parameters and IA vertex/index views (`VICTORY_STATE_CACHE`).
     root_cache: crate::rootcache::Cache,
+    /// Fast per-recording `(reset_gen, frame, heaps, gpu)` cache for [`State::heap_buffers`]
+    /// and `(reset_gen, heaps, gpu)` for [`State::heap_strides`] (`larp` 28df1ee).
+    heap_buffers_cached: (u64, u64, [usize; 2], u64),
+    heap_strides_cached: (u64, [usize; 2], u64),
+    hud_radar_group: u8,
 }
 
 impl Drop for State {
@@ -2350,6 +2355,9 @@ impl State {
         }
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
+        self.heap_buffers_cached = Default::default();
+        self.heap_strides_cached = Default::default();
+        self.hud_radar_group = 0;
         self.graphics.clear();
         self.compute.clear();
         self.vertex = Default::default();
@@ -2367,6 +2375,7 @@ impl State {
         self.viewports.clear();
         self.scissors.clear();
         self.host_scissors.clear();
+        self.hud_radar_group = 0;
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
@@ -2416,6 +2425,7 @@ impl State {
         self.viewports.clear();
         self.scissors.clear();
         self.host_scissors.clear();
+        self.hud_radar_group = 0;
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
@@ -2518,6 +2528,8 @@ impl State {
             }
         }
         self.rebound(OTHERS, was != self.heaps);
+        self.heap_buffers_cached.0 = 0;
+        self.heap_strides_cached.0 = 0;
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -3926,7 +3938,17 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let reset_gen = list.reset_gen();
+        let frame = crate::frame::current();
+        if crate::toggled!("VICTORY_FAST_HEAP_TABLES")
+            && reset_gen != 0
+            && self.heap_buffers_cached.0 == reset_gen
+            && self.heap_buffers_cached.1 == frame
+            && self.heap_buffers_cached.2 == self.heaps
+        {
+            return Some(self.heap_buffers_cached.3);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3938,6 +3960,7 @@ impl State {
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
+            self.heap_buffers_cached = (reset_gen, frame, self.heaps, gpu);
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
@@ -3949,12 +3972,12 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        let frame = crate::frame::current();
         // (`VICTORY_THIN_HEAP_ORDER`: opened before the frame's pass is
         // marked done, held until what it finds is queued for the next
         // submission, `crate::host::heap_order`.)
         let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            self.heap_buffers_cached = (reset_gen, frame, self.heaps, gpu);
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3993,13 +4016,22 @@ impl State {
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::HEAP, started.elapsed().as_micros() as u64);
+        self.heap_buffers_cached = (reset_gen, frame, self.heaps, gpu);
         Some(gpu)
     }
 
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let reset_gen = list.reset_gen();
+        if crate::toggled!("VICTORY_FAST_HEAP_TABLES")
+            && reset_gen != 0
+            && self.heap_strides_cached.0 == reset_gen
+            && self.heap_strides_cached.1 == self.heaps
+        {
+            return Some(self.heap_strides_cached.2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -4014,6 +4046,7 @@ impl State {
         {
             list.keep(buffer);
         }
+        self.heap_strides_cached = (reset_gen, self.heaps, gpu);
         Some(gpu)
     }
 
@@ -7248,7 +7281,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            let hud = self.hud_viewport();
+            let frontend = hud.or_else(|| {
+                if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None }
+            });
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+            }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -7257,6 +7296,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() {
+                self.sync_scissors(list, true);
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -7303,6 +7345,76 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        let rects: Vec<RECT> = self
+            .scissors
+            .iter()
+            .map(|r| {
+                clamp_scissor(
+                    RECT {
+                        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+                        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+                        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+                        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+                    },
+                    self.target_bounds,
+                )
+            })
+            .collect();
+        scissors(list, &rects);
+    }
+
+    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::active() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_resource(target as This)?;
+        // SAFETY: live host resource retained for this command list.
+        let desc = unsafe { resource.GetDesc() };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
+            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+                != (0.0, 0.0, 3840.0, 2160.0)
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+            self.hud_radar_group = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                let View::Constant(address, 768) = *crate::descriptor::view(*table)? else { return None };
+                let mut bytes = [0u8; 16];
+                if !crate::host::read_into(address as *const u8, &mut bytes) {
+                    return None;
+                }
+                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+            })()
+            .is_some_and(|matched| matched) as u8;
+        }
+        let minimap = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
+            {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Shader(source, _) = *crate::descriptor::view(*table)? else { return None };
+            let source = crate::resource::host_resource(source as This)?;
+            // SAFETY: live host resource.
+            let source = unsafe { source.GetDesc() };
+            Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
+        })()
+        .unwrap_or(false);
+        let radar_group = self.hud_radar_group != 0;
+        if minimap {
+            self.hud_radar_group = 2;
+        }
+        crate::hud_layout::viewport(*viewport, minimap || radar_group)
     }
 
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
@@ -7462,11 +7574,20 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let hud = self.hud_viewport();
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if hud.is_some() {
+                self.sync_scissors(list, true);
+                viewports(list, &self.viewports);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);

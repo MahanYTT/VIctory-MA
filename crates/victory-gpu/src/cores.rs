@@ -87,11 +87,30 @@ fn last_level_caches() -> Vec<(usize, u32)> {
 }
 
 /// The sets (id, logical processor) under the largest last-level cache, if
-/// others have a smaller one: the half with 3D V-Cache of a processor that has it on one only.
+/// others have a smaller one (3D V-Cache), OR under the first single L3 domain
+/// covering at least 16 logical processors when multiple L3 domains tie in size
+/// (symmetric multi-CCD CPUs like Ryzen 9 7950X / 9950X, `larp` 5a81338).
 fn big_cache_of(sets: &[(u32, u8)], caches: &[(usize, u32)]) -> Vec<u32> {
     let most = caches.iter().map(|c| c.1).max().unwrap_or(0);
-    let under = caches.iter().filter(|c| c.1 == most).fold(0usize, |all, c| all | c.0);
-    let big: Vec<u32> = sets.iter().filter(|s| u32::from(s.1) < usize::BITS && under >> s.1 & 1 != 0).map(|s| s.0).collect();
+    let tied: Vec<usize> = caches.iter().filter(|c| c.1 == most).map(|c| c.0).collect();
+    if tied.len() > 1 {
+        for &mask in &tied {
+            let domain: Vec<u32> = sets
+                .iter()
+                .filter(|s| u32::from(s.1) < usize::BITS && (mask >> s.1) & 1 != 0)
+                .map(|s| s.0)
+                .collect();
+            if domain.len() >= 16 && domain.len() < sets.len() {
+                return domain;
+            }
+        }
+    }
+    let under = tied.into_iter().fold(0usize, |all, m| all | m);
+    let big: Vec<u32> = sets
+        .iter()
+        .filter(|s| u32::from(s.1) < usize::BITS && under >> s.1 & 1 != 0)
+        .map(|s| s.0)
+        .collect();
     if big.len() == sets.len() { Vec::new() } else { big }
 }
 

@@ -259,6 +259,25 @@ const KEPT: &[&str] = &[
     "VICTORY_WORKER_STACK_MB",
     "VICTORY_PROMPTS",
     "VICTORY_SHOW_CONSOLE",
+    "VICTORY_HDR",
+    "VICTORY_HDR_MAX_NITS",
+    "VICTORY_HDR_PAPER_WHITE",
+    "VICTORY_HUD_PLACEMENT",
+    "VICTORY_HUD_SCALE",
+    "VICTORY_KEYBOARD_DRIVING",
+    "VICTORY_VEHICLE_MOUSE_AUTOCENTER",
+    "VICTORY_LMB_MELEE",
+    "VICTORY_ADS_SENS",
+    "VICTORY_WALK_SCALE",
+    "VICTORY_DS_TRIGGERS",
+    "VICTORY_DS_LIGHTBAR",
+    "VICTORY_TEXTURE_DROP",
+    "VICTORY_KEEP_GAME_TAA",
+    "VICTORY_FSR_AUTO_EXPOSURE",
+    "VICTORY_FSR_PRE_EXPOSURE",
+    "VICTORY_REFLEX_SLEEP",
+    "VICTORY_TRAINER",
+    "VICTORY_MODS",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -337,7 +356,7 @@ fn free_gb(path: &Path) -> Option<u64> {
         .then_some(free >> 30)
 }
 
-const RESOLUTIONS: [&str; 4] = ["1440", "3440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 9] = ["1440", "3440", "5120", "wide", "1080", "936", "720", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
@@ -711,9 +730,27 @@ pub(crate) fn home() -> Result<PathBuf> {
 /// `victory pads`: the pad settings `victory-settings.txt` holds (`VICTORY_PAD_BUTTONS`,
 /// `VICTORY_GENERIC_PADS`, `VICTORY_DUALSENSE`) put into the environment, as a start puts them,
 /// so it shows what the game will read. One already in the environment is kept.
+/// Decodes `victory-settings.txt` bytes with UTF-16 LE/BE BOM, UTF-8 BOM, and lossy UTF-8 support.
+fn read_settings_text(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    let decoded = match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        all => String::from_utf8_lossy(all).into_owned(),
+    };
+    decoded.trim_start_matches('\u{FEFF}').to_owned()
+}
+
 pub fn pad_settings() {
     let Ok(home) = home() else { return };
-    let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default();
+    let text = read_settings_text(&home.join("victory-settings.txt"));
     // The last line of a setting wins, as at a start.
     for (k, v) in parse_menu(&text).into_iter().rev() {
         let pads = k.starts_with("VICTORY_PAD_") || k == "VICTORY_GENERIC_PADS" || k == "VICTORY_DUALSENSE";
@@ -739,7 +776,11 @@ fn has_streamline(dir: &Path) -> bool {
 fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64"));
-    let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
+    let beside = [
+        here.join("dlss"),
+        here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"),
+        here.to_path_buf(),
+    ];
     named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
 }
 
@@ -759,7 +800,12 @@ fn has_fidelityfx(dir: &Path, upscaler: bool, framegen: bool) -> bool {
 /// The folder with the requested AMD FidelityFX DLLs.
 fn fidelityfx_dir(here: &Path, named: Option<PathBuf>, upscaler: bool, framegen: bool) -> Option<PathBuf> {
     let ours = amd_home().ok();
-    let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
+    let beside = [
+        here.join("fsr"),
+        here.join("fidelityfx"),
+        here.join("amd-sdk").join("FidelityFX").join("bin"),
+        here.to_path_buf(),
+    ];
     named.into_iter().chain(ours).chain(beside).find(|d| has_fidelityfx(d, upscaler, framegen))
 }
 
@@ -913,6 +959,26 @@ fn settings_for_gpu(
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
             "3440" => set("VICTORY_NATIVE_ULTRAWIDE", "1"),
+            "5120" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_NATIVE_SIZE", "5120x1440");
+            }
+            "wide" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_NATIVE_WIDE", "1");
+            }
+            "1080" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_NATIVE_SIZE", "1920x1080");
+            }
+            "936" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_NATIVE_SIZE", "1664x936");
+            }
+            "720" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_NATIVE_SIZE", "1280x720");
+            }
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
@@ -1409,7 +1475,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
         println!("Left off. F1, MFG UNLOCKER turns it on later.");
         return false;
     }
-    let mut text = std::fs::read_to_string(menu_file).unwrap_or_default();
+    let mut text = read_settings_text(menu_file);
     if !text.is_empty() && !text.ends_with('\n') {
         text.push_str("\r\n");
     }
@@ -1463,6 +1529,16 @@ pub(crate) fn load_mfg() {
         return;
     }
     let explicit = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if explicit.is_none()
+        && let Some(card) = victory_hle::streamline::adapter_name()
+        && victory_hle::streamline::rtx_generation(&card)
+            .is_some_and(|(series, workstation)| workstation || series >= 40)
+    {
+        if mfg_requested(on) {
+            println!("frame gen      built-in in-process MFG unlocker active for {card} (no external DLL needed).");
+        }
+        return;
+    }
     let dll = explicit.or_else(|| mfg_requested(on).then(mfg_dll).flatten());
     if let Some(dll) = dll {
         match victory_hle::streamline::load_mod("MFG Unlocker", &dll) {
@@ -1477,21 +1553,48 @@ pub(crate) fn load_mfg() {
 /// slot: mods that are not it, in their own place, each named in the log. A DLL that does not
 /// load says so and costs the run nothing.
 pub(crate) fn load_mods() {
-    let Some(dir) = home().ok().map(|h| h.join("mods")) else {
+    if std::env::var("VICTORY_MODS").is_ok_and(|v| v.trim() == "0") {
         return;
-    };
-    let Ok(listed) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut dlls: Vec<PathBuf> = listed
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
-        .collect();
+    }
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.join("mods"));
+    }
+    if let Ok(h) = home() {
+        let app_mods = h.join("mods");
+        if !dirs.contains(&app_mods) {
+            dirs.push(app_mods);
+        }
+    }
+    let mut dlls: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let Ok(listed) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in listed.flatten().map(|e| e.path()) {
+            if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("asi"))
+            {
+                dlls.push(path);
+            }
+        }
+    }
     dlls.sort();
+    let mut seen_names = std::collections::HashSet::new();
     for dll in dlls {
+        let fname = dll
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !seen_names.insert(fname) {
+            continue;
+        }
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match victory_hle::streamline::load_mod(&format!("mod {name} (victory\\mods)"), &dll) {
+        match victory_hle::streamline::load_mod(&format!("mod {name}"), &dll) {
             Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
             Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
         }
@@ -2090,7 +2193,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let menu = parse_menu(&read_settings_text(&menu_file));
     if std::env::var_os("VICTORY_ADAPTER").is_none()
         && let Some((_, adapter)) = menu.iter().rev().find(|(k, v)| k == "VICTORY_ADAPTER" && !v.is_empty())
     {
@@ -2305,6 +2408,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         for k in leftover {
             std::env::remove_var(k);
         }
+        for (k, v) in &menu {
+            if v.is_empty() && !s.contains_key(k) {
+                std::env::remove_var(k);
+            }
+        }
         for (k, v) in &s {
             std::env::set_var(k, v);
         }
@@ -2362,7 +2470,7 @@ pub(crate) fn apply_defaults() {
     }
     use clap::Parser;
     let Ok(home) = home() else { return };
-    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    let menu = parse_menu(&read_settings_text(&home.join("victory-settings.txt")));
     let caps = victory_hle::streamline::GpuCaps::detect();
     let (s, _) = settings_for_gpu(&Plain::parse_from(["play"]).play, &menu, None, Some(&caps));
     // SAFETY: before anything else is set up: no other thread of ours runs yet.
@@ -2905,7 +3013,7 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
 
-        // AMD RX 580: DLSS disabled, FSR upscaling enabled, FG Type defaults to MVFG (clamped to 4x) instead of locking out FG.
+        // AMD RX 580: DLSS disabled, FSR upscaling enabled, FG Type defaults to MVFG (2x-6x) instead of locking out FG.
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
         o.fg_type = "fsr".to_owned();
         o.framegen = Some(6);
@@ -2914,15 +3022,15 @@ mod tests {
         assert_eq!(s["VICTORY_MENU_FSR"], "quality");
         assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
         assert_eq!(s["VICTORY_MVFG"], "1");
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
 
-        // NVIDIA RTX 4080: FSR disabled, DLSS enabled, FG Type locked to dlss, FG clamped to 2x even with FORCE_MFG.
+        // NVIDIA RTX 4080: FSR disabled, DLSS enabled, FG clamped to 2x by default (or 3x with legacy FORCE_MFG, 6x with built-in MFG Unlocker).
         let rtx40 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 4080");
         o.fg_type = "fsr4".to_owned();
         o.framegen = Some(6);
-        let menu = parse_menu("VICTORY_MENU_FSR=performance\r\nVICTORY_FORCE_MFG_RTX40=1\r\n");
+        let menu = parse_menu("VICTORY_MENU_FSR=performance\r\n");
         let (s, _) = settings_for_gpu(&o, &menu, Some(sdk), Some(&rtx40));
         assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_MENU_FSR"], "off");
@@ -2930,6 +3038,9 @@ mod tests {
         assert_eq!(s["VICTORY_MENU_FG_TYPE"], "dlss");
         assert_eq!(s["VICTORY_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
+        let mfg40 = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
+        let (s_mfg40, _) = settings_for_gpu(&o, &mfg40, Some(sdk), Some(&rtx40));
+        assert_eq!(s_mfg40["VICTORY_MENU_FRAMEGEN"], "6");
 
         // NVIDIA RTX 5070 Ti: FG Type locked to dlss, Frame Gen allows up to 6x.
         let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
@@ -2940,7 +3051,7 @@ mod tests {
         assert_eq!(s["VICTORY_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
 
-        // NVIDIA RTX 3080 (and RTX 20): unsupported dlss/auto FG Type defaults to built-in MVFG (2x-4x) over DLSS upscaling,
+        // NVIDIA RTX 3080 (and RTX 20): unsupported dlss/auto FG Type defaults to built-in MVFG (2x-6x) over DLSS upscaling,
         // and FSR 3 (2x over DLSS upscaling) is also supported out of the box.
         let rtx30 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080");
         o.fg_type = "dlss".to_owned();
@@ -2950,7 +3061,7 @@ mod tests {
         assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
         assert_eq!(s["VICTORY_MVFG"], "1");
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
 
@@ -2964,15 +3075,15 @@ mod tests {
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
         assert!(!s.contains_key("VICTORY_MVFG") && !s.contains_key("VICTORY_FRAMEGEN"));
 
-        // Opt-in MVFG on RTX 3080 keeps DLSS upscaling on, arms VICTORY_MVFG=1, and clamps 6x -> 4x.
+        // Opt-in MVFG on RTX 3080 keeps DLSS upscaling on, arms VICTORY_MVFG=1, and supports up to 6x.
         o.fg_type = "mvfg".to_owned();
         o.framegen = Some(6);
         let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rtx30));
         assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_MVFG"], "1");
-        assert_eq!(s["VICTORY_FRAMEGEN_X"], "4");
+        assert_eq!(s["VICTORY_FRAMEGEN_X"], "6");
         assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FSR_FRAMEGEN"));
 
         // Opt-in DittoSR FG + DittoSR upscaler route through VICTORY_PC_FSR=ditto and VICTORY_DITTOSR_FG=1 (2x).

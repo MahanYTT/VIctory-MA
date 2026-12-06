@@ -873,8 +873,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     verify_signature_for(&path, "NVIDIA Corporation")?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
-    let dir_wide: Vec<u16> = wide(&asked.dir);
-    let paths = [dir_wide.as_ptr()];
+    let plugin_dirs = plugin_search_paths(&asked.dir);
+    let dir_wides: Vec<Vec<u16>> = plugin_dirs.iter().map(|p| wide(p)).collect();
+    let paths: Vec<*const u16> = dir_wides.iter().map(|w| w.as_ptr()).collect();
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
@@ -900,7 +901,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         show_console: false,
         log_level: if asked.log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
-        num_paths_to_plugins: 1,
+        num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
@@ -1001,6 +1002,36 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex });
     Ok(InitOutcome { available: Available { dlss, framegen, reflex, fsr_framegen: false }, no_dlss, no_dlss_fg })
+}
+
+fn plugin_search_paths(sl_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![sl_dir.to_path_buf()];
+    let mut push_unique = |cand: std::path::PathBuf| {
+        if !cand.is_dir() {
+            return;
+        }
+        let key = |p: &Path| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        };
+        let ck = key(&cand);
+        if !out.iter().any(|existing| key(existing) == ck) {
+            out.push(cand);
+        }
+    };
+    if let Ok(explicit) = std::env::var("VICTORY_DLSS_PATH") {
+        let p = Path::new(explicit.trim());
+        push_unique(if p.is_file() { p.parent().unwrap_or(p).to_path_buf() } else { p.to_path_buf() });
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        push_unique(exe_dir.join("dlss"));
+        push_unique(exe_dir.join("nvidia-sdk"));
+    }
+    out
 }
 
 /// Logs whether a feature is supported, with its requirements; passes through the result.
@@ -1453,9 +1484,9 @@ impl GpuCaps {
         self.allowed_fg_types(mfg_unlocker).contains(&fg_type)
     }
 
-    pub fn max_framegen_x(self, fg_type: &str, _mfg_unlocker: bool, _force_rtx40_3x: bool) -> u32 {
+    pub fn max_framegen_x(self, fg_type: &str, mfg_unlocker: bool, force_rtx40_3x: bool) -> u32 {
         if fg_type == "mvfg" {
-            return 4;
+            return 6;
         }
         if fg_type == "ditto" {
             return 2;
@@ -1474,7 +1505,16 @@ impl GpuCaps {
         }
         match self.tier {
             GpuTier::NvidiaRtx50 => 6,
-            GpuTier::NvidiaRtx40 => 2,
+            GpuTier::NvidiaRtx40 => {
+                if mfg_unlocker {
+                    6
+                } else if force_rtx40_3x {
+                    3
+                } else {
+                    2
+                }
+            }
+            GpuTier::NvidiaRtx20_30 if mfg_unlocker => 6,
             _ => self.max_fg_x.min(2),
         }
     }
@@ -1953,6 +1993,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // NGX and CUDA reserve tens of GB of address space as they load; with
     // `VICTORY_DLSS_WINDOW_HOLD=1` none of it lands in the title's window.
     let _window = crate::title_window::hold();
+    // SAFETY: querying LUID on the live host D3D12 device.
+    mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    mfg::try_unlock_loaded_providers();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -2247,8 +2290,35 @@ const fn reflex_sleep_enabled(reflex_ready: bool, reflex_sent: ReflexMode) -> bo
 /// Uses the sent mode rather than the next desired mode, so sleeps never run
 /// while Streamline was told off (e.g. menu frames before the first upscaled
 /// frame).
+/// `VICTORY_REFLEX_SLEEP` (`1` default, `0` disables): skips the CPU pre-tick
+/// `slReflexSleep` stall while keeping Reflex + PCL markers active for DLSS-FG
+/// (`gamingwithhomie/larp` 531e793).
+static REFLEX_SLEEP_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub(crate) fn reflex_sleep_wanted() -> bool {
+    let cur = REFLEX_SLEEP_WANTED.load(Relaxed);
+    if cur != u32::MAX {
+        return cur != 0;
+    }
+    let on = std::env::var("VICTORY_REFLEX_SLEEP").ok().is_none_or(|v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    let _ = REFLEX_SLEEP_WANTED.compare_exchange(u32::MAX, u32::from(on), Relaxed, Relaxed);
+    REFLEX_SLEEP_WANTED.load(Relaxed) != 0
+}
+
+pub(crate) fn set_reflex_sleep(raw: &str) {
+    let on = !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    REFLEX_SLEEP_WANTED.store(u32::from(on), Relaxed);
+    tracing::info!(
+        on,
+        "Reflex sleep: toggled from settings menu (off also bypasses slReflexSleep frame_limit_us)"
+    );
+}
+
 pub(crate) fn reflex_active() -> bool {
-    reflex_sleep_enabled(REFLEX_READY.load(Acquire), ReflexMode::from_sl(REFLEX_SENT.load(Acquire)))
+    reflex_sleep_wanted()
+        && reflex_sleep_enabled(REFLEX_READY.load(Acquire), ReflexMode::from_sl(REFLEX_SENT.load(Acquire)))
 }
 
 /// Updates the asked Reflex mode from the F1 menu (`off`, `on`, `boost`).
@@ -3251,19 +3321,30 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
             }
         }
     }
-    if let Some(noted) = noted {
+    if let Some(mut noted) = noted {
         let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         if latest.as_ref().is_none_or(|l| l.id < noted.id) {
+            if let Some(prev) = latest.as_ref() {
+                // Preserve scene-cut reset if an unpresented submission is superseded (`larp` 61ad5b8).
+                noted.camera.reset |= prev.camera.reset;
+            }
             *latest = Some(noted);
         }
     }
 }
 
+static DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_OK_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static FORCE_FG_RESET: AtomicBool = AtomicBool::new(false);
+
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera.planes_in_order();
+    let seq = DISPATCH_SEQ.fetch_add(1, Relaxed) + 1;
+    let force_sr_reset = LAST_OK_DISPATCH.load(Relaxed) + 1 != seq;
+    let mut camera = up.camera.planes_in_order();
+    camera.reset |= force_sr_reset;
     if camera.jitter != [0.0, 0.0] {
         once!(
             info,
@@ -3308,6 +3389,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    LAST_OK_DISPATCH.store(seq, Relaxed);
     // VICTORY_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
     if let Some((output, state)) = textures[OUTPUT].as_ref() {
@@ -4072,10 +4154,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             if long_gap && calls.framegen_on {
                 FG_HISTORY_GAPS.fetch_add(1, Relaxed);
             }
-            constants.reset = abi::boolean(camera.reset || long_gap || !calls.framegen_on || calls.recompose_ui != recompose_ui);
+            constants.reset = abi::boolean(
+                camera.reset
+                    || FORCE_FG_RESET.swap(false, Relaxed)
+                    || long_gap
+                    || !calls.framegen_on
+                    || calls.recompose_ui != recompose_ui,
+            );
             // SAFETY: constants for this frame and viewport.
             let constants_code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if constants_code != 0 {
+                FORCE_FG_RESET.store(true, Relaxed);
                 once!(warn, "frame generation: slSetConstants: {} ({constants_code})", abi::result_name(constants_code));
             }
             // Two planes: the scene is the colour without the interface, the
@@ -4118,6 +4207,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             submitted_tag_code = Some(code);
             if code != 0 {
+                FORCE_FG_RESET.store(true, Relaxed);
                 once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
             once!(
@@ -4208,12 +4298,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             }
             options.color_width = planes.size[0];
             options.color_height = planes.size[1];
-            let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
+            mfg::try_unlock_loaded_providers();
+            let (mut generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
                 functions.dlssg_get_state.map_or(1, |get_state| {
                     let mut state = abi::DlssgState::default();
                     // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
                     let code = unsafe { get_state(&viewport, &mut state, &options) };
-                    most_generated(code, state.num_frames_to_generate_max)
+                    mfg::try_unlock_loaded_providers();
+                    mfg::effective_max_generated(most_generated(code, state.num_frames_to_generate_max))
                 })
             });
             if let Some(asked) = clamped_from {
@@ -4226,7 +4318,23 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             let timeouts_before = FG_PACER_TIMEOUTS.load(Relaxed);
             let set_started = std::time::Instant::now();
             // SAFETY: filled options for viewport 0, on the presenting thread.
-            let code = unsafe { set_options(&viewport, &options) };
+            let mut code = unsafe { set_options(&viewport, &options) };
+            mfg::try_unlock_loaded_providers();
+            if on && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM && generated > 1 {
+                // Step down downward (`larp` 7b14e1d) if the lazy-loaded provider was just unlocked
+                // or caps below `generated`, rather than disabling DLSS-G completely.
+                for try_gen in (1..=generated).rev() {
+                    options.num_frames_to_generate = try_gen;
+                    // SAFETY: retrying `set_options` with smaller `num_frames_to_generate`.
+                    let retry_code = unsafe { set_options(&viewport, &options) };
+                    if retry_code == abi::RESULT_OK || retry_code == abi::RESULT_WARN_OUT_OF_VRAM {
+                        generated = try_gen;
+                        code = retry_code;
+                        FG_TIMES.store(generated + 1, Relaxed);
+                        break;
+                    }
+                }
+            }
             let set_elapsed = set_started.elapsed();
             let pacer_logged_timeout = FG_PACER_TIMEOUTS.load(Relaxed) != timeouts_before;
             let pacer_timed_out = pacer_logged_timeout
@@ -5552,7 +5660,7 @@ mod card_tests {
         assert!(!gtx.dlss && gtx.fsr_upscale && !gtx.can_fsr3_fg && !gtx.can_dlss_fg);
         assert_eq!(gtx.allowed_fg_types(false), &["mvfg", "ditto"]);
         assert_eq!(gtx.default_fg_type(false), "mvfg");
-        assert_eq!(gtx.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(gtx.max_framegen_x("mvfg", false, false), 6);
         assert_eq!(gtx.max_framegen_x("ditto", false, false), 2);
 
         for name in ["NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 3080"] {
@@ -5562,7 +5670,7 @@ mod card_tests {
             assert_eq!(rtx_old.allowed_fg_types(false), &["mvfg", "fsr", "ditto"]);
             assert_eq!(rtx_old.allowed_fg_types(true), &["mvfg", "fsr", "ditto"]);
             assert_eq!(rtx_old.default_fg_type(false), "mvfg");
-            assert_eq!(rtx_old.max_framegen_x("mvfg", false, false), 4);
+            assert_eq!(rtx_old.max_framegen_x("mvfg", false, false), 6);
             assert_eq!(rtx_old.max_framegen_x("fsr", false, false), 2);
             assert_eq!(rtx_old.max_framegen_x("dlss", true, false), 0);
             assert_eq!(rtx_old.max_framegen_x("ditto", false, false), 2);
@@ -5574,8 +5682,9 @@ mod card_tests {
         assert_eq!(rtx40.allowed_fg_types(false), &["dlss", "mvfg", "ditto"]);
         assert_eq!(rtx40.default_fg_type(false), "dlss");
         assert_eq!(rtx40.max_framegen_x("dlss", false, false), 2);
-        assert_eq!(rtx40.max_framegen_x("dlss", false, true), 2);
-        assert_eq!(rtx40.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rtx40.max_framegen_x("dlss", false, true), 3);
+        assert_eq!(rtx40.max_framegen_x("dlss", true, false), 6);
+        assert_eq!(rtx40.max_framegen_x("mvfg", false, false), 6);
         assert_eq!(rtx40.max_framegen_x("ditto", false, false), 2);
 
         let rtx50 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 5070 Ti");
@@ -5584,7 +5693,7 @@ mod card_tests {
         assert_eq!(rtx50.allowed_fg_types(false), &["dlss", "mvfg", "ditto"]);
         assert_eq!(rtx50.default_fg_type(false), "dlss");
         assert_eq!(rtx50.max_framegen_x("dlss", false, false), 6);
-        assert_eq!(rtx50.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rtx50.max_framegen_x("mvfg", false, false), 6);
         assert_eq!(rtx50.max_framegen_x("ditto", false, false), 2);
 
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
@@ -5593,7 +5702,7 @@ mod card_tests {
         assert_eq!(rx580.allowed_fg_types(false), &["mvfg", "ditto"]);
         assert_eq!(rx580.default_fg_type(false), "mvfg");
         assert_eq!(rx580.max_framegen_x("fsr", false, false), 0);
-        assert_eq!(rx580.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rx580.max_framegen_x("mvfg", false, false), 6);
 
         for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 6800", "AMD Radeon RX 7900 XTX"] {
             let rdna = GpuCaps::from_adapter(Some(0x1002), name);
@@ -5602,7 +5711,7 @@ mod card_tests {
             assert_eq!(rdna.allowed_fg_types(false), &["fsr", "mvfg", "ditto"]);
             assert_eq!(rdna.default_fg_type(false), "fsr");
             assert_eq!(rdna.max_framegen_x("fsr", false, false), 2);
-            assert_eq!(rdna.max_framegen_x("mvfg", false, false), 4);
+            assert_eq!(rdna.max_framegen_x("mvfg", false, false), 6);
         }
 
         let rx9070 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 9070 XT");
@@ -5611,14 +5720,14 @@ mod card_tests {
         assert_eq!(rx9070.allowed_fg_types(false), &["fsr", "fsr4", "mvfg", "ditto"]);
         assert_eq!(rx9070.default_fg_type(false), "fsr4");
         assert_eq!(rx9070.max_framegen_x("fsr4", false, false), 2);
-        assert_eq!(rx9070.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(rx9070.max_framegen_x("mvfg", false, false), 6);
 
         let arc = GpuCaps::from_adapter(Some(0x8086), "Intel(R) Arc(TM) A770 Graphics");
         assert_eq!(arc.tier, GpuTier::Other);
         assert_eq!(arc.allowed_fg_types(false), &["auto", "fsr", "mvfg", "ditto"]);
         assert_eq!(arc.default_fg_type(false), "auto");
         assert_eq!(arc.max_framegen_x("fsr", false, false), 2);
-        assert_eq!(arc.max_framegen_x("mvfg", false, false), 4);
+        assert_eq!(arc.max_framegen_x("mvfg", false, false), 6);
     }
 
     #[test]

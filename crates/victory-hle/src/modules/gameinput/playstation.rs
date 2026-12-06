@@ -72,6 +72,502 @@ impl Sony {
     }
 }
 
+/// One DualSense adaptive-trigger effect: mode byte plus ten parameter bytes.
+pub(super) type Trigger = [u8; 11];
+
+/// Latest adaptive-trigger effects for left (`L2`) and right (`R2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Triggers {
+    pub left: Trigger,
+    pub right: Trigger,
+}
+
+/// Cleanly disables an adaptive trigger motor (DualSense mode `0x05`).
+pub(super) const fn effect_off() -> Trigger {
+    [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+const LIGHTBAR_NONE_TAG: u32 = u32::MAX;
+static DS_TRIGGER_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+static DS_LIGHTBAR_PACKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+
+fn parse_trigger_mode(raw: Option<&str>) -> u8 {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "full" | "on" | "true") => 3,
+        Some("medium" | "med") => 2,
+        Some("subtle" | "low") => 1,
+        Some("2" | "test") => 4,
+        Some("3" | "demo") => 5,
+        _ => 0,
+    }
+}
+
+fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("off") || s == "0" {
+        return Some([0x00, 0x00, 0x00]);
+    }
+    if s.eq_ignore_ascii_case("vice") || s.eq_ignore_ascii_case("magenta") || s.eq_ignore_ascii_case("pink") {
+        return Some([0xF3, 0x30, 0xD9]);
+    }
+    if s.eq_ignore_ascii_case("cyan") || s.eq_ignore_ascii_case("blue") {
+        return Some([0x00, 0xE5, 0xFF]);
+    }
+    if s.eq_ignore_ascii_case("amber") || s.eq_ignore_ascii_case("orange") {
+        return Some([0x94, 0x4F, 0x00]);
+    }
+    if s.eq_ignore_ascii_case("red") {
+        return Some([0xFF, 0x00, 0x00]);
+    }
+    if s.eq_ignore_ascii_case("green") {
+        return Some([0x10, 0xE8, 0x60]);
+    }
+    if s.eq_ignore_ascii_case("purple") {
+        return Some([0x8A, 0x2B, 0xE2]);
+    }
+    if s.eq_ignore_ascii_case("white") {
+        return Some([0xFF, 0xFF, 0xFF]);
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn pack_lightbar(rgb: Option<[u8; 3]>) -> u32 {
+    match rgb {
+        Some([r, g, b]) => u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16),
+        None => LIGHTBAR_NONE_TAG,
+    }
+}
+
+fn unpack_lightbar(v: u32) -> Option<[u8; 3]> {
+    (v != LIGHTBAR_NONE_TAG && v != u32::MAX - 1)
+        .then_some([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8])
+}
+
+pub(super) fn sync_from_env() {
+    let tm = parse_trigger_mode(std::env::var("VICTORY_DS_TRIGGERS").ok().as_deref());
+    DS_TRIGGER_MODE.store(tm, std::sync::atomic::Ordering::Relaxed);
+    let lb = std::env::var("VICTORY_DS_LIGHTBAR")
+        .ok()
+        .and_then(|s| parse_lightbar_color(&s));
+    DS_LIGHTBAR_PACKED.store(pack_lightbar(lb), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if tm != 0 {
+        install_hook();
+    }
+}
+
+fn trigger_mode_code() -> u8 {
+    let cur = DS_TRIGGER_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if cur != u8::MAX {
+        return cur;
+    }
+    let init = parse_trigger_mode(std::env::var("VICTORY_DS_TRIGGERS").ok().as_deref());
+    let _ = DS_TRIGGER_MODE.compare_exchange(
+        u8::MAX,
+        init,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    DS_TRIGGER_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn trigger_scale() -> f32 {
+    match trigger_mode_code() {
+        1 => 0.45,
+        2 => 0.75,
+        3..=5 => 1.0,
+        _ => 0.0,
+    }
+}
+
+pub(super) fn triggers_enabled() -> bool {
+    trigger_mode_code() != 0
+}
+
+pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
+    let cur = DS_LIGHTBAR_PACKED.load(std::sync::atomic::Ordering::Relaxed);
+    if cur != u32::MAX - 1 {
+        return unpack_lightbar(cur);
+    }
+    let init = pack_lightbar(
+        std::env::var("VICTORY_DS_LIGHTBAR")
+            .ok()
+            .and_then(|s| parse_lightbar_color(&s)),
+    );
+    let _ = DS_LIGHTBAR_PACKED.compare_exchange(
+        u32::MAX - 1,
+        init,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    unpack_lightbar(DS_LIGHTBAR_PACKED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(super) fn encode_multi_position(mode: u8, strengths: [u8; 10], frequency_hz: u8) -> Trigger {
+    let mut effect = [0u8; 11];
+    let mut mask = 0u16;
+    let mut packed = 0u32;
+    for (zone, &strength) in strengths.iter().enumerate() {
+        if strength == 0 {
+            continue;
+        }
+        mask |= 1u16 << zone;
+        let force = u32::from(strength.min(8) - 1);
+        packed |= force << (3 * zone);
+    }
+    if mask == 0 {
+        return effect_off();
+    }
+    effect[0] = mode;
+    effect[1] = (mask & 0xFF) as u8;
+    effect[2] = ((mask >> 8) & 0x03) as u8;
+    effect[3..7].copy_from_slice(&packed.to_le_bytes());
+    effect[9] = frequency_hz;
+    effect
+}
+
+fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
+    if force == 0 && mode == 0x26 {
+        return effect_off();
+    }
+    let mut effect = [0u8; 11];
+    effect[0] = mode;
+    effect[1] = 0xFF;
+    effect[2] = 0x03;
+    let force = u32::from(force.min(7));
+    let mut bits = 0u32;
+    for zone in 0..10 {
+        bits |= force << (3 * zone);
+    }
+    effect[3..7].copy_from_slice(&bits.to_le_bytes());
+    effect[9] = frequency;
+    effect
+}
+
+fn param_to_zone(pos: f32) -> usize {
+    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
+}
+
+fn param_to_strength(val: f32) -> u8 {
+    let scaled = val * trigger_scale();
+    if scaled <= 0.0 {
+        0
+    } else {
+        (scaled.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
+    }
+}
+
+fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let force = param_to_strength(strength);
+    if force == 0 {
+        return effect_off();
+    }
+    let mut strengths = [0u8; 10];
+    for s in &mut strengths[start..=end] {
+        *s = force;
+    }
+    encode_multi_position(mode, strengths, frequency)
+}
+
+fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let peak = param_to_strength(strength);
+    if peak == 0 {
+        return effect_off();
+    }
+    let span = (end - start).max(1) as f32;
+    let mut strengths = [0u8; 10];
+    for (idx, z) in (start..=end).enumerate() {
+        let t = idx as f32 / span;
+        let val = (1.0 + t * f32::from(peak - 1)).round() as u8;
+        strengths[z] = val.clamp(1, 8);
+    }
+    encode_multi_position(0x21, strengths, 0)
+}
+
+static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
+    left: [0; 11],
+    right: [0; 11],
+});
+static LEVELS: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
+    left: [0; 11],
+    right: [0; 11],
+});
+
+fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn triggers() -> Triggers {
+    match trigger_mode_code() {
+        0 => return Triggers::default(),
+        4 => {
+            return Triggers {
+                left: zone_effect(0x21, 7, 0),
+                right: zone_effect(0x21, 7, 0),
+            };
+        }
+        5 => {
+            return Triggers {
+                left: encode_multi_position(0x21, [0, 0, 0, 2, 3, 5, 5, 3, 2, 2], 0),
+                right: encode_multi_position(0x21, [1, 1, 1, 1, 1, 1, 1, 2, 2, 1], 0),
+            };
+        }
+        _ => {}
+    }
+    let built = lock_triggers(&HOOKED);
+    if built != Triggers::default() {
+        return built;
+    }
+    lock_triggers(&LEVELS)
+}
+
+pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Triggers {
+    let transition = |prev: Trigger, next: Trigger| -> Trigger {
+        if next[0] != 0 {
+            next
+        } else if prev[0] != 0 && prev[0] != 0x05 {
+            effect_off()
+        } else {
+            [0u8; 11]
+        }
+    };
+    Triggers {
+        left: transition(sent.left, wanted.left),
+        right: transition(sent.right, wanted.right),
+    }
+}
+
+pub(super) fn set_levels(left: f32, right: f32) {
+    let scale = trigger_scale();
+    if scale <= 0.0 {
+        return;
+    }
+    let vib = |level: f32| -> Trigger {
+        let scaled = (level * scale).clamp(0.0, 1.0);
+        if scaled <= 0.0 {
+            return [0u8; 11];
+        }
+        let force = (scaled * 7.0).round() as u8;
+        if force == 0 {
+            return [0u8; 11];
+        }
+        let freq = (28.0 + scaled * 52.0).round() as u8;
+        zone_effect(0x26, force, freq)
+    };
+    let mut levels = LEVELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *levels = Triggers {
+        left: vib(left),
+        right: vib(right),
+    };
+}
+
+#[cfg(windows)]
+fn trigger_mode_of(ty: i32) -> u8 {
+    match ty {
+        1 => 0x01,
+        3 => 0x03,
+        4 => 0x04,
+        5 => 0x05,
+        6 => 0x06,
+        7 => 0x21,
+        8 => 0x08,
+        9 => 0x09,
+        11 => 0x0b,
+        59 => 0x25,
+        68 => 0x26,
+        79 => 0x21,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+fn effect_from_title(ty: i32, params: [f32; 3]) -> Trigger {
+    let start = params[0];
+    let end = if params[1] > 0.0 { params[1] } else { 1.0 };
+    let strength = params[2];
+    match trigger_mode_of(ty) {
+        0 | 0x12 => [0u8; 11],
+        0x05 => effect_off(),
+        0x03 => slope_effect(start, end, strength),
+        0x04 | 0x26 => {
+            let freq = if params[1] > 1.0 {
+                params[1].clamp(1.0, 250.0).round() as u8
+            } else {
+                0x40
+            };
+            range_effect(0x26, start, 1.0, strength, freq)
+        }
+        0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
+        _ => range_effect(0x21, start, end, strength, 0),
+    }
+}
+
+#[cfg(windows)]
+const APPLY_RVA: usize = 0x00c1_6250;
+#[cfg(windows)]
+const APPLY_SLOT_RVA: usize = 0x065f_1cf0;
+#[cfg(windows)]
+const IMAGE_MAX: usize = 0x0b06_c200;
+#[cfg(windows)]
+static ORIGINAL_APPLY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+pub(super) fn install_hook() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    if !triggers_enabled() {
+        return;
+    }
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else {
+        INSTALLED.store(false, Ordering::Release);
+        return;
+    };
+    let slot = (base + APPLY_SLOT_RVA) as *mut usize;
+    let original = base + APPLY_RVA;
+    // SAFETY: reads read-only vtable slot inside mapped title image.
+    if unsafe { std::ptr::read_volatile(slot) } != original {
+        tracing::debug!("adaptive triggers: pad apply slot does not match build 1.0.2.1");
+        return;
+    }
+    let mut old = 0;
+    // SAFETY: temporarily unprotects single vtable slot inside mapped image.
+    if unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) } == 0 {
+        tracing::warn!("adaptive triggers: could not make pad apply slot writable");
+        return;
+    }
+    ORIGINAL_APPLY.store(original, Ordering::Release);
+    // SAFETY: stores valid `extern "system"` hook before restoring original protection.
+    unsafe {
+        std::ptr::write_volatile(slot, apply_hook as *const () as usize);
+        VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut old);
+    }
+    tracing::info!("adaptive triggers: forwarding DualSense trigger effects");
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn apply_hook(
+    pad: *mut std::ffi::c_void,
+    list: *const std::ffi::c_void,
+) -> u8 {
+    use std::sync::atomic::Ordering;
+    let original = ORIGINAL_APPLY.load(Ordering::Acquire);
+    if original == 0 {
+        return 0;
+    }
+    // SAFETY: `original` is the verified `pad::Apply` method replaced by `install_hook`.
+    let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
+        unsafe { std::mem::transmute(original) };
+    // SAFETY: forwarded from title caller.
+    let result = unsafe { original(pad, list) };
+    if triggers_enabled()
+        && let Some(base) = crate::runtime::main_image()
+    {
+        // SAFETY: `capture_effects` validates every pointer before reading.
+        unsafe { capture_effects(base, list) };
+    }
+    result
+}
+
+#[cfg(windows)]
+unsafe fn capture_effects(base: usize, list: *const std::ffi::c_void) {
+    let empty = Triggers::default();
+    if list.is_null() {
+        *HOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        return;
+    }
+    // SAFETY: `list` points to `{ objects, count }` passed to `pad::Apply`.
+    let objects = unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
+    // SAFETY: `count` follows the pointer at `+8`.
+    let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
+    if objects.is_null() || count == 0 || count > 64 {
+        *HOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        return;
+    }
+    let in_image = |addr: usize, sz: usize| {
+        addr >= base && addr.saturating_add(sz) <= base.saturating_add(IMAGE_MAX)
+    };
+    let mut found = empty;
+    let scale = trigger_scale();
+    for idx in 0..count as usize {
+        // SAFETY: `idx < count <= 64` on non-null pointer array.
+        let object = unsafe { std::ptr::read_unaligned(objects.add(idx)) };
+        if object.is_null() || (object as usize) < 0x1_0000 {
+            continue;
+        }
+        // SAFETY: effect object starts with vtable pointer.
+        let vtable = unsafe { std::ptr::read_unaligned(object.cast::<usize>()) };
+        if !in_image(vtable, 16) {
+            continue;
+        }
+        // SAFETY: slot 1 in vtable is the effect type getter.
+        let getter = unsafe { std::ptr::read_unaligned((vtable as *const usize).add(1)) };
+        if !in_image(getter, 1) {
+            continue;
+        }
+        // SAFETY: verified function pointer inside mapped title image.
+        let getter: unsafe extern "system" fn(*const std::ffi::c_void) -> i32 =
+            unsafe { std::mem::transmute(getter) };
+        // SAFETY: invoked on the title's effect object.
+        let ty = unsafe { getter(object) };
+        // SAFETY: subtype at `+8`, float parameters at `+0x10..+0x1c`.
+        let (subtype, params, raw_byte) = unsafe {
+            let p = (object as *const u8).add(0x10);
+            (
+                std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()),
+                [
+                    f32::from_bits(std::ptr::read_unaligned(p.cast::<u32>())),
+                    f32::from_bits(std::ptr::read_unaligned(p.add(4).cast::<u32>())),
+                    f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
+                ],
+                *p,
+            )
+        };
+        let vib = |lvl: f32| -> Trigger {
+            let s = (lvl * scale).clamp(0.0, 1.0);
+            let f = (s * 7.0).round() as u8;
+            if f == 0 { [0u8; 11] } else { zone_effect(0x26, f, (28.0 + s * 52.0).round() as u8) }
+        };
+        let built = match ty {
+            0 => vib(params[0]),
+            10 => vib(f32::from(raw_byte) / 255.0),
+            2 => effect_off(),
+            _ => effect_from_title(ty, params),
+        };
+        if built[0] == 0 {
+            continue;
+        }
+        if subtype == 0 {
+            found.left = built;
+        } else {
+            found.right = built;
+        }
+    }
+    *HOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+}
+
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
 /// eighths, 8 and above centred.
 fn hat(value: u8) -> u32 {
@@ -201,6 +697,7 @@ fn crc32(parts: &[&[u8]]) -> u32 {
 /// a write as long as the device's longest output report (`length`, 547 bytes
 /// for these pads over Bluetooth), so the report is padded with zeros to
 /// that after the CRC, which stays at 74.
+#[cfg(test)]
 pub(super) fn rumble_report(
     pad: Sony,
     bluetooth: bool,
@@ -208,8 +705,21 @@ pub(super) fn rumble_report(
     low: u16,
     high: u16,
 ) -> Vec<u8> {
+    rumble_report_ex(pad, bluetooth, length, low, high, Triggers::default(), None)
+}
+
+pub(super) fn rumble_report_ex(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let mut r = vec![0u8; if bluetooth { 78 } else { length.max(32) }];
+    let min_usb = if pad == Sony::DualSense && lightbar.is_some() { 48 } else { 32 };
+    let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
     let common = match (pad, bluetooth) {
         (Sony::DualSense, false) => {
@@ -232,8 +742,6 @@ pub(super) fn rumble_report(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select. DualShock 4: the
-    // motors only (not the light bar).
     r[common] = match pad {
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
@@ -244,6 +752,26 @@ pub(super) fn rumble_report(
     };
     r[motors] = high;
     r[motors + 1] = low;
+    if pad == Sony::DualSense {
+        if triggers.right[0] != 0 && r.len() >= common + 21 {
+            r[common] |= 0x04;
+            r[common + 10..common + 21].copy_from_slice(&triggers.right);
+        }
+        if triggers.left[0] != 0 && r.len() >= common + 32 {
+            r[common] |= 0x08;
+            r[common + 21..common + 32].copy_from_slice(&triggers.left);
+        }
+        if let Some([red, green, blue]) = lightbar
+            && r.len() > common + 46
+        {
+            r[common + 1] |= 0x04;
+            r[common + 38] |= 0x02;
+            r[common + 41] = 0x02;
+            r[common + 44] = red;
+            r[common + 45] = green;
+            r[common + 46] = blue;
+        }
+    }
     if bluetooth {
         let crc = crc32(&[&[0xA2], &r[..74]]);
         r[74..].copy_from_slice(&crc.to_le_bytes());
@@ -365,7 +893,8 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, dongle_empty, mac, parse, rumble_report, serial_mac,
+        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
+        resolve_trigger_transition, rumble_report_ex, serial_mac, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -439,8 +968,10 @@ mod host {
     /// left rumbling would run on until it is switched off). Their readers
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
+        *super::HOOKED.lock().unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+        *super::LEVELS.lock().unwrap_or_else(PoisonError::into_inner) = Triggers::default();
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -757,14 +1288,35 @@ mod host {
         // The speeds the pad was sent last (a new connection's motors are
         // still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        let mut sent_triggers = Triggers::default();
+        let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
-            if wanted != sent && reports.output > 0 && !wrote.is_null() {
+            let (want_triggers, want_lightbar) = if kind == Sony::DualSense {
+                (triggers(), configured_lightbar())
+            } else {
+                (Triggers::default(), None)
+            };
+            if (wanted != sent || want_triggers != sent_triggers || want_lightbar != sent_lightbar)
+                && reports.output > 0
+                && !wrote.is_null()
+            {
+                let send_trig = resolve_trigger_transition(sent_triggers, want_triggers);
                 sent = wanted;
-                let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
+                sent_triggers = want_triggers;
+                sent_lightbar = want_lightbar;
+                let report = rumble_report_ex(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    wanted.0,
+                    wanted.1,
+                    send_trig,
+                    want_lightbar,
+                );
                 if !write(handle, wrote, &report) && !write_failed {
                     write_failed = true;
                     tracing::info!(

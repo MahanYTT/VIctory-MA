@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn backend_limits_match_spec() {
-        assert_eq!(Backend::Mvfg.max_total_x(), 4);
+        assert_eq!(Backend::Mvfg.max_total_x(), 6);
         assert_eq!(Backend::Ditto.max_total_x(), 2);
         assert_eq!(Backend::None.max_total_x(), 1);
     }

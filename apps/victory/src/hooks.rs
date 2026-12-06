@@ -318,6 +318,40 @@ extern "system" fn view_finish_hook(vis: usize) -> u64 {
 }
 
 static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTINGS_APPLY_ORIG: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_ASK_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: `settings` is the `0x6F8`-byte block passed to `frame_settings_mgr_apply`.
+    unsafe { victory_hle::title_settings::applying(settings as *mut u8) };
+    let orig = SETTINGS_APPLY_ORIG.load(Ordering::Acquire);
+    // SAFETY: trampoline written by `detour` before redirecting `frame_settings_mgr_apply`.
+    let original: extern "system" fn(usize, usize, u32) -> u64 = unsafe { std::mem::transmute(orig) };
+    original(manager, settings, flag)
+}
+
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    // SAFETY: `manager` is the live `SettingsManager` queried by `frame_settings_mgr_needs_update`.
+    unsafe { victory_hle::title_settings::asking(manager) };
+    let orig = SETTINGS_ASK_ORIG.load(Ordering::Acquire);
+    // SAFETY: trampoline written by `detour` before redirecting `frame_settings_mgr_needs_update`.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(orig) };
+    original(manager)
+}
+
+extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let x = d2 * scale;
+    let count = (n as usize).min(16);
+    let i = if count == 0 || thresholds.is_null() {
+        0
+    } else {
+        // SAFETY: `thresholds` points to `n` threshold floats supplied by the title's streamer.
+        let ts = unsafe { std::slice::from_raw_parts(thresholds, count) };
+        ts.iter().position(|&t| t > x).unwrap_or(count)
+    };
+    3u32.saturating_sub(i as u32)
+        .saturating_sub(victory_hle::title_settings::texture_drop())
+}
 
 unsafe extern "C" fn audio_output_mode(regs: *mut victory_loader::callhook::Regs) {
     // SAFETY: `callhook` passes its saved volatile register frame on stack.
@@ -443,6 +477,76 @@ pub unsafe fn install(build: Option<&KnownBuild>, base: usize, size: usize) {
                 Err(why) => {
                     eprintln!("audio mix      lock guard left off: {why}");
                 }
+            }
+        }
+    }
+
+    // 4. Title SettingsManager detour (auto TAA bypass under DLSS/FSR/DittoSR + live F1 graphics settings).
+    if std::env::var_os("VICTORY_SETTINGS_HOOK").is_none_or(|v| v != "0")
+        && let Some(sm) = build.settings_manager
+        && sm.apply.rva + sm.apply.entry.len() <= size
+    {
+        // SAFETY: image matches build BLAKE3 and no title thread runs yet.
+        match unsafe {
+            victory_loader::detour::detour(
+                base + sm.apply.rva,
+                sm.apply.entry,
+                sm.apply.rip_relative,
+                settings_applied as *const () as usize,
+                &SETTINGS_APPLY_ORIG,
+            )
+        } {
+            Ok(()) => {
+                let live = sm.needs_update.rva + sm.needs_update.entry.len() <= size
+                    // SAFETY: as above.
+                    && unsafe {
+                        victory_loader::detour::detour(
+                            base + sm.needs_update.rva,
+                            sm.needs_update.entry,
+                            sm.needs_update.rip_relative,
+                            settings_asked as *const () as usize,
+                            &SETTINGS_ASK_ORIG,
+                        )
+                    }
+                    .is_ok();
+                victory_hle::title_settings::mark_hooked(
+                    victory_hle::title_settings::ManagerLayout {
+                        current_at: sm.current_at,
+                        pending_flag_at: sm.pending_flag_at,
+                        restart_flag_at: sm.restart_flag_at,
+                        set_slot: sm.set_slot,
+                    },
+                    live,
+                );
+                println!(
+                    "title settings SettingsManager hooked (live={live}, auto TAA bypass when upscaling)"
+                );
+            }
+            Err(why) => {
+                eprintln!("title settings left off: {why}");
+            }
+        }
+    }
+
+    // 5. Streamed-texture mip-band drop hook (`VICTORY_TEXTURE_DROP` 0..=2, live).
+    if std::env::var_os("VICTORY_STREAM_BAND_HOOK").is_none_or(|v| v != "0")
+        && let Some(sb) = build.stream_band
+        && sb.rva + sb.entry.len() <= size
+    {
+        // SAFETY: image matches build BLAKE3, `replace` verifies `sb.entry`, and no title thread runs yet.
+        match unsafe {
+            victory_loader::detour::replace(
+                base + sb.rva,
+                sb.entry,
+                stream_band as *const () as usize,
+            )
+        } {
+            Ok(()) => {
+                let drop_lvl = victory_hle::title_settings::texture_drop();
+                println!("texture detail stream-band mip control ready (drop={drop_lvl})");
+            }
+            Err(why) => {
+                eprintln!("texture detail stream-band hook left off: {why}");
             }
         }
     }

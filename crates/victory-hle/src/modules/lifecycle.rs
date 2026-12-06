@@ -328,15 +328,21 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
                 (0, 0)
             }
         };
-        let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
+        let (mx, my, sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
             .ok()
             .as_deref()
             .and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
+            .map(|(w, h)| (0, 0, w, h))
+            .or_else(|| victory_gpu::physical_monitor_rect(hwnd as isize))
+            .unwrap_or_else(|| (0, 0, wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        let (rx, ry, width, mut height) = fullscreen_box(sw, sh, cw, ch, stretch);
+        if victory_gpu::borderless_avoids_direct_flip() && width >= sw && height >= sh {
+            height = (sh - 1).max(1);
+        }
+        let (x, y) = (mx + rx, my + ry);
         enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
-        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
+        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) && !victory_gpu::borderless_avoids_direct_flip() {
             spawn_backdrop(hwnd, sw, sh);
         }
         tracing::info!(
@@ -392,8 +398,20 @@ unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
         let (style, ex) = borderless_style(style, ex);
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
         wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), area.left, area.top, area.right - area.left, area.bottom - area.top,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+        let avoid_flip = victory_gpu::borderless_avoids_direct_flip();
+        let insert_after = if avoid_flip { wm::HWND_TOPMOST } else { std::ptr::null_mut() };
+        let flags = wm::SWP_FRAMECHANGED
+            | wm::SWP_NOACTIVATE
+            | if avoid_flip { 0 } else { wm::SWP_NOZORDER };
+        wm::SetWindowPos(
+            hwnd,
+            insert_after,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            flags,
+        );
     }
 }
 
@@ -419,17 +437,25 @@ fn toggle_fullscreen(hwnd: HWND) {
             wm::SetWindowLongW(hwnd, wm::GWL_STYLE, restored_style(saved.style, now) as i32);
             wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex as i32);
             let r = saved.rect;
-            wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
-                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            wm::SetWindowPos(hwnd, wm::HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOACTIVATE);
             return;
         }
-        let mut info: gdi::MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
-        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
-            return;
+        let mut area = if let Some((x, y, w, h)) = victory_gpu::physical_monitor_rect(hwnd as isize) {
+            RECT { left: x, top: y, right: x + w, bottom: y + h }
+        } else {
+            let mut info: gdi::MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
+            let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            info.rcMonitor
+        };
+        if victory_gpu::borderless_avoids_direct_flip() {
+            area.bottom = (area.bottom - 1).max(area.top + 1);
         }
-        enter_borderless(hwnd, info.rcMonitor);
+        enter_borderless(hwnd, area);
     }
 }
 
@@ -1091,8 +1117,28 @@ extern "system" fn window_proc(
             if !active {
                 MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             }
+            let is_borderless = WINDOWED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|w| w.window == hwnd as usize);
+            if is_borderless && victory_gpu::borderless_avoids_direct_flip() {
+                // SAFETY: toggles topmost Z-order so Alt-Tab drops behind other windows cleanly.
+                unsafe {
+                    wm::SetWindowPos(
+                        hwnd,
+                        if active { wm::HWND_TOPMOST } else { wm::HWND_NOTOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+                    );
+                }
+            }
             capture_mouse(hwnd, active);
             if active {
+                super::gameinput::refresh_cursor_clip(hwnd);
                 // SAFETY: `backdrop` was stored by `spawn_backdrop` for this window.
                 unsafe {
                     let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
