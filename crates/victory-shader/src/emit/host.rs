@@ -115,6 +115,31 @@ pub fn adapter_driver() -> i64 {
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
 const CARD_MEMORY: u64 = 2 << 30;
 
+/// Whether an adapter with up to 4 GiB of carved-out memory is an integrated APU/iGPU
+/// rather than a discrete graphics card (for example a laptop or Ryzen desktop with a
+/// 2–4 GiB UMA frame buffer in BIOS driving the built-in panel beside an 8–16 GiB RTX/RX card).
+fn looks_integrated(name: &str, own: u64) -> bool {
+    if own > (4 << 30) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("intel") && !lower.contains("arc") {
+        return true;
+    }
+    if lower.contains("radeon(tm) graphics") || lower.contains("radeon graphics") {
+        return true;
+    }
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(digits) = word.strip_suffix('m')
+            && digits.len() == 3
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The adapter `hardware_adapter` takes from (adapter, name, own memory,
 /// whether a monitor is plugged into it).
 fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Option<(A, String, u64)> {
@@ -133,7 +158,15 @@ fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Opt
             best = Some((adapter, name, own));
         }
     }
-    shown.or(best)
+    match (shown, best) {
+        (Some(s), Some(b))
+            if looks_integrated(&s.1, s.2) && b.2 >= (6 << 30) && b.2 >= s.2.saturating_mul(2) =>
+        {
+            Some(b)
+        }
+        (Some(s), _) => Some(s),
+        (None, b) => b,
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +233,27 @@ mod adapter_tests {
         let mut none = two();
         none[0].3 = false;
         assert_eq!(name(none, None), "NVIDIA GeForce RTX 5060 Ti");
+    }
+
+    #[test]
+    fn an_integrated_gpu_with_a_2_gb_carve_out_does_not_beat_a_discrete_card() {
+        let hybrid_amd = vec![
+            ((), "AMD Radeon(TM) Graphics".to_owned(), 2 << 30, true),
+            ((), "NVIDIA GeForce RTX 3070 Laptop GPU".to_owned(), 8 << 30, false),
+        ];
+        assert_eq!(name(hybrid_amd, None), "NVIDIA GeForce RTX 3070 Laptop GPU");
+
+        let hybrid_780m = vec![
+            ((), "AMD Radeon 780M Graphics".to_owned(), 4 << 30, true),
+            ((), "NVIDIA GeForce RTX 3080".to_owned(), 10 << 30, false),
+        ];
+        assert_eq!(name(hybrid_780m, None), "NVIDIA GeForce RTX 3080");
+
+        let hybrid_intel = vec![
+            ((), "Intel(R) Iris(R) Xe Graphics".to_owned(), 2 << 30, true),
+            ((), "NVIDIA GeForce RTX 3060 Laptop GPU".to_owned(), 6 << 30, false),
+        ];
+        assert_eq!(name(hybrid_intel, None), "NVIDIA GeForce RTX 3060 Laptop GPU");
     }
 }
 

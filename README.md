@@ -109,10 +109,10 @@ Upscaler and hardware Frame Generation options are **automatically gated per det
 | --- | --- | --- | --- | --- |
 | **NVIDIA GeForce RTX 50** | DLSS Super Resolution *(+ opt-in DittoSR)* | `DLSS`, `MVFG`, `DITTOSR` | **2x–6x** (`DLSS`, live), **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `DLSS` |
 | **NVIDIA GeForce RTX 40** | DLSS Super Resolution *(+ opt-in DittoSR)* | `DLSS`, `MVFG`, `DITTOSR` | **2x** (`DLSS` / `DITTOSR`), **2x–4x** (`MVFG`) | `DLSS` |
-| **NVIDIA GeForce RTX 20 / 30** | DLSS Super Resolution *(+ opt-in DittoSR)* | `AUTO`, `MVFG`, `DITTOSR` | **Off** on `AUTO`; **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `AUTO` |
+| **NVIDIA GeForce RTX 20 / 30** | DLSS Super Resolution *(+ opt-in DittoSR)* | `MVFG`, `FSR 3`, `DITTOSR` | **2x–4x** (`MVFG`), **2x** (`FSR 3` / `DITTOSR`) | `MVFG` |
 | **AMD Radeon RX 9000 (RDNA 4)** | FSR 4 / FSR 3 *(+ opt-in DittoSR)* | `FSR 3`, `FSR 4`, `MVFG`, `DITTOSR` | **2x** (`FSR 4` / `FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `FSR 4` |
 | **AMD Radeon RX 5000 / 6000 / 7000 & RDNA 3.5** | FSR *(+ opt-in DittoSR)* | `FSR 3`, `MVFG`, `DITTOSR` | **2x** (`FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `FSR 3` |
-| **NVIDIA GTX / AMD Radeon RX 500** | FSR *(+ opt-in DittoSR)* | `AUTO`, `MVFG`, `DITTOSR` | **Off** on `AUTO`; **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `AUTO` |
+| **NVIDIA GTX / AMD Radeon RX 500** | FSR *(+ opt-in DittoSR)* | `MVFG`, `DITTOSR` | **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `MVFG` |
 | **Intel Arc / other SM 6.6 GPUs** | FSR *(+ opt-in DittoSR)* | `AUTO`, `FSR 3`, `MVFG`, `DITTOSR` | **2x** (`FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `AUTO` |
 
 - **MVFG (`FRAME GEN TYPE = MVFG (ANY GPU)`)**: Built-in 8-pass motion-vector + depth frame generator (`2x`, `3x`, or `4x`) with dedicated HUD re-composition — requires **zero external SDK DLLs** and works alongside DLSS or FSR upscaling on any DirectX 12 SM 6.6 GPU (including RTX 20/30).
@@ -294,7 +294,7 @@ cargo build --release --locked -p victory
 ## Known Limitations
 
 - **Ray tracing (off by default)**: Replaced by fast indirect light and reflection estimates. **F1 → RAY TRACING** (`SOFTWARE` / `HARDWARE`) is experimental, triggers a separate shader preload when toggled, consumes substantially more VRAM/GPU time, and can still exhibit visual artifacts (especially on foliage/windows).
-- **NVIDIA RTX 20 / 30 series**: Hardware DLSS Frame Generation requires RTX 40/50 Optical Flow / Flip Metering, so `FRAME GEN TYPE = AUTO` defaults to **DLSS Super Resolution upscaling only**; select **F1 → FRAME GEN TYPE → `MVFG (ANY GPU)` (`2x–4x`)** or **`DITTOSR (DLL)` (`2x`)** to enable software Frame Generation alongside DLSS upscaling.
+- **NVIDIA RTX 20 / 30 series**: Hardware DLSS Frame Generation requires RTX 40/50 Optical Flow / Flip Metering, so `FRAME GEN TYPE` defaults to built-in **`MVFG (ANY GPU)` (`2x–4x`)** (with **`FSR 3` (`2x`)** and **`DITTOSR (DLL)` (`2x`)** also selectable in F1 alongside DLSS Super Resolution).
 - **Focus requirement for Frame Generation**: Generated frames only present while the game window is focused, and take ~1 second to engage after a live toggle.
 - **Resizable BAR strongly recommended**: Running with ReBAR off in BIOS disables CPU-mapped VRAM upload heaps and noticeably hurts CPU submission time.
 - **Tight pagefiles / low RAM**: Even with free physical RAM visible in Task Manager, Windows commit exhaustion pauses texture streaming. Expand your SSD pagefile and use **Series S** on 16 GB PCs.

@@ -2856,14 +2856,16 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
 
-        // AMD RX 580: DLSS disabled, FSR enabled, Frame Gen disabled completely.
+        // AMD RX 580: DLSS disabled, FSR upscaling enabled, FG Type defaults to MVFG (clamped to 4x) instead of locking out FG.
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
         o.fg_type = "fsr".to_owned();
+        o.framegen = Some(6);
         let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rx580));
         assert_eq!(s["VICTORY_MENU_DLSS"], "off");
         assert_eq!(s["VICTORY_MENU_FSR"], "quality");
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
-        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "auto");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
+        assert_eq!(s["VICTORY_MVFG"], "1");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
 
@@ -2889,17 +2891,29 @@ mod tests {
         assert_eq!(s["VICTORY_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "6");
 
-        // NVIDIA RTX 3080 (and RTX 20): DLSS upscaling only, FG Type locked to auto, Frame Gen always Off.
+        // NVIDIA RTX 3080 (and RTX 20): unsupported dlss/auto FG Type defaults to built-in MVFG (2x-4x) over DLSS upscaling,
+        // and FSR 3 (2x over DLSS upscaling) is also supported out of the box.
         let rtx30 = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080");
         o.fg_type = "dlss".to_owned();
-        o.framegen = Some(4);
+        o.framegen = Some(6);
         let mfg_menu = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
         let (s, _) = settings_for_gpu(&o, &mfg_menu, Some(sdk), Some(&rtx30));
         assert_eq!(s["VICTORY_DLSS"], "1");
-        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "auto");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "mvfg");
+        assert_eq!(s["VICTORY_MVFG"], "1");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "4");
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN"));
-        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
+
+        // Selecting FSR 3 on RTX 3080 pairs VICTORY_FSR_FRAMEGEN=1 (2x) with VICTORY_DLSS=1.
+        o.fg_type = "fsr".to_owned();
+        o.framegen = Some(4);
+        let (s, _) = settings_for_gpu(&o, &[], Some(sdk), Some(&rtx30));
+        assert_eq!(s["VICTORY_DLSS"], "1");
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
+        assert_eq!(s["VICTORY_MENU_FG_TYPE"], "fsr");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!s.contains_key("VICTORY_MVFG") && !s.contains_key("VICTORY_FRAMEGEN"));
 
         // Opt-in MVFG on RTX 3080 keeps DLSS upscaling on, arms VICTORY_MVFG=1, and clamps 6x -> 4x.
         o.fg_type = "mvfg".to_owned();

@@ -3713,32 +3713,30 @@ mod tests {
         }
         assert_eq!(seen, ["mvfg", "ditto", "fsr", "fsr4"]);
 
-        // AMD RX 500: DLSS greyed out, default FG Type Auto keeps Frame Gen off until MVFG/DittoSR is picked.
+        // AMD RX 500: DLSS greyed out, default FG Type MVFG keeps Frame Gen selectable (2x-4x) instead of UNAVAILABLE.
         let mut rx580 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series"));
-        rx580.values[Menu::item_idx(FRAMEGEN).unwrap()] = "2".to_owned();
-        rx580.values[Menu::item_idx(FG_TYPE).unwrap()] = "fsr".to_owned();
+        let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
+        rx580.values[fg_idx] = "6".to_owned();
+        rx580.values[fg_type_idx] = "fsr".to_owned();
         rx580.clamp_for_caps();
-        assert_eq!(rx580.value(FRAMEGEN), "0");
-        assert_eq!(rx580.value(FG_TYPE), "auto");
-        assert!(rx580.disabled_reason(Menu::item_idx(FRAMEGEN).unwrap()).is_some());
+        assert_eq!(rx580.value(FG_TYPE), "mvfg");
+        assert_eq!(rx580.value(FRAMEGEN), "4");
+        assert!(rx580.disabled_reason(fg_idx).is_none());
         assert!(rx580.disabled_reason(fg_type_idx).is_none());
 
-        // NVIDIA RTX 30: native FG stays off on Auto (no DLSS-G/MFG mod), while opting into MVFG unlocks 2x-4x and DittoSR unlocks 2x.
+        // NVIDIA RTX 30: defaults to MVFG (2x-4x) so FRAME GENERATION is immediately active (never UNAVAILABLE),
+        // and cycles FSR 3 (2x over DLSS) and DittoSR (2x) cleanly.
         let mut rtx30 = settings_test_menu_for(GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce RTX 3080"));
-        let fg_idx = Menu::item_idx(FRAMEGEN).unwrap();
-        rtx30.values[fg_idx] = "2".to_owned();
+        rtx30.values[fg_idx] = "0".to_owned();
         rtx30.values[fg_type_idx] = "dlss".to_owned();
         rtx30.values[Menu::item_idx(MFG).unwrap()] = "1".to_owned();
         rtx30.clamp_for_caps();
-        assert_eq!(rtx30.value(FG_TYPE), "auto");
+        assert_eq!(rtx30.value(FG_TYPE), "mvfg");
         assert_eq!(rtx30.value(FRAMEGEN), "0");
         assert_eq!(rtx30.value(MFG), "");
-        assert!(rtx30.disabled_reason(fg_idx).is_some());
+        assert!(rtx30.disabled_reason(fg_idx).is_none());
         assert!(rtx30.disabled_reason(fg_type_idx).is_none());
         assert!(rtx30.disabled_reason(Menu::item_idx(MFG).unwrap()).is_some());
-        assert!(rtx30.change(fg_type_idx, 1));
-        assert_eq!(rtx30.value(FG_TYPE), "mvfg");
-        assert!(rtx30.disabled_reason(fg_idx).is_none());
         let mut mvfg_mults = Vec::new();
         for _ in 0..4 {
             assert!(rtx30.change(fg_idx, 1));
@@ -3748,6 +3746,10 @@ mod tests {
         rtx30.values[fg_idx] = "4".to_owned();
         assert!(rtx30.change(fg_type_idx, 1));
         assert_eq!(rtx30.value(FG_TYPE), "ditto");
+        assert_eq!(rtx30.value(FRAMEGEN), "2");
+        rtx30.values[fg_idx] = "4".to_owned();
+        assert!(rtx30.change(fg_type_idx, 1));
+        assert_eq!(rtx30.value(FG_TYPE), "fsr");
         assert_eq!(rtx30.value(FRAMEGEN), "2");
 
         // NVIDIA RTX 40: defaults to DLSS capped strictly at 2x (FORCE 3X blocked); MVFG/DittoSR remain opt-in choices.

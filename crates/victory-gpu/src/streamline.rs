@@ -856,7 +856,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, VICTORY_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
-        lines.push("F1 > FRAME GEN TYPE > FSR 3 GIVES 2X ON THIS CARD".into());
+        lines.push("F1 > FRAME GEN: MVFG (2X-4X) OR FSR 3 (2X) WORKS HERE".into());
     } else if f.dlss_fg_supported {
         lines.push("FRAME GEN: DLSS DID NOT START (SEE THE LOG)".into());
     } else {
@@ -1345,9 +1345,9 @@ impl GpuCaps {
                     dlss: true,
                     fsr_upscale: false,
                     can_dlss_fg: false,
-                    can_fsr3_fg: false,
+                    can_fsr3_fg: true,
                     can_fsr4_fg: false,
-                    max_fg_x: 0,
+                    max_fg_x: 2,
                 },
                 _ => Self {
                     tier: GpuTier::NvidiaGtx,
@@ -1428,7 +1428,8 @@ impl GpuCaps {
         }
         match self.tier {
             GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => &["dlss", "mvfg", "ditto"],
-            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 => &["auto", "mvfg", "ditto"],
+            GpuTier::NvidiaRtx20_30 => &["mvfg", "fsr", "ditto"],
+            GpuTier::NvidiaGtx | GpuTier::AmdRx500 => &["mvfg", "ditto"],
             GpuTier::AmdRx9000 => &["fsr", "fsr4", "mvfg", "ditto"],
             GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => &["fsr", "mvfg", "ditto"],
             GpuTier::Other => &["auto", "fsr", "mvfg", "ditto"],
@@ -1443,7 +1444,8 @@ impl GpuCaps {
             GpuTier::NvidiaRtx40 | GpuTier::NvidiaRtx50 => "dlss",
             GpuTier::AmdRx9000 => "fsr4",
             GpuTier::AmdRx5000_7000 | GpuTier::AmdRdna35 => "fsr",
-            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 | GpuTier::Other => "auto",
+            GpuTier::NvidiaRtx20_30 | GpuTier::NvidiaGtx | GpuTier::AmdRx500 => "mvfg",
+            GpuTier::Other => "auto",
         }
     }
 
@@ -1461,11 +1463,14 @@ impl GpuCaps {
         if self.unrestricted {
             return 6;
         }
-        if self.max_fg_x == 0 {
+        if fg_type == "dlss" && !self.can_dlss_fg {
             return 0;
         }
         if matches!(fg_type, "fsr" | "fsr4") {
-            return 2;
+            return if self.can_fsr3_fg { 2 } else { 0 };
+        }
+        if self.max_fg_x == 0 {
+            return 0;
         }
         match self.tier {
             GpuTier::NvidiaRtx50 => 6,
@@ -5545,22 +5550,21 @@ mod card_tests {
         let gtx = GpuCaps::from_adapter(Some(0x10DE), "NVIDIA GeForce GTX 1660 SUPER");
         assert_eq!(gtx.tier, GpuTier::NvidiaGtx);
         assert!(!gtx.dlss && gtx.fsr_upscale && !gtx.can_fsr3_fg && !gtx.can_dlss_fg);
-        assert_eq!(gtx.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
-        assert_eq!(gtx.default_fg_type(false), "auto");
-        assert_eq!(gtx.max_framegen_x("auto", false, false), 0);
+        assert_eq!(gtx.allowed_fg_types(false), &["mvfg", "ditto"]);
+        assert_eq!(gtx.default_fg_type(false), "mvfg");
         assert_eq!(gtx.max_framegen_x("mvfg", false, false), 4);
         assert_eq!(gtx.max_framegen_x("ditto", false, false), 2);
 
         for name in ["NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 3080"] {
             let rtx_old = GpuCaps::from_adapter(Some(0x10DE), name);
             assert_eq!(rtx_old.tier, GpuTier::NvidiaRtx20_30, "{name}");
-            assert!(rtx_old.dlss && !rtx_old.fsr_upscale && !rtx_old.can_dlss_fg && !rtx_old.can_fsr3_fg);
-            assert_eq!(rtx_old.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
-            assert_eq!(rtx_old.allowed_fg_types(true), &["auto", "mvfg", "ditto"]);
-            assert_eq!(rtx_old.default_fg_type(false), "auto");
-            assert_eq!(rtx_old.max_framegen_x("auto", false, false), 0);
-            assert_eq!(rtx_old.max_framegen_x("dlss", true, false), 0);
+            assert!(rtx_old.dlss && !rtx_old.fsr_upscale && !rtx_old.can_dlss_fg && rtx_old.can_fsr3_fg);
+            assert_eq!(rtx_old.allowed_fg_types(false), &["mvfg", "fsr", "ditto"]);
+            assert_eq!(rtx_old.allowed_fg_types(true), &["mvfg", "fsr", "ditto"]);
+            assert_eq!(rtx_old.default_fg_type(false), "mvfg");
             assert_eq!(rtx_old.max_framegen_x("mvfg", false, false), 4);
+            assert_eq!(rtx_old.max_framegen_x("fsr", false, false), 2);
+            assert_eq!(rtx_old.max_framegen_x("dlss", true, false), 0);
             assert_eq!(rtx_old.max_framegen_x("ditto", false, false), 2);
         }
 
@@ -5586,9 +5590,9 @@ mod card_tests {
         let rx580 = GpuCaps::from_adapter(Some(0x1002), "AMD Radeon RX 580 Series");
         assert_eq!(rx580.tier, GpuTier::AmdRx500);
         assert!(!rx580.dlss && rx580.fsr_upscale && !rx580.can_fsr3_fg && !rx580.can_fsr4_fg);
-        assert_eq!(rx580.allowed_fg_types(false), &["auto", "mvfg", "ditto"]);
-        assert_eq!(rx580.default_fg_type(false), "auto");
-        assert_eq!(rx580.max_framegen_x("auto", false, false), 0);
+        assert_eq!(rx580.allowed_fg_types(false), &["mvfg", "ditto"]);
+        assert_eq!(rx580.default_fg_type(false), "mvfg");
+        assert_eq!(rx580.max_framegen_x("fsr", false, false), 0);
         assert_eq!(rx580.max_framegen_x("mvfg", false, false), 4);
 
         for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 6800", "AMD Radeon RX 7900 XTX"] {
