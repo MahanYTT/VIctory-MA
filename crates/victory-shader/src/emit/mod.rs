@@ -151,8 +151,8 @@ pub fn container_digest(bytes: &[u8]) -> [u8; 16] {
 }
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_EMPTY_TLAS, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_ATOMIC32, VIEW_TLAS, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -815,7 +815,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    with_program_loop_limit(container, || {
+    lower::with_classifier(container, || with_program_loop_limit(container, || {
         let first = match translate_plain(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
                 lower::with_first_half_pairs(|| translate_plain(container))
@@ -837,7 +837,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             return Ok(shader);
         }
         first
-    })
+    }))
 }
 
 /// Runs `f`, which translates the program in `container` (stage by stage, as `victory
@@ -1454,14 +1454,17 @@ fn emit_strict(
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
+                && matches!(what, lower::LANE_MASK | lower::DESCRIPTOR_JOIN)
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => lower::split_descriptors(|| emit_program(c, native, p, st, io, res)),
             }
+        }
+        Err(ShaderError::Unsupported { what: lower::DESCRIPTOR_JOIN, .. }) => {
+            lower::split_descriptors(|| emit_program(c, native, p, st, io, res))
         }
         other => other,
     };
@@ -1489,7 +1492,7 @@ fn emit_strict(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    lower::split_descriptors(|| emit_program(c, native, &p, &st, &io, &res)).and_then(supported)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1884,9 +1887,17 @@ fn widen(
         }
         idx
     });
+    let multiple_waves = matches!(native.io, crate::native::StageIo::Cs(cs)
+        if cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 });
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if multiple_waves && lower::widened_barrier(p, &st, &wide) {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "group barrier in a widened branch of a multi-wave compute group",
+            });
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
@@ -1899,7 +1910,8 @@ fn widen(
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
-                if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
+                if lower::needs_every_lane(what)
+                    || matches!(*what, lower::LANE_MASK | lower::DESCRIPTOR_JOIN) && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
             if why {

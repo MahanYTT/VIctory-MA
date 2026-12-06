@@ -583,10 +583,15 @@ fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource
             slot: e[22],
         };
         let sgprs = match root {
-            RootType::Table => 1,
+            RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
             RootType::Descriptor => 2,
-            // Root constants: the descriptor dwords field counts them.
-            RootType::Constants => u32::from(e[20]),
+            // FSPX supplies the width; a range beginning at s31 has one
+            // usable dword. s32 is outside the user-data signature.
+            RootType::Constants => {
+                let remaining = 32u8.checked_sub(u.user_data).filter(|&n| n != 0)
+                    .ok_or(Malformed("FSPX root constants start outside user data"))?;
+                u32::from(e[20].min(remaining))
+            }
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -1414,6 +1419,32 @@ mod tests {
                 Err(Malformed("XDAT entry out of bounds"))
             ));
         }
+    }
+
+    #[test]
+    fn fspx_heaps_take_one_register_and_constants_stop_at_s31() {
+        let record = |kind, start, slot| {
+            let mut row = [0; super::FSPX_RECORD];
+            row[0] = 0x41;
+            row[5] = kind;
+            row[20] = 2;
+            row[21] = start;
+            row[22] = slot;
+            row
+        };
+        let mut end = [0; super::FSPX_RECORD];
+        end[0] = 0x43;
+        for (start, width) in [(30, 2), (31, 1)] {
+            let bytes = [record(5, 0, 0), record(6, 1, 1), record(0, start, 2), end].concat();
+            let (roots, _) = super::records(&bytes, 0).expect("FSPX roots");
+            assert_eq!(roots.iter().map(|root| (root.root, root.sgprs)).collect::<Vec<_>>(), [
+                (super::RootType::ResourceHeap, 1),
+                (super::RootType::SamplerHeap, 1),
+                (super::RootType::Constants, width),
+            ]);
+        }
+        let bytes = [record(0, 32, 0), end].concat();
+        assert!(super::records(&bytes, 0).is_err());
     }
 
     #[test]

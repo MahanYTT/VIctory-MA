@@ -105,6 +105,18 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+/// Whether any widened branch can leave another console wave waiting at a
+/// compute group barrier. Indirect control flow cannot establish its region.
+pub(in crate::emit) fn widened_barrier(p: &Program, st: &Structured, wide: &HashSet<usize>) -> bool {
+    let barriers: Vec<_> = p.blocks.iter().map(|b| b.insts.iter().any(|i| i.name() == "s_barrier")).collect();
+    if wide.is_empty() || !barriers.contains(&true) {
+        return false;
+    }
+    control_regions(st, false).is_none_or(|regions| regions.iter()
+        .filter(|(branch, _)| wide.contains(branch))
+        .any(|(_, region)| region.iter().zip(&barriers).any(|(&inside, &barrier)| inside && barrier)))
+}
+
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.

@@ -34,7 +34,11 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// Slot has a typed scalar R32_UINT or R32_SINT buffer.
+pub const VIEW_ATOMIC32: u32 = 1 << 29;
+/// Slot contains a valid TLAS SRV. The kind field contains no buffer stride.
+pub const VIEW_TLAS: u32 = VIEW_SIGNED;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -97,6 +101,8 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// A permanently empty TLAS for a dynamic lookup whose slot has another kind.
+pub const SLOT_EMPTY_TLAS: u8 = SLOT_TLAS_MAX + 1;
 
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;

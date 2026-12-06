@@ -3076,9 +3076,16 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_ATOMIC32, VIEW_INTEGER, VIEW_SIGNED};
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        // Plain image loads can inspect the same integer component-kind
+        // metadata. Leave stride zero so textures stay out of buffer sweeps.
+        let format = match view {
+            View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => d[0],
+            View::Placed(_, _, d) => d[0],
+            _ => 0,
+        };
+        return (None, integer_view_kind(format));
     };
     let bytes = if stride > 0 {
         stride
@@ -3088,15 +3095,25 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
+        let kind = integer_view_kind(format);
         match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
+            42 => VIEW_INTEGER | VIEW_ATOMIC32,
+            43 => VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC32,
+            _ => kind,
         }
     } else {
         0
     };
     (Some(bytes), kind)
+}
+
+fn integer_view_kind(format: u32) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
 }
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
@@ -6552,8 +6569,12 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            let tlas = if later { None } else { tlas_view_va(&view) };
+            if tlas.is_some() && kept.as_ref().is_some_and(Option::is_some) {
+                self.write_stride(index, victory_shader::emit::VIEW_TLAS);
+            }
             self.keep(index, kept.flatten().or(stand_in));
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
+            self.note_tlas_slot(index, tlas);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -6607,6 +6628,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
             self.keep(index, Some(kept.clone()));
+            self.write_stride(index, victory_shader::emit::VIEW_TLAS);
         }
     }
 

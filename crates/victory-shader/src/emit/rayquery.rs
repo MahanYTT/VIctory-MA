@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -6968,22 +6968,6 @@ impl<'a> Lower<'a> {
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
         let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
         self.rq_handles.insert(qidx, rq);
-        let tlas_handle = match q.tlas {
-            TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
-            TlasSource::Heap { const_off, dynamic } => {
-                let c = self.cur;
-                let mut byte = self.s.m.i32(const_off);
-                if let Some(dv) = dynamic {
-                    let d = self.i32_of(dv).map_err(fail)?;
-                    byte = self.s.m.bin(c, Bin::Add, byte, d);
-                }
-                let k5 = self.s.m.i32(5);
-                let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
-                // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
-                self.s.heap_handle(c, idx, dynamic.is_some(), false, (16, 0))
-            }
-        };
-
         // 3. Read ray parameters at `self.cur` (inside `header_block`).
         let mut origin = [rq; 3];
         let mut dir = [rq; 3];
@@ -7064,28 +7048,54 @@ impl<'a> Lower<'a> {
             None
         };
 
-        let trace_c = self.cur;
-
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
         };
-        self.s.ray_query_trace_inline(
-            trace_c,
-            rq,
-            tlas_handle,
-            dyn_flags,
-            instance_mask,
-            origin,
-            tmin,
-            dir,
-            tmax,
-        );
-
-        // 5. Emit the `while (rayQuery_Proceed(rq))` loop!
+        let trace_entry = self.cur;
+        let trace_c = self.s.m.new_block();
         let proceed_hdr = self.s.m.new_block();
         let done_blk = self.s.m.new_block();
+        let emit = |lower: &mut Self, block, handle| {
+            lower.s.ray_query_trace_inline(block, rq, handle, dyn_flags, instance_mask, origin, tmin, dir, tmax);
+            lower.s.m.terminate(block, Term::Br(trace_c));
+        };
+        match q.tlas {
+            TlasSource::RootTable { tlas_slot } => {
+                let handle = self.s.root_tlas_handle(tlas_slot);
+                emit(self, trace_entry, handle);
+            }
+            TlasSource::Heap { const_off, dynamic } => {
+                use crate::emit::shader::{SLOT_EMPTY_TLAS, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_TLAS};
+                let mut byte = self.s.m.i32(const_off);
+                if let Some(value) = dynamic {
+                    let value = self.i32_of(value).map_err(fail)?;
+                    byte = self.s.m.bin(self.cur, Bin::Add, byte, value);
+                }
+                let c = self.cur;
+                let five = self.s.m.i32(5);
+                let index = self.s.m.bin(c, Bin::LShr, byte, five);
+                let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+                let bounded = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[index, last]);
+                let inside = self.s.m.cmp(c, pred::EQ, bounded, index);
+                let two = self.s.m.i32(2);
+                let offset = self.s.m.bin(c, Bin::Shl, bounded, two);
+                let table = self.s.root_srv_handle(SLOT_TABLE_STRIDES);
+                let word = self.raw_dwords(table, offset, 1)[0];
+                let kind = self.s.m.i32(VIEW_TLAS);
+                let valid = self.s.m.cmp(c, pred::EQ, word, kind);
+                let valid = self.s.m.bin(c, Bin::And, inside, valid);
+                let from_heap = self.s.m.new_block();
+                let empty = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(valid, from_heap, empty));
+                let handle = self.s.heap_handle(from_heap, bounded, dynamic.is_some(), false, (16, 0));
+                emit(self, from_heap, handle);
+                let fallback = self.s.root_tlas_handle(SLOT_EMPTY_TLAS);
+                emit(self, empty, fallback);
+            }
+        }
+
         self.s.m.terminate(trace_c, Term::Br(proceed_hdr));
 
         // Create `proceed_hdr` PHIs for user callback accumulators.

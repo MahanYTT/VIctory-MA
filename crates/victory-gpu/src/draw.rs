@@ -3497,7 +3497,7 @@ impl State {
                     }
                     #[cfg(windows)]
                     if srv
-                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_EMPTY_TLAS)
                             .contains(&slot)
                     {
                         // Ours (`VICTORY_HW_RT=1`): the host structure of the

@@ -33,6 +33,9 @@ use super::Shader;
 pub(crate) const WARM_BAD_FILE: &str = "warm-bad.txt";
 
 const MAX_SLOTS: usize = 256;
+const MAX_REPLACEMENTS: u64 = 4;
+static COMPILER_MODULE: AtomicUsize = AtomicUsize::new(0);
+static COMPLETED_COMPILES: AtomicU64 = AtomicU64::new(0);
 const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
 
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
@@ -213,7 +216,9 @@ impl Compile {
         shaders: String,
         recover: Box<dyn FnOnce() + Send>,
     ) -> Compile {
-        if slot < MAX_SLOTS && guard_on() {
+        if slot < MAX_SLOTS && CRASH_EVENT.load(Ordering::Acquire) != 0
+            && compiler_module() != 0
+        {
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if jobs.len() < MAX_SLOTS {
                 jobs.resize_with(MAX_SLOTS, || None);
@@ -232,6 +237,7 @@ impl Compile {
 impl Drop for Compile {
     fn drop(&mut self) {
         if COMPILING.replace(false) && self.slot < MAX_SLOTS {
+            COMPLETED_COMPILES.fetch_add(1, Ordering::Relaxed);
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(self.slot) {
                 *job = None;
@@ -244,7 +250,7 @@ pub(super) fn guard_start(waiting_count: fn() -> u64) {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Threading::CreateEventW;
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !guard_on() {
+    if !guard_on() || !amd_host() || crate::resource::on_wine() {
         return;
     }
     ONCE.call_once(|| {
@@ -272,6 +278,24 @@ pub(super) fn guard_start(waiting_count: fn() -> u64) {
     });
 }
 
+/// Resolve the AMD compiler before entering driver code. The VEH compares
+/// memory allocation bases so it never needs the loader lock.
+fn compiler_module() -> usize {
+    let cached = COMPILER_MODULE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    // SAFETY: name is a null-terminated literal. The D3D12 device holds the driver loaded.
+    let handle = unsafe {
+        windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("amdxc64.dll"))
+    };
+    let base = handle.map_or(0, |h| h.0 as usize);
+    if base != 0 {
+        COMPILER_MODULE.store(base, Ordering::Release);
+    }
+    base
+}
+
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
@@ -294,6 +318,15 @@ unsafe extern "system" fn compiler_crashed(
         if slot >= MAX_SLOTS {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let module = COMPILER_MODULE.load(Ordering::Acquire);
+        let mut region = MEMORY_BASIC_INFORMATION::default();
+        if module == 0
+            || VirtualQuery(record.ExceptionAddress, &mut region, std::mem::size_of_val(&region)) == 0
+            || region.AllocationBase as usize != module
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let _ = COMPILING.try_with(|c| c.set(false));
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
@@ -311,9 +344,7 @@ unsafe extern "system" fn compiler_crashed(
 
 fn watch(waiting_count: fn() -> u64) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    let created = || {
-        super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed)
-    };
+    let created = || COMPLETED_COMPILES.load(Ordering::Relaxed);
     let mut since: Option<(Instant, u64)> = None;
     loop {
         let event = CRASH_EVENT.load(Ordering::Acquire);
@@ -328,8 +359,10 @@ fn watch(waiting_count: fn() -> u64) {
         }
         if let Some((at, then)) = since {
             let waiting = waiting_count();
-            if created() != then || waiting == 0 {
+            if created() != then {
                 since = None;
+            } else if waiting == 0 {
+                since = Some((Instant::now(), then));
             } else if at.elapsed() >= STUCK_AFTER_CRASH {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since driver compiler crashed, with {} waiting: \
@@ -351,26 +384,38 @@ fn lost(slot: usize) {
     let Some(job) = job else {
         return;
     };
-    GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
+    let fault_count = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::error!(
         key = %job.key,
         shaders = %job.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "driver compiler crashed making pipeline: quarantined in warm-bad.txt and replacing worker (VICTORY_COMPILER_GUARD=0 to disable)"
+        "AMD driver compiler crashed making a pipeline (VICTORY_COMPILER_GUARD=0 to disable recovery)"
     );
-    let newly_added = !warm_bad_disabled() && bad_keys(|keys| keys.insert(job.key.clone()));
-    if newly_added && let Some(dir) = super::library::folder() {
+    if !warm_bad_disabled() && let Some(dir) = super::library::folder() {
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(WARM_BAD_FILE))
-        {
-            let fp = warm_fingerprint();
-            let reason = format!("ended the compiler in a run: {}", job.shaders);
-            let _ = writeln!(file, "{}", format_bad_entry(&job.key, &fp, &reason));
+        let path = dir.join(WARM_BAD_FILE);
+        let fp = warm_fingerprint();
+        let data = std::fs::read_to_string(&path).unwrap_or_default();
+        let strike = format!("# strike {} fp={fp}", job.key);
+        let second = data.lines().any(|line| line.trim() == strike);
+        if !second || bad_keys(|keys| keys.insert(job.key.clone())) {
+            let line = if second {
+                let reason = format!("ended the compiler twice: {}", job.shaders);
+                format_bad_entry(&job.key, &fp, &reason)
+            } else {
+                strike
+            };
+            // Start on a fresh line even after a previously interrupted append.
+            if let Err(error) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                .and_then(|mut file| writeln!(file, "\n{line}"))
+            {
+                tracing::warn!(%error, "could not record AMD compiler crash");
+            }
         }
+    }
+    if fault_count > MAX_REPLACEMENTS {
+        crate::host::fail(format_args!("AMD shader compiler exceeded {MAX_REPLACEMENTS} worker replacements"));
     }
     (job.recover)();
 }
