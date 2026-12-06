@@ -544,27 +544,62 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
 /// Picks the newest FSR 4.x provider (such as 4.1.2 INT8 on RDNA 3.5 / Radeon
 /// 8060S, RDNA 3, and RDNA 2, or FP8 on RDNA 4), falling back to the newest
 /// 3.1.x provider when FSR 4 is not offered.
-fn pick_provider(offered: &[(u64, String)]) -> Option<(u64, &str)> {
-    let version = |token: &str| -> Option<(u32, u32, u32)> {
+fn fsr_version_override() -> Option<String> {
+    std::env::var("VICTORY_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
+fn provider_version_matches(token: &str, wanted: &str) -> bool {
+    token == wanted || token.strip_prefix(wanted).is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn pick_provider_for<'a>(offered: &'a [(u64, String)], wanted: Option<&str>) -> Option<(u64, &'a str)> {
+    let parse_ver = |token: &str| -> Option<(u32, u32, u32)> {
         let mut parts = token.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
         let patch = parts.next().map(str::parse).transpose().ok()?.unwrap_or(0);
         parts.next().is_none().then_some((major, minor, patch))
     };
-    offered.iter().filter_map(|(id, name)| {
-        // SDK labels can include the FSR prefix and a marker for
-        // providers delivered by the driver (e.g. "FSR 4.1.2 *").
-        let v = name.split_whitespace().find_map(version)?;
-        (v >= (3, 1, 0)).then_some((v, *id, name.as_str()))
-    })
-    .max_by_key(|(v, _, name)| (*v, !name.trim_end().ends_with('*')))
-    .map(|(_, id, name)| (id, name))
+    let select = |filter: Option<&str>| {
+        offered
+            .iter()
+            .filter_map(|(id, name)| {
+                let (token, v) = name
+                    .split_whitespace()
+                    .find_map(|tok| parse_ver(tok).map(|v| (tok, v)))?;
+                let ok = match filter {
+                    Some(want) => provider_version_matches(token, want),
+                    None => v >= (3, 1, 0),
+                };
+                ok.then_some((v, *id, name.as_str()))
+            })
+            .max_by_key(|(v, _, name)| (*v, !name.trim_end().ends_with('*')))
+            .map(|(_, id, name)| (id, name))
+    };
+    if let Some(want) = wanted {
+        if let Some(picked) = select(Some(want)) {
+            return Some(picked);
+        }
+        tracing::warn!(wanted = want, "VICTORY_FSR_VERSION matched no offered provider; falling back to auto selection");
+    }
+    select(None)
+}
+
+/// Picks the newest FidelityFX upscaler provider when the runtime offers
+/// multiple implementations (FSR 4 ML INT8 works across RDNA 3.5 / Strix Halo
+/// 8060S, RDNA 3, and RDNA 2, or FP8 on RDNA 4), falling back to the newest
+/// 3.1.x provider when FSR 4 is not offered (`VICTORY_FSR_VERSION` overrides).
+fn pick_provider(offered: &[(u64, String)]) -> Option<(u64, &str)> {
+    let wanted = fsr_version_override();
+    pick_provider_for(offered, wanted.as_deref())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure, pick_provider};
+    use super::{parse_pre_exposure, parse_without_auto_exposure, pick_provider_for};
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {
@@ -595,8 +630,23 @@ mod tests {
             (2, "3.1.6".to_owned()),
             (3, "unknown".to_owned()),
         ];
-        assert_eq!(pick_provider(&offered), Some((1, "FSR 4.1.2 *")));
-        assert_eq!(pick_provider(&offered[2..]), Some((2, "3.1.6")));
-        assert_eq!(pick_provider(&offered[3..]), None);
+        assert_eq!(pick_provider_for(&offered, None), Some((1, "FSR 4.1.2 *")));
+        assert_eq!(pick_provider_for(&offered[2..], None), Some((2, "3.1.6")));
+        assert_eq!(pick_provider_for(&offered[3..], None), None);
+    }
+
+    #[test]
+    fn pick_provider_honors_fsr_version_override() {
+        let offered = vec![
+            (10, "FSR 4.1.2 *".to_owned()),
+            (11, "4.0.0".to_owned()),
+            (12, "FSR 3.1.6".to_owned()),
+            (13, "3.1.4".to_owned()),
+            (14, "FSR 3.0.4".to_owned()),
+        ];
+        assert_eq!(pick_provider_for(&offered, Some("3")), Some((12, "FSR 3.1.6")));
+        assert_eq!(pick_provider_for(&offered, Some("3.1")), Some((12, "FSR 3.1.6")));
+        assert_eq!(pick_provider_for(&offered, Some("4")), Some((10, "FSR 4.1.2 *")));
+        assert_eq!(pick_provider_for(&offered, Some("9")), Some((10, "FSR 4.1.2 *")));
     }
 }

@@ -1452,6 +1452,26 @@ fn small_upgrade_budget(room: bool, memory: Option<[u64; 4]>, free_blocks: u64) 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_LONG_FRAMES: [u64; 2] = [1200, 3600];
+
+/// `VICTORY_RECHECK_LONG`: two extra texture fingerprint checks at +1,200 and
+/// +3,600 frames after `RECHECK_FRAMES` (default ON unless `"0"`, catching textures
+/// streamed slowly while driving in the city).
+fn recheck_long() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_LONG").is_none_or(|v| v != "0"))
+}
+
+fn recheck_after_for(index: usize, long: bool) -> Option<u64> {
+    RECHECK_FRAMES.get(index).copied().or_else(|| {
+        long.then(|| RECHECK_LONG_FRAMES.get(index.saturating_sub(RECHECK_FRAMES.len())).copied())
+            .flatten()
+    })
+}
+
+fn recheck_after(index: usize) -> Option<u64> {
+    recheck_after_for(index, recheck_long())
+}
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
@@ -5026,7 +5046,7 @@ impl State {
                     let next = if looks == PAINTED && painted_every() > 0 {
                         Some((painted_every(), PAINTED))
                     } else {
-                        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+                        recheck_after(usize::from(looks) + 1).map(|wait| (wait, looks + 1))
                     };
                     tells.tell(index, write, match next {
                         Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
@@ -10994,5 +11014,14 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         state.reset(std::ptr::null());
         assert_eq!(state.heaps, [0, 0]);
         assert!(state.fresh_tables.is_empty());
+    }
+
+    #[test]
+    fn recheck_schedule_includes_long_looks_when_enabled() {
+        assert_eq!(super::recheck_after_for(4, false), Some(400));
+        assert_eq!(super::recheck_after_for(5, false), None);
+        assert_eq!(super::recheck_after_for(5, true), Some(1200));
+        assert_eq!(super::recheck_after_for(6, true), Some(3600));
+        assert_eq!(super::recheck_after_for(7, true), None);
     }
 }

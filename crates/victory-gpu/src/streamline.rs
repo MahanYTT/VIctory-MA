@@ -4916,6 +4916,7 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
         host.drop_presenter()?;
     }
     fsr::shutdown();
+    crate::antilag::shutdown();
     crate::softfg::shutdown();
     for ready in [&FG_READY, &DLSS_READY, &REFLEX_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
         ready.store(false, Release);

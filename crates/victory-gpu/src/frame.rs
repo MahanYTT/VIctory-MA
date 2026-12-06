@@ -77,6 +77,37 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+static EVEN_PACING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn env_even_pacing() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let on = std::env::var("VICTORY_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: even (frames begin at least one interval apart)");
+        }
+        on
+    })
+}
+
+/// Whether even frame pacing is enabled (`set_even_pacing` override or `VICTORY_EVEN_PACING=1`).
+pub(crate) fn even_pacing() -> bool {
+    match EVEN_PACING.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_even_pacing(),
+    }
+}
+
+/// Toggles even frame pacing live from the F1 menu.
+pub(crate) fn set_even_pacing(on: bool) {
+    EVEN_PACING.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn clock_interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -347,7 +378,13 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+    let interval = clock_interval();
+    let even = origin && even_pacing() && !interval.is_zero() && limit >= interval;
+    if even {
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
+    } else if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -363,6 +400,16 @@ pub(crate) extern "system" fn wait(
             sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Release);
+        if even {
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + interval);
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) {
+                target
+            } else {
+                now
+            });
+        }
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -378,7 +425,10 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
         #[cfg(windows)]
-        crate::streamline::simulation_begin(crate::queue::presented().wrapping_add(1) as u32);
+        {
+            crate::antilag::tick_start();
+            crate::streamline::simulation_begin(crate::queue::presented().wrapping_add(1) as u32);
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -619,5 +669,15 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn even_pacing_toggles_live_state() {
+        let prev = EVEN_PACING.swap(0, Ordering::Relaxed);
+        set_even_pacing(true);
+        assert!(even_pacing());
+        set_even_pacing(false);
+        assert!(!even_pacing());
+        EVEN_PACING.store(prev, Ordering::Relaxed);
     }
 }

@@ -299,11 +299,16 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if masked {
+    let mut host = if masked {
         crate::shader_cache::host_shader_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    #[cfg(windows)]
+    if !masked {
+        let hash = blake3::hash(container).to_hex();
+        crate::shader_replace::apply(&hash[..16], &mut host);
+    }
     let (stores, stores_by_address, writes) = if programs.is_empty() {
         (true, true, true)
     } else {
@@ -1490,6 +1495,8 @@ static FUNCTIONS: Table<24> = {
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
+#[cfg(windows)]
+mod crashed;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

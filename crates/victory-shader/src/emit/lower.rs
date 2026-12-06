@@ -651,6 +651,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
+    /// `VICTORY_LOOP_EXIT` (`super::loop_exit`): single-predecessor latches whose
+    /// predecessor already counted the iteration and folded the limit check into its exit
+    /// branch (`Self::folded_latch`), mapped to the updated count carried to the header.
+    latch_next: HashMap<usize, V>,
     particle_knee: Option<f32>,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
@@ -809,6 +813,47 @@ use analysis::{
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`).
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD.
+pub(super) fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
+/// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
+/// the view/sampler heap clamp: on by default on Windows AMD GPUs
+/// (`HOST_IS_AMD && !on_wine()`), off on NVIDIA and under Wine (`vkd3d-proton`),
+/// and overrideable via `VICTORY_HEAP_FIRST_LANE=0|1`.
+///
+/// Table-backed descriptors come from `dx.op.rawBufferLoad.f32` (a VGPR);
+/// passing a non-scalar VGPR into `createHandleFromHeap(..., nonuniform=false)`
+/// in pixel shaders on Windows `amdxc64.dll` (RDNA 2/3/4) can trigger
+/// out-of-bounds view-heap page faults (`0x887A0006`, `iceboerg00/larp-amd 5d7f95f`).
+pub fn heap_first_lane_enabled() -> bool {
+    heap_first_lane_for(
+        host_is_amd(),
+        super::on_wine(),
+        std::env::var("VICTORY_HEAP_FIRST_LANE").ok().as_deref(),
+    )
+}
+
+pub(super) fn heap_first_lane_for(
+    is_amd: bool,
+    on_wine: bool,
+    override_val: Option<&str>,
+) -> bool {
+    match override_val.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd && !on_wine,
+    }
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -879,6 +924,10 @@ pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     PAIR_MEETINGS.set(was);
     r
+}
+
+pub(super) fn in_lane_pairs() -> bool {
+    PAIR_MEETINGS.get() || HALF_MEETS.get()
 }
 
 /// Polls of a meeting's counter before a host wave goes on without its partner
@@ -1092,10 +1141,23 @@ pub fn sampled_marks_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and the host-dependent AMD/Windows
+/// toggle flags.
+pub fn host_settings() -> [u32; 5] {
+    let flags = u32::from(host_is_amd())
+        | (u32::from(heap_first_lane_enabled()) << 1)
+        | (u32::from(super::loop_exit()) << 2)
+        | (u32::from(super::join_edges()) << 3)
+        | (u32::from(super::coherent_views_enabled()) << 4)
+        | (u32::from(super::defer_pixel_discards()) << 5);
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        flags,
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1161,7 +1223,34 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
+thread_local! {
+    /// Overrides host wave width to 32 when retrying a Wave64-capable host with Wave32 forms.
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn forced_wave32() -> bool {
+    FORCED_WAVE32.get()
+}
+
+pub(super) fn host_runs_wave64() -> bool {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_WAVE.get() {
+        return lanes >= 64;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
+}
+
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
+}
+
 pub(super) fn host_max_wave() -> u32 {
+    if FORCED_WAVE32.get() {
+        return 32;
+    }
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
@@ -1542,6 +1631,21 @@ impl<'a> Lower<'a> {
             }
             _ => false,
         });
+        // A compute program whose threads pass data across group barriers via UAV
+        // stores and loads needs globally coherent UAV handles: AMD RDNA runs a
+        // workgroup on a WGP (two CUs with separate L1 caches), where reads after a
+        // barrier can otherwise observe stale cache lines across CUs.
+        if matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                    && i.name().contains("load")
+            })
+            && super::coherent_views_enabled()
+        {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2056,6 +2160,7 @@ impl<'a> Lower<'a> {
             small_particle_weight: None,
             particle_source_scale: None,
             counters: BTreeMap::new(),
+            latch_next: HashMap::new(),
             trips: HashMap::new(),
             #[cfg(test)]
             loop_caps: Vec::new(),
@@ -3574,6 +3679,18 @@ impl<'a> Lower<'a> {
             .filter_map(|d| self.entry(&d.source))
             .collect();
         self.coherent.extend(found);
+    }
+
+    /// Out-of-bounds store to typed UAV handle `h` so downstream drivers (`amdxc64` / RADV)
+    /// do not classify a read-only heap handle as NonWritable and cache stale CU lines
+    /// across `s_barrier` (`Shader::coherent_views`).
+    fn written_too(&mut self, c: usize, h: V) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.f32(0);
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        self.s.op(c, "bufferStore.f32", Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -14346,14 +14463,18 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
+            let r = self.s.op(
                 c,
                 "bufferLoad.f32",
                 Attr::ReadOnly,
                 self.s.t.res_ret,
                 68,
                 &[h, index, iu],
-            )
+            );
+            if uav && self.s.coherent_views {
+                self.written_too(c, h);
+            }
+            r
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -14854,6 +14975,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`VICTORY_LOOP_EXIT`: counted and limited by the branch that led here.)
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 if self.exit_caps.values().any(|&(h, _)| h == t) {
                     // The loop's exit stops it (`find_exit_caps`).
@@ -14897,7 +15025,19 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                let cond = if !self.exit_caps.contains_key(&b)
+                    && let Some(h) = self.folded_latch(b, taken, not_taken)
+                {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if !self.exit_caps.contains_key(&b)
+                    && let Some(h) = self.folded_latch(b, not_taken, taken)
+                {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -15060,13 +15200,72 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_ahead(to, p);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// Computes loop `to`'s next iteration counter and limit comparison by `p`
+    /// in the current block; the caller pushes `next` onto the header's phi.
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
-        let next = self.count_on(to);
+        let (phi, _) = self.counters[&to];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(phi, Tag::Counter);
+        self.s.m.tag(next, Tag::Counter);
         let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        over
+        (over, next)
+    }
+
+    /// `VICTORY_LOOP_EXIT` (`super::loop_exit`): loop header `latch` jumps back to
+    /// when `latch` has `from` as its sole reachable predecessor (which branches to
+    /// `latch` or `other`) and `other` lies outside the loop. `from` counts the
+    /// iteration and leaves through `other` at the limit so the loop retains one exit
+    /// instead of emitting `abort_block` (`ret`) per loop, which forced `amdxc64` to
+    /// keep live values across loops (CS_Gather_Classified_19 256 VGPRs/spills -> 144).
+    /// Ported from `cool_fox` `6becc5fc2` via GL0KK.
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else {
+            return None;
+        };
+        if !self.counters.contains_key(&h)
+            || self.rpo[h] > self.rpo[latch]
+            || h == latch
+            || self.exit_caps.values().any(|&(eh, _)| eh == h)
+        {
+            return None;
+        }
+        let preds = |n: usize| {
+            self.x.p.blocks[n]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+        };
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
     }
 
     /// A back edge to header `to`: the count goes up by one.

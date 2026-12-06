@@ -468,7 +468,7 @@ impl Pending {
                 tracing::info!(n, "skinned pipelines, waited for as passes over the screen (VICTORY_CHARACTER_WAIT)");
             }
         }
-        let left_out = left_out(&shaders, dead_rt);
+        let left_out = left_out(&shaders, dead_rt).or_else(|| super::crashed::left_out(&key, &shaders));
         let long = long_compute(&shaders);
         Pending {
             screen,
@@ -559,6 +559,10 @@ impl Pending {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
                 let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+                self.clear_demanded();
+                notify = true;
+            } else if self.made.get().is_none() && super::crashed::is_bad_key(&self.key) {
+                let _ = self.made.set(None);
                 self.clear_demanded();
                 notify = true;
             } else if self.made.get().is_none() {
@@ -1965,6 +1969,7 @@ impl Queue {
 /// Per-pop worker accounting kept on the claiming worker's stack so a deferred
 /// `Pending` that is re-queued and popped again cannot clobber the first
 /// worker's counter decrements.
+#[derive(Clone)]
 struct Claimed {
     pending: Arc<Pending>,
     slow: bool,
@@ -2187,11 +2192,21 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 }
 
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
-    match asked {
-        Some(n) => n.clamp(1, 64),
+    worker_count_for_vendor(asked, processors, limited_ram, false)
+}
+
+fn worker_count_for_vendor(
+    asked: Option<usize>,
+    processors: usize,
+    limited_ram: bool,
+    amd: bool,
+) -> usize {
+    let n = match asked {
+        Some(n) => return n.clamp(1, 64),
         None if limited_ram => (processors / 2).clamp(2, 4),
         None => (processors * 3 / 4).clamp(2, 24),
-    }
+    };
+    if amd { n.min(8) } else { n }
 }
 
 /// Default pipeline worker stack reservation under Wine/Proton (vkd3d-proton's
@@ -2228,14 +2243,23 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
-        tracing::info!(workers, "pipeline workers");
+        super::crashed::guard_start(|| WAITING.load(Ordering::Relaxed));
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let limited = crate::residency::limited_host_ram();
+        let amd = super::crashed::amd_host();
+        let workers = worker_count_for_vendor(asked, processors, limited, amd);
+        if amd && asked.is_none() {
+            tracing::info!(
+                workers,
+                processors,
+                "pipeline workers: AMD default capped at 8 (VICTORY_PIPELINE_WORKERS overrides)"
+            );
+        } else {
+            tracing::info!(workers, "pipeline workers");
+        }
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);
@@ -2247,95 +2271,7 @@ fn workers() -> bool {
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
-            let mut builder = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"));
-            if let Some(bytes) = stack_bytes {
-                builder = builder.stack_size(bytes);
-            }
-            let spawned = builder
-                .spawn(move || {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
-                    };
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before),
-                    // except while a draw waits ([`boost`]).
-                    if !screens_only {
-                        crate::cores::keep_off_the_frames_cores("victory-pipelines");
-                    }
-                    // A worker for what draws wait on alone is never at the
-                    // lowest: its maker word says so, as a screen worker's does.
-                    let not_lowest = screens_only || asked_only;
-                    let base = base_priority(not_lowest);
-                    // SAFETY: plain calls on our own thread.
-                    let me = unsafe { u64::from(GetCurrentThreadId()) } | (u64::from(not_lowest) << 32);
-                    let set = |priority| {
-                        // SAFETY: a plain call on our own thread.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    };
-                    loop {
-                        let claimed = next(screens_only, asked_only);
-                        let p = &claimed.pending;
-                        // Set at every pipeline: a waiting draw may have
-                        // raised this thread during the last one ([`boost`]).
-                        p.maker.store(me, Ordering::SeqCst);
-                        let long = longest_first()
-                            && claimed.slow
-                            && super::library::slow_ms(&p.key) >= LONG_MS;
-                        let waited = boosting() && p.waiters.load(Ordering::SeqCst) > 0;
-                        if waited {
-                            BOOSTED.fetch_add(1, Ordering::Relaxed);
-                        }
-                        set(if long || waited { THREAD_PRIORITY_NORMAL } else { base });
-                        // (`LONG_MS` is also the slow-list time for a worker to be held on the fast cores.)
-                        let hold = crate::cores::hold_long_on_fast_cores()
-                            && claimed.slow
-                            && super::library::slow_ms(&p.key) >= LONG_MS;
-                        if hold {
-                            crate::cores::hold_on_fast_cores(true);
-                        }
-                        if !screens_only && !asked_only {
-                            GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
-                        }
-                        p.make();
-                        p.maker.store(0, Ordering::SeqCst);
-                        if !screens_only && !asked_only {
-                            GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        if hold {
-                            crate::cores::hold_on_fast_cores(false);
-                        }
-                        if long {
-                            set(base);
-                        }
-                        if claimed.slow {
-                            p.was_slow.store(false, Ordering::Relaxed);
-                        }
-                        if claimed.unasked {
-                            p.was_unasked.store(false, Ordering::Relaxed);
-                        }
-                        if claimed.early_compute {
-                            p.was_early_compute.store(false, Ordering::Relaxed);
-                        }
-                        if claimed.slow || claimed.unasked || claimed.early_compute || claimed.compute {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            if queue.release_claimed(&claimed) {
-                                AVAILABLE.notify_all();
-                            }
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save_while_busy();
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+            running |= spawn_worker_slot(screens_only, asked_only, stack_bytes);
         }
         if let Some(every) = save_timer() {
             tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
@@ -2349,6 +2285,125 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+fn finish_worker_claim(claimed: &Claimed, screens_only: bool, asked_only: bool) {
+    let p = &claimed.pending;
+    p.maker.store(0, Ordering::SeqCst);
+    if !screens_only && !asked_only {
+        GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
+    }
+    if claimed.slow {
+        p.was_slow.store(false, Ordering::Relaxed);
+    }
+    if claimed.unasked {
+        p.was_unasked.store(false, Ordering::Relaxed);
+    }
+    if claimed.early_compute {
+        p.was_early_compute.store(false, Ordering::Relaxed);
+    }
+    if claimed.slow || claimed.unasked || claimed.early_compute || claimed.compute {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.release_claimed(claimed) {
+            AVAILABLE.notify_all();
+        }
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    } else {
+        super::library::save_while_busy();
+    }
+}
+
+fn spawn_worker_slot(screens_only: bool, asked_only: bool, stack_bytes: Option<usize>) -> bool {
+    let slot = super::crashed::next_slot();
+    let mut builder = std::thread::Builder::new().name(format!("victory-pipelines-{slot}"));
+    if let Some(bytes) = stack_bytes {
+        builder = builder.stack_size(bytes);
+    }
+    let spawned = builder.spawn(move || {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        super::crashed::set_worker_slot(slot);
+        // Below the title's own threads (loading, recording),
+        // and the streaming one, which is below normal itself
+        // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before),
+        // except while a draw waits ([`boost`]).
+        if !screens_only {
+            crate::cores::keep_off_the_frames_cores("victory-pipelines");
+        }
+        // A worker for what draws wait on alone is never at the
+        // lowest: its maker word says so, as a screen worker's does.
+        let not_lowest = screens_only || asked_only;
+        let base = base_priority(not_lowest);
+        // SAFETY: plain calls on our own thread.
+        let me = unsafe { u64::from(GetCurrentThreadId()) } | (u64::from(not_lowest) << 32);
+        let set = |priority| {
+            // SAFETY: a plain call on our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        };
+        loop {
+            let claimed = next(screens_only, asked_only);
+            let p = &claimed.pending;
+            // Set at every pipeline: a waiting draw may have
+            // raised this thread during the last one ([`boost`]).
+            p.maker.store(me, Ordering::SeqCst);
+            let long = longest_first()
+                && claimed.slow
+                && super::library::slow_ms(&p.key) >= LONG_MS;
+            let waited = boosting() && p.waiters.load(Ordering::SeqCst) > 0;
+            if waited {
+                BOOSTED.fetch_add(1, Ordering::Relaxed);
+            }
+            set(if long || waited { THREAD_PRIORITY_NORMAL } else { base });
+            // (`LONG_MS` is also the slow-list time for a worker to be held on the fast cores.)
+            let hold = crate::cores::hold_long_on_fast_cores()
+                && claimed.slow
+                && super::library::slow_ms(&p.key) >= LONG_MS;
+            if hold {
+                crate::cores::hold_on_fast_cores(true);
+            }
+            if !screens_only && !asked_only {
+                GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
+            }
+            {
+                let recover_claimed = claimed.clone();
+                let shaders = format!("{:?}", p.shaders);
+                let _compile = super::crashed::Compile::begin(
+                    slot,
+                    p.key.clone(),
+                    shaders,
+                    Box::new(move || {
+                        let _ = recover_claimed.pending.made.set(None);
+                        recover_claimed.pending.clear_demanded();
+                        recover_claimed.pending.completion.notify();
+                        finish_worker_claim(&recover_claimed, screens_only, asked_only);
+                        if !spawn_worker_slot(screens_only, asked_only, stack_bytes) {
+                            tracing::warn!(
+                                "no pipeline worker to replace one lost to compiler crash"
+                            );
+                        }
+                    }),
+                );
+                p.make();
+            }
+            if hold {
+                crate::cores::hold_on_fast_cores(false);
+            }
+            if long {
+                set(base);
+            }
+            finish_worker_claim(&claimed, screens_only, asked_only);
+        }
+    });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "no pipeline worker");
+            false
+        }
+    }
 }
 
 /// `VICTORY_LIBRARY_SAVE_TIMER_S=N`: the library is also saved every N
@@ -2381,6 +2436,8 @@ fn drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             boosted = BOOSTED.load(Ordering::Relaxed),
+            skipped_bad_pipelines = super::crashed::skipped_bad(),
+            workers_caught_compiler_crash = super::crashed::caught_workers(),
             "host pipelines all made"
         );
     }
@@ -2569,6 +2626,8 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 4);
         assert_eq!(worker_count_for(None, 24, true), 4);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count_for_vendor(None, 24, false, true), 8);
+        assert_eq!(worker_count_for_vendor(Some(16), 24, false, true), 16);
     }
 
     /// A compile the memory guard put off is not recorded as refused: the

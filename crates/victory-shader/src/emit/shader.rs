@@ -350,6 +350,9 @@ pub(crate) struct Shader {
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
+    /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
+    /// threads through memory across group barriers).
+    pub coherent_views: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -410,6 +413,7 @@ impl Shader {
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
             flags: 0,
+            coherent_views: false,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -760,6 +764,43 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        self.heap_handle_with_first_lane(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            bounded,
+            super::lower::heap_first_lane_enabled(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+        first_lane: bool,
+    ) -> V {
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4): table-backed descriptor indices
+        // come from `rawBufferLoad` (VGPR). Scalarizing a non-constant, uniform
+        // pixel-shader index ahead of the clamp keeps the handle load scalar and prevents
+        // out-of-bounds view-heap page faults (`iceboerg00/larp-amd 5d7f95f`).
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -799,7 +840,13 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        // Bit 14: globally coherent UAV across WGP CUs.
+        let props0 = if self.coherent_views && props.0 & 0x1000 != 0 {
+            props.0 | 0x4000
+        } else {
+            props.0
+        };
+        self.annotate(block, h, props0, props.1)
     }
 
     /// The finished container.
@@ -1208,6 +1255,12 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
+        if kind == 0 && super::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         self.m.single_latches();
         let bitcode = self.m.try_write()?;
         super::bitcode::census::note(&self.m, &bitcode);
@@ -1411,5 +1464,79 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn heap_first_lane_decision_table() {
+        use crate::emit::lower::heap_first_lane_for;
+        let cases = [
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(""), true),
+            (true, false, Some("  "), true),
+            (true, false, Some("0"), false),
+            (true, false, Some(" 0 "), false),
+            (true, true, Some("1"), true),
+            (false, false, Some("1"), true),
+            (false, true, Some(" 1 "), true),
+            (false, false, Some("0"), false),
+        ];
+        for (is_amd, on_wine, override_val, expected) in cases {
+            assert_eq!(
+                heap_first_lane_for(is_amd, on_wine, override_val),
+                expected,
+                "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_handle_first_lane_pixel_only() {
+        use crate::emit::lower::with_pair_meetings;
+
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        ps.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false, true);
+        assert_ne!(ps.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_off = Shader::new(true);
+        let entry = ps_off.entry;
+        let zero = ps_off.m.i32(0);
+        let dyn_idx = ps_off.op(entry, "threadId.i32", Attr::ReadNone, ps_off.t.i32, 93, &[zero]);
+        ps_off.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false, false);
+        assert_eq!(ps_off.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_nu = Shader::new(true);
+        let entry = ps_nu.entry;
+        let zero = ps_nu.m.i32(0);
+        let dyn_idx = ps_nu.op(entry, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[zero]);
+        ps_nu.heap_handle_with_first_lane(entry, dyn_idx, false, true, (11, 0), false, true);
+        assert_eq!(ps_nu.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_const = Shader::new(true);
+        let entry = ps_const.entry;
+        let c_idx = ps_const.m.i32(42);
+        ps_const.heap_handle_with_first_lane(entry, c_idx, false, false, (11, 0), false, true);
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+
+        let mut cs = Shader::new(false);
+        let entry = cs.entry;
+        let zero = cs.m.i32(0);
+        let dyn_idx = cs.op(entry, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[zero]);
+        cs.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false, true);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_lp = Shader::new(true);
+        let entry = ps_lp.entry;
+        let zero = ps_lp.m.i32(0);
+        let dyn_idx = ps_lp.op(entry, "threadId.i32", Attr::ReadNone, ps_lp.t.i32, 93, &[zero]);
+        with_pair_meetings(|| {
+            ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false, true);
+        });
+        assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
     }
 }

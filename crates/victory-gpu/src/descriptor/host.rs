@@ -6015,10 +6015,8 @@ impl HostHeap {
                 },
             },
         };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        crate::copystat::create(|| unsafe {
-            host.device
-                .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
+        crate::copystat::create(|| {
+            crate::byteviews::srv(&host.device, buffer, &desc, 4, self.at(index));
         });
         self.put(index);
         // (Bound by its handle, not read by index.)
@@ -6167,9 +6165,8 @@ impl HostHeap {
                     },
                 },
             };
-            // SAFETY: as above, and a slot of our heaps.
-            crate::copystat::create(|| unsafe {
-                host.device.CreateShaderResourceView(buffer, Some(&raw), twin)
+            crate::copystat::create(|| {
+                crate::byteviews::srv(&host.device, buffer, &raw, 4, twin);
             });
         }
         self.twin_made(index, twin.is_some());
@@ -6196,9 +6193,10 @@ impl HostHeap {
         };
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
         // zero location makes a null constant buffer view).
+        // SAFETY: live buffer covering range and a slot of our heap.
         crate::copystat::create(|| unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+            crate::byteviews::srv(&host.device, buffer, &raw, 4, twin);
         });
         self.put(index);
         self.twin_made(index, true);
@@ -7287,10 +7285,8 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    crate::copystat::create(|| unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    crate::copystat::create(|| {
+        crate::byteviews::srv(&host.device, &shadow.buffer, &desc, element, at);
     });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -7302,11 +7298,10 @@ fn buffer_srv(
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = crate::copystat::create(|| unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress().wrapping_add(first.saturating_mul(4))
+            let start = crate::copystat::create(|| {
+                crate::byteviews::srv(&host.device, &shadow.buffer, &desc, 4, twin);
+                // SAFETY: a live buffer.
+                unsafe { shadow.buffer.GetGPUVirtualAddress().wrapping_add(first.saturating_mul(4)) }
             });
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7651,10 +7646,11 @@ fn constant_twinned(
         return false;
     };
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
+    // SAFETY: live buffer covering range and slots of our heap.
     crate::copystat::create(|| unsafe {
         host.device.CreateConstantBufferView(Some(&cbv), at);
         match raw {
-            Some(raw) => host.device.CreateShaderResourceView(buffer, Some(&raw), twin),
+            Some(raw) => crate::byteviews::srv(&host.device, buffer, &raw, 4, twin),
             None => null_buffer_view(twin),
         }
     });

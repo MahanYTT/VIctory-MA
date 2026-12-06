@@ -140,7 +140,15 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{
+    heap_first_lane_enabled, host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program,
+};
+
+/// The 16-byte DXBC container digest D3D12 verifies at `bytes[4..20]`.
+pub fn container_digest(bytes: &[u8]) -> [u8; 16] {
+    container::hash(bytes.get(20..).unwrap_or_default())
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -169,6 +177,74 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`):
+/// Windows-measured AMD compiler passes default on on Windows only.
+pub(crate) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// A translator switch that is on by default on Windows and off under Wine (`vkd3d-proton`):
+/// `1` turns it on, `0` off, unset keeps `!on_wine()`.
+fn windows_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
+    }
+}
+
+/// `VICTORY_LOOP_EXIT`: folds single-predecessor unconditional loop latches into the
+/// predecessor's exit branch so the loop keeps one exit instead of returning from
+/// `abort_block` at the latch (cuts AMD VGPR pressure and register spills; ported from
+/// `cool_fox` `6becc5fc2` via GL0KK). On by default on Windows, off under Wine.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("VICTORY_LOOP_EXIT"))
+}
+
+/// `VICTORY_JOIN_EDGES`: drops empty forward-edge blocks before emitting DXIL so loops
+/// whose exits meet share one exit block as DXC produces (avoids per-lane flag joins in
+/// AMD's compiler; ported from `cool_fox` `1e316adbe` via GL0KK). On by default on Windows,
+/// off under Wine.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("VICTORY_JOIN_EDGES"))
+}
+
+/// `VICTORY_DEFER_DISCARDS=1` (opt-in): moves active pixel-shader `discard` calls from
+/// eligible return blocks into one unified exit block to avoid an AMD RDNA 2 DXIL compiler
+/// miscompile. Leaves translations unchanged unless explicitly enabled.
+pub fn defer_pixel_discards() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_DEFER_DISCARDS").is_ok_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+        })
+    })
+}
+
+/// `VICTORY_COHERENT_VIEWS=0` disables marking compute-shader UAVs globally coherent across
+/// `s_barrier` (default ON: prevents AMD RDNA WGP dual-CU cache staleness).
+pub fn coherent_views_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_COHERENT_VIEWS").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Linear highlight knee for the measured small-particle material, off by default.
@@ -739,11 +815,28 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    with_program_loop_limit(container, || match translate_plain(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+    with_program_loop_limit(container, || {
+        let first = match translate_plain(container) {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                lower::with_first_half_pairs(|| translate_plain(container))
+            }
+            other => other,
+        };
+        // A host whose widest waves are 64 lanes (AMD RDNA) runs Wave32 too: a program that
+        // does not translate for 64 lanes is translated once more with Wave32 forms.
+        if matches!(first, Err(ShaderError::Unsupported { .. }))
+            && lower::host_runs_wave64()
+            && !lower::forced_wave32()
+            && let Ok(shader) = lower::with_forced_wave32(|| match translate_plain(container) {
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                    lower::with_first_half_pairs(|| translate_plain(container))
+                }
+                other => other,
+            })
+        {
+            return Ok(shader);
         }
-        other => other,
+        first
     })
 }
 
@@ -952,6 +1045,29 @@ fn emit_strict(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
+    // AMD) refused where not every lane runs: retry without early-outs, then without skips,
+    // before falling back to Wave32 forms in `translate`.
+    if !lower::forced_wave32()
+        && lower::host_max_wave() >= 64
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for alt in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(p) = alt else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(io) = io::raise(&p, native) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+            if let Ok((shader, _)) = emit_program(c, native, &p, &st, &io, &res) {
+                return Ok(shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out

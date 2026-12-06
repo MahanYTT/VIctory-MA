@@ -39,6 +39,7 @@ const GET_PROVIDER_VERSION: u64 = 6;
 
 const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
 const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
 // Structure types (ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h,
 // ffx_api_framegeneration_dx12.h of FidelityFX SDK 2.x).
@@ -50,6 +51,8 @@ const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 /// `ffxCreateContextDescFrameGenerationHudless` (a header and one format, laid
 /// out as [`Version`]).
 const CREATE_FRAMEGENERATION_HUDLESS: u64 = 0x0002_0009;
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0005;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
@@ -124,10 +127,29 @@ struct ProviderVersion {
     name: *const std::ffi::c_char,
 }
 
+#[repr(C)]
+struct SwapChainKeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    ptr: *mut c_void,
+}
+
+#[repr(C)]
+struct FramePacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_on_fence: bool,
+}
+
 const _: () = {
     assert!(size_of::<Versions>() == 56);
     assert!(size_of::<ProviderOverride>() == 24);
     assert!(size_of::<ProviderVersion>() == 32);
+    assert!(size_of::<SwapChainKeyValue>() == 40);
+    assert!(size_of::<FramePacingTuning>() == 20);
 };
 
 #[derive(Clone, Copy)]
@@ -323,6 +345,7 @@ type Query = unsafe extern "C" fn(context: *mut Context, desc: *mut Header) -> u
 
 /// The loader's exports.
 struct Ffx {
+    _upscaler: Option<Library>,
     _framegen: Library,
     _loader: Library,
     create: Create,
@@ -491,7 +514,16 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         }
         Ok(Library(module))
     };
-    // The effect first, by its full path: the loader then finds it in.
+    // Preload sibling FidelityFX DLLs before the loader so they resolve cleanly from `dir`.
+    let upscaler = dir
+        .join(UPSCALER)
+        .is_file()
+        .then(|| {
+            open(UPSCALER)
+                .map_err(|error| tracing::warn!(%error, "FSR: upscaler DLL preload skipped"))
+                .ok()
+        })
+        .flatten();
     let framegen = open(FRAMEGEN)?;
     let loader = open(LOADER)?;
     let module = loader.0;
@@ -518,7 +550,73 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         }),
         _loader: loader,
         _framegen: framegen,
+        _upscaler: upscaler,
     })
+}
+
+fn parse_fsr3_version(name: &str) -> Option<(u32, u32, u32)> {
+    name.split_whitespace().find_map(|token| {
+        let mut parts = token.split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next()?.parse().ok()?;
+        let patch: u32 = parts.next().map(str::parse).transpose().ok()?.unwrap_or(0);
+        (parts.next().is_none() && major == 3).then_some((major, minor, patch))
+    })
+}
+
+fn pick_newest_fsr3_provider(offered: &[(u64, String)]) -> Option<(u64, String)> {
+    offered
+        .iter()
+        .filter_map(|(id, name)| {
+            parse_fsr3_version(name).map(|v| (v, !name.trim_end().ends_with('*'), *id, name.clone()))
+        })
+        .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+        .map(|(_, _, id, name)| (id, name))
+}
+
+fn newest_fsr3_provider(query: Query, device: &ID3D12Device, effect: u64) -> Option<(u64, String)> {
+    let query_for = |dev: *mut c_void| -> Option<(u64, String)> {
+        let mut count = 0;
+        let mut versions = Versions {
+            header: Header::new(GET_VERSIONS),
+            effect,
+            device: dev,
+            count: &mut count,
+            ids: std::ptr::null_mut(),
+            names: std::ptr::null_mut(),
+        };
+        // SAFETY: null context enumerates available providers for the effect.
+        if unsafe { query(std::ptr::null_mut(), &mut versions.header) } != OK
+            || !(1..=64).contains(&count)
+        {
+            return None;
+        }
+        let mut ids = vec![0; count as usize];
+        let mut names = vec![std::ptr::null(); count as usize];
+        versions.ids = ids.as_mut_ptr();
+        versions.names = names.as_mut_ptr();
+        // SAFETY: both output arrays have `count` slots.
+        if unsafe { query(std::ptr::null_mut(), &mut versions.header) } != OK
+            || count as usize > ids.len()
+        {
+            return None;
+        }
+        let offered: Vec<(u64, String)> = ids
+            .into_iter()
+            .zip(names)
+            .take(count as usize)
+            .filter_map(|(id, name)| {
+                if id == 0 || name.is_null() {
+                    return None;
+                }
+                // SAFETY: SDK returns static NUL-terminated provider strings.
+                let label = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+                Some((id, label))
+            })
+            .collect();
+        pick_newest_fsr3_provider(&offered)
+    };
+    query_for(device.as_raw()).or_else(|| query_for(std::ptr::null_mut()))
 }
 
 fn provider(query: Query, device: &ID3D12Device, effect: u64, wanted: &[u8]) -> Option<u64> {
@@ -719,6 +817,28 @@ fn make_swap_chain(
             return None;
         }
         tracing::info!("FSR 4 frame generation: FidelityFX confirmed swap-chain provider 4.0.0");
+    }
+    if std::env::var("VICTORY_FG_LESS_CPU").map_or(true, |v| v.trim() != "0") {
+        let mut tuning = FramePacingTuning {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: true,
+            hybrid_spin_time: 2,
+            allow_wait_on_fence: true,
+        };
+        let pacing = SwapChainKeyValue {
+            header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+            key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+            value: 0,
+            ptr: (&raw mut tuning).cast(),
+        };
+        // SAFETY: live swap-chain context and stack-pinned tuning structs.
+        let pacing_code = unsafe { (ffx.configure)(&mut *context, (&raw const pacing).cast()) };
+        if pacing_code == OK {
+            tracing::info!("FSR frame generation: low-CPU swap-chain pacing active (VICTORY_FG_LESS_CPU)");
+        } else {
+            tracing::warn!(code = pacing_code, "FSR frame generation: low-CPU swap-chain pacing could not be set");
+        }
     }
     camera::clear();
     // Prevent DXGI's exclusive fullscreen Alt+Enter transition, which freezes
@@ -1248,7 +1368,21 @@ fn create_context(
     create.header.next = if ml.is_some() { &raw mut selected.header } else { &raw mut version.header };
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let mut code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    if ml.is_none()
+        && code == ERROR_PARAMETER
+        && let Some(query) = ffx.query
+        && let Some((id, name)) = newest_fsr3_provider(query, device, CREATE_FRAMEGENERATION)
+    {
+        selected.id = id;
+        create.header.next = &raw mut selected.header;
+        *context = std::ptr::null_mut();
+        // SAFETY: filled descriptions with explicit FSR 3 provider override live through the call.
+        code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+        if code == OK && !context.is_null() {
+            tracing::info!(provider = %name, id = format_args!("{id:#x}"), "FSR 3 frame generation: recovered from ERROR_PARAMETER via newest 3.x provider");
+        }
+    }
     if code != OK || context.is_null() {
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;
@@ -2018,5 +2152,18 @@ mod tests {
                 "prepare barriers mismatch (fail_dispatch={fail_dispatch})",
             );
         }
+    }
+
+    #[test]
+    fn picks_newest_fsr3_provider_ignoring_fsr4() {
+        let offered = vec![
+            (1, "4.0.2 *".to_owned()),
+            (2, "FSR 3.1.4".to_owned()),
+            (3, "3.1.5 *".to_owned()),
+            (4, "3.1.5".to_owned()),
+            (5, "unknown".to_owned()),
+        ];
+        assert_eq!(super::pick_newest_fsr3_provider(&offered), Some((4, "3.1.5".to_owned())));
+        assert_eq!(super::pick_newest_fsr3_provider(&offered[..1]), None);
     }
 }

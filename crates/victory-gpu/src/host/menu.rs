@@ -278,6 +278,10 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_GAME_SYNC_INTERVAL", label: "GAME VSYNC INTERVAL", values: &[("", "GAME DEFAULT"), ("0", "OFF"), ("1", "FULL RATE"), ("2", "HALF RATE")], live: true },
     Item { var: REFLEX, label: "NVIDIA REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
     Item { var: "VICTORY_REFLEX_SLEEP", label: "REFLEX FRAME SLEEP", values: DEFAULT_ON_OFF, live: true },
+    Item { var: "VICTORY_ANTILAG2", label: "AMD RADEON ANTI-LAG 2", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_FG_LESS_CPU", label: "FSR FG LOW-CPU PACING", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_FSR_VERSION", label: "FSR UPSCALER VERSION", values: &[("", "AUTO (NEWEST)"), ("3", "FSR 3.X"), ("3.1", "FSR 3.1.X"), ("4", "FSR 4.X")], live: false },
+    Item { var: "VICTORY_EVEN_PACING", label: "EVEN FRAME PACING", values: UNSET_ON, live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: HUD_SIDE, label: "FPS AND STATS POSITION", values: &[("left", "TOP LEFT"), ("right", "TOP RIGHT")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -409,6 +413,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MODS", label: "LOAD MOD DLLS / ASI", values: DEFAULT_ON_OFF, live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_RECHECK_LONG", label: "LATE TEXTURE RECHECKS", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_COMPILER_GUARD", label: "DRIVER COMPILER CRASH GUARD", values: DEFAULT_ON_OFF, live: false },
+    Item { var: "VICTORY_DEFER_DISCARDS", label: "DEFER PIXEL DISCARDS (RDNA2)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
@@ -997,6 +1004,41 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "AND %LOCALAPPDATA%\\VICTORY\\MODS AT STARTUP.",
             "TURN OFF TO DIAGNOSE UNMODDED RUNS.",
         ],
+        "VICTORY_ANTILAG2" => [
+            "AMD RADEON ANTI-LAG 2 LOW-LATENCY SDK PACING ON AMD GPUS",
+            "(YIELDS AUTOMATICALLY WHILE FRAME GENERATION RUNS).",
+            "APPLIES LIVE ON THE NEXT FRAME.",
+        ],
+        "VICTORY_FG_LESS_CPU" => [
+            "ALLOWS THE FSR FRAME GENERATION PRESENTER TO SLEEP",
+            "BETWEEN FRAMES INSTEAD OF SPINNING HALF A CPU CORE.",
+            "ON BY DEFAULT; APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_FSR_VERSION" => [
+            "SELECTS THE FIDELITYFX UPSCALER PROVIDER VERSION",
+            "(FORCE FSR 3.1.X OR 4.X IF A DRIVER VERSION MISBEHAVES).",
+            "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_EVEN_PACING" => [
+            "BEGINS EVERY FRAME AT LEAST ONE INTERVAL AFTER THE LAST",
+            "SO LATE FRAMES NEVER BURST TWO PRESENTS TOGETHER.",
+            "APPLIES LIVE ON THE NEXT FRAME.",
+        ],
+        "VICTORY_RECHECK_LONG" => [
+            "CHECKS STREAMED HEAP TEXTURES TWICE MORE AT +1,200 AND",
+            "+3,600 FRAMES TO CATCH ROADS & CARS STREAMED LATE.",
+            "ON BY DEFAULT; APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_COMPILER_GUARD" => [
+            "CATCHES IN-PROCESS DRIVER SHADER COMPILER CRASHES ON",
+            "PIPELINE WORKERS, QUARANTINES THE KEY, AND RECOVERS.",
+            "ON BY DEFAULT; APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_DEFER_DISCARDS" => [
+            "MOVES PIXEL SHADER DISCARDS INTO ONE EXIT BLOCK TO",
+            "AVOID AN AMD RDNA 2 COMPILER MISCOMPILE (OPT-IN).",
+            "RETRANSLATES AFFECTED SHADERS AT THE NEXT START.",
+        ],
         v if v.starts_with("VICTORY_GAME_") => [
             "LIVE ENGINE GRAPHICS SETTING INJECTED INTO THE GAME'S",
             "OWN SETTINGSMANAGER BLOCK (GAME DEFAULT LEAVES IT UNCHANGED).",
@@ -1110,6 +1152,10 @@ fn item_tab(var: &str) -> MenuTab {
         | "VICTORY_GAME_SYNC_INTERVAL"
         | REFLEX
         | "VICTORY_REFLEX_SLEEP"
+        | "VICTORY_ANTILAG2"
+        | "VICTORY_FG_LESS_CPU"
+        | "VICTORY_FSR_VERSION"
+        | "VICTORY_EVEN_PACING"
         | "VICTORY_FPS_LINE"
         | HUD_SIDE
         | "VICTORY_PANEL"
@@ -3075,6 +3121,8 @@ impl Menu {
         match var {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             REFLEX => crate::streamline::set_reflex_mode(value),
+            "VICTORY_ANTILAG2" => crate::antilag::set_enabled(value == "1"),
+            "VICTORY_EVEN_PACING" => crate::frame::set_even_pacing(value == "1"),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             HUD_SIDE => hud_right().store(value == "right", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
@@ -4719,5 +4767,44 @@ mod tests {
         assert_eq!(default_value(&ITEMS[cvv_row]), "");
         assert_eq!(shown_value(&ITEMS[cvv_row], ""), "OFF");
         assert_eq!(shown_value(&ITEMS[cvv_row], "1"), "ON");
+    }
+
+    #[test]
+    fn antilag2_and_even_pacing_are_live_toggles() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_al = std::env::var_os("VICTORY_ANTILAG2");
+        let saved_ep = std::env::var_os("VICTORY_EVEN_PACING");
+        let prev_al = crate::antilag::enabled();
+        let prev_ep = crate::frame::even_pacing();
+
+        let mut menu = settings_test_menu();
+        let al_row = ITEMS.iter().position(|i| i.var == "VICTORY_ANTILAG2").unwrap();
+        let ep_row = ITEMS.iter().position(|i| i.var == "VICTORY_EVEN_PACING").unwrap();
+        assert!(live(&ITEMS[al_row]));
+        assert!(live(&ITEMS[ep_row]));
+
+        assert!(menu.change(al_row, 1));
+        assert!(crate::antilag::enabled());
+        assert!(menu.change(ep_row, 1));
+        assert!(crate::frame::even_pacing());
+
+        assert!(menu.change(al_row, 1));
+        assert!(!crate::antilag::enabled());
+        assert!(menu.change(ep_row, 1));
+        assert!(!crate::frame::even_pacing());
+
+        crate::antilag::set_enabled(prev_al);
+        crate::frame::set_even_pacing(prev_ep);
+        // SAFETY: serialised by `ENV_LOCK`; restore modified env vars.
+        unsafe {
+            match saved_al {
+                Some(v) => std::env::set_var("VICTORY_ANTILAG2", v),
+                None => std::env::remove_var("VICTORY_ANTILAG2"),
+            }
+            match saved_ep {
+                Some(v) => std::env::set_var("VICTORY_EVEN_PACING", v),
+                None => std::env::remove_var("VICTORY_EVEN_PACING"),
+            }
+        }
     }
 }

@@ -2087,6 +2087,18 @@ fn create() -> anyhow::Result<Host> {
                 forced || (vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64),
             );
             victory_shader::emit::set_host_nvidia(!forced && vendor == Some(0x10DE));
+            let is_amd = vendor == Some(0x1002);
+            victory_shader::emit::set_host_amd(is_amd);
+            if is_amd {
+                tracing::info!(
+                    heap_first_lane = victory_shader::emit::heap_first_lane_enabled(),
+                    loop_exit = victory_shader::emit::loop_exit(),
+                    join_edges = victory_shader::emit::join_edges(),
+                    coherent_views = victory_shader::emit::coherent_views_enabled(),
+                    "host device: AMD GPU detected (AMD compiler passes active; NVIDIA unaffected)"
+                );
+                crate::antilag::init(&device);
+            }
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -20313,6 +20325,16 @@ impl Host {
             // SAFETY: `IDXGIAdapter3::GetDesc1` writes a plain descriptor struct.
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Whether the host adapter is an AMD GPU (`VendorId == 0x1002`).
+    pub(crate) fn is_amd(&self) -> bool {
+        self.adapter
+            .as_ref()
+            // SAFETY: `IDXGIAdapter3::GetDesc1` writes a plain descriptor struct.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x1002)
+            || crate::indirect::vendor(&self.device) == Some(0x1002)
     }
 
     /// Which CPU-visible VRAM allocation path this host uses (`GPU_UPLOAD` first,
