@@ -2020,7 +2020,7 @@ mod tests {
         // The loop keeps 12 as its header; the entry into 8 gets a copy of it.
         let copy = &p.blocks[4];
         assert_eq!((copy.offset, copy.exit), (8, ir::Exit::Jump(2)));
-        assert_eq!(p.blocks[0].exit.successors(), [2, 4]);
+        assert_eq!(&*p.blocks[0].exit.successors(), &[2, 4]);
         assert_eq!(p.blocks[1].preds, [2]);
         assert!(structure(&p).is_ok());
     }

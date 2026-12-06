@@ -1248,6 +1248,14 @@ impl RemapQueue {
     }
 
     /// `None` means the heap missed an evicted range and must rescan.
+    fn cursor(&mut self) -> u64 {
+        // Seal history before exposing the new heap's cursor. A later overlapping
+        // write may coalesce unpublished entries, but must not move old ranges
+        // across this cut (Darner #563).
+        self.published = self.latest;
+        self.latest
+    }
+
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
         self.published = self.latest;
         self.compact_after = 0;
@@ -3740,7 +3748,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
-            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -10392,6 +10400,26 @@ void main() {
         drop(held2);
         assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_some());
         assert!(heap.claim_texture_recheck(2, w2, 2, e2).is_some());
+    }
+
+    #[test]
+    fn new_heap_cursor_seals_history_against_overlap_and_compaction() {
+        let mut history = RemapQueue::new();
+        assert!(!history.record(10, 50, 8));
+        let cursor = history.cursor();
+        assert!(!history.record(20, 30, 8));
+        assert_eq!(history.snapshot(cursor), Some(vec![(20, 30)]));
+        assert_eq!(history.snapshot(0), Some(vec![(10, 50), (20, 30)]));
+
+        let mut compact = RemapQueue::new();
+        assert!(!compact.record(10, 20, 4));
+        assert!(!compact.record(30, 40, 4));
+        let cursor = compact.cursor();
+        assert!(!compact.record(50, 60, 4));
+        assert!(!compact.record(70, 80, 4));
+        assert!(!compact.record(45, 65, 4));
+        assert_eq!(compact.snapshot(cursor), Some(vec![(45, 65), (70, 80)]));
+        assert_eq!(compact.snapshot(0), Some(vec![(10, 20), (30, 40), (45, 65), (70, 80)]));
     }
 
     #[test]

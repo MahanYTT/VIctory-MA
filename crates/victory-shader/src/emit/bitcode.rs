@@ -225,6 +225,9 @@ pub(crate) struct Module {
     globals: Vec<Global>,
     funcs: Vec<Func>,
     func_ids: HashMap<String, u32>,
+    // Only the name lookup is unordered. Declaration order is still the order
+    // of first use in funcs, which fixes the bitcode numbering.
+    dx_ops: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
@@ -483,6 +486,34 @@ impl Module {
         });
         self.func_ids.insert(name.into(), i);
         V::Func(i)
+    }
+
+    pub(super) fn dx_op(&mut self, name: &str, ret: Ty, opcode_ty: Ty, args: &[V], attr: Attr) -> V {
+        if let Some(&id) = self.dx_ops.get(name) {
+            let ty = self.funcs[id as usize].ty;
+            if let TypeDef::Func(result, params) = &self.types[ty.0 as usize]
+                && *result == ret
+                && params.first() == Some(&opcode_ty)
+                && params.len() == args.len() + 1
+                && params[1..].iter().zip(args).all(|(&ty, &arg)| ty == self.type_of(arg))
+            {
+                return V::Func(id);
+            }
+        }
+        // Keep interning the type for unusual calls whose names share the
+        // declaration but whose requested signatures differ.
+        let mut params = Vec::with_capacity(args.len() + 1);
+        params.push(opcode_ty);
+        params.extend(args.iter().map(|&arg| self.type_of(arg)));
+        let ty = self.func_ty(ret, params);
+        self.ptr(ty);
+        let function = self.function(&format!("dx.op.{name}"), ty, Some(attr), false);
+        if let V::Func(id) = function
+            && !self.dx_ops.contains_key(name)
+        {
+            self.dx_ops.insert(name.to_owned(), id);
+        }
+        function
     }
 
     /// An external global of type `ty` in address space `space` (DXIL
@@ -1585,8 +1616,12 @@ impl Writer {
     }
 
     fn bytes(&mut self, b: &[u8]) {
-        for &x in b {
-            self.emit(u64::from(x), 8);
+        let (words, tail) = b.as_chunks::<4>();
+        for &word in words {
+            self.emit(u64::from(u32::from_le_bytes(word)), 32);
+        }
+        for &byte in tail {
+            self.emit(u64::from(byte), 8);
         }
     }
 

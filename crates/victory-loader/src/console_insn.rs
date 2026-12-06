@@ -44,6 +44,37 @@ thread_local! {
     static WRITABLE: Cell<([(usize, usize); 4], u32)> = const { Cell::new(([(0, 0); 4], 0)) };
     /// Faulting addresses and the code bytes found readable there, newest first.
     static CODE: Cell<[(usize, usize); 8]> = const { Cell::new([(0, 0); 8]) };
+    static DECODED: [Cell<Option<Decoded>>; 16] = const { [const { Cell::new(None) }; 16] };
+}
+
+/// One verified instruction snapshot. Compare the entire window because decoding
+/// can depend on the bytes after the instruction (for example a recognised loop).
+#[derive(Clone, Copy)]
+struct Decoded {
+    rip: usize,
+    bytes: [u8; 16],
+    available: usize,
+    instruction: (ConsoleOnly, usize),
+}
+
+impl Decoded {
+    fn lookup(self, rip: usize, code: &[u8]) -> Option<(ConsoleOnly, usize)> {
+        (self.rip == rip && self.bytes[..self.available] == *code).then_some(self.instruction)
+    }
+}
+
+fn decode_at(rip: usize, snapshot: [u8; 16], available: usize) -> Option<(ConsoleOnly, usize)> {
+    let code = &snapshot[..available];
+    let use_cache = |slots: &[Cell<Option<Decoded>>; 16]| {
+        let slot = &slots[(rip ^ (rip >> 4)) & (slots.len() - 1)];
+        if let Some(hit) = slot.get().and_then(|entry| entry.lookup(rip, code)) {
+            return Some(hit);
+        }
+        let instruction = decode::decode(code)?;
+        slot.set(Some(Decoded { rip, bytes: snapshot, available, instruction }));
+        Some(instruction)
+    };
+    DECODED.try_with(use_cache).unwrap_or_else(|_| decode::decode(code))
 }
 
 /// Instructions emulated, the times Windows was asked about memory for them, and the bytes
@@ -823,7 +854,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             return CONTINUE_EXECUTION;
         }
     }
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode_at(rip, snapshot, n) else { return 0 };
+    let code = &snapshot[..n];
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -1556,5 +1588,22 @@ mod tests {
         assert_eq!(jump(usize::MAX, 0), None);
         assert_eq!(jump(0, usize::MAX), None);
         assert_eq!(jump(0x1000, 0x1005), Some([0xe9, 0, 0, 0, 0]));
+    }
+}
+
+#[cfg(test)]
+mod decoded_cache_tests {
+    use super::*;
+
+    #[test]
+    fn decode_cache_checks_pc_and_the_current_instruction_bytes() {
+        let mut code = [0; 16];
+        code[..3].copy_from_slice(&[0x0f, 0x01, 0xfc]);
+        assert_eq!(decode_at(0x1000, code, 3), Some((ConsoleOnly::Clzero, 3)));
+        assert_eq!(decode_at(0x1000, code, 3), Some((ConsoleOnly::Clzero, 3)));
+        assert_eq!(decode_at(0x1000, code, 2), None);
+        code[2] = 0xfa;
+        assert_eq!(decode_at(0x1000, code, 3), Some((ConsoleOnly::Monitorx, 3)));
+        assert_eq!(decode_at(0x1011, code, 3), Some((ConsoleOnly::Monitorx, 3)));
     }
 }

@@ -1919,30 +1919,33 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, Vec<std::rc::Rc<Key>>, Learned),
+            Leave(usize, usize, usize, usize),
         }
+        // One undo log per kind for the whole dominator walk. Each block
+        // leaves at its recorded length instead of allocating three new Vecs.
+        let mut added = Vec::new();
+        let mut learned = Learned::default();
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(b, keys, learned) => {
-                    for k in keys {
+                Step::Leave(b, keys, bits, compares) => {
+                    for k in added.drain(keys..) {
                         known.remove(&k);
                     }
-                    for v in learned.bits {
+                    for v in learned.bits.drain(bits..) {
                         facts.bits.remove(&v);
                     }
-                    for k in learned.compares {
+                    for k in learned.compares.drain(compares..) {
                         facts.compares.remove(&k);
                     }
                     exit_private[b] = None;
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let undo = Step::Leave(b, added.len(), learned.bits.len(), learned.compares.len());
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
@@ -2533,7 +2536,7 @@ impl Module {
             {
                 exit_private[b] = Some(priv_vals);
             }
-            steps.push(Step::Leave(b, added, learned));
+            steps.push(undo);
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
