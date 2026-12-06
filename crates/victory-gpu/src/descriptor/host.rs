@@ -6857,6 +6857,9 @@ fn tlas_view_va(view: &View) -> Option<u64> {
         View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
             Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
         }
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
         _ => None,
     }
 }
@@ -7916,6 +7919,17 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
+            if let Some(console_va) = tlas_view_va(view) {
+                if !crate::hwrt::active() {
+                    return None;
+                }
+                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                // SAFETY: a slot of our heap; `Location` is a live host TLAS GPU VA.
+                crate::copystat::create(|| unsafe {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at)
+                });
+                return Some(Some(kept));
+            }
             if let Some(view) = placed_texture(view) {
                 return make(&view, at);
             }
@@ -13418,5 +13432,18 @@ mod list_view_twin_tests {
             sanitize_srv_lod_clamp(&mut pos);
             assert_eq!(pos[idx], 2.5f32.to_bits(), "dim={dim} positive preserved");
         }
+    }
+    #[test]
+    fn tlas_view_va_resolves_both_shader_and_placed_rtas_views() {
+        let mut s_desc = [0u32; 10];
+        s_desc[1] = 11;
+        s_desc[4] = 0x1234_5600;
+        s_desc[5] = 0x0000_0003;
+        assert_eq!(tlas_view_va(&View::Shader(0, Some(s_desc))), Some(0x0000_0003_1234_5600));
+
+        let mut p_desc = [0u32; 16];
+        p_desc[..10].copy_from_slice(&s_desc);
+        assert_eq!(tlas_view_va(&View::Placed(false, [0; 14], p_desc)), Some(0x0000_0003_1234_5600));
+        assert_eq!(tlas_view_va(&View::Placed(true, [0; 14], p_desc)), None);
     }
 }

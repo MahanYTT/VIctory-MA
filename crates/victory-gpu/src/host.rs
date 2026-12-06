@@ -5239,6 +5239,9 @@ struct Deferred {
     /// Addresses batched for the current epoch's deferred `memory::land` step,
     /// split on [`Self::title_written`] and cleared on [`Self::clear`].
     memory_lands: Option<std::sync::Arc<Mutex<Vec<u64>>>>,
+    /// Console TLAS VAs built or copied earlier on this list (`(console_va, host_va, buffer)`),
+    /// so same-list root-SRV ray queries resolve the built TLAS before submission.
+    built_tlas: Vec<(u64, u64, ID3D12Resource)>,
     /// What of ours the list's commands use and that may be used again only
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
@@ -5313,6 +5316,7 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.memory_lands = None;
+        self.built_tlas.clear();
         self.held.clear();
     }
 }
@@ -14004,6 +14008,24 @@ impl HostList {
         self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
     }
 
+    pub(crate) fn note_built_tlas(&self, console_va: u64, host_va: u64, buffer: &ID3D12Resource) {
+        let mut deferred = self.deferred();
+        if let Some(entry) = deferred.built_tlas.iter_mut().find(|e| e.0 == console_va) {
+            entry.1 = host_va;
+            entry.2 = buffer.clone();
+        } else {
+            deferred.built_tlas.push((console_va, host_va, buffer.clone()));
+        }
+    }
+
+    pub(crate) fn find_built_tlas(&self, console_va: u64) -> Option<(u64, ID3D12Resource)> {
+        self.deferred()
+            .built_tlas
+            .iter()
+            .find(|e| e.0 == console_va)
+            .map(|e| (e.1, e.2.clone()))
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
@@ -20629,6 +20651,58 @@ fn defrag_buffer(
 /// 人脸重定位会合计数的 GPU 缓冲区；第一次绑定前先在当前列表里清零。
 /// The face-relocation counter buffer. The first list to bind it copies zeros
 /// in before the dispatch, on that same list.
+/// Immutable 64 KiB zero-initialized `DEFAULT` buffer (`COMMON` state) bound
+/// as a safe fallback for unset or unmapped direct Root CBVs and Root SRVs so
+/// shaders read deterministic zeros instead of a stale GPU VA from a prior draw.
+pub(crate) fn zero_root_buffer_va() -> Option<u64> {
+    static ZERO_BUF: OnceLock<Option<(SendRes, u64)>> = OnceLock::new();
+    #[allow(dead_code)]
+    struct SendRes(ID3D12Resource);
+    // SAFETY: D3D12 resources are free-threaded and kept immutable for the process.
+    unsafe impl Send for SendRes {}
+    // SAFETY: as above.
+    unsafe impl Sync for SendRes {}
+
+    ZERO_BUF
+        .get_or_init(|| {
+            let host = host()?;
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: D3D12 zero-initializes committed DEFAULT buffers on creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 65_536,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_NONE,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .ok()?;
+            }
+            let buf = made?;
+            name(&buf, || "victory zero root fallback buffer".into());
+            // SAFETY: live resource.
+            let va = unsafe { buf.GetGPUVirtualAddress() };
+            Some((SendRes(buf), va))
+        })
+        .as_ref()
+        .map(|(_, va)| *va)
+}
+
 pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u64> {
     let host = host()?;
     let mut slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());

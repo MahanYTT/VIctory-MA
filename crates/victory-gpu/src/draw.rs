@@ -3492,12 +3492,32 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                    let bind_zero_root = |root_cache: &mut crate::rootcache::Cache| {
+                        if let Some(zero_va) = crate::host::zero_root_buffer_va() {
+                            let kind = if srv { crate::rootcache::Kind::Srv } else { crate::rootcache::Kind::Cbv };
+                            if root_cache.descriptor(compute, kind, param, zero_va) {
+                                // SAFETY: open list; `zero_va` is an immutable 64 KiB process-lifetime buffer.
+                                unsafe {
+                                    match (compute, srv) {
+                                        (false, false) => l.SetGraphicsRootConstantBufferView(param, zero_va),
+                                        (false, true) => l.SetGraphicsRootShaderResourceView(param, zero_va),
+                                        (true, false) => l.SetComputeRootConstantBufferView(param, zero_va),
+                                        (true, true) => l.SetComputeRootShaderResourceView(param, zero_va),
+                                    }
+                                }
+                            }
+                        }
+                    };
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
-                        // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
+                        // A table left unset is undefined: a null view; direct root CBV/SRV binds zeroed fallback.
+                        if tabled {
+                            if !self.root_srv_table(list, None, param, compute, false) {
+                                return false;
+                            }
+                        } else {
+                            bind_zero_root(&mut self.root_cache);
                         }
                         continue;
                     };
@@ -3508,6 +3528,7 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = self.root_view(list, address, srv) else {
+                        bind_zero_root(&mut self.root_cache);
                         continue;
                     };
                     if biased {
@@ -9077,6 +9098,15 @@ fn texspk_cap_ms(
 fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
     // DirectX-Headers d3d12.h. The pinned windows bindings omit this constant.
     const D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID: u64 = 0x3f_ffff;
+    // Console mesh dispatches are 1D (`y <= 1 && z <= 1`). A 1D `x > 65,535`
+    // (such as `0xFFFF_FFFF` from an unfilled count) is garbage, matching
+    // `indirect.rs`: drop it instead of launching 65,535 rogue meshlet groups.
+    if groups[0] > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
+        && groups[1] <= 1
+        && groups[2] <= 1
+    {
+        return None;
+    }
     let dims = groups.map(|n| n.min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION));
     let [x, y, z] = dims.map(u64::from);
     let total = x * y * z;
@@ -9227,7 +9257,11 @@ mod tests {
         assert_eq!(direct_mesh_grid([2047, 2049, 1]), Some(([2047, 2049, 1], 4_194_303)));
         assert_eq!(direct_mesh_grid([2048, 2048, 1]), None);
         assert_eq!(direct_mesh_grid([u32::MAX; 3]), None);
-        assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
+        // 1D mesh dispatches over 65,535 are unfilled garbage slots and run empty.
+        assert_eq!(direct_mesh_grid([65_536, 1, 1]), None);
+        assert_eq!(direct_mesh_grid([u32::MAX, 1, 1]), None);
+        assert_eq!(direct_mesh_grid([65_535, 1, 1]), Some(([65_535, 1, 1], 65_535)));
+        assert_eq!(direct_mesh_grid([65_536, 2, 1]), Some(([65_535, 2, 1], 131_070)));
         assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
         assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
     }

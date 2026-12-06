@@ -4874,7 +4874,7 @@ fn translate_sync_bits(bits: u32) -> u32 {
     if bits == 0 {
         return 0;
     }
-    const KNOWN_PC: u32 = 0x0180_FFFF;
+    const KNOWN_PC: u32 = 0x01C2_FFFF;
     const SPLIT: u32 = 0x8000_0000;
     // Xbox Scarlett extended sync bits mapped to their PC equivalents.
     const XBOX_EXECUTE_INDIRECT: u32 = 0x0200_0000;

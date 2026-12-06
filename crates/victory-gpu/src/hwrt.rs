@@ -599,16 +599,27 @@ fn word_at(b: &[u8], at: usize) -> u32 {
 
 /// A transform's 12 words, read as [`read_title_soft`] does (or, with the
 /// switch off, as before).
+fn sane_transform_words(words: &[u32; 12]) -> bool {
+    words.iter().all(|&w| {
+        let f = f32::from_bits(w);
+        f.is_finite() && f.abs() <= 1.0e10
+    })
+}
+
 fn transform_words(addr: u64) -> Option<[u32; 12]> {
     if addr == 0 {
         return None;
     }
-    if soft_reads() {
+    let words = if soft_reads() {
         let b = read_title_soft(addr, 48)?;
-        return Some(std::array::from_fn(|i| word_at(&b, i * 4)));
-    }
-    // SAFETY: `title_readable(addr, 48)` verified.
-    title_readable(addr, 48).then(|| unsafe { (addr as *const [u32; 12]).read_unaligned() })
+        std::array::from_fn(|i| word_at(&b, i * 4))
+    } else if title_readable(addr, 48) {
+        // SAFETY: `title_readable(addr, 48)` verified.
+        unsafe { (addr as *const [u32; 12]).read_unaligned() }
+    } else {
+        return None;
+    };
+    sane_transform_words(&words).then_some(words)
 }
 
 #[inline]
@@ -2236,9 +2247,9 @@ fn source_built(src: &HostAs) -> bool {
 }
 
 struct ScratchPool {
-    postbuild: ID3D12Resource,
     stats: ID3D12Resource,
     stats_rb: Option<(ID3D12Resource, *const u32)>,
+    last_stats_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 resources and persistently mapped readback pointer are
@@ -2389,6 +2400,31 @@ unsafe impl Send for Shown {}
 // SAFETY: as above.
 unsafe impl Sync for Shown {}
 
+/// A top-level structure whose build list has been submitted ([`HwRtManager::shown_tlas`]).
+#[derive(Clone)]
+struct ShownTlas {
+    gpu_va: u64,
+    buffer: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for ShownTlas {}
+// SAFETY: as above.
+unsafe impl Sync for ShownTlas {}
+
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer; D3D12_RESOURCE_UAV_BARRIER does not own a ref.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
@@ -2408,6 +2444,9 @@ struct HwRtManager {
     /// keyed by console GPU VA; TLAS instance remapping reads only this table so no
     /// top level ever names an unsubmitted BLAS buffer under `VICTORY_THIN=1`.
     shown: RwLock<HashMap<u64, Shown>>,
+    /// Top-level structures whose build list has been submitted (`at_submit`),
+    /// preventing parallel `VICTORY_THIN=1` workers from publishing unbuilt TLAS VAs.
+    shown_tlas: RwLock<HashMap<u64, ShownTlas>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
@@ -3446,12 +3485,6 @@ impl HwRtManager {
         // Build one valid 0-instance empty TLAS so unbound/missing TLAS slots
         // cleanly miss every ray without page faulting.
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
-        let postbuild = create_default_buffer(
-            device,
-            4096,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )?;
         let stats = create_default_buffer(
             device,
             256,
@@ -3516,14 +3549,15 @@ impl HwRtManager {
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
             shown: RwLock::new(HashMap::new()),
+            shown_tlas: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
-                postbuild,
                 stats,
                 stats_rb,
+                last_stats_frame: AtomicU64::new(u64::MAX),
             }),
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
@@ -3926,8 +3960,6 @@ impl HwRtManager {
         }
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
-        } else {
-            crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
     }
@@ -4038,6 +4070,50 @@ impl HwRtManager {
     }
 
     /// No top level names these addresses any more; returns true if any entry was removed.
+    fn show_tlas(&self, list: &HostList, console_va: u64, dest_as: &Arc<HostAs>) {
+        list.note_built_tlas(console_va, dest_as.gpu_va, &dest_as.buffer);
+        let shown = ShownTlas {
+            gpu_va: dest_as.gpu_va,
+            buffer: dest_as.buffer.clone(),
+        };
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let old = {
+                let mut map = mgr.shown_tlas.write().unwrap_or_else(|e| e.into_inner());
+                if map.get(&console_va).is_some_and(|s| s.gpu_va == shown.gpu_va) {
+                    return;
+                }
+                map.insert(console_va, shown.clone())
+            };
+            crate::descriptor::refresh_tlas_views(console_va, shown.gpu_va, &shown.buffer);
+            if let Some(old) = old {
+                retire_resource(old.buffer);
+            }
+        });
+    }
+
+    fn show_tlas_copy(&self, list: &HostList, dest: u64, src: u64) {
+        if let Some((va, buf)) = list.find_built_tlas(src) {
+            list.note_built_tlas(dest, va, &buf);
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let (new, old) = {
+                let mut map = mgr.shown_tlas.write().unwrap_or_else(|e| e.into_inner());
+                let Some(new) = map.get(&src).cloned() else { return };
+                if map.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                    return;
+                }
+                let old = map.insert(dest, new.clone());
+                (new, old)
+            };
+            crate::descriptor::refresh_tlas_views(dest, new.gpu_va, &new.buffer);
+            if let Some(old) = old {
+                retire_resource(old.buffer);
+            }
+        });
+    }
+
     fn hide(&self, gone: impl Fn(u64) -> bool) -> bool {
         let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<u64> = shown.keys().copied().filter(|&k| gone(k)).collect();
@@ -4046,6 +4122,13 @@ impl HwRtManager {
         let removed = !old.is_empty();
         if removed {
             retire(old);
+        }
+        let mut shown_tlas = self.shown_tlas.write().unwrap_or_else(|e| e.into_inner());
+        let tlas_keys: Vec<u64> = shown_tlas.keys().copied().filter(|&k| gone(k)).collect();
+        let old_tlas: Vec<ShownTlas> = tlas_keys.iter().filter_map(|k| shown_tlas.remove(k)).collect();
+        drop(shown_tlas);
+        for item in old_tlas {
+            retire_resource(item.buffer);
         }
         removed
     }
@@ -4215,9 +4298,19 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // Targeted UAV barriers complete all concurrent BLAS builds/refits in this wave.
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = wave
+            .iter()
+            .map(|r| uav_barrier_for(&r.dest_as.buffer))
+            .collect();
+        // SAFETY: open list; every `r.dest_as.buffer` is kept alive on `list`.
+        unsafe {
+            if !barriers.is_empty() {
+                list4.ResourceBarrier(&barriers);
+            } else {
+                list4.ResourceBarrier(&[uav_barrier]);
+            }
+        }
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
@@ -4769,6 +4862,19 @@ impl HwRtManager {
                 }
             }
 
+            if host_geoms.is_empty() && !b.postbuild.is_empty() {
+                // 0-geometry BLAS with postbuild info: emit valid minimum size answers
+                // so the title's compaction size buffer is never left uninitialized.
+                let sizes: Vec<(u64, u32)> = b
+                    .postbuild
+                    .iter()
+                    .copied()
+                    .filter(|&(_, t)| t == 0 || t == 3)
+                    .collect();
+                if !sizes.is_empty() {
+                    self.emit_postbuild(list, &list4, 0, 256, &sizes);
+                }
+            }
             if !host_geoms.is_empty() {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
@@ -4804,7 +4910,7 @@ impl HwRtManager {
         start_address: u64,
         stride: u64,
     ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
-        if start_address == 0 || count == 0 || stride < 24 {
+        if start_address == 0 || count == 0 || stride < 24 || !stride.is_multiple_of(8) {
             return None;
         }
         let bytes = count.saturating_mul(stride);
@@ -4940,6 +5046,9 @@ impl HwRtManager {
             }
             (vfmt, host_vb, vstride, false)
         };
+        let vb_uav_buf = (!vb_staged).then(|| {
+            crate::shadow::find(vertex_buffer, 16).map(|s| s.buffer.clone())
+        }).flatten();
 
         let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
             if index_buffer == 0 || index_count < 3 {
@@ -5099,6 +5208,9 @@ impl HwRtManager {
                     return None;
                 }
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
+                // Order any prior GPU compute writes to the source IB before `clamp_ib`.
+                // SAFETY: open list; `sh.buffer` is kept on `list`.
+                unsafe { list4.ResourceBarrier(&[uav_barrier_for(&sh.buffer)]) };
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
                 self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
@@ -5122,6 +5234,11 @@ impl HwRtManager {
                 return None;
             }
             let dst = self.work(list, work, u64::from(vcount_eff) * 12)?;
+            if let Some(ref vb_buf) = vb_uav_buf {
+                // Order any prior GPU skinning/morph UAV writes before `copy_vb` reads `host_vb`.
+                // SAFETY: open list; `vb_buf` is kept on `list`.
+                unsafe { list4.ResourceBarrier(&[uav_barrier_for(vb_buf)]) };
+            }
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
@@ -5134,7 +5251,16 @@ impl HwRtManager {
         // A build deferred past the frame the title recorded it in takes the
         // transform as it was then ([`OwnedGeometry::Triangles::tx_copy`]);
         // `VICTORY_HW_RT_TX_COPY=0`: the title's memory at build time, as before.
-        let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
+        let deferred_tx = (tx_copy_on() && crate::frame::current() != asked)
+            .then_some(tx_copy)
+            .flatten()
+            .filter(sane_transform_words);
+        if transform3x4 != 0 && deferred_tx.is_none() && transform_words(transform3x4).is_none()
+            && (soft_reads() || title_readable(transform3x4, 48))
+        {
+            // Readable transform matrix contained NaN/Inf/extreme floats: deactivate geometry.
+            return None;
+        }
         let host_tx = if let Some(words) = deferred_tx {
             let tx_off = align_stage(stage);
             for w in words {
@@ -5411,11 +5537,12 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    list4.ResourceBarrier(&[uav_barrier_for(&dest_as.buffer), inst_to_uav]);
                 } else {
-                    list4.ResourceBarrier(&[uav_barrier]);
+                    list4.ResourceBarrier(&[uav_barrier_for(&dest_as.buffer)]);
                 }
             }
+            self.show_tlas(list, b.dest_va, &dest_as);
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
@@ -5471,11 +5598,15 @@ impl HwRtManager {
                                 ),
                             },
                         };
-                        // SAFETY: open list, buffers kept on list.
-                        unsafe {
-                            list4.ResourceBarrier(&[to_src]);
-                            list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
-                            list4.ResourceBarrier(&[to_uav]);
+                        let frame_now = crate::frame::current();
+                        if pool.last_stats_frame.swap(frame_now, Ordering::Relaxed) != frame_now {
+                            // Copy cumulative stats at most once per frame to avoid cross-list state races.
+                            // SAFETY: open list, buffers kept on list.
+                            unsafe {
+                                list4.ResourceBarrier(&[uav_barrier_for(&pool.stats), to_src]);
+                                list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
+                                list4.ResourceBarrier(&[to_uav]);
+                            }
                         }
                         (matched, missed, miss_va)
                     } else {
@@ -5524,11 +5655,7 @@ impl HwRtManager {
         if descs.is_empty() {
             return;
         }
-        let pb_buf = {
-            let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            list.keep(&pool.postbuild);
-            pool.postbuild.clone()
-        };
+        let mut pb_lease: Option<(ID3D12Resource, u64)> = None;
         for &(dest_va, info_type) in descs {
             if dest_va == 0 {
                 continue;
@@ -5565,9 +5692,14 @@ impl HwRtManager {
             sh.refresh(list, dest_va, bytes);
             sh.gpu_writes(list, dest_va, bytes);
             list.keep(&sh.buffer);
+            if pb_lease.is_none() {
+                pb_lease = self.lease(list, 256);
+            }
+            let Some((ref pb_buf, pb_va)) = pb_lease else {
+                return;
+            };
             let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                // SAFETY: live resource.
-                DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
+                DestBuffer: pb_va,
                 InfoType: pc_type,
             };
             let to_src = D3D12_RESOURCE_BARRIER {
@@ -5579,7 +5711,7 @@ impl HwRtManager {
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                        pResource: unsafe { std::mem::transmute_copy(pb_buf) },
                         Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -5595,7 +5727,7 @@ impl HwRtManager {
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
                         // SAFETY: borrowed pointer; `pb_buf` stays alive through list execution.
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                        pResource: unsafe { std::mem::transmute_copy(pb_buf) },
                         Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
                         StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -5606,7 +5738,7 @@ impl HwRtManager {
             unsafe {
                 list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
                 list4.ResourceBarrier(&[to_src]);
-                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
+                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), pb_buf, 0, bytes);
                 list4.ResourceBarrier(&[to_uav, restore_postbuild_shadow(&sh.buffer)]);
             }
         }
@@ -5641,6 +5773,8 @@ impl HwRtManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .copied(dest, src, crate::frame::current());
+                } else {
+                    self.show_tlas_copy(list, dest, src);
                 }
             }
             // SERIALIZE (3): emit host `CopyRaytracingAccelerationStructure` into shadow destination.
@@ -5658,15 +5792,24 @@ impl HwRtManager {
                 let Some(dst_sh) = crate::shadow::find(dest, 256) else {
                     return;
                 };
+                let rem = dst_sh.span().1.saturating_sub(dst_sh.offset(dest));
+                let span_len = src_as.size.saturating_add(256).min(rem).max(256);
+                dst_sh.refresh(list, dest, span_len);
+                dst_sh.gpu_writes(list, dest, span_len);
                 list.keep(&src_as.buffer);
                 list.keep(&dst_sh.buffer);
                 // SAFETY: open `list4`; source AS and destination shadow buffer are kept alive on `list`.
                 unsafe {
+                    list4.ResourceBarrier(&[uav_barrier_for(&src_as.buffer)]);
                     list4.CopyRaytracingAccelerationStructure(
                         dst_sh.gpu(dest),
                         src_as.gpu_va,
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE,
                     );
+                    list4.ResourceBarrier(&[
+                        uav_barrier_for(&dst_sh.buffer),
+                        restore_postbuild_shadow(&dst_sh.buffer),
+                    ]);
                 }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
@@ -5699,6 +5842,8 @@ impl HwRtManager {
                 ) else {
                     return;
                 };
+                let src_rem = src_sh.span().1.saturating_sub(src_sh.offset(src));
+                src_sh.refresh(list, src, need_size.min(src_rem).max(256));
                 list.keep(&src_sh.buffer);
                 list.keep(&dest_as.buffer);
                 // SAFETY: open `list4`; source shadow buffer and dest AS buffer are kept alive on `list`.
@@ -5708,6 +5853,7 @@ impl HwRtManager {
                         src_sh.gpu(src),
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE,
                     );
+                    list4.ResourceBarrier(&[uav_barrier_for(&dest_as.buffer)]);
                 }
                 let shown = dest_as.shown();
                 let built = dest_as.built.clone();
@@ -6148,10 +6294,13 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
-        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&console_tlas_va)
-            && entry.kind == AsKind::Tlas
-        {
+        if let Some((gpu_va, buf)) = list.find_built_tlas(console_tlas_va) {
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            list.keep(&buf);
+            return gpu_va;
+        }
+        let map = mgr.shown_tlas.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             list.keep(&entry.buffer);
             return entry.gpu_va;
@@ -6166,10 +6315,8 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
-        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&console_tlas_va)
-            && entry.kind == AsKind::Tlas
-        {
+        let map = mgr.shown_tlas.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             return Some((entry.gpu_va, entry.buffer.clone()));
         }
@@ -7027,5 +7174,26 @@ mod tests {
             super::MGR.get().is_none(),
             "sweep/free hooks must not lazily initialize HwRtManager"
         );
+    }
+    #[test]
+    fn sane_transform_words_accepts_finite_and_rejects_nan_inf_or_extreme() {
+        let mut ok = [0u32; 12];
+        ok[0] = 1.0f32.to_bits();
+        ok[5] = 1.0f32.to_bits();
+        ok[10] = 1.0f32.to_bits();
+        ok[3] = (-2500.5f32).to_bits();
+        assert!(super::sane_transform_words(&ok));
+
+        let mut nan = ok;
+        nan[7] = f32::NAN.to_bits();
+        assert!(!super::sane_transform_words(&nan));
+
+        let mut inf = ok;
+        inf[11] = f32::INFINITY.to_bits();
+        assert!(!super::sane_transform_words(&inf));
+
+        let mut huge = ok;
+        huge[2] = 2.0e10f32.to_bits();
+        assert!(!super::sane_transform_words(&huge));
     }
 }
