@@ -496,13 +496,10 @@ fn fallback_with_bindings(
     let driving_reserved = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x20 | 0xA0..=0xA3);
     let space_held = keys.iter().any(|k| k.virtual_key == 0x20);
     if only_bindings && let Some((bound_buttons, bound_axes)) = profile {
-        let mut buttons = bound_buttons
+        let buttons = bound_buttons
             .iter()
             .filter(|&&(vk, _)| !(driving && driving_reserved(vk)))
             .fold(0u32, |all, &(vk, bit)| if bound_held(vk) { all | bit } else { all });
-        if driving && space_held {
-            buttons |= A;
-        }
         let axis = |idx: usize| -> f32 {
             if bound_axes[idx].iter().copied().any(bound_held) {
                 1.0
