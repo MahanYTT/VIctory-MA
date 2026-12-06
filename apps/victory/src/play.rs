@@ -628,7 +628,10 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     if !matches!(&done, Ok(s) if s.success()) {
         keep_progress(warmup_mark);
     }
-    finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+    let has_book = victory_core::Config::load()
+        .ok()
+        .is_some_and(|c| c.cache_dir.join("pipelines").join("known-pipelines.bin").metadata().is_ok_and(|m| m.len() > 0));
+    finish_preload_with_book(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0, has_book);
 }
 
 /// `VICTORY_PRELOAD_RESUME=1`: a preload that stopped early leaves where it stood beside the mark
@@ -645,9 +648,29 @@ fn keep_progress(mark: Option<&Path>) {
     }
 }
 
+#[cfg(test)]
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
+    finish_preload_with_book(done, warmup_mark, minutes, true);
+}
+
+fn finish_preload_with_book(
+    done: std::io::Result<std::process::ExitStatus>,
+    warmup_mark: Option<&Path>,
+    minutes: f64,
+    has_pipeline_book: bool,
+) {
     match done {
         Ok(s) if s.success() => {
+            if !has_pipeline_book {
+                // First install before the title has ever booted (`0 pipelines known`):
+                // all shaders are now cached, so leave `warmup_mark` unwritten so the
+                // next start (once `known-pipelines.bin` is recorded) warms pipelines
+                // automatically instead of hitting 10-second cold PSO stalls in-game.
+                println!(
+                    "Shaders translated in {minutes:.1} min (pipelines will warm automatically once the game records them). Starting the game."
+                );
+                return;
+            }
             if let Some(mark) = warmup_mark {
                 if crate::preload_resume::on() {
                     crate::preload_resume::clear(mark);
@@ -1761,6 +1784,21 @@ fn low_ram_series_x_warning(series_s: bool, ram: u64, vram_mb: Option<u64>) -> O
     ))
 }
 
+/// Advises switching from Series X to Series S (with 1440p Picture Size) when an
+/// `<= 8 GB` VRAM card runs Series X alongside Frame Generation (`RTX 4060 Ti 8 GB`
+/// saw WDDM shrink local budget to `5,260 MB`, pinning local VRAM over the `80%` line).
+fn small_vram_series_x_fg_warning(series_s: bool, framegen_on: bool, vram_mb: Option<u64>) -> Option<String> {
+    let mb = vram_mb?;
+    if series_s || !framegen_on || mb == 0 || mb >= SMALL_CARD_MB {
+        return None;
+    }
+    Some(format!(
+        "Note: Series X + Frame Generation on a {:.0} GB GPU ({mb} MB) leaves very little VRAM headroom.\n\
+         Recommended: in F1 set CONSOLE -> SERIES S (and PICTURE SIZE -> 2560X1440 with DLSS/FSR) for smoother streaming.",
+        mb as f64 / 1024.0
+    ))
+}
+
 /// The file that says this shader translator (`VICTORY_TRANSLATOR`), GPU adapter,
 /// driver version, and shader switches have already preloaded their shaders and
 /// pipeline library: `%LOCALAPPDATA%\victory\warmed\translator-<hash>`.
@@ -2085,9 +2123,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings_for_gpu(o, &menu, streamline.as_deref(), Some(&caps));
+    let vram_mb = card_mb(o);
+    let fg_active = s.get("VICTORY_MENU_FRAMEGEN").is_some_and(|v| v != "0" && !v.is_empty());
     if let Some((ram, _)) = &ram_info
-        && let Some(note) = low_ram_series_x_warning(series_s, *ram, card_mb(o))
+        && let Some(note) = low_ram_series_x_warning(series_s, *ram, vram_mb)
     {
+        println!("{note}");
+    } else if let Some(note) = small_vram_series_x_fg_warning(series_s, fg_active, vram_mb) {
         println!("{note}");
     }
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
@@ -2608,8 +2650,15 @@ mod tests {
         finish_preload(Ok(ExitStatus::from_raw(1)), Some(&mark), 0.0);
         assert!(!mark.exists());
 
+        finish_preload_with_book(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0, false);
+        assert!(!mark.exists(), "first-install preload with 0 known pipelines must not stamp warmup_mark");
+
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
         assert!(mark.is_file());
+        assert!(small_vram_series_x_fg_warning(false, true, Some(7_949)).is_some());
+        assert!(small_vram_series_x_fg_warning(true, true, Some(7_949)).is_none());
+        assert!(small_vram_series_x_fg_warning(false, false, Some(7_949)).is_none());
+        assert!(small_vram_series_x_fg_warning(false, true, Some(12_000)).is_none());
     }
 
     #[test]
