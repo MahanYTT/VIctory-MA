@@ -5325,12 +5325,13 @@ pub(crate) fn park_pressure() -> (bool, bool) {
 /// local VRAM over budget, parked shared memory refused, or critical Windows
 /// commit) returns `base_ms` unchanged. Otherwise avoids brief cache thrashing
 /// while holding parked PC-memory inside [`park_soft_cap`]:
-/// - Parked PC-memory copies stay warm for 15 s below [`park_soft_cap`]
-///   (`2.5 GiB` tight host / `4.0 GiB` roomy host) and drop straight to `base_ms`
-///   at or above it (unmapped streamed-out textures are still swept at 6 s).
+/// - Parked PC-memory copies stay warm for 30 s below [`park_soft_cap`]
+///   (`2.5 GiB` tight host / `4.0 GiB` roomy host, avoiding 15–30 s camera-turn
+///   re-uploads while parked blocks already hold free holes) and drop straight
+///   to `base_ms` at or above it (unmapped streamed-out textures are still swept at 6 s).
 /// - Pooled on-card copies cannot shrink DXGI `used` until a 64 MiB block
-///   empties, so they stay warm for 20 s while `>= 192 MiB` of card-block holes
-///   are already free, 12 s while `>= 64 MiB` are free, and 8 s while texture
+///   empties, so they stay warm for 30 s while `>= 192 MiB` of card-block holes
+///   are already free, 20 s while `>= 64 MiB` are free, and 12 s while texture
 ///   parking (`parked_bytes.is_some()`) still has shared spillover room (stops
 ///   1.5 s `SHORT_MS` churn on active vehicle/street textures when card holes
 ///   hover near 0–49 MiB).
@@ -5351,14 +5352,14 @@ fn mapped_evict_idle_ms(
         if parked_bytes.unwrap_or(0) >= park_soft_cap(host_low) {
             base_ms
         } else {
-            base_ms.max(15_000)
+            base_ms.max(30_000)
         }
     } else if card_free >= (192 << 20) {
-        base_ms.max(20_000)
+        base_ms.max(30_000)
     } else if card_free >= (64 << 20) {
-        base_ms.max(12_000)
+        base_ms.max(20_000)
     } else if parked_bytes.is_some() {
-        base_ms.max(8_000)
+        base_ms.max(12_000)
     } else {
         base_ms
     }
@@ -8795,10 +8796,118 @@ pub(crate) fn texture_bytes(this: This) -> Option<u64> {
     footprint(&r.desc).map(|f| f.size)
 }
 
+/// Whether `this` is a non-null canonical runtime pointer safe to inspect as a
+/// [`Resource`] (in tests, also verified via [`is_resource`] so synthetic
+/// handles like `0x1234` or `0x1_0000` return `false` cleanly).
+#[cfg(windows)]
+fn valid_resource_ptr(this: This) -> bool {
+    let addr = this as usize;
+    if addr < 0x1_0000 || !plausible_object(addr) {
+        return false;
+    }
+    #[cfg(test)]
+    if !is_resource(this) {
+        return false;
+    }
+    true
+}
+
+/// Default SRV `(view_dimension, format)` inherited from a texture [`Resource`]
+/// when the title creates a shader resource view with `pDesc == NULL` or
+/// `Format == DXGI_FORMAT_UNKNOWN (0)`. Returns `None` for buffers or invalid handles.
+#[cfg(windows)]
+pub(crate) fn texture_view_defaults(this: This) -> Option<(u32, u32)> {
+    if !valid_resource_ptr(this) {
+        return None;
+    }
+    let r = resource(this);
+    let srv_dim = match r.desc.dimension {
+        2 => if r.desc.depth_or_array_size > 1 { 3 } else { 2 },
+        3 if r.desc.sample_count > 1 => if r.desc.depth_or_array_size > 1 { 7 } else { 6 },
+        3 => if r.desc.depth_or_array_size > 1 { 5 } else { 4 },
+        4 => 8,
+        _ => return None,
+    };
+    Some((srv_dim, r.desc.format))
+}
+
+/// Relationship between two distinct title-filled texture objects (`a != b`):
+/// `Some((true, fmt_a, fmt_b))` when both share the exact same [`ResourceDesc`]
+/// layout (`Kin::Moved`), `Some((false, fmt_a, fmt_b))` when both share the
+/// same dimension, sample count and aspect ratio (`Kin::Sized`), else `None`.
+#[cfg(windows)]
+pub(crate) fn object_texture_kin(a: This, b: This) -> Option<(bool, u32, u32)> {
+    if a == b || !valid_resource_ptr(a) || !valid_resource_ptr(b) {
+        return None;
+    }
+    let (ra, rb) = (resource(a), resource(b));
+    let (da, db) = (&ra.desc, &rb.desc);
+    if da.dimension == BUFFER || db.dimension == BUFFER || !fills(da) || !fills(db) {
+        return None;
+    }
+    let exact = (
+        da.dimension,
+        da.width,
+        da.height,
+        da.depth_or_array_size,
+        da.mip_levels,
+        da.format,
+        da.sample_count,
+        da.sample_quality,
+        da.layout,
+        da.flags,
+    ) == (
+        db.dimension,
+        db.width,
+        db.height,
+        db.depth_or_array_size,
+        db.mip_levels,
+        db.format,
+        db.sample_count,
+        db.sample_quality,
+        db.layout,
+        db.flags,
+    );
+    if exact {
+        return Some((true, da.format, db.format));
+    }
+    let same_aspect = da.dimension == db.dimension
+        && da.sample_count == db.sample_count
+        && da.width.saturating_mul(u64::from(db.height)) == db.width.saturating_mul(u64::from(da.height));
+    same_aspect.then_some((false, da.format, db.format))
+}
+
+/// Shared title-memory prefix `(addr_a, addr_b, common_bytes)` for two
+/// title-filled texture objects of identical [`ResourceDesc`] layout viewed from
+/// `first_a` and `first_b`.
+#[cfg(windows)]
+pub(crate) fn moved_object_span(a: This, first_a: u32, b: This, first_b: u32) -> Option<(u64, u64, u64)> {
+    if !valid_resource_ptr(a) || !valid_resource_ptr(b) {
+        return None;
+    }
+    let (ra, rb) = (resource(a), resource(b));
+    if ra.desc.dimension == BUFFER || !fills(&ra.desc) || !fills(&rb.desc) {
+        return None;
+    }
+    let (addr_a, addr_b) = (ra.data() as u64, rb.data() as u64);
+    if addr_a == 0 || addr_b == 0 {
+        return None;
+    }
+    let common_first = first_a.max(first_b);
+    let t = texture_layout(&ra.desc)?;
+    let bytes = if common_first == 0 || !held_only() || t.planes.len() != 1 {
+        t.size
+    } else {
+        let layout = &t.planes[0].layout;
+        layout.bytes_from(read_from(layout, common_first)).min(t.size)
+    };
+    (bytes > 0).then_some((addr_a, addr_b, bytes))
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing and `moved_whole` unmapped-source checks, which must not count as a use).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -8809,10 +8918,30 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 }
 
 /// From which level on the title texture's host copy was filled, and from
-/// which bytes (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// which bytes.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Byte length hashed into `resource`'s [`HostTexture::holds`] and its digest,
+/// so [`crate::descriptor::host`] can verify a moved/mip-upgraded texture even
+/// after the streamer unmapped the old virtual address.
+#[cfg(windows)]
+pub(crate) fn texture_held_span(this: This) -> Option<(u64, crate::texture::Digest)> {
+    if !valid_resource_ptr(this) {
+        return None;
+    }
+    let (from, held) = (*made_copy(this)?.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let r = resource(this);
+    let t = texture_layout(&r.desc)?;
+    let bytes = if t.planes.len() == 1 {
+        t.planes[0].layout.bytes_from(from)
+    } else {
+        t.size
+    };
+    Some((bytes, held))
 }
 
 /// Whether views placed over a title texture the host copied into read
@@ -12455,14 +12584,14 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(card_filled_bytes(4 * GB, Some(9 * GB)), 0);
         assert_eq!(card_filled_bytes(4 * GB, None), 4 * GB);
 
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 30_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(2560 * MB), true), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), false), 15_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), false), 30_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(4 * GB), false), 5_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, Some(500 * MB), false), 5_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, Some(0), true), 20_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, Some(0), true), 12_000);
-        assert_eq!(mapped_evict_idle_ms(1_500, false, false, true, 32 * MB, Some(3 * GB), false), 8_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 256 * MB, Some(0), true), 30_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 128 * MB, Some(0), true), 20_000);
+        assert_eq!(mapped_evict_idle_ms(1_500, false, false, true, 32 * MB, Some(3 * GB), false), 12_000);
         assert_eq!(mapped_evict_idle_ms(5_000, false, false, true, 32 * MB, None, true), 5_000);
         assert_eq!(mapped_evict_idle_ms(1_500, false, true, true, 32 * MB, Some(3 * GB), false), 1_500);
         assert_eq!(mapped_evict_idle_ms(5_000, false, true, true, 512 * MB, Some(0), false), 5_000);

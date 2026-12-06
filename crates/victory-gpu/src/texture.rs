@@ -1419,7 +1419,7 @@ fn digest_step(lanes: &mut [u64; 4], block: &[u8; 64]) {
 }
 
 #[inline]
-fn digest_probe32(slice: &[u8]) -> u32 {
+pub(crate) fn digest_probe32(slice: &[u8]) -> u32 {
     let mut lanes = [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]];
     for block in slice.chunks_exact(64).take(PROBE_BLOCKS) {
         digest_step(&mut lanes, block.try_into().unwrap_or(&[0; 64]));
@@ -1473,7 +1473,12 @@ pub(crate) struct Digest(u128, u64);
 
 impl Digest {
     #[inline]
-    fn head_probe(self) -> u32 {
+    pub(crate) fn has_probe(self) -> bool {
+        self.1 != 0
+    }
+
+    #[inline]
+    pub(crate) fn head_probe(self) -> u32 {
         self.1 as u32
     }
 

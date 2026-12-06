@@ -497,17 +497,39 @@ fn is_srgb_dxgi_format(format: u32) -> bool {
     matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99)
 }
 
+/// Resolves the effective `(srv_dimension, dxgi_format)` of `view`, inheriting
+/// from the resource description when `pDesc == NULL` (`View::Shader(_, None)`)
+/// or `Format == DXGI_FORMAT_UNKNOWN (0)`.
+#[inline]
+fn view_srv_dim_and_format(view: &View) -> (u32, u32) {
+    match view {
+        View::Shader(r, Some(desc)) => {
+            if crate::resource::buffer_bytes(*r as crate::object::This).is_some() || desc[1] == 1 {
+                return (0, 0);
+            }
+            let fmt = if desc[0] != 0 {
+                desc[0]
+            } else {
+                crate::resource::texture_view_defaults(*r as crate::object::This).map_or(0, |(_, f)| f)
+            };
+            (desc[1], fmt)
+        }
+        View::Shader(r, None) => {
+            crate::resource::texture_view_defaults(*r as crate::object::This).unwrap_or((0, 0))
+        }
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let fmt = if desc[0] != 0 { desc[0] } else { resource[8] };
+            (desc[1], fmt)
+        }
+        _ => (0, 0),
+    }
+}
+
 /// Whether `view`'s shader resource format is sRGB for neutral stand-in selection.
+#[cfg(test)]
 #[inline]
 fn view_neutral_srgb(view: &View) -> bool {
-    let format = match view {
-        View::Shader(_, Some(desc)) => desc[0],
-        View::Placed(false, resource, desc) if resource[0] != 1 => {
-            if desc[0] != 0 { desc[0] } else { resource[8] }
-        }
-        _ => 0,
-    };
-    is_srgb_dxgi_format(format)
+    is_srgb_dxgi_format(view_srv_dim_and_format(view).1)
 }
 
 /// The gray (0x80 in every channel) stand-in texture of `kind` (`srgb` picks a
@@ -618,13 +640,9 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
+    let (dimension, fmt) = view_srv_dim_and_format(view);
     let all = neutral_all_kinds();
-    let srgb = view_neutral_srgb(view);
+    let srgb = is_srgb_dxgi_format(fmt);
     let srv_format = if srgb {
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
     } else {
@@ -4550,8 +4568,8 @@ impl HostHeap {
         true
     }
 
-    /// Whether host slot `index` shows the placed texture the title's record
-    /// at `handle` views, by an earlier view of it.
+    /// Whether host slot `index` shows the same texture (placed or object) the
+    /// title's record at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
         let key = record_key(handle);
         let Some(shown) = self.made.get(index) else {
@@ -4561,7 +4579,7 @@ impl HostHeap {
             return false;
         }
         let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
-        matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
+        matches!((view(shown), view(key)), (Some(a), Some(b)) if same_texture(&a, &b))
     }
 
     /// Slot `index` is made from the record `key` at `handle`
@@ -7964,9 +7982,34 @@ impl Kin {
     }
 }
 
+/// Whether `a` and `b` view the exact same placed texture or the exact same
+/// texture object with compatible SRV dimension.
+fn same_texture(a: &View, b: &View) -> bool {
+    if same_placed_texture(a, b) {
+        return true;
+    }
+    if let (View::Shader(r1, _), View::Shader(r2, _)) = (a, b)
+        && *r1 != 0
+        && r1 == r2
+    {
+        let (dim_a, _) = view_srv_dim_and_format(a);
+        let (dim_b, _) = view_srv_dim_and_format(b);
+        return dim_a != 0 && dim_a == dim_b;
+    }
+    false
+}
+
+/// Effective SRV format for `Kin::Sized` format matching (inherits `res_fmt`
+/// when `srv_fmt == 0`, preventing e.g. a BC5 normal map with `Format = 0` from
+/// standing in for a BC7 car albedo with `Format = 0`).
+#[inline]
+fn effective_srv_format(srv_fmt: u32, res_fmt: u32) -> u32 {
+    if srv_fmt != 0 { srv_fmt } else { res_fmt }
+}
+
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
-    if same_placed_texture(old, new) {
+    if same_texture(old, new) {
         return Kin::Same;
     }
     if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
@@ -7978,22 +8021,32 @@ fn kin(old: &View, new: &View) -> Kin {
             return Kin::Moved;
         }
         let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
-        return if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
+        let fmt_same = effective_srv_format(from[0], a[8]) == effective_srv_format(to[0], b[8]);
+        return if fmt_same && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
             Kin::Sized
         } else {
             Kin::Other
         };
     }
-    let dimension = |view: &View| match view {
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => desc[1],
-        _ => 0,
-    };
-    match (dimension(old), dimension(new)) {
-        (0, _) | (_, 0) => Kin::None,
-        (a, b) if a == b => Kin::Other,
-        _ => Kin::None,
+    let (dim_old, _) = view_srv_dim_and_format(old);
+    let (dim_new, _) = view_srv_dim_and_format(new);
+    if dim_old == 0 || dim_old != dim_new {
+        return Kin::None;
     }
+    if let (View::Shader(r1, d1), View::Shader(r2, d2)) = (old, new)
+        && let Some((exact, res_fmt1, res_fmt2)) =
+            crate::resource::object_texture_kin(*r1 as crate::object::This, *r2 as crate::object::This)
+    {
+        if exact {
+            return Kin::Moved;
+        }
+        let srv_fmt1 = d1.as_ref().map_or(0, |d| d[0]);
+        let srv_fmt2 = d2.as_ref().map_or(0, |d| d[0]);
+        if effective_srv_format(srv_fmt1, res_fmt1) == effective_srv_format(srv_fmt2, res_fmt2) {
+            return Kin::Sized;
+        }
+    }
+    Kin::Other
 }
 
 /// Whether a slot that is written with a view of another texture goes on
@@ -8048,18 +8101,78 @@ fn kept_meanwhile(old: &View, new: &View) -> bool {
     }
 }
 
-/// Whether the memories of two placed texture views of one description begin
-/// and end with the same bytes (4 KiB each end; title memory read as the
-/// texture pass reads it). False where either cannot be read.
+/// Verifies `new` at `addr_b` (`common_bytes` shared mip prefix) against the
+/// `Digest` recorded in `old`'s `HostTexture::holds` when `old`'s virtual
+/// pages were already unmapped by the streamer before rewriting the slot.
+fn matches_unmapped_held(
+    addr_b: u64,
+    common_bytes: u64,
+    held_bytes: u64,
+    held_digest: crate::texture::Digest,
+    read: impl Fn(u64, &mut [u8]) -> bool,
+) -> bool {
+    const END: usize = 4096;
+    if addr_b == 0 || common_bytes == 0 {
+        return false;
+    }
+    // Offset 0 holds the smallest tail mips in GFX10 layout, so `[0..4096)` is
+    // identical across every mip view of the texture whenever `held_digest` has
+    // a 4 KiB head probe (`>= 32 KiB` uploaded).
+    if held_digest.has_probe() && common_bytes >= END as u64 {
+        let mut head = [0u8; END];
+        return read(addr_b, &mut head) && crate::texture::digest_probe32(&head) == held_digest.head_probe();
+    }
+    if held_bytes == common_bytes && common_bytes <= (32 << 10) {
+        let mut buf = vec![0u8; common_bytes as usize];
+        return read(addr_b, &mut buf) && crate::texture::digest(&buf) == held_digest;
+    }
+    false
+}
+
+/// Whether two placed or object texture views of the same resource description
+/// hold the same shared mip bytes (4 KiB at offset 0 and at the end of their
+/// common mapped mip span `placed_bytes_from`, never past unmapped sharp mips;
+/// falls back to `old`'s uploaded [`HostTexture::holds`] when the streamer
+/// unmapped `old`'s address before rewriting the descriptor).
 fn moved_whole(old: &View, new: &View) -> bool {
-    let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
-        return false;
-    };
-    let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
-    let Some(bytes) = crate::resource::placed_bytes(resource) else {
-        return false;
-    };
-    same_ends(at(from), at(to), bytes, |at, out| crate::host::read_into(at as *const u8, out))
+    let read = |at: u64, out: &mut [u8]| crate::host::read_into(at as *const u8, out);
+    match (old, new) {
+        (View::Placed(false, resource, from), View::Placed(false, _, to)) => {
+            let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
+            let common_first = crate::resource::first_mip(from).max(crate::resource::first_mip(to));
+            let Some(bytes) = crate::resource::placed_bytes_from(resource, common_first) else {
+                return false;
+            };
+            let (addr_a, addr_b) = (at(from), at(to));
+            if same_ends(addr_a, addr_b, bytes, read) {
+                return true;
+            }
+            crate::resource::texture_at_made(addr_a, resource)
+                .and_then(crate::resource::texture_held_span)
+                .is_some_and(|(held_bytes, held_digest)| {
+                    matches_unmapped_held(addr_b, bytes, held_bytes, held_digest, read)
+                })
+        }
+        (View::Shader(r1, d1), View::Shader(r2, d2)) => {
+            let first1 = d1.as_ref().map_or(0, |d| crate::resource::first_mip(d));
+            let first2 = d2.as_ref().map_or(0, |d| crate::resource::first_mip(d));
+            let Some((addr_a, addr_b, bytes)) = crate::resource::moved_object_span(
+                *r1 as crate::object::This,
+                first1,
+                *r2 as crate::object::This,
+                first2,
+            ) else {
+                return false;
+            };
+            if same_ends(addr_a, addr_b, bytes, read) {
+                return true;
+            }
+            crate::resource::texture_held_span(*r1 as crate::object::This).is_some_and(
+                |(held_bytes, held_digest)| matches_unmapped_held(addr_b, bytes, held_bytes, held_digest, read),
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
@@ -12748,6 +12861,79 @@ mod bake_flip_tests {
         assert!(!super::same_ends(0, base(1), len, read));
         // Under 8 KiB: compared whole.
         assert!(super::same_ends(base(0), base(1), 6000, read));
+
+        // Mip stream-in (`MostDetailedMip` 2 -> 0): `old` only has `[0..16 KiB)` mapped
+        // (with another texture packed after 16 KiB), while `new` has `[0..64 KiB)` mapped
+        // with the exact same `[0..16 KiB)` tail mips at offset 0. Comparing the shared
+        // mip prefix (`common_bytes = 16 KiB`) keeps `old` without reading past 16 KiB.
+        let mut old_mip2 = memory[..16 * 1024].to_vec();
+        old_mip2.extend_from_slice(&vec![0xeeu8; 48 * 1024]); // unrelated texture behind mip 2!
+        let mip_views = [old_mip2.as_slice(), memory.as_slice()];
+        let read_mips = |at: u64, out: &mut [u8]| {
+            let Some(bytes) = mip_views.get(((at >> 32) as usize).wrapping_sub(1)) else {
+                return false;
+            };
+            let offset = (at & 0xffff_ffff) as usize;
+            bytes.get(offset..offset + out.len()).is_some_and(|src| {
+                out.copy_from_slice(src);
+                true
+            })
+        };
+        assert!(!super::same_ends(base(0), base(1), 64 * 1024, read_mips));
+        assert!(super::same_ends(base(0), base(1), 16 * 1024, read_mips));
+
+        // Unmapped `old` fallback via `HostTexture::holds`: when the streamer already
+        // unmapped `old` before rewriting the slot, `matches_unmapped_held` still keeps
+        // `old` if `new`'s 4 KiB mip-tail matches `old`'s recorded digest probe, and
+        // rejects an unrelated texture at `new`.
+        let held_digest = crate::texture::digest(&memory);
+        assert!(held_digest.has_probe());
+        assert!(super::matches_unmapped_held(base(1), 16 * 1024, 64 * 1024, held_digest, read));
+        let mut unrelated = memory.clone();
+        unrelated[128] ^= 0x7f;
+        let all_unrel = [unrelated.as_slice()];
+        let read_unrel = |at: u64, out: &mut [u8]| {
+            let Some(bytes) = all_unrel.get(((at >> 32) as usize).wrapping_sub(1)) else {
+                return false;
+            };
+            let offset = (at & 0xffff_ffff) as usize;
+            bytes.get(offset..offset + out.len()).is_some_and(|src| {
+                out.copy_from_slice(src);
+                true
+            })
+        };
+        assert!(!super::matches_unmapped_held(base(0), 16 * 1024, 64 * 1024, held_digest, read_unrel));
+
+        // `Kin::Sized` with `DXGI_FORMAT_UNKNOWN (0)` must compare inherited resource
+        // formats so a BC5 normal map (83, green RG) never stands in for a BC7 albedo (99).
+        let mut res_bc5 = [0u32; 14];
+        res_bc5[0] = 3;
+        res_bc5[4] = 512;
+        res_bc5[6] = 512;
+        res_bc5[8] = 83;
+        let mut res_bc7 = res_bc5;
+        res_bc7[4] = 1024;
+        res_bc7[6] = 1024;
+        res_bc7[8] = 99;
+        let mut srv_unknown = [0u32; 16];
+        srv_unknown[1] = 4;
+        assert_eq!(
+            super::kin(
+                &super::View::Placed(false, res_bc5, srv_unknown),
+                &super::View::Placed(false, res_bc7, srv_unknown),
+            ),
+            super::Kin::Other
+        );
+        let mut res_bc7_small = res_bc7;
+        res_bc7_small[4] = 512;
+        res_bc7_small[6] = 512;
+        assert_eq!(
+            super::kin(
+                &super::View::Placed(false, res_bc7_small, srv_unknown),
+                &super::View::Placed(false, res_bc7, srv_unknown),
+            ),
+            super::Kin::Sized
+        );
     }
 }
 
