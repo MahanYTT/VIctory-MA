@@ -147,6 +147,30 @@ fn lowered_counted(
 }
 
 #[test]
+fn rewriting_entry_exec_high_disables_the_second_half() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for save_exec in [false, true] {
+        let mut words = Vec::new();
+        if save_exec {
+            words.push(0xBE82_047E); // s_mov_b64 s[2:3], exec
+        }
+        words.extend([
+            0xBEFF_0380, // s_mov_b32 exec_hi, 0
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7E04_0287, // v_mov_b32 v2, 7
+        ]);
+        words.extend(buffer_store_uav(2, 1));
+        let native = native(&words);
+        let program = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let shader = lowered(&native, &program, &HashSet::new()).unwrap();
+        for (host, actual) in run_group64_on_hosts(&shader, 0, 64) {
+            assert_eq!(actual[..32], [7; 32], "{host}, saved EXEC: {save_exec}");
+            assert_eq!(actual[32..], [0; 32], "{host}, saved EXEC: {save_exec}");
+        }
+    }
+}
+
+#[test]
 fn backward_permute_wraps_within_its_half_and_zeros_inactive_sources() {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,

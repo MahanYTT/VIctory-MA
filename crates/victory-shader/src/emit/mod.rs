@@ -3164,12 +3164,10 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res).map(|_| ())
     }
 
-    /// The high dword of a wave64 mask rewritten alone (`s_mov_b32 vcc_hi`
-    /// or `exec_hi`): lanes 32-63 took the mask the low dword was first
-    /// written with (the compare's, EXEC's on entry). Now the store refuses;
-    /// without the write it translates.
+    /// The high dword of a computed VCC mask is not interchangeable with
+    /// the compare's original lane bit after it is independently rewritten.
     #[test]
-    fn a_mask_whose_high_dword_is_rewritten_is_refused() {
+    fn a_vcc_mask_whose_high_dword_is_rewritten_is_refused() {
         // v_cmp_eq_u32 vcc, 0, v0; v_mov_b32 v2, 11; v_cndmask_b32 v1, 0, v2, vcc
         let select = [0x7D84_0080, 0x7E04_028B, 0x0202_0480];
         // The same with v_add_co_ci_u32 v1, vcc, 0, v2, vcc.
@@ -3182,11 +3180,7 @@ mod tests {
         // s_mov_b32 vcc_hi, 0 after the compare.
         let select_hi = [0x7D84_0080, 0xBEEB_0380, 0x7E04_028B, 0x0202_0480];
         let carry_hi = [0x7D84_0080, 0xBEEB_0380, 0x7E04_028B, 0x5002_0480];
-        // s_mov_b32 exec_hi, 0; v_mov_b32 v1, 7, then the same after
-        // s_mov_b64 s[2:3], exec.
-        let exec_hi = [0xBEFF_0380, 0x7E02_0287];
-        let exec_hi_saved = [0xBE82_047E, 0xBEFF_0380, 0x7E02_0287];
-        for body in [&select_hi[..], &carry_hi, &exec_hi, &exec_hi_saved] {
+        for body in [&select_hi[..], &carry_hi] {
             assert!(stores_v1(body).is_err(), "{body:x?}");
         }
     }
