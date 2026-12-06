@@ -166,6 +166,11 @@ impl RangeLock {
     fn readers(&self) -> usize {
         self.state().reading.len()
     }
+
+    #[cfg(test)]
+    fn writer_waiting(&self) -> bool {
+        self.state().waiting_writer
+    }
 }
 
 pub(crate) struct RangeRead<'a> {
@@ -213,7 +218,7 @@ impl Drop for RangeWrite<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -263,7 +268,13 @@ mod tests {
                 done.store(true, Ordering::SeqCst);
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        while !lock.writer_waiting() {
+            assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer thread did not enter write in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(15));
         assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
         // While it waits, new readers of its range wait too; others do not.
         assert!(lock.try_read((150, 160)).is_none());
@@ -316,11 +327,13 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let during = Arc::new(AtomicU64::new(0));
         let changing = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Barrier::new(8));
         let readers: Vec<_> = (0..6u64)
             .map(|k| {
-                let (lock, pages, stop, during, changing) =
-                    (lock.clone(), pages.clone(), stop.clone(), during.clone(), changing.clone());
+                let (lock, pages, stop, during, changing, ready) =
+                    (lock.clone(), pages.clone(), stop.clone(), during.clone(), changing.clone(), ready.clone());
                 std::thread::spawn(move || {
+                    ready.wait();
                     let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (k + 1);
                     let next = xorshift;
                     let mut reads = 0u64;
@@ -353,8 +366,9 @@ mod tests {
             .collect();
         let writers: Vec<_> = (0..2u64)
             .map(|k| {
-                let (lock, pages, changing) = (lock.clone(), pages.clone(), changing.clone());
+                let (lock, pages, changing, ready) = (lock.clone(), pages.clone(), changing.clone(), ready.clone());
                 std::thread::spawn(move || {
+                    ready.wait();
                     let mut s = 0x2545_f491_4f6c_dd1du64 ^ (k + 7);
                     let next = xorshift;
                     let started = Instant::now();
