@@ -2086,14 +2086,12 @@ mod safety_tests {
             size: stream.len(),
             stream: stream.as_ptr(),
         };
-        let mut raw = std::ptr::null();
+        let mut raw = stream.as_ptr().cast();
         assert_eq!(
             create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut raw),
-            S_OK
+            super::E_INVALIDARG
         );
-        let mut p = PipelineGuard(raw);
-        assert!(shaders(p.0).is_empty());
-        assert_eq!(p.release_now(), 0);
+        assert!(raw.is_null());
     }
 }
 

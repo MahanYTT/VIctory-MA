@@ -196,6 +196,8 @@ pub(crate) fn presented(interval_ms: f32) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn parses_lines() {
         let t = parse("# a comment\nVICTORY_A=1\n  VICTORY_B = two words \n\nOTHER=3\nVICTORY_=4\nnoequals\nVICTORY_A=5\nVICTORY_C=\n");
@@ -209,6 +211,7 @@ mod tests {
 
     #[test]
     fn table_overrides_then_environment() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Names no other test uses.
         ACTIVE.store(true, Relaxed);
         *lock(&TABLE) = vec![("VICTORY_HOT_TEST_X".into(), "7".into())];
@@ -223,6 +226,7 @@ mod tests {
 
     #[test]
     fn reload_follows_file_changes() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("victory-hot-ab-test-{}.txt", std::process::id()));
         std::fs::write(&path, "VICTORY_HOT_TEST_Y=1\n").unwrap();
         let now = Instant::now();

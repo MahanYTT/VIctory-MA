@@ -1002,7 +1002,7 @@ mod tests {
     fn anchor_wait_cap_keeps_kept_before_next_present_across_multipliers() {
         // 2x at 30 fps (33.33 ms): slot = 16.66 ms, cap = 15.66 ms (> quarter-interval 8.33 ms).
         let cap_2x = anchor_wait_cap(Duration::from_micros(33_333), 1);
-        assert_eq!(cap_2x, Duration::from_micros(15_666));
+        assert_eq!(cap_2x, Duration::from_nanos(15_666_500));
 
         for &interval_us in &[16_667u64, 33_333, 50_000, 100_000] {
             let interval = Duration::from_micros(interval_us);

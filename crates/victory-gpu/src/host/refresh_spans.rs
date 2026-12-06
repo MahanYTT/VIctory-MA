@@ -154,7 +154,6 @@ impl CopySpanTable {
     }
 
     pub(super) fn drain_into(&mut self, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
-        out.clear();
         for (shadow, intervals) in self.entries.drain(..) {
             let n = intervals.len();
             let mut it = intervals.iter();

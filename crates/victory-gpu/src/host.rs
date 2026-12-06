@@ -8168,7 +8168,7 @@ mod late_tests {
         first.deferred().copies.extend([
             Step::Refresh(clean.clone(), start, 256),
             Step::Refresh(b.clone(), start + 32, 16),
-            Step::Refresh(a.clone(), start + 96, 32),
+            Step::Refresh(a.clone(), start + 24, 32),
         ]);
         second.deferred().copies.extend([
             Step::Refresh(a.clone(), start + 8, 16),
@@ -8176,11 +8176,13 @@ mod late_tests {
             Step::Refresh(b.clone(), start + 64, 8),
         ]);
         let spans = pending_refresh_spans(&[&first, &second]);
-        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.len(), 3);
         assert!(Arc::ptr_eq(&spans[0].0, &b));
-        assert_eq!((spans[0].1, spans[0].2), (start + 32, start + 72));
-        assert!(Arc::ptr_eq(&spans[1].0, &a));
-        assert_eq!((spans[1].1, spans[1].2), (start + 8, start + 128));
+        assert_eq!((spans[0].1, spans[0].2), (start + 32, start + 48));
+        assert!(Arc::ptr_eq(&spans[1].0, &b));
+        assert_eq!((spans[1].1, spans[1].2), (start + 64, start + 72));
+        assert!(Arc::ptr_eq(&spans[2].0, &a));
+        assert_eq!((spans[2].1, spans[2].2), (start + 8, start + 56));
     }
 
     /// Copies join only when both ends continue and the whole does not
