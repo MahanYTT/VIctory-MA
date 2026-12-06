@@ -18,7 +18,7 @@
 
 ---
 
-**VIctory-MA** runs a supported Xbox Series X|S title's **own x86-64 executable natively on Windows** — no CPU emulation. It maps the title image directly into the host process, translates Xbox D3D12.X calls to PC DirectX 12, recompiles RDNA2 (GFX10) shaders to PC DXIL on the fly, and layers on **NVIDIA DLSS Super Resolution**, **NVIDIA Reflex**, **DLSS Frame Generation / Multi Frame Generation (2x–6x)** via NVIDIA Streamline, **AMD FidelityFX FSR 3 & FSR 4**, opt-in **Hardware / Software Ray Tracing**, native 1:1 mouse/keyboard & DualSense support, an in-game **F1 settings menu**, and a live **F3 telemetry panel**.
+**VIctory-MA** runs a supported Xbox Series X|S title's **own x86-64 executable natively on Windows** — no CPU emulation. It maps the title image directly into the host process, translates Xbox D3D12.X calls to PC DirectX 12, recompiles RDNA2 (GFX10) shaders to PC DXIL on the fly, and layers on **NVIDIA DLSS Super Resolution**, **NVIDIA Reflex**, **DLSS Frame Generation / Multi Frame Generation (2x–6x)** via NVIDIA Streamline, **AMD FidelityFX FSR 3 & FSR 4**, vendor-agnostic **MVFG (2x–4x)** & opt-in **DittoSR**, opt-in **Hardware / Software Ray Tracing**, native 1:1 mouse/keyboard & DualSense support, a tabbed in-game **F1 settings menu**, and live **F3 telemetry / F2 frame-limiter panels**.
 
 > **Asset & Legal Policy:** This repository and its releases contain **no game files, executables, shaders, or assets**, and no proprietary NVIDIA or AMD SDK binaries. You must supply your own legally obtained dump of the supported Xbox Series build (`v1.0.2.1`). This project is not affiliated with or endorsed by the title's developer/publisher, Microsoft, NVIDIA, or AMD. See [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -103,19 +103,21 @@ These four steps eliminate the most common causes of low FPS, held textures, and
 
 ## GPU & Frame Generation Support
 
-Upscaler and Frame Generation options are **automatically gated per detected GPU (`GpuCaps`)** in both the launcher and the F1 menu to prevent unsupported combinations:
+Upscaler and hardware Frame Generation options are **automatically gated per detected GPU (`GpuCaps`)** in both the launcher and the F1 menu to prevent mismatched vendor SDKs, while vendor-agnostic **MVFG (`2x–4x`)** and opt-in **DittoSR (`2x` FG + upscaler DLL)** are available on every GPU:
 
 | GPU Family | Upscaler | Allowed `FRAME GEN TYPE` | Frame Gen Multiplier | Default `FRAME GEN TYPE` |
 | --- | --- | --- | --- | --- |
-| **NVIDIA GeForce RTX 50** | DLSS Super Resolution | `DLSS` | **2x–6x** (live in F1) | `DLSS` |
-| **NVIDIA GeForce RTX 40** | DLSS Super Resolution | `DLSS` | **2x** | `DLSS` |
-| **NVIDIA GeForce RTX 20 / 30** | DLSS Super Resolution | `AUTO` | **Off** (upscaling only) | `AUTO` |
-| **AMD Radeon RX 9000 (RDNA 4)** | FSR | `FSR 3`, `FSR 4` | **2x** | `FSR 4` |
-| **AMD Radeon RX 5000 / 6000 / 7000 & RDNA 3.5** | FSR | `FSR 3` | **2x** | `FSR 3` |
-| **NVIDIA GTX / AMD Radeon RX 500** | FSR | `AUTO` | **Off** | `AUTO` |
-| **Intel Arc / other SM 6.6 GPUs** | FSR | `AUTO`, `FSR 3` | **2x** | `AUTO` |
+| **NVIDIA GeForce RTX 50** | DLSS Super Resolution *(+ opt-in DittoSR)* | `DLSS`, `MVFG`, `DITTOSR` | **2x–6x** (`DLSS`, live), **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `DLSS` |
+| **NVIDIA GeForce RTX 40** | DLSS Super Resolution *(+ opt-in DittoSR)* | `DLSS`, `MVFG`, `DITTOSR` | **2x** (`DLSS` / `DITTOSR`), **2x–4x** (`MVFG`) | `DLSS` |
+| **NVIDIA GeForce RTX 20 / 30** | DLSS Super Resolution *(+ opt-in DittoSR)* | `AUTO`, `MVFG`, `DITTOSR` | **Off** on `AUTO`; **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `AUTO` |
+| **AMD Radeon RX 9000 (RDNA 4)** | FSR 4 / FSR 3 *(+ opt-in DittoSR)* | `FSR 3`, `FSR 4`, `MVFG`, `DITTOSR` | **2x** (`FSR 4` / `FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `FSR 4` |
+| **AMD Radeon RX 5000 / 6000 / 7000 & RDNA 3.5** | FSR *(+ opt-in DittoSR)* | `FSR 3`, `MVFG`, `DITTOSR` | **2x** (`FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `FSR 3` |
+| **NVIDIA GTX / AMD Radeon RX 500** | FSR *(+ opt-in DittoSR)* | `AUTO`, `MVFG`, `DITTOSR` | **Off** on `AUTO`; **2x–4x** (`MVFG`), **2x** (`DITTOSR`) | `AUTO` |
+| **Intel Arc / other SM 6.6 GPUs** | FSR *(+ opt-in DittoSR)* | `AUTO`, `FSR 3`, `MVFG`, `DITTOSR` | **2x** (`FSR 3` / `DITTOSR`), **2x–4x** (`MVFG`) | `AUTO` |
 
-- At startup, the overlay banner and console show which upscaler and frame generator are active (and why if unavailable).
+- **MVFG (`FRAME GEN TYPE = MVFG (ANY GPU)`)**: Built-in 8-pass motion-vector + depth frame generator (`2x`, `3x`, or `4x`) with dedicated HUD re-composition — requires **zero external SDK DLLs** and works alongside DLSS or FSR upscaling on any DirectX 12 SM 6.6 GPU (including RTX 20/30).
+- **DittoSR (`DITTOSR (DLL)`)**: Opt-in support for third-party FidelityFX API drop-in `dittosr\amd_fidelityfx_dx12.dll` beside `victory.exe` (or via `VICTORY_DITTOSR_PATH`; put `frame_gen=1` and `menu_key=0` in `dittosr.ini`) for standalone `2x` Frame Generation and/or `DITTOSR UPSCALER (DLL)`.
+- At startup and in **F3**, the overlay reports the exact active upscaler & provider version (e.g. `DLSS`, `FSR4 QUALITY (4.1.2)`, `FSR3`, `DITTO`) and frame-generation mode (`DLSS`, `FSR4 2X`, `FSR3 2X`, `MVFG`, `DITTO 2X`).
 - **Hardware-Accelerated GPU Scheduling (HAGS)** must be enabled in Windows Graphics Settings for NVIDIA DLSS Frame Generation.
 - **SDK downloads (on demand, never bundled)**:
   - **NVIDIA Streamline / DLSS (~70 MB)**: Offered once on first launch, or run `victory.exe get-dlss` / `Get-NVIDIA-DLSS.cmd`. Verified against NVIDIA Authenticode signatures.
@@ -136,16 +138,20 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 - **Known-pipeline boot prefetch & Reflex integration**: Faster startup loading of cached pipelines (`host-pipelines.bin`), NVIDIA Reflex low-latency pacing without thrashing, and `VICTORY_FG_LIMIT_FPS=0` when uncapped (`--fps 1000`).
 
 ### Memory, VRAM & Texture Park Engineering
-- **Automatic parked-texture eviction & compaction (`VICTORY_PARK_EVICT`)**: Releases cold mapped parked copies and wakes `slot_evict` when shared GPU memory fills, raising parked-block compaction from `35%` to `50%` under waste so textures do not stall during long play sessions.
+- **Zero-flicker mip-streamed texture retention & fresh-first city streaming**:
+  - Compares shared mapped mip prefixes (`moved_whole`) and unmapped `HostTexture::holds` fallbacks when the title streams higher/lower mips (`92.7%` texture-move retention in live play instead of flashing stand-in colours), inherits default SRV dimensions/formats for `View::Shader` null/unknown-format descriptors, uses perceptual mid-grey (`0x80` `R8G8B8A8_UNORM_SRGB` = `0.216` linear) neutral stand-ins for sRGB colour views, and blocks `Kin::Sized` packed green RG masks from standing in for car albedos.
+  - Orders `FLAG_CHECKED` speculative fingerprint rechecks behind un-uploaded retries and brand-new `fresh` street mips, and counts `VICTORY_TEX_PARK=1` shared room toward `upload_room` so `> 12 GiB` GPUs unlock `16 ms` (`2x`) / `24 ms` (`3x`) catch-up pass caps during high-speed city driving instead of throttling at `8 ms`.
+  - Packs 4 KiB head + tail probes into `Digest` for `≥ 32 KiB` textures so `unchanged_with_fingerprint` rejects modified `VICTORY_SOFT_VIEWS=copies` surfaces in 4–8 KiB (`507 ms → 26 ms / 5 s`).
+- **Self-regulating 3-tier `victory-sweep` & parked-texture controller (`VICTORY_PARK_EVICT`)**: Scales sweep cadence (`5 s` calm → `1 s` urgent at `2.0 GiB` on `≤ 32 GiB` RAM / `4.0 GiB` on `64 GiB` RAM → `500 ms` burst above `+1 GiB`), enforces minimum `let_go_idle` budgets so sweeps never starve behind `slot_evict`, excludes PC-RAM parked textures from local-VRAM `FilledCeiling`, caps idle table-bound `STAGING` lifetime (`10 s` at `≥ 512 MiB` / `5 s` at `≥ 1 GiB`) on 64 GB hosts, and raises parked-block compaction from `35%` to `50%` under waste.
 - **Smarter commit & low-RAM park gates**:
   - Lowers the default physical park floor (`1,024 → 256 MiB`) on `≤ 20 GiB` RAM hosts that have `≥ 8 GiB` free instant pagefile commit so 16 GB PCs do not deadlock texture streaming.
   - Admits **at most one `64 MiB` parked block per pass** when instant commit dips below the default floor while physical RAM is `≥ 4 GiB` free, instant commit is `≥ 512 MiB`, and a system-managed pagefile can grow by `≥ 2 GiB` — avoiding false lockouts while printing a one-shot warning with pagefile guidance if commit truly runs dry.
-- **Non-blocking memory sweeps & pool drops**: Incremental background working-set trim (`victory-trim`) with hysteresis and sustained-pressure gating, async retired pool drops (`victory-pool-drop`), size-indexed pool free ranges, `VICTORY_TEX_PARK_LESS_SETTLE`, fullest-fit `pagebuf` packing, partial `WRITE_COMBINED` carving, `4 GiB` disk-free guard for file-backed CPU mirrors, and budget-aware Frame Generation VRAM headroom.
+- **Non-blocking memory sweeps & pool drops**: Incremental background working-set trim (`victory-trim`) with hysteresis and sustained-pressure gating, async retired pool drops (`victory-pool-drop`), size-indexed pool free ranges, `VICTORY_TEX_PARK_LESS_SETTLE`, fullest-fit `pagebuf` packing, partial `WRITE_COMBINED` carving, `4 GiB` disk-free guard for file-backed CPU mirrors, and budget-aware Frame Generation VRAM headroom (unlocking the full `90%` VRAM line on AMD FSR 3/4 and MVFG/DittoSR setups).
 
 ### AMD & NVIDIA Hardware Compatibility
-- **Strict per-GPU Frame Generation & upscaler gating (`GpuCaps`)**: Prevents mismatched NVIDIA/AMD backends and invalid multipliers at launch and inside F1.
-- **Built-in `victory nv-profile` command**: Configures NVIDIA's driver shader heap (`0x001ABC0F`) directly without third-party profile editors, and warns on launch when the default `512 MB` heap is active.
-- **AMD RDNA 4 (RX 9000) & multi-vendor fixes**: Removes varying early returns before `GroupMemoryBarrierWithGroupSync()` in built-in FXC indirect clamp shaders (fixing black-screen gameplay with menus visible on RX 9070 XT), plus the RDNA 4 DXIL raw-buffer pipeline crash workaround ([#3](https://github.com/MahanYTT/VIctory-MA/pull/3)).
+- **Per-GPU Frame Generation gating (`GpuCaps`) + universal MVFG / DittoSR**: Prevents mismatched vendor hardware SDKs while giving every SM 6.6 GPU access to built-in `2x–4x` MVFG and opt-in `2x` DittoSR.
+- **Built-in `victory nv-profile` command**: Configures NVIDIA's driver shader heap (`0x001ABC0F`) directly without third-party profile editors (or in one click from **F1 → NVIDIA SHADER HEAP**), and warns on launch when the default `512 MB` heap is active.
+- **AMD RDNA 4 (RX 9000) & multi-vendor fixes**: Unlocks full `90%` dedicated VRAM budget when FSR 3/4 or software Frame Generation is live (`+1.35 GB` usable VRAM on 16 GB cards instead of clamping at `80%`), reports `FSR4 2X` + FidelityFX upscaler version (`4.1.2`) accurately in F3, removes varying early returns before `GroupMemoryBarrierWithGroupSync()` in built-in FXC indirect clamp shaders (fixing black-screen gameplay with menus visible on RX 9070 XT), plus the RDNA 4 DXIL raw-buffer pipeline crash workaround ([#3](https://github.com/MahanYTT/VIctory-MA/pull/3)).
 - **Resilient, switch-aware shader preloader**: Caps default warm worker processes on AMD (`4`) and lower-RAM PCs (`3` on `≤ 18 GiB`, `6` on `≤ 26 GiB`), detects driver TDR / device removal (`0x887A0005` / `0x887A0020`) to retry with backoff without poisoning `warm-bad.txt`, refuses to stamp incomplete preloads done, and hashes active shader switches (`VICTORY_HW_RT`, `VICTORY_EXACT64`, etc.) into the warmup mark.
 
 ### Hardware Ray Tracing Hardening *(Opt-In)*
@@ -160,7 +166,7 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 - **Chapter 1 binoculars / boat-mission hang guard (`VICTORY_VIEW_FINISH_GUARD`)**: On verified build `b99f876b...`, filters unmapped objects out of the view finish job's list before its unbounded instance-map hash probe can spin-lock the watchdog (on by default; `=0` disables).
 - **Live First-Person Camera (`F5` / `VICTORY_FIRST_PERSON`)**: Toggle the title's native first-person camera live on foot and in vehicles via **F1 → FIRST PERSON VIEW (F5)** or by pressing **F5** (on verified build `b99f876b...`; restores the previous camera mode cleanly when turned off).
 - **Opt-in NVAPI CPU-Visible VRAM (`VICTORY_CVV=1`)**: Unlocks direct CPU-mapped VRAM via `NvAPI_D3D12_CreateHeap2` (for both `mapped_card_buffer` and `VICTORY_HEAP_TWIN`) on discrete NVIDIA cards with expanded BAR1 / Resizable BAR (`> 256 MiB`) when D3D12 `GPU_UPLOAD` isn't available (RTX 20 Turing and Windows 10 / pre-24H2 RTX 30/40/50). Off by default (`nvapi64.dll` stays unloaded unless enabled in **F1 → NVAPI CPU-VISIBLE VRAM**).
-- **Polished F1 menu & preload UX**: Full mouse hover, left/right-click cycling, one-click UAC admin shader heap setup, scroll clamping, safe PowerShell `-EncodedCommand` deferred restarts, live switches, redesigned preload progress UI, extended keycap labels (`Caps`, `PgUp`/`PgDn`, `Home`/`End`, `Ins`/`Del`, `F1`–`F12`) with Wine/Proton GDI font fallbacks, 64 MiB default pipeline worker stacks under Wine (`VICTORY_WORKER_STACK_MB`), DRED no-in-flight shader-heap hints, automatic Series X warning on `≤ 18 GiB` RAM, and CalVer `vYYYY.MM.DD-ma.N` build versions embedded into `--version` and F3 without churning `Cargo.lock`.
+- **Redesigned tabbed F1 menu, F3/F2 overlays & preload UX**: Category tabs (`ALL`, `DISPLAY`, `CONTROLS`, `VISUALS`, `ENGINE`, `ACTIONS`, cycled with `Tab` / `Shift+Tab` or mouse click), live GPU & console badges, `LIVE` badges, redesigned top FPS pill and F3/F2 telemetry chrome (including true `COPY BACK` ms timing), full mouse hover + left/right-click cycling, one-click UAC admin shader heap setup, scroll clamping, safe PowerShell `-EncodedCommand` deferred restarts, redesigned preload progress UI, extended keycap labels (`Caps`, `PgUp`/`PgDn`, `Home`/`End`, `Ins`/`Del`, `F1`–`F12`) with Wine/Proton GDI font fallbacks, 64 MiB default pipeline worker stacks under Wine (`VICTORY_WORKER_STACK_MB`), DRED no-in-flight shader-heap hints, automatic Series X warning on `≤ 18 GiB` RAM, and CalVer `vYYYY.MM.DD-ma.N` build versions embedded into `--version` and F3 without churning `Cargo.lock`.
 
 <details>
 <summary><strong>Upstream VIctory-NVIDIA & foxhound foundation included in this tree</strong></summary>
@@ -180,8 +186,9 @@ VIctory-MA tracks upstream [VIctory-NVIDIA](https://github.com/trustno1-coder/VI
 
 | Key | Action |
 | --- | --- |
-| **F1** | Open/close the settings menu (arrow keys + Enter, or mouse hover/click/scroll; controller nav via `VICTORY_MENU_PAD=menu` or `1` for L3+R3). Configures DLSS/FSR, Frame Gen, Ray Tracing, FPS cap, console profile, Gray Shadow Lift, `VEHICLE AUTO-CENTER`, controls, save export/import, and key bindings. **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
-| **F3** | Toggle the live telemetry overlay (FPS, FG FPS, frame times, draws, GPU/CPU busy %, RAM/VRAM). |
+| **F1** | Open/close the tabbed settings menu (`Tab` / `Shift+Tab` or click tabs for `ALL` / `DISPLAY` / `CONTROLS` / `VISUALS` / `ENGINE` / `ACTIONS`; arrow keys + Enter, or mouse hover/click/right-click/scroll; controller nav via `VICTORY_MENU_PAD=menu` or `1` for L3+R3). Configures DLSS/FSR/DittoSR, Frame Gen (`DLSS` / `FSR 3` / `FSR 4` / `MVFG` / `DITTOSR`), Ray Tracing, FPS cap, console profile, Gray Shadow Lift, `FIRST PERSON VIEW (F5)`, `VEHICLE AUTO-CENTER`, controls, save export/import, and key bindings. **SAVE AND RESTART NOW** cleanly relaunches and **SAVE AND CLOSE GAME** saves and exits. |
+| **F2** | Toggle the live frame-limiter / bottleneck advisor panel (`WHAT LIMITS FPS (F2)`). |
+| **F3** | Toggle the live telemetry overlay (FPS, FG FPS & active backend, upscaler & version, frame times, `COPY BACK` ms, draws, GPU/CPU busy %, RAM/VRAM). |
 | **F5** | Toggle the title's native first-person view live (`VICTORY_FIRST_PERSON=1` or **F1 → FIRST PERSON VIEW (F5)**). |
 | **F8** | Toggle vehicle camera auto-center bypass live (`VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 → VEHICLE AUTO-CENTER** re-enables stock centering). |
 | **F9** | Manually toggle mouse cursor capture. |
@@ -254,7 +261,7 @@ cargo build --release --locked -p victory
 | `-SeriesS` | Series S profile (lighter internal resolution & VRAM/RAM footprint) |
 | `-Res 1080to1440` / `4k` | 1080p scene upscaled to 1440p, or stock 3840x2160 output |
 | `-FrameGenReady` | Arm Streamline swap chain for live F1 toggling (small idle overhead) |
-| `-FgType auto` / `dlss` / `fsr` / `fsr4` | Select frame-generation backend (clamped to detected GPU tier) |
+| `-FgType auto` / `dlss` / `fsr` / `fsr4` / `mvfg` / `ditto` | Select frame-generation backend (hardware backends clamped to detected GPU tier) |
 | `-Preload` | Pre-translate shaders & build cached pipelines with a splash progress window (`Esc` skips) |
 | `-Splash <file\|URL>` / `-NoPreloadWindow` | Custom splash background or console-only preload output |
 | `-Build diag` | Build/run the diagnostics profile (captures, timelines, extra F3 metrics) |
@@ -287,7 +294,7 @@ cargo build --release --locked -p victory
 ## Known Limitations
 
 - **Ray tracing (off by default)**: Replaced by fast indirect light and reflection estimates. **F1 → RAY TRACING** (`SOFTWARE` / `HARDWARE`) is experimental, triggers a separate shader preload when toggled, consumes substantially more VRAM/GPU time, and can still exhibit visual artifacts (especially on foliage/windows).
-- **NVIDIA RTX 20 / 30 series**: Locked to **DLSS Super Resolution upscaling only** (`FRAME GEN TYPE = AUTO`, Frame Generation `OFF`) for stability.
+- **NVIDIA RTX 20 / 30 series**: Hardware DLSS Frame Generation requires RTX 40/50 Optical Flow / Flip Metering, so `FRAME GEN TYPE = AUTO` defaults to **DLSS Super Resolution upscaling only**; select **F1 → FRAME GEN TYPE → `MVFG (ANY GPU)` (`2x–4x`)** or **`DITTOSR (DLL)` (`2x`)** to enable software Frame Generation alongside DLSS upscaling.
 - **Focus requirement for Frame Generation**: Generated frames only present while the game window is focused, and take ~1 second to engage after a live toggle.
 - **Resizable BAR strongly recommended**: Running with ReBAR off in BIOS disables CPU-mapped VRAM upload heaps and noticeably hurts CPU submission time.
 - **Tight pagefiles / low RAM**: Even with free physical RAM visible in Task Manager, Windows commit exhaustion pauses texture streaming. Expand your SSD pagefile and use **Series S** on 16 GB PCs.
@@ -336,6 +343,7 @@ VIctory-MA stands on the work of the broader VIctory community and preserves ful
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** — High-performance renderer base (native Series X 1440p, GPU-side memory compares, card steps, descriptor/write-watch architecture, and light estimates).
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** and contributors — Original VIctory compatibility layer (native x86-64 loader, console HLE, D3D12.X backend, and RDNA2→DXIL shader translator).
 - **Community forks & contributors** whose research and PRs shaped the codebase:
+  - [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) (MVFG 2x–4x motion-vector frame generation, DittoSR FidelityFX integration, Wave64 32-lane retry, Chapter 1 view-finish guard, live first-person camera toggle, NVAPI CPU-Visible VRAM, and Wine/Proton ergonomics; GPL-3.0-or-later)
   - [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (two-plane Series S UI composition, face network fixes)
   - [codec-d/cool_fox](https://github.com/codec-d/cool_fox) & [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (renderer & AMD DXIL shader fixes)
   - [DexNom/VIctory](https://github.com/DexNom/VIctory) (upscaler/FidelityFX path research & shader size queries)
