@@ -2387,7 +2387,7 @@ impl Due {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
+        let Due { again, mut fresh, checked } = self;
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
@@ -2404,14 +2404,17 @@ impl Due {
                 true
             }
         });
-        again.retain(|&(index, write, checked_pos)| {
-            if checked_pos == NO_CHECKED && hot_slot(index) {
+        let mut missing_again = Vec::new();
+        let mut checked_again = Vec::new();
+        for (index, write, checked_pos) in again {
+            if checked_pos != NO_CHECKED {
+                checked_again.push((index, write, checked_pos));
+            } else if hot_slot(index) {
                 hot.push((index, write));
-                false
             } else {
-                true
+                missing_again.push((index, write));
             }
-        });
+        }
         if !hot.is_empty() {
             if hot.len() > max {
                 hot.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
@@ -2422,23 +2425,25 @@ impl Due {
             known.resize(order.len(), None);
         }
 
+        // Un-uploaded retries (`FLAG_SOON`, `FLAG_MAPPED` mip growth, `later`)
+        // and brand-new `fresh` writes BOTH run ahead of `FLAG_CHECKED`
+        // speculative fingerprint rechecks (which already hold a whole texture
+        // in VRAM). Without this split, `VICTORY_SAMPLED_MARKS=0` left `hot`
+        // empty and let 8,000–10,000 `FLAG_CHECKED` rechecks starve new sharp
+        // street mips until the player slowed down (`012448` city log).
         let need = max - order.len();
-        if need > 0 && !again.is_empty() {
-            // By the number of the write, counted over the run.
-            if again.len() > need {
-                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
-                again.truncate(need);
+        if need > 0 && !missing_again.is_empty() {
+            if missing_again.len() > need {
+                missing_again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                missing_again.truncate(need);
             }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            for &(index, write, checked_pos) in &again {
-                order.push((index, write));
-                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
-            }
+            missing_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            order.extend(missing_again);
+            known.resize(order.len(), None);
         }
 
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
-
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
@@ -2471,8 +2476,21 @@ impl Due {
                     }
                 }
             }
+            known.resize(order.len(), None);
         }
-        known.resize(order.len(), None);
+
+        let need = max - order.len();
+        if need > 0 && !checked_again.is_empty() {
+            if checked_again.len() > need {
+                checked_again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                checked_again.truncate(need);
+            }
+            checked_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &checked_again {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
+            }
+        }
         (order, known)
     }
 }
@@ -4538,6 +4556,9 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        if self.made.get(index).unwrap_or(0) == 0 {
+            return false;
+        }
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -8089,6 +8110,12 @@ static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
+///
+/// Under `VICTORY_KEEP_SHOWN=checked`, `Kin::Sized` is also rejected unless
+/// explicit unchecked `VICTORY_KEEP_SHOWN=2` is set: a 256x256 or 512x512 BC7
+/// packed RG material mask (bright green in RGB) reused for a 1024x1024 BC7 car
+/// albedo matches aspect ratio + format (`Kin::Sized`) and otherwise turns the
+/// car solid green until its texture streams in.
 fn kept_meanwhile(old: &View, new: &View) -> bool {
     match kin(old, new) {
         Kin::Same => true,
@@ -8097,13 +8124,21 @@ fn kept_meanwhile(old: &View, new: &View) -> bool {
             CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             same
         }
+        Kin::Sized if keep_checked() => false,
         kin => kin.kept(keep_shown()),
     }
+}
+
+#[inline]
+fn has_nonzero_byte(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b != 0)
 }
 
 /// Verifies `new` at `addr_b` (`common_bytes` shared mip prefix) against the
 /// `Digest` recorded in `old`'s `HostTexture::holds` when `old`'s virtual
 /// pages were already unmapped by the streamer before rewriting the slot.
+/// Rejects all-zero buffers (e.g. a texture uploaded earlier without its first
+/// page) so two unfilled zero spans never masquerade as the same texture.
 fn matches_unmapped_held(
     addr_b: u64,
     common_bytes: u64,
@@ -8117,14 +8152,30 @@ fn matches_unmapped_held(
     }
     // Offset 0 holds the smallest tail mips in GFX10 layout, so `[0..4096)` is
     // identical across every mip view of the texture whenever `held_digest` has
-    // a 4 KiB head probe (`>= 32 KiB` uploaded).
+    // a 4 KiB head probe (`>= 32 KiB` uploaded). When `common_bytes == held_bytes`,
+    // also require the sharpest mip's 4 KiB tail probe to match.
     if held_digest.has_probe() && common_bytes >= END as u64 {
         let mut head = [0u8; END];
-        return read(addr_b, &mut head) && crate::texture::digest_probe32(&head) == held_digest.head_probe();
+        if !read(addr_b, &mut head)
+            || !has_nonzero_byte(&head)
+            || crate::texture::digest_probe32(&head) != held_digest.head_probe()
+        {
+            return false;
+        }
+        if common_bytes == held_bytes && common_bytes >= (2 * END) as u64 {
+            let mut tail = [0u8; END];
+            if !read(addr_b + common_bytes - END as u64, &mut tail)
+                || !has_nonzero_byte(&tail)
+                || crate::texture::digest_probe32(&tail) != held_digest.tail_probe()
+            {
+                return false;
+            }
+        }
+        return true;
     }
     if held_bytes == common_bytes && common_bytes <= (32 << 10) {
         let mut buf = vec![0u8; common_bytes as usize];
-        return read(addr_b, &mut buf) && crate::texture::digest(&buf) == held_digest;
+        return read(addr_b, &mut buf) && has_nonzero_byte(&buf) && crate::texture::digest(&buf) == held_digest;
     }
     false
 }
@@ -8175,8 +8226,9 @@ fn moved_whole(old: &View, new: &View) -> bool {
     }
 }
 
-/// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
-/// 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable).
+/// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same non-zero first
+/// and last 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable
+/// or all-zero unfilled pages).
 fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
     const END: usize = 4096;
     if a == 0 || b == 0 || bytes == 0 {
@@ -8184,7 +8236,10 @@ fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) 
     }
     let (mut x, mut y) = ([0u8; END], [0u8; END]);
     let mut same = |offset: u64, len: usize| {
-        read(a + offset, &mut x[..len]) && read(b + offset, &mut y[..len]) && x[..len] == y[..len]
+        read(a + offset, &mut x[..len])
+            && has_nonzero_byte(&x[..len])
+            && read(b + offset, &mut y[..len])
+            && x[..len] == y[..len]
     };
     if bytes <= END as u64 {
         same(0, bytes as usize)
@@ -11015,22 +11070,25 @@ void main() {
     #[test]
     fn due_ordered_truncation_matches_full_sort() {
         let reference = |q: &TextureQueue, frame: u64, max: usize| -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-            let mut again: Vec<(u32, u64, Option<Checked>)> = Vec::new();
+            let mut missing_again: Vec<(u32, u64)> = Vec::new();
+            let mut checked_again: Vec<(u32, u64, Checked)> = Vec::new();
             let mut fresh: Vec<(u32, u64)> = Vec::new();
             for e in &q.entries {
                 if e.due <= frame {
                     let mapped = e.flags & FLAG_MAPPED != 0;
-                    if e.looks > 0 || mapped {
-                        again.push((e.index, e.write, q.checked(e.index)));
+                    if let Some(checked) = q.checked(e.index) {
+                        checked_again.push((e.index, e.write, checked));
+                    } else if e.looks > 0 || mapped {
+                        missing_again.push((e.index, e.write));
                     } else {
                         fresh.push((e.index, e.write));
                     }
                 }
             }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            missing_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            let mut order: Vec<(u32, u64)> = again.iter().map(|&(i, w, _)| (i, w)).collect();
-            let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.2).collect();
+            checked_again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            let mut order: Vec<(u32, u64)> = missing_again;
             let (mut new, mut old) = (0, fresh.len());
             while new < old && order.len() < max {
                 order.push(fresh[new]);
@@ -11039,6 +11097,14 @@ void main() {
                     old -= 1;
                     order.push(fresh[old]);
                 }
+            }
+            let mut known: Vec<Option<Checked>> = vec![None; order.len().min(max)];
+            for (i, w, c) in checked_again {
+                if order.len() >= max {
+                    break;
+                }
+                order.push((i, w));
+                known.push(Some(c));
             }
             order.truncate(max);
             known.resize(order.len(), None);
@@ -11542,13 +11608,24 @@ void main() {
 
         let mut due = Due::default();
         let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
-        let (order, known) = due.ordered_with(3, |slot| slot == 11 || slot == 12);
+        let (order, known) = due.ordered_with(4, |slot| slot == 11 || slot == 12);
         let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
-        // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
-        assert_eq!(slots, vec![12, 11, 10]);
+        // Hot missing/un-uploaded (12 newest, then 11) come first, then cold
+        // brand-new fresh (13), and speculative checked rechecks (10) always last
+        // so `VICTORY_SAMPLED_MARKS=0` never starves new street mips behind rechecks.
+        assert_eq!(slots, vec![12, 11, 13, 10]);
         assert_eq!(known[0], None);
         assert_eq!(known[1], None);
-        assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+        assert_eq!(known[2], None);
+        assert_eq!(known[3], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+
+        // Even with `VICTORY_SAMPLED_MARKS=0` (`hot_slot` always false), un-uploaded
+        // `11` and brand-new `12, 13` all precede speculative `FLAG_CHECKED` `10`.
+        let mut due_unsampled = Due::default();
+        let _ = q.collect_due_and_census_with(10, &mut due_unsampled, |_| false);
+        let (order_unsampled, _) = due_unsampled.ordered_with(3, |_| false);
+        let slots_unsampled: Vec<u32> = order_unsampled.iter().map(|&(s, _)| s).collect();
+        assert_eq!(slots_unsampled, vec![11, 13, 12]);
     }
 
     #[test]
@@ -12934,6 +13011,30 @@ mod bake_flip_tests {
             ),
             super::Kin::Sized
         );
+        // Under `VICTORY_KEEP_SHOWN=checked`, `Kin::Sized` is not blindly kept
+        // (stops a 512x512 BC7 green RG material mask from standing in for a
+        // 1024x1024 BC7 car albedo), and all-zero pages never falsely match.
+        if super::keep_checked() {
+            assert!(!super::kept_meanwhile(
+                &super::View::Placed(false, res_bc7_small, srv_unknown),
+                &super::View::Placed(false, res_bc7, srv_unknown),
+            ));
+        }
+        let zeroes = [0u8; 64 * 1024];
+        let zero_views = [zeroes.as_slice(), zeroes.as_slice()];
+        let read_zero = |at: u64, out: &mut [u8]| {
+            let Some(bytes) = zero_views.get(((at >> 32) as usize).wrapping_sub(1)) else {
+                return false;
+            };
+            let offset = (at & 0xffff_ffff) as usize;
+            bytes.get(offset..offset + out.len()).is_some_and(|src| {
+                out.copy_from_slice(src);
+                true
+            })
+        };
+        assert!(!super::same_ends(base(0), base(1), 64 * 1024, read_zero));
+        let zero_digest = crate::texture::digest(&zeroes);
+        assert!(!super::matches_unmapped_held(base(0), 64 * 1024, 64 * 1024, zero_digest, read_zero));
     }
 }
 

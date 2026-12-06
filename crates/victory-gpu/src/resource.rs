@@ -5291,14 +5291,13 @@ fn park_evict_idle_ms(park_blocked: bool, host_idle: Option<u64>) -> Option<u64>
 
 /// Soft byte target for parked PC-memory textures before the background sweep
 /// accelerates to 1 s and lowers mapped parked idle age back to `base_ms`
-/// (`2.5 GiB` when host RAM headroom is tight, `4.0 GiB` otherwise).
-/// Measured across RTX 5070 Ti (32 GB) runs: keeping `parked` in `1.6–3.2 GiB`
-/// avoids both `442`-texture cold thrashing (`233650`, 5 s @ permanent 1 s)
-/// and `9.38 GiB` city-driving runaway with 4 emergency 2.5 s trims (`001107`,
-/// 45 s floor @ 5 s cadence).
+/// (`2.0 GiB` when host RAM headroom is tight, `4.0 GiB` otherwise).
+/// Measured across RTX 5070 Ti (32 GB) 22.5-min city runs: `2.5 GiB` held live
+/// parked bytes steady with 0 `pRef`, and trimming to `2.0 GiB` on tight-RAM
+/// hosts saves ~600 MB of physical working set to avoid 22-min OS trims.
 #[cfg(any(windows, test))]
 pub(crate) fn park_soft_cap(host_low: bool) -> u64 {
-    if host_low { 2560 << 20 } else { 4096 << 20 }
+    if host_low { 2048 << 20 } else { 4096 << 20 }
 }
 
 /// Burst byte target (`soft_cap + 1 GiB`) where background `victory-sweep`
@@ -5351,6 +5350,8 @@ fn mapped_evict_idle_ms(
     if is_parked {
         if parked_bytes.unwrap_or(0) >= park_soft_cap(host_low) {
             base_ms
+        } else if host_low {
+            base_ms.max(20_000)
         } else {
             base_ms.max(30_000)
         }
@@ -12576,16 +12577,16 @@ float4 lit() : SV_Target { return 1.0; }
         // straight back to `base_ms` at/above soft cap so city driving cannot balloon.
         const MB: u64 = 1 << 20;
         const GB: u64 = 1 << 30;
-        assert_eq!(park_soft_cap(true), 2560 * MB);
+        assert_eq!(park_soft_cap(true), 2048 * MB);
         assert_eq!(park_soft_cap(false), 4096 * MB);
-        assert_eq!(park_fast_cap(true), 3584 * MB);
+        assert_eq!(park_fast_cap(true), 3072 * MB);
         assert_eq!(park_fast_cap(false), 5120 * MB);
         assert_eq!(card_filled_bytes(13 * GB, Some(9 * GB)), 4 * GB);
         assert_eq!(card_filled_bytes(4 * GB, Some(9 * GB)), 0);
         assert_eq!(card_filled_bytes(4 * GB, None), 4 * GB);
 
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 30_000);
-        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(2560 * MB), true), 5_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(800 * MB), true), 20_000);
+        assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(2048 * MB), true), 5_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(3 * GB), false), 30_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, false, true, 100 * MB, Some(4 * GB), false), 5_000);
         assert_eq!(mapped_evict_idle_ms(5_000, true, true, true, 500 * MB, Some(500 * MB), false), 5_000);

@@ -1483,7 +1483,7 @@ impl Digest {
     }
 
     #[inline]
-    fn tail_probe(self) -> u32 {
+    pub(crate) fn tail_probe(self) -> u32 {
         (self.1 >> 32) as u32
     }
 }

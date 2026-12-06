@@ -4671,17 +4671,22 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
+        let upload_room = room || (crate::pool::park_on() && crate::pool::park_shared_room());
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
         // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
+        // views whose uploads finished. When `VICTORY_TEX_PARK=1` has shared
+        // room (`upload_room`) and commit is not critical, keep `>12 GiB` 2x
+        // and catch-up 3x pass budgets active so fast city driving does not
+        // starve sharp road mips at a flat 8 ms cap.
         if crate::descriptor::host::due_index()
             && frame_pass
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_cap_ms(cap, vram_budget, upload_room, critical, catchup && upload_room && !critical);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4793,10 +4798,11 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        // A backlog (fast city driving or scene load: >= 512 slots due while
+        // local VRAM or `VICTORY_TEX_PARK=1` shared blocks have room and commit
+        // is not critical) gets three times the bytes and time until it drains;
+        // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        let catchup_active = catchup && on_time >= 512 && upload_room && !critical;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4829,7 +4835,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, upload_room, critical, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
