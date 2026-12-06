@@ -562,7 +562,7 @@ impl Tiled {
         let missing = self.without_locked(&given, named) != 0;
         drop(given);
         if !reclaimed.is_empty() {
-            crate::host::retire(RetiringRuns(reclaimed));
+            crate::host::retire_sync(RetiringRuns(reclaimed));
         }
         (changed, missing)
     }

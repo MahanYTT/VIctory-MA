@@ -9,10 +9,13 @@
 //! what the watch does around a change (the count of changes, the blocks
 //! put aside while one is under way) knows of one change at a time.
 //!
-//! A writer that waits is in the way of readers that meet it, as the global
-//! lock's waiting writer was: a reader that keeps coming back to the same
-//! texture cannot hold a change of its pages off for ever.
+//! Uncontended readers claim a cache-line-aligned per-thread [`ReaderSlot`]
+//! using a Dekker `SeqCst` handshake against `active_writers`, avoiding locking
+//! `Mutex<State>` on the tens of thousands of `title_memory_reading_of` calls
+//! per frame while preserving exact writer-priority and range-disjointness
+//! semantics on contention or nested reads.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// `[start, end)`.
@@ -21,7 +24,37 @@ pub(crate) type Range = (usize, usize);
 /// The whole address space: what a reader or writer that names no range holds.
 pub(crate) const ALL: Range = (0, usize::MAX);
 
+const FAST_SLOTS: usize = 64;
+const FAST_SLOT_TAG: u64 = 1 << 63;
+
+#[repr(align(128))]
+struct ReaderSlot {
+    busy: AtomicBool,
+    start: AtomicUsize,
+    end: AtomicUsize,
+}
+
+impl ReaderSlot {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            start: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn preferred_slot() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed) & (FAST_SLOTS - 1);
+    }
+    SLOT.with(|&i| i)
+}
+
 pub(crate) struct RangeLock {
+    slots: [ReaderSlot; FAST_SLOTS],
+    active_writers: AtomicUsize,
     state: Mutex<State>,
     /// A reader left: only a waiting writer cares.
     writer_cv: Condvar,
@@ -35,7 +68,7 @@ struct State {
     /// The writer's ranges, sorted and apart, from when it asks to when it
     /// is done; empty when there is none.
     writing: Vec<Range>,
-    /// Ranges held by readers, with their tickets.
+    /// Ranges held by slow-path / nested readers, with their tickets.
     reading: Vec<(Range, u64)>,
     next: u64,
     /// Readers currently blocked on `readers_cv`.
@@ -91,6 +124,8 @@ pub(crate) fn range(at: usize, len: usize) -> Range {
 impl RangeLock {
     pub(crate) const fn new() -> Self {
         RangeLock {
+            slots: [const { ReaderSlot::new() }; FAST_SLOTS],
+            active_writers: AtomicUsize::new(0),
             state: Mutex::new(State {
                 writing: Vec::new(),
                 reading: Vec::new(),
@@ -108,10 +143,60 @@ impl RangeLock {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[inline]
+    fn try_fast_slot(&self, r: Range) -> Option<RangeRead<'_>> {
+        if self.active_writers.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let idx = preferred_slot();
+        let slot = &self.slots[idx];
+        if slot
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        slot.start.store(r.0, Ordering::Relaxed);
+        slot.end.store(r.1, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.active_writers.load(Ordering::SeqCst) == 0 {
+            return Some(RangeRead {
+                lock: self,
+                ticket: FAST_SLOT_TAG | idx as u64,
+            });
+        }
+        slot.busy.store(false, Ordering::SeqCst);
+        None
+    }
+
+    fn fast_slots_meet(&self, writing: &[Range]) -> bool {
+        for slot in &self.slots {
+            if slot.busy.load(Ordering::Acquire) {
+                let end = slot.end.load(Ordering::Acquire);
+                let start = slot.start.load(Ordering::Relaxed);
+                let r = if end > start {
+                    (start, end)
+                } else {
+                    // Slot claimed (`busy == true`) just before storing `start`/`end`:
+                    // treat conservatively as `ALL` until published or released.
+                    ALL
+                };
+                if meets_any(writing, r) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Shares `r` (not empty: an empty range is taken as one byte), waiting
     /// while the writer's ranges meet it.
     pub(crate) fn read(&self, r: Range) -> RangeRead<'_> {
         let r = (r.0, r.1.max(r.0.saturating_add(1)));
+        if let Some(fast) = self.try_fast_slot(r) {
+            return fast;
+        }
         let mut s = self.state();
         if meets_any(&s.writing, r) {
             s.waiting_readers += 1;
@@ -126,6 +211,9 @@ impl RangeLock {
     /// [`read`](Self::read) if it needs no waiting.
     pub(crate) fn try_read(&self, r: Range) -> Option<RangeRead<'_>> {
         let r = (r.0, r.1.max(r.0.saturating_add(1)));
+        if let Some(fast) = self.try_fast_slot(r) {
+            return Some(fast);
+        }
         let s = self.state();
         if meets_any(&s.writing, r) {
             return None;
@@ -134,8 +222,8 @@ impl RangeLock {
     }
 
     fn enter(&self, mut s: MutexGuard<'_, State>, r: Range) -> RangeRead<'_> {
-        let ticket = s.next;
-        s.next += 1;
+        let ticket = s.next & !FAST_SLOT_TAG;
+        s.next = s.next.wrapping_add(1) & !FAST_SLOT_TAG;
         s.reading.push((r, ticket));
         RangeRead { lock: self, ticket }
     }
@@ -146,13 +234,18 @@ impl RangeLock {
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.state();
         debug_assert!(s.writing.is_empty());
-        // Reuse `s.writing`'s allocation across write calls on the fast path.
         let mut writing = std::mem::take(&mut s.writing);
         join_into(ranges, &mut writing);
         s.writing = writing;
-        if s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r)) {
+        self.active_writers.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let has_conflict = |s: &State| {
+            self.fast_slots_meet(&s.writing)
+                || s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r))
+        };
+        if has_conflict(&s) {
             s.waiting_writer = true;
-            while s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r)) {
+            while has_conflict(&s) {
                 s = self.writer_cv.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             s.waiting_writer = false;
@@ -164,7 +257,13 @@ impl RangeLock {
     /// Readers holding a range now (for tests and counts).
     #[cfg(test)]
     fn readers(&self) -> usize {
-        self.state().reading.len()
+        let slow = self.state().reading.len();
+        let fast = self
+            .slots
+            .iter()
+            .filter(|slot| slot.busy.load(Ordering::Acquire))
+            .count();
+        fast + slow
     }
 
     #[cfg(test)]
@@ -180,12 +279,30 @@ pub(crate) struct RangeRead<'a> {
 
 impl Drop for RangeRead<'_> {
     fn drop(&mut self) {
+        if self.ticket & FAST_SLOT_TAG != 0 {
+            let idx = (self.ticket & !FAST_SLOT_TAG) as usize;
+            let slot = &self.lock.slots[idx];
+            slot.end.store(0, Ordering::Relaxed);
+            slot.start.store(0, Ordering::Relaxed);
+            slot.busy.store(false, Ordering::SeqCst);
+            if self.lock.active_writers.load(Ordering::SeqCst) != 0 {
+                // Synchronize with `s.waiting_writer` under `self.lock.state()`
+                // so a writer entering `writer_cv.wait` cannot miss the wakeup.
+                let s = self.lock.state();
+                let wake = s.waiting_writer;
+                drop(s);
+                if wake {
+                    self.lock.writer_cv.notify_one();
+                }
+            }
+            return;
+        }
         let mut s = self.lock.state();
-        // Only the waiting writer cares when no conflicting reader remains.
         let wake = if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
             let (r, _) = s.reading.swap_remove(i);
             s.waiting_writer
                 && meets_any(&s.writing, r)
+                && !self.lock.fast_slots_meet(&s.writing)
                 && !s.reading.iter().any(|&(rem, _)| meets_any(&s.writing, rem))
         } else {
             false
@@ -206,6 +323,7 @@ impl Drop for RangeWrite<'_> {
     fn drop(&mut self) {
         let mut s = self.lock.state();
         s.writing.clear();
+        self.lock.active_writers.fetch_sub(1, Ordering::SeqCst);
         let wake = s.waiting_readers > 0;
         drop(s);
         if wake {
@@ -218,8 +336,8 @@ impl Drop for RangeWrite<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -240,6 +358,20 @@ mod tests {
         assert!(!meets_any(&[], ALL));
         assert!(meets_any(&ranges, ALL));
         assert!(!meets_any(&ranges, (usize::MAX, usize::MAX)));
+    }
+
+    #[test]
+    fn fast_slot_and_nested_slow_path_track_readers_cleanly() {
+        let lock = RangeLock::new();
+        let outer = lock.read((10, 20));
+        assert_ne!(outer.ticket & FAST_SLOT_TAG, 0, "uncontended outer read should take fast slot");
+        let inner = lock.read((30, 40));
+        assert_eq!(inner.ticket & FAST_SLOT_TAG, 0, "nested read on same thread falls back to slow list");
+        assert_eq!(lock.readers(), 2);
+        drop(inner);
+        assert_eq!(lock.readers(), 1);
+        drop(outer);
+        assert_eq!(lock.readers(), 0);
     }
 
     #[test]
@@ -330,8 +462,14 @@ mod tests {
         let ready = Arc::new(Barrier::new(8));
         let readers: Vec<_> = (0..6u64)
             .map(|k| {
-                let (lock, pages, stop, during, changing, ready) =
-                    (lock.clone(), pages.clone(), stop.clone(), during.clone(), changing.clone(), ready.clone());
+                let (lock, pages, stop, during, changing, ready) = (
+                    lock.clone(),
+                    pages.clone(),
+                    stop.clone(),
+                    during.clone(),
+                    changing.clone(),
+                    ready.clone(),
+                );
                 std::thread::spawn(move || {
                     ready.wait();
                     let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (k + 1);
@@ -374,7 +512,6 @@ mod tests {
                     let started = Instant::now();
                     let mut changes = 0;
                     while changes < 3000 && started.elapsed() < Duration::from_secs(20) {
-                        // One to three ranges at once, as a group of pages.
                         let ranges: Vec<Range> = (0..1 + next(&mut s) % 3)
                             .map(|_| {
                                 let a = (next(&mut s) as usize) % PAGES;

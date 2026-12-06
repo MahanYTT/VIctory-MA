@@ -100,7 +100,7 @@ fn retire_background_drops_on_worker_thread() {
         }
     }
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
-    super::retire_background(vec![(1, super::Retired::Any(Box::new(DropSignal(signal.clone()))))]);
+    super::bury::dispatch_to_reaper_for_test(0, DropSignal(signal.clone()));
     let (lock, ready) = &*signal;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let (done, _) = ready

@@ -5016,13 +5016,27 @@ fn push_scoped_global(out: &mut Vec<CompactBarrier>, sync_before: u32, sync_afte
 /// is live on the calling thread, returning compact records for replay or
 /// indicating that the call can be skipped or needs a global fallback.
 pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups {
+    thread_local! {
+        static PACK_SCRATCH: std::cell::RefCell<Vec<CompactBarrier>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if count == 0 {
         return PackedGroups::Skip;
     }
     if groups.is_null() || count > 256 {
         return PackedGroups::Global;
     }
-    let mut out = Vec::new();
+    PACK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        pack_barrier_groups_into(count, groups, &mut scratch)
+    })
+}
+
+fn pack_barrier_groups_into(
+    count: u32,
+    groups: *const u8,
+    out: &mut Vec<CompactBarrier>,
+) -> PackedGroups {
     let group_ptr = groups.cast::<TitleBarrierGroup>();
     for g in 0..count as usize {
         // SAFETY: title passed `count` barrier groups (`count <= 256`, non-null).
@@ -5040,7 +5054,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     // SAFETY: title passed `group.num` global barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
                     if global_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
-                        push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                        push_scoped_global(out, b.sync_before, b.sync_after);
                     }
                 }
             }
@@ -5067,11 +5081,11 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     match classify_texture_barrier(b.sync_before, b.sync_after, b.access_before, b.access_after) {
                         TextureBarrierKind::Skip => {}
                         TextureBarrierKind::ScopedGlobal => {
-                            push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                            push_scoped_global(out, b.sync_before, b.sync_after);
                         }
                         TextureBarrierKind::UavOnly => {
                             if b.resource.is_null() {
-                                push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                                push_scoped_global(out, b.sync_before, b.sync_after);
                             } else {
                                 out.push(CompactBarrier {
                                     kind: 1,
@@ -5114,7 +5128,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
     if out.is_empty() {
         PackedGroups::Skip
     } else {
-        PackedGroups::Narrow(out)
+        PackedGroups::Narrow(out.clone())
     }
 }
 

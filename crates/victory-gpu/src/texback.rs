@@ -244,7 +244,7 @@ impl ReadBack {
 impl Drop for ReadBack {
     fn drop(&mut self) {
         if let Some(raw) = self.0.take() {
-            crate::host::retire(RetiredReadBack(Some(raw)));
+            crate::host::retire_sync(RetiredReadBack(Some(raw)));
         }
     }
 }
@@ -1286,9 +1286,44 @@ pub(crate) fn land(back: &Back) {
                         if !tile_subresources(back, data, capacity, tiled) {
                             return None;
                         }
-                        Some(diff_bytes_range(tiled, prev))
+                        let (from, to) = diff_bytes_range(tiled, prev);
+                        if to > from {
+                            if crate::safecopy::on() {
+                                let len = to - from;
+                                let _reading = crate::watch::title_memory_reading_of(at + from, len);
+                                crate::watch::landing(at + from, len);
+                                // SAFETY: `prev[from..to]` and `tiled[from..to]` have identical length;
+                                // `put_changed` stores only changed dwords and catches faults safely.
+                                let ok = unsafe {
+                                    crate::safecopy::put_changed(
+                                        (at + from) as *mut u8,
+                                        &prev[from..to],
+                                        &tiled[from..to],
+                                    )
+                                };
+                                if !ok {
+                                    crate::host::copy_mapped(
+                                        (at + from) as *mut u8,
+                                        tiled[from..].as_ptr(),
+                                        len,
+                                        true,
+                                    );
+                                }
+                            } else {
+                                crate::host::copy_mapped(
+                                    (at + from) as *mut u8,
+                                    tiled[from..].as_ptr(),
+                                    to - from,
+                                    true,
+                                );
+                            }
+                        }
+                        Some((from, to))
                     })
                 } else if tile_subresources(back, data, capacity, tiled) {
+                    if size > 0 {
+                        crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+                    }
                     Some((0, size))
                 } else {
                     None
@@ -1296,9 +1331,6 @@ pub(crate) fn land(back: &Back) {
                 let Some((from, to)) = range else {
                     return false;
                 };
-                if to > from {
-                    crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
-                }
                 if saved != 0 {
                     OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
                 }

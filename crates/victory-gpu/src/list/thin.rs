@@ -998,6 +998,9 @@ impl Recording {
 
     /// Waits until all that was handed over of it by now is translated.
     fn caught_up(&self) {
+        if self.done() {
+            return;
+        }
         let mut inner = held(&self.inner);
         let target = inner.handed;
         inner.waiters += 1;
@@ -1105,10 +1108,14 @@ impl Drop for Recording {
     }
 }
 
+fn should_pool_words_capacity(cap: usize) -> bool {
+    (CHUNK + 256..=16 * CHUNK).contains(&cap)
+}
+
 fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     let mut words = held(&WORDS);
     for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+        if words.len() < 1024 && should_pool_words_capacity(s.capacity()) {
             s.clear();
             words.push(s);
         }
@@ -2926,5 +2933,13 @@ mod tests {
         assert_eq!(slot71, Some(wait_value32_x as *const ()));
         assert_eq!(table(false)[71], wait_value32_x as *const ());
         assert_eq!(table(true)[newer_slot(71)], wait_value32_x as *const ());
+    }
+    #[test]
+    fn words_pool_rejects_undersized_and_oversized_buffers() {
+        assert!(!should_pool_words_capacity(0));
+        assert!(!should_pool_words_capacity(CHUNK));
+        assert!(should_pool_words_capacity(CHUNK + 256));
+        assert!(should_pool_words_capacity(16 * CHUNK));
+        assert!(!should_pool_words_capacity(16 * CHUNK + 1));
     }
 }

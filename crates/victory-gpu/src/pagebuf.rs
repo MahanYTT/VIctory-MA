@@ -792,7 +792,7 @@ fn retire(leaving: Leaving) {
         return;
     }
     STATS[18].fetch_add(leaving.tiles.len() as u64, Ordering::Relaxed);
-    crate::host::retire(leaving);
+    crate::host::retire_sync(leaving);
 }
 
 struct State {

@@ -618,7 +618,8 @@ fn let_go(going: Vec<Memory>) {
     CHURN[2].fetch_add(going.len() as u64, Ordering::Relaxed);
     CHURN[3].fetch_add(going.iter().map(|m| m.size).sum(), Ordering::Relaxed);
     for memory in going {
-        crate::host::retire(memory);
+        let bytes = memory.size as usize;
+        crate::host::retire_bytes(bytes, memory);
     }
 }
 

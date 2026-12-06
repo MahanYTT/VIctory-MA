@@ -93,38 +93,9 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-const RETIRED_SHARDS: usize = 16;
-static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
-    [const { Mutex::new(RetirementQueue::new()) }; RETIRED_SHARDS];
-
-fn retired_shard() -> &'static Mutex<RetirementQueue<Retired>> {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    thread_local! {
-        static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
-    }
-    &RETIRED[INDEX.with(|&i| i)]
-}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A retired `ID3D12Resource`, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-struct SendResource(ID3D12Resource);
-
-/// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-enum Retired {
-    Any(Box<dyn std::any::Any + Send>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(SendResource),
-}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -1246,457 +1217,10 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: Send + 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_shard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
-}
-
-/// [`retire`] for a resource.
-pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_shard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Resource(SendResource(object))));
-}
-
-/// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
-}
-
-/// Drops retired COM/D3D12 objects on a persistent background thread so WDDM
-/// resource destruction never stalls `victory-relay` during flight landings.
-fn retire_background(done: Vec<(u64, Retired)>) {
-    const MAX_PENDING_BATCHES: usize = 64;
-    static STATE: (Mutex<std::collections::VecDeque<Vec<(u64, Retired)>>>, std::sync::Condvar) =
-        (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    let ok = *STARTED.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("victory-bury".into())
-            .spawn(|| {
-                let (lock, ready) = &STATE;
-                loop {
-                    let batch = {
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front()
-                    };
-                    drop(batch);
-                }
-            })
-            .is_ok()
-    });
-    if !ok {
-        drop(done);
-        return;
-    }
-    let (lock, ready) = &STATE;
-    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= MAX_PENDING_BATCHES {
-        drop(q);
-        drop(done);
-        return;
-    }
-    q.push_back(done);
-    ready.notify_one();
-}
-
-struct BuryPool {
-    queue: Mutex<std::collections::VecDeque<Vec<(u64, Retired)>>>,
-    ready: std::sync::Condvar,
-}
-
-fn bury_pool() -> Option<&'static BuryPool> {
-    static POOL: OnceLock<Option<&'static BuryPool>> = OnceLock::new();
-    *POOL.get_or_init(|| {
-        let pool: &'static BuryPool = Box::leak(Box::new(BuryPool {
-            queue: Mutex::new(std::collections::VecDeque::new()),
-            ready: std::sync::Condvar::new(),
-        }));
-        std::thread::Builder::new()
-            .name("victory-bury".into())
-            .spawn(move || {
-                loop {
-                    let batch = {
-                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front()
-                    };
-                    drop(batch);
-                }
-            })
-            .ok()
-            .map(|_| pool)
-    })
-}
-
-/// Producers sample the submission number before locking a shard, so arrival
-/// order can differ from submission order. Keep the prefix drain for ordered
-/// queues, and only scan the whole queue when an inversion has been observed.
-struct RetirementQueue<T> {
-    entries: std::collections::VecDeque<(u64, T)>,
-    ordered: bool,
-}
-
-impl<T> RetirementQueue<T> {
-    const fn new() -> Self {
-        Self { entries: std::collections::VecDeque::new(), ordered: true }
-    }
-
-    fn push_back(&mut self, entry: (u64, T)) {
-        if self.entries.back().is_some_and(|(at, _)| *at > entry.0) {
-            self.ordered = false;
-        }
-        self.entries.push_back(entry);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Move eligible entries to `done` without dropping their objects here.
-    /// Keep arrival order in both groups. Once the remaining queue is ordered
-    /// again, the next drain can use the prefix fast path.
-    fn select_ready(&mut self, finished: u64, done: &mut Vec<(u64, T)>) {
-        if self.ordered {
-            let n = self.entries.iter().take_while(|(at, _)| *at <= finished).count();
-            if n > 0 {
-                done.extend(self.entries.drain(..n));
-            }
-            return;
-        }
-        self.ordered = true;
-        let mut last_kept = None;
-        // Only visit the original entries, not the ones rotated to the back.
-        for _ in 0..self.entries.len() {
-            let Some(entry) = self.entries.pop_front() else { break };
-            if entry.0 <= finished {
-                done.push(entry);
-            } else {
-                if last_kept.is_some_and(|at| at > entry.0) {
-                    self.ordered = false;
-                }
-                last_kept = Some(entry.0);
-                self.entries.push_back(entry);
-            }
-        }
-    }
-}
-
-/// A sample of entries left after selection, not a count of distinct resources
-/// or bytes (`VICTORY_RETIRE_ORDER_DIAG=1`).
-#[derive(Default, Debug, PartialEq, Eq)]
-struct RetirementBacklog {
-    pending: usize,
-    blocked: usize,
-    blocked_shards: usize,
-    oldest_overdue: u64,
-    max_head_wait: u64,
-}
-
-impl RetirementBacklog {
-    fn observe<T>(&mut self, retired: &std::collections::VecDeque<(u64, T)>, finished: u64) {
-        self.pending += retired.len();
-        let Some((head, _)) = retired.front() else { return };
-        let head = *head;
-        if head <= finished {
-            return;
-        }
-        let mut blocked = 0;
-        for (at, _) in retired.iter().skip(1) {
-            if *at <= finished {
-                blocked += 1;
-                self.oldest_overdue = self.oldest_overdue.max(finished - *at);
-            }
-        }
-        if blocked > 0 {
-            self.blocked += blocked;
-            self.blocked_shards += 1;
-            self.max_head_wait = self.max_head_wait.max(head - finished);
-        }
-    }
-}
-
-/// `VICTORY_RETIRE_ORDER_DIAG=1`: sample the first and every 1024th `bury` call
-/// thereafter. No extra traversal when off.
-fn sample_retirement_order() -> bool {
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    crate::asked_for!("VICTORY_RETIRE_ORDER_DIAG")
-        && (CALLS.fetch_add(1, Ordering::Relaxed) & 1023) == 0
-}
-
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]).
-fn bury(finished: u64) {
-    uav_pool::drain_retired_uavs(finished);
-    bury_shards(&RETIRED, finished);
-}
-
-fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
-    const MAX_PENDING_BATCHES: usize = 64;
-    let finished = finished.saturating_sub(bury_lag());
-    let timing = relay_timing().then(Instant::now);
-    let mut done: Vec<(u64, Retired)> = Vec::new();
-    let mut lock_time = timing.map(|_| Duration::ZERO);
-    let mut backlog = sample_retirement_order().then(RetirementBacklog::default);
-    for shard in shards {
-        let asked = timing.map(|_| Instant::now());
-        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(asked), Some(total)) = (asked, lock_time.as_mut()) {
-            *total += asked.elapsed();
-        }
-        retired.select_ready(finished, &mut done);
-        if let Some(backlog) = backlog.as_mut() {
-            backlog.observe(&retired.entries, finished);
-        }
-    }
-    if let Some(backlog) = backlog {
-        tracing::info!(
-            finished,
-            selected = done.len(),
-            pending = backlog.pending,
-            blocked = backlog.blocked,
-            blocked_shards = backlog.blocked_shards,
-            oldest_overdue = backlog.oldest_overdue,
-            max_head_wait = backlog.max_head_wait,
-            "retirement order sample"
-        );
-    }
-    if done.is_empty() && timing.is_none() {
-        return;
-    }
-    if timing.is_none()
-        && let Some(pool) = bury_pool()
-    {
-        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < MAX_PENDING_BATCHES {
-            q.push_back(done);
-            drop(q);
-            pool.ready.notify_one();
-            return;
-        }
-    }
-    let count = done.len();
-    let drained = timing.map(|_| Instant::now());
-    if cfg!(test) || timing.is_some() {
-        drop(done);
-    } else if !done.is_empty() {
-        retire_background(done);
-    }
-    if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
-        let total = start.elapsed();
-        if total >= Duration::from_millis(5) {
-            tracing::info!(
-                finished,
-                objects = count,
-                thread = std::thread::current().name().unwrap_or("unnamed"),
-                total_us = total.as_micros() as u64,
-                lock_us = lock_time.as_micros() as u64,
-                drain_us = drained.duration_since(start).saturating_sub(lock_time).as_micros() as u64,
-                release_us = total.saturating_sub(drained.duration_since(start)).as_micros() as u64,
-                "slow retirement"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod bury_tests {
-    use super::{RETIRED, Retired, RetirementBacklog, RetirementQueue, bury, bury_lag, bury_shards};
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Flag(Arc<AtomicBool>);
-    impl Drop for Flag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn retirement_order_counts_ready_entries_hidden_behind_the_head() {
-        let retired = VecDeque::from([(120, ()), (100, ()), (105, ()), (109, ())]);
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&retired, 110);
-        assert_eq!(backlog, RetirementBacklog {
-            pending: 4, blocked: 3, blocked_shards: 1, oldest_overdue: 10, max_head_wait: 10,
-        });
-        assert_eq!(retired.len(), 4);
-    }
-
-    #[test]
-    fn retirement_order_does_not_count_future_entries_or_empty_shards() {
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&VecDeque::<(u64, ())>::new(), 110);
-        backlog.observe(&VecDeque::from([(111, ()), (120, ()), (115, ())]), 110);
-        assert_eq!(backlog, RetirementBacklog { pending: 3, ..Default::default() });
-    }
-
-    #[test]
-    fn bury_selects_ready_entries_behind_future_head() {
-        let lag = bury_lag();
-        let first = lag.checked_add(110).expect("test retirement threshold overflow");
-        let last = lag.checked_add(120).expect("test cleanup threshold overflow");
-        let mut retired = RetirementQueue::new();
-        for at in [90, 120, 100, 105, 110] {
-            retired.push_back((at, Retired::Any(Box::new(()))));
-        }
-        let shards = [Mutex::new(retired)];
-        bury_shards(&shards, first);
-        let remaining: Vec<u64> = shards[0]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .iter()
-            .map(|(at, _)| *at)
-            .collect();
-        bury_shards(&shards, last);
-        assert_eq!(remaining, vec![120], "only the future entry should remain queued");
-        assert_eq!(shards[0].lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
-    }
-
-    #[test]
-    fn retirement_queue_ordered_prefix_and_equal_threshold() {
-        let mut retired = RetirementQueue::new();
-        let mut done = Vec::new();
-        retired.select_ready(0, &mut done);
-        for entry in [(100, 'a'), (110, 'b'), (110, 'c'), (120, 'd')] {
-            retired.push_back(entry);
-        }
-        assert!(retired.ordered);
-        retired.select_ready(99, &mut done);
-        assert!(done.is_empty());
-        retired.select_ready(110, &mut done);
-        assert_eq!(done, vec![(100, 'a'), (110, 'b'), (110, 'c')]);
-        assert_eq!(retired.entries, VecDeque::from([(120, 'd')]));
-        assert!(retired.ordered);
-    }
-
-    #[test]
-    fn retirement_queue_preserves_order_and_recovers_fast_path() {
-        let mut retired = RetirementQueue::new();
-        for entry in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
-            retired.push_back(entry);
-        }
-        let mut done = Vec::new();
-        assert!(!retired.ordered);
-        retired.select_ready(99, &mut done);
-        assert!(done.is_empty());
-        assert!(!retired.ordered);
-        retired.select_ready(110, &mut done);
-        assert_eq!(done, vec![(100, 'b'), (110, 'd'), (110, 'f')]);
-        assert_eq!(retired.entries, VecDeque::from([(120, 'a'), (140, 'c'), (130, 'e')]));
-        assert!(!retired.ordered);
-        retired.select_ready(130, &mut done);
-        assert_eq!(done, vec![(100, 'b'), (110, 'd'), (110, 'f'), (120, 'a'), (130, 'e')]);
-        assert!(retired.ordered);
-        retired.push_back((139, 'g'));
-        assert!(!retired.ordered);
-        retired.select_ready(140, &mut done);
-        assert_eq!(&done[5..], &[(140, 'c'), (139, 'g')]);
-        assert!(retired.entries.is_empty());
-        assert!(retired.ordered);
-    }
-
-    #[test]
-    fn retirement_queue_moves_objects_without_dropping_them() {
-        let ready = Arc::new(AtomicBool::new(false));
-        let future = Arc::new(AtomicBool::new(false));
-        let mut retired = RetirementQueue::new();
-        retired.push_back((2, Flag(future.clone())));
-        retired.push_back((1, Flag(ready.clone())));
-        let mut done = Vec::new();
-        retired.select_ready(1, &mut done);
-        assert_eq!(done.len(), 1);
-        assert_eq!(retired.len(), 1);
-        assert!(!ready.load(Ordering::Acquire));
-        assert!(!future.load(Ordering::Acquire));
-        drop(done);
-        assert!(ready.load(Ordering::Acquire));
-        assert!(!future.load(Ordering::Acquire));
-        drop(retired);
-        assert!(future.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn retirement_queue_matches_partition_for_small_sequences() {
-        for code in 0usize..4usize.pow(5) {
-            let mut retired = RetirementQueue::new();
-            let mut expected = Vec::new();
-            for i in 0..5 {
-                let at = ((code >> (2 * i)) & 3) as u64;
-                retired.push_back((at, i));
-                expected.push((at, i));
-            }
-            for finished in 0..4 {
-                let (ready, waiting): (Vec<_>, Vec<_>) = expected
-                    .into_iter()
-                    .partition(|(at, _)| *at <= finished);
-                let mut done = Vec::new();
-                retired.select_ready(finished, &mut done);
-                assert_eq!(done, ready);
-                assert!(retired.entries.iter().eq(waiting.iter()));
-                assert_eq!(retired.ordered, waiting.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-                expected = waiting;
-            }
-        }
-    }
-
-    #[test]
-    fn bury_drops_retired_objects_asynchronously() {
-        let dropped = Arc::new(AtomicBool::new(false));
-        RETIRED[0]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((0, Retired::Any(Box::new(Flag(dropped.clone())))));
-        bury(bury_lag());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !dropped.load(Ordering::Acquire) {
-            assert!(std::time::Instant::now() < deadline, "retired object was not dropped by bury");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-}
-
-/// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+mod bury;
+mod refresh_spans;
+pub(crate) use bury::{retire, retire_bytes, retire_resource, retire_sync};
+use bury::{RETIREMENTS, bury, bury_lag};
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -2166,8 +1690,60 @@ fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
     system.saturating_sub(headroom).max(2048 << 20).min(system)
 }
 
+/// Normalizes DXGI `LOCAL` / `NON_LOCAL` video memory budgets on UMA APUs:
+/// - Discrete GPUs (`!is_uma`): returned unchanged.
+/// - Small-carveout UMA (`is_uma && own_budget < 6 GiB && shared_budget > own_budget`):
+///   combines carveout + shared GPU aperture into `own` so residency does not
+///   thrash against a 512 MiB-4 GiB BIOS carveout when unified RAM has 16+ GiB.
+/// - Single-segment unified UMA (`is_uma && shared_budget == 0 && own_budget > 0`):
+///   mirrors `own` into `shared` so `pool::pc_shared_has_room` bounds L0 parked
+///   heaps at 85% of unified memory instead of treating `0` as unbounded.
+fn normalize_uma_video_memory(
+    is_uma: bool,
+    own_budget: u64,
+    own_used: u64,
+    shared_budget: u64,
+    shared_used: u64,
+) -> [u64; 4] {
+    if !is_uma {
+        return [own_budget, own_used, shared_budget, shared_used];
+    }
+    if shared_budget == 0 && own_budget > 0 {
+        return [own_budget, own_used, own_budget, own_used];
+    }
+    if own_budget < (6u64 << 30) && shared_budget > own_budget {
+        return [
+            own_budget.saturating_add(shared_budget),
+            own_used.saturating_add(shared_used),
+            shared_budget,
+            shared_used,
+        ];
+    }
+    [own_budget, own_used, shared_budget, shared_used]
+}
+
 #[cfg(test)]
 mod planned_budget_tests {
+    #[test]
+    fn normalize_uma_video_memory_handles_discrete_carveout_and_single_segment_apus() {
+        let mb = |n: u64| n << 20;
+        // Discrete GPU untouched even with small VRAM.
+        assert_eq!(
+            super::normalize_uma_video_memory(false, mb(4096), mb(2000), mb(16384), mb(500)),
+            [mb(4096), mb(2000), mb(16384), mb(500)]
+        );
+        // Small 512 MiB BIOS carveout APU combines LOCAL + NON_LOCAL for GPU budget.
+        assert_eq!(
+            super::normalize_uma_video_memory(true, mb(512), mb(480), mb(15872), mb(3000)),
+            [mb(16384), mb(3480), mb(15872), mb(3000)]
+        );
+        // Single-segment unified UMA mirrors LOCAL budget/usage into shared so parked L0 heaps stay bounded.
+        assert_eq!(
+            super::normalize_uma_video_memory(true, mb(49152), mb(12000), 0, 0),
+            [mb(49152), mb(12000), mb(49152), mb(12000)]
+        );
+    }
+
     use super::planned_budget;
     const MB: u64 = 1 << 20;
 
@@ -4156,7 +3732,7 @@ impl Drop for BudgetFree {
 
 impl Drop for BudgetSlot {
     fn drop(&mut self) {
-        retire(BudgetFree(self.slab, self.offset));
+        retire_sync(BudgetFree(self.slab, self.offset));
     }
 }
 
@@ -7249,28 +6825,18 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 }
 
 fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Only index copies that have pending writes. A frame has 20,000
-    // refreshes of some 4,500 copies. No flight starts writing while we scan;
-    // if the last writer lands, `stale_of` finds no writes left to resolve.
-    let mut places: ByCopy<usize> = ByCopy::default();
+    let mut table = refresh_spans::CopySpanTable::default();
     for list in runs {
         for step in &list.deferred().copies {
             let Step::Refresh(shadow, address, len) = step else { continue };
             if !shadow.writes_pending() {
                 continue;
             }
-            let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                spans.push((shadow.clone(), *address, *address + *len));
-                spans.len() - 1
-            });
-            let s = &mut spans[*place];
-            (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+            table.add(shadow, *address, *address + *len);
         }
     }
+    let mut spans = Vec::new();
+    table.drain_into(&mut spans);
     spans
 }
 
@@ -8783,21 +8349,29 @@ fn read_backs(list: &HostList) {
     }
     for (buffer, at, shape) in &list.deferred().backs {
         let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
+        if row == 0 || rows == 0 || depth == 0 {
+            continue;
+        }
         let stride = row.next_multiple_of(256);
         let needed = (rows * depth - 1) * stride + row;
         if needed > buffer.capacity() as usize {
             continue;
         }
+        let dst_span = (depth - 1)
+            .saturating_mul(slice_pitch)
+            .saturating_add((rows - 1).saturating_mul(pitch))
+            .saturating_add(row);
+        let _reading = crate::watch::title_memory_reading_of(*at, dst_span);
+        crate::watch::landing(*at, dst_span);
         let from = buffer.data();
-        // SAFETY: a persistently mapped read-back buffer of ours, written by
-        // the list that has run; the title's destination holds every row
-        // (checked when the copy was recorded).
+        // SAFETY: `from` is our persistently mapped readback buffer of capacity `>= needed`;
+        // `write_mapped` safely writes guest memory (opening guards and skipping unmapped pages).
         unsafe {
             for slice in 0..depth {
                 for line in 0..rows {
                     let source = from.add((slice * rows + line) * stride);
-                    let destination = (*at as *mut u8).add(slice * slice_pitch + line * pitch);
-                    std::ptr::copy_nonoverlapping(source, destination, row);
+                    let destination = (*at as *mut u8).wrapping_add(slice * slice_pitch + line * pitch);
+                    write_mapped(destination, source, row);
                 }
             }
             // The walls trace: what the title is handed (one row of at
@@ -11405,10 +10979,8 @@ impl Host {
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
-            ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-            let first_ranges = ranges.clone();
+            batch.fill_asked_ahead_ranges();
+            let first_ranges = batch.ranges.clone();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(first_ranges);
             ahead.part(0);
@@ -11575,9 +11147,7 @@ impl Host {
         if crate::watch::once() {
             if asked_first.is_none() || own.is_some() {
                 batch.copy_spans(runs);
-                let Batch { spans, ranges, .. } = &mut batch;
-                ranges.clear();
-                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                batch.fill_asked_ahead_ranges();
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
@@ -12752,6 +12322,22 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        if left_open && self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            self._alive.used();
+            FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
+            if self.meter.load(Ordering::Relaxed) == u32::MAX {
+                self.meter.store(
+                    crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(),
+                    Ordering::Relaxed,
+                );
+            }
+            self.open.store(true, Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+            return;
+        }
         self.changed_something();
         self.changed_bindings();
         self.holding.store(false, Ordering::Relaxed);
@@ -14978,11 +14564,10 @@ mod wide_refresh_tests {
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// Where each copy (by address) is in `refreshes`: the list that makes
-    /// the heap's buffers ready adds some 4,100 copies, and searching them
-    /// for every refresh of a submission was tens of millions of
-    /// comparisons a frame.
-    index: ByCopy<usize>,
+    /// Disjoint refresh intervals queued since the last flush.
+    refresh_table: refresh_spans::CopySpanTable,
+    /// Disjoint refresh intervals across the submission's `Step::Refresh` list.
+    span_table: refresh_spans::CopySpanTable,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -15582,7 +15167,8 @@ impl Batch {
     fn give_back(mut self) {
         self.flush_copy();
         self.refreshes.clear();
-        self.index.clear();
+        self.refresh_table.clear();
+        self.span_table.clear();
         self.textures.clear();
         self.due.clear();
         self.placed.clear();
@@ -15623,7 +15209,7 @@ impl Batch {
                 self.ahead_snap.clear();
             }
             self.kept_snap = true;
-            if self.refreshes.is_empty() {
+            if self.refreshes.is_empty() && self.refresh_table.is_empty() {
                 self.all_filtered = true;
             }
         } else {
@@ -15666,7 +15252,7 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
-        // (Most come several times on end.)
+        self.span_table.clear();
         let mut last = (0, 0);
         for list in runs {
             for step in &list.deferred().copies {
@@ -15674,6 +15260,7 @@ impl Batch {
                     continue;
                 };
                 let (from, to) = (*address, *address + *len);
+                self.span_table.add(shadow, from, to);
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let at = if last.0 == key && key != 0 {
                     last.1
@@ -15694,15 +15281,38 @@ impl Batch {
         }
     }
 
+    fn fill_asked_ahead_ranges(&mut self) {
+        self.ranges.clear();
+        for (shadow, intervals) in self.span_table.iter_entries() {
+            if shadow.asked_ahead() {
+                self.ranges.extend(intervals.iter());
+            }
+        }
+    }
+
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
-    /// order they first come, with the span of all their refreshes.
+    /// order they first come, with their disjoint refresh intervals.
     fn guarded_ranges(&self) -> Vec<(usize, usize)> {
-        self.spans.iter().filter(|s| s.0.guarded_copy()).map(|s| (s.1, s.2)).collect()
+        let mut out = Vec::new();
+        for (shadow, intervals) in self.span_table.iter_entries() {
+            if shadow.guarded_copy() {
+                out.extend(intervals.iter());
+            }
+        }
+        out
     }
 
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+        let mut candidates = Vec::new();
+        for (shadow, intervals) in self.span_table.iter_entries() {
+            if shadow.writes_pending() {
+                for (from, to) in intervals.iter() {
+                    candidates.push((shadow.clone(), from, to));
+                }
+            }
+        }
+        stale_of(candidates)
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
@@ -15724,43 +15334,30 @@ impl Batch {
         } else {
             self.all_filtered = false;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
-                let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
-            }
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
-            }
-        }
+        self.refresh_table.add(shadow, address, end);
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
-    /// refresh is done, the others stay pending.
+    /// disjoint refresh intervals are done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         self.clean.remove(key);
-        // From here on it is refreshed around what the shaders write. (What
-        // is in front of all the steps was, up to here.)
         if !self.front {
             self.ahead.remove(key);
         }
-        if self.refreshes.is_empty() {
+        if self.refresh_table.is_empty() {
             return;
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some((shadow, intervals)) = self.refresh_table.remove(shadow) else {
             return;
         };
-        let (shadow, from, to) = self.refreshes.swap_remove(at);
-        // The last entry took its place.
-        if let Some(moved) = self.refreshes.get(at) {
-            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
-        }
         let started = std::time::Instant::now();
         let prefiltered = self.all_filtered && self.kept_snap && crate::watch::is_kept();
-        if prefiltered || !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
+        let light = crate::watch::light();
+        for (from, to) in intervals.iter() {
+            if prefiltered || !(light && shadow.nothing_new(from, to - from)) {
+                Self::update(&shadow, from, to);
+            }
         }
         let ns = started.elapsed().as_nanos() as u64;
         SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -15893,7 +15490,7 @@ impl Batch {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             if crate::watch::light() && kept {
                 self.kept_snap = true;
-                if self.refreshes.is_empty() {
+                if self.refreshes.is_empty() && self.refresh_table.is_empty() {
                     self.all_filtered = true;
                 }
             }
@@ -16044,7 +15641,7 @@ impl Batch {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             if crate::watch::light() && !crate::shadow::new_batch() && crate::watch::is_kept() {
                 self.kept_snap = true;
-                if self.refreshes.is_empty() {
+                if self.refreshes.is_empty() && self.refresh_table.is_empty() {
                     self.all_filtered = true;
                 }
             }
@@ -16172,7 +15769,7 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
-        self.index.clear();
+        self.refresh_table.drain_into(&mut self.refreshes);
         let skipped = std::mem::take(&mut self.noop_skipped);
         if self.refreshes.is_empty() {
             self.all_filtered = self.kept_snap;
@@ -20359,6 +19956,24 @@ impl Host {
         Some((String::from_utf16_lossy(&desc.Description[..n]), desc.Flags & 2 != 0))
     }
 
+    fn is_uma(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: writes `arch` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
+                    .is_ok()
+            };
+            ok && arch.UMA.as_bool()
+        })
+    }
+
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -20372,6 +19987,15 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        let [own_budget, own_used, shared_budget, shared_used] = normalize_uma_video_memory(
+            self.is_uma(),
+            own.Budget,
+            own.CurrentUsage,
+            shared.Budget,
+            shared.CurrentUsage,
+        );
+        (own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage) =
+            (own_budget, own_used, shared_budget, shared_used);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
