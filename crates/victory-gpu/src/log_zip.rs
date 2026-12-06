@@ -150,6 +150,31 @@ fn hide_profile(text: &[u8], profile: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Decodes UTF-16 bytes (`word` selects LE vs BE) into UTF-8, replacing unpaired
+/// surrogates and any odd trailing byte with `U+FFFD`.
+fn decode_utf16_bytes(bytes: &[u8], word: fn([u8; 2]) -> u16) -> Vec<u8> {
+    let words = bytes.chunks_exact(2).map(|c| word([c[0], c[1]]));
+    let mut text: String = char::decode_utf16(words)
+        .map(|c| c.unwrap_or('\u{FFFD}'))
+        .collect();
+    if !bytes.len().is_multiple_of(2) {
+        text.push('\u{FFFD}');
+    }
+    text.into_bytes()
+}
+
+/// Normalizes BOM-prefixed logs (PowerShell UTF-16 LE/BE redirects or UTF-8 BOM)
+/// into UTF-8 bytes before line slicing and [`hide_profile`] redaction, while
+/// leaving BOM-less UTF-8 logs byte-for-byte untouched.
+fn decode_log_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => decode_utf16_bytes(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => decode_utf16_bytes(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+        _ => bytes,
+    }
+}
+
 /// Writes `files` (from [`pick`]) into a new zip in `reports`, named `name`, the user's
 /// folder `profile` hidden in the copies ([`hide_profile`]; the files on disk stay as they
 /// are). A file over `most` bytes goes in as its last `tail` bytes, from the next line on,
@@ -164,16 +189,33 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
         let mut data = if size > most {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(path)?;
-            file.seek(SeekFrom::Start(size.saturating_sub(tail)))?;
+            let mut head = [0u8; 3];
+            let head_n = file.read(&mut head)?;
+            let utf16_word: Option<fn([u8; 2]) -> u16> = match &head[..head_n] {
+                [0xFF, 0xFE, ..] => Some(u16::from_le_bytes),
+                [0xFE, 0xFF, ..] => Some(u16::from_be_bytes),
+                _ => None,
+            };
+            let mut start = size.saturating_sub(tail);
+            if utf16_word.is_some() {
+                start = start.max(2);
+                if !(start - 2).is_multiple_of(2) {
+                    start = (start + 1).min(size);
+                }
+            }
+            file.seek(SeekFrom::Start(start))?;
             let mut cut = Vec::new();
-            file.take(tail).read_to_end(&mut cut)?;
+            file.take(size.saturating_sub(start)).read_to_end(&mut cut)?;
+            if let Some(word) = utf16_word {
+                cut = decode_utf16_bytes(&cut, word);
+            }
             // Start on a whole line.
             let from = cut.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
             cut.drain(..from);
             notes.push_str(&format!("{inside}: {} MB, over the {} MB a report zip takes whole; only its last {} MB is here, from a whole line when it has one\r\n", size >> 20, most >> 20, tail >> 20));
             cut
         } else {
-            std::fs::read(path)?
+            decode_log_bytes(std::fs::read(path)?)
         };
         if let Some(less) = profile.and_then(|p| hide_profile(&data, p)) {
             data = less;
@@ -361,5 +403,43 @@ mod tests {
         for word in toolish {
             assert!(!name.to_ascii_lowercase().contains(word), "{name} has {word}");
         }
+    }
+
+    #[test]
+    fn utf16_and_bom_logs_are_decoded_and_profile_redacted() {
+        assert_eq!(
+            decode_log_bytes(vec![0xFF, 0xFE, b'o', 0, b'k', 0, b'!']),
+            "ok\u{FFFD}".as_bytes()
+        );
+        assert_eq!(
+            decode_log_bytes(vec![0xFF, 0xFE, 0x00, 0xD8, b'a', 0]),
+            "\u{FFFD}a".as_bytes()
+        );
+        assert_eq!(
+            decode_log_bytes(b"\xEF\xBB\xBFkey = 1".to_vec()),
+            b"key = 1"
+        );
+
+        let dir = folder("utf16");
+        let profile = r"C:\Users\Sam";
+        let plain = format!("INFO start {profile}\\victory\\victory.exe\r\nINFO crash at Users\\Sam\\saves\r\n");
+        let utf16_le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(plain.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let utf16_be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain(plain.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        let title = dir.join("data").join("0123ABCD");
+        put(&dir.join("logs/victory-play-1.log"), &utf16_le, 0);
+        put(&title.join("crashes.log"), &utf16_be, 0);
+        let files = pick(&dir, std::slice::from_ref(&title), None);
+        let (zip, _) = write(&files, &dir.join("reports"), "t.zip", (0, 0), Some(profile), MOST, TAIL).unwrap();
+        let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
+        let expected = b"INFO start %USERPROFILE%\\victory\\victory.exe\r\nINFO crash at Users\\%USERNAME%\\saves\r\n";
+        assert_eq!(back[0].1, expected);
+        assert_eq!(back[1].1, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

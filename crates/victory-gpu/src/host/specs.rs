@@ -12,13 +12,16 @@ fn smbios_tables() -> Option<Vec<u8>> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
     // SAFETY: a size query, then a buffer of that size.
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
-    if size < 8 {
+    if !(8..=4 * 1024 * 1024).contains(&size) {
         return None;
     }
     let mut data = vec![0u8; size as usize];
     // SAFETY: `data` has `size` writable bytes for `GetSystemFirmwareTable`.
     let got = unsafe { GetSystemFirmwareTable(RSMB, 0, data.as_mut_ptr(), size) };
-    data.truncate(got.min(size) as usize);
+    if got < 8 || got > size {
+        return None;
+    }
+    data.truncate(got as usize);
     Some(data)
 }
 
@@ -54,7 +57,10 @@ fn sticks(tables: &[u8]) -> Vec<Stick> {
         while end + 1 < tables.len() && !(tables[end] == 0 && tables[end + 1] == 0) {
             end += 1;
         }
-        let strings = &tables[at + length..end.min(tables.len())];
+        if end + 1 >= tables.len() || tables[end] != 0 || tables[end + 1] != 0 {
+            break;
+        }
+        let strings = &tables[at + length..end];
         let s = &tables[at..at + length];
         if kind == 17 {
             let size = word(s, 0x0C);
@@ -254,6 +260,18 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0], stick(DDR5, DIMM, 4800, 4800, "F5-6000J3038F16G"));
         assert_eq!(slow_sticks(&found), Some((4800, 6000)));
+
+        // Truncated Type 17 missing its double-NUL string terminator is ignored cleanly.
+        let mut truncated = vec![0u8; 0x5C];
+        truncated[0] = 17;
+        truncated[1] = 0x5C;
+        truncated[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        truncated[0x0E] = DIMM;
+        truncated[0x12] = DDR5;
+        truncated[0x15..0x17].copy_from_slice(&4800u16.to_le_bytes());
+        truncated[0x1A] = 1;
+        truncated.extend_from_slice(b"F5-6000J3038F16G");
+        assert!(sticks(&truncated).is_empty());
     }
 
     #[test]

@@ -533,6 +533,18 @@ impl State {
     }
 }
 
+/// Maximum fence-wait and schedule-shift budget for [`pacer_loop`]'s anchor.
+///
+/// [`after_present`] queues `Shown::Kept` at `interval * each / (each + 1)` after
+/// the title's present, and [`pacer_loop`] adds the anchor shift to every waiting
+/// entry. Capping the shift at `interval / (each + 1)` minus a small margin keeps
+/// `Kept` strictly ahead of the next title present across 2x, 3x, and 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
 fn pacer_loop() {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -541,7 +553,10 @@ fn pacer_loop() {
         {
             let made = st.completed() >= fence_val;
             let took = since.elapsed();
-            let most = st.interval / 4;
+            let each = (st.waiting.len() as u32)
+                .max(ACTIVE_PER.load(Relaxed).saturating_sub(1))
+                .max(1);
+            let most = anchor_wait_cap(st.interval, each);
             if made || took >= most {
                 st.anchor = None;
                 let shift = took.min(most);
@@ -981,5 +996,24 @@ mod tests {
         assert_eq!(Backend::Mvfg.max_total_x(), 4);
         assert_eq!(Backend::Ditto.max_total_x(), 2);
         assert_eq!(Backend::None.max_total_x(), 1);
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present_across_multipliers() {
+        // 2x at 30 fps (33.33 ms): slot = 16.66 ms, cap = 15.66 ms (> quarter-interval 8.33 ms).
+        let cap_2x = anchor_wait_cap(Duration::from_micros(33_333), 1);
+        assert_eq!(cap_2x, Duration::from_micros(15_666));
+
+        for &interval_us in &[16_667u64, 33_333, 50_000, 100_000] {
+            let interval = Duration::from_micros(interval_us);
+            for each in 1..=3 {
+                let kept_offset = (interval / (each + 1)) * each;
+                let cap = anchor_wait_cap(interval, each);
+                assert!(
+                    kept_offset + cap < interval,
+                    "interval={interval:?} each={each}: kept={kept_offset:?} + cap={cap:?} >= {interval:?}"
+                );
+            }
+        }
     }
 }

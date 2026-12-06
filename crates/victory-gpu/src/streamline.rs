@@ -2067,7 +2067,7 @@ mod follow_rules {
     pub(super) const PROBE_AFTER: u32 = 3;
     pub(super) const BACKOFF: u32 = 10;
     pub(super) const KEEP: f64 = 0.03;
-    pub(super) const FASTEST_US: u32 = 16_667;
+    pub(super) const FASTEST_US: u32 = 8_333;
     pub(super) const SLOWEST_US: u32 = 100_000;
     /// Mean per-frame `slReflexSleep` time above which Reflex is actively holding
     /// the title thread back (proving spare GPU/CPU budget; never back off).
@@ -5649,6 +5649,12 @@ mod card_tests {
         f.next(42_000);
         assert_eq!(f.limit, 44_520);
         assert_eq!(f.hold, BACKOFF);
+
+        // High-refresh base cadence clamps at 120 FPS (8_333 us) rather than 60 FPS.
+        let mut fast = Follow::new();
+        fast.next(7_000);
+        assert_eq!(fast.limit, FASTEST_US);
+        assert_eq!(FASTEST_US, 8_333);
     }
 
     #[test]

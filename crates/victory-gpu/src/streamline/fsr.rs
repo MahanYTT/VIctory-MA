@@ -611,22 +611,42 @@ pub(crate) fn swap_chain(
                 None
             }
             Some(_) if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM => {
-                tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
-                return None;
+                tracing::warn!(
+                    format = desc.Format.0,
+                    "FSR 4 frame generation: only the SDR RGBA8 swap-chain format is supported; falling back to FSR 3 frame generation"
+                );
+                None
             }
             selected => selected,
         }
     } else {
         None
     };
-    if let Some(proxy) = super::fsr_present_factory(factory) {
-        if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, ml) {
-            tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
-            return Some(chain);
+    let proxy = super::fsr_present_factory(factory);
+    let try_chain = |chosen_ml: Option<MlProviders>| -> Option<IDXGISwapChain3> {
+        if let Some(proxy) = &proxy {
+            if let Some(chain) = make_swap_chain(ffx, proxy, queue, hwnd, desc, chosen_ml) {
+                tracing::info!(
+                    "{} frame generation: the display swap chain was created through Streamline's DXGI factory",
+                    gen_label(chosen_ml.is_some())
+                );
+                return Some(chain);
+            }
+            tracing::warn!(
+                "{} frame generation: Streamline's DXGI factory was refused; retrying with the native factory",
+                gen_label(chosen_ml.is_some())
+            );
         }
-        tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
-    }
-    let chain = make_swap_chain(ffx, factory, queue, hwnd, desc, ml);
+        make_swap_chain(ffx, factory, queue, hwnd, desc, chosen_ml)
+    };
+    let chain = match try_chain(ml) {
+        Some(chain) => Some(chain),
+        None if ml.is_some() => {
+            tracing::warn!("FSR 4 frame generation: ML swap chain failed; falling back to FSR 3 frame generation");
+            try_chain(None)
+        }
+        None => None,
+    };
     if chain.is_none() {
         tracing::warn!("FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
     }
@@ -928,13 +948,23 @@ pub(crate) fn before_present(
         if let Some(inputs) = &fresh
             && live.missing_camera.observe(inputs.pose.is_some())
         {
-            tracing::warn!("FSR 4 frame generation: no matching velocity-pass camera; using ordinary presents");
-        }
-        fresh = fresh.filter(|inputs| inputs.pose.is_some());
-        if fresh.is_none() {
-            camera::clear();
-            live.reset_history = true;
-            live.first_present_count = None;
+            tracing::warn!("FSR 4 frame generation: no matching velocity-pass camera; falling back to FSR 3 frame generation");
+            if live.framegen.is_some() {
+                crate::host::settle_now(crate::host::WHY_SYNC);
+                if !retire(ffx, live) {
+                    return;
+                }
+            }
+            live.ml = None;
+            live.refused = None;
+            ML_ACTIVE.store(false, Release);
+        } else {
+            fresh = fresh.filter(|inputs| inputs.pose.is_some());
+            if fresh.is_none() {
+                camera::clear();
+                live.reset_history = true;
+                live.first_present_count = None;
+            }
         }
     }
     // The context, made at the first upscaling (its sizes are the title's)
@@ -962,7 +992,14 @@ pub(crate) fn before_present(
             );
         }
         if live.framegen.is_none() && live.refused != Some((size, render)) {
-            match create_context(ffx, device, size, render, (format, hudless_format), flags, live.ml) {
+            let mut created = create_context(ffx, device, size, render, (format, hudless_format), flags, live.ml);
+            if created.is_none() && live.ml.is_some() {
+                tracing::warn!("FSR 4 frame generation: ML generator context failed; falling back to FSR 3 frame generation");
+                live.ml = None;
+                ML_ACTIVE.store(false, Release);
+                created = create_context(ffx, device, size, render, (format, hudless_format), flags, None);
+            }
+            match created {
                 Some(context) => {
                     tracing::info!(
                         display = ?size,
