@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Slot ensure/resize entry point at +0xbc0380: 15-byte prologue signature
 /// (no RIP-relative instructions).
+#[cfg(windows)]
 const SLOT_ENSURE: usize = 0xbc_0380;
+#[cfg(windows)]
 const SLOT_ENSURE_PROLOGUE: [u8; 15] = [
     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x41, 0x8b, 0x68, 0x04, 0x4c, 0x89, 0xc7,
 ];
@@ -37,9 +39,12 @@ const LOCK_FN: usize = 0x4b40;
 const UNLOCK_FN: usize = 0x4d9_dab0;
 
 /// Sentinel comparison inside `is_free_node` at +0xad52db (`je` -> `jbe`).
+#[cfg(windows)]
 const IS_FREE_NODE_HEAD_A_AT: usize = 0xad_52db;
+#[cfg(any(windows, test))]
 const IS_FREE_NODE_HEAD_A_BYTES: [u8; 9] =
     [0x66, 0x39, 0x0d, 0x4e, 0x9d, 0x5b, 0x08, 0x74, 0x0a];
+#[cfg(any(windows, test))]
 const IS_FREE_NODE_HEAD_A_FIXED: [u8; 9] =
     [0x66, 0x39, 0x0d, 0x4e, 0x9d, 0x5b, 0x08, 0x76, 0x0a];
 
@@ -70,6 +75,7 @@ unsafe extern "system" fn wrapped_slot_ensure(this: usize, size: u32, slot: usiz
     }
 }
 
+#[cfg(any(windows, test))]
 fn jump_bytes(to: usize) -> [u8; 14] {
     let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     j[6..].copy_from_slice(&(to as u64).to_le_bytes());

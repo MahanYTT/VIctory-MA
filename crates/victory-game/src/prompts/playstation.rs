@@ -757,15 +757,18 @@ pub(crate) fn playstation(
             let redraw = redraw(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::info!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
+            #[cfg(windows)]
+            {
+                let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
+                tracing::info!(
+                    icon = number,
+                    ?redraw,
+                    shapes = shapes.len(),
+                    back = ?colour(shapes.first()),
+                    front = ?colour(shapes.last()),
+                    "prompts: PlayStation icon"
+                );
+            }
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
         .flatten()

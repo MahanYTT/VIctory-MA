@@ -1098,6 +1098,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_hle::modules::gameinput::stop_rumble();
     println!("title exited with {code}");
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();

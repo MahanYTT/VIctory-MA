@@ -317,6 +317,21 @@ extern "system" fn view_finish_hook(vis: usize) -> u64 {
     unsafe { without_unheld(vis, original) }
 }
 
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "C" fn audio_output_mode(regs: *mut victory_loader::callhook::Regs) {
+    // SAFETY: `callhook` passes its saved volatile register frame on stack.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        eprintln!(
+            "audio: the title found no usable playback output and runs without sound until the device changes or restarts"
+        );
+    } else if !on && was {
+        println!("audio: the title acquired a playback output again");
+    }
+}
+
 /// Installs all checked pre-launch title hooks for `build` mapped at `base`.
 /// Call once before any title code executes.
 ///
@@ -389,6 +404,45 @@ pub unsafe fn install(build: Option<&KnownBuild>, base: usize, size: usize) {
             }
             Err(why) => {
                 eprintln!("view finish    hang guard left off: {why}");
+            }
+        }
+    }
+
+    // 3. Audio mix early-return unlock guard (prevents frame-82 +0x4dcbc9d hang
+    // when the host has no active playback device; opt out with `=0`).
+    let audio_guard_on = std::env::var_os("VICTORY_AUDIO_MIX_GUARD").is_none_or(|v| v != "0");
+    if audio_guard_on
+        && let Some(am) = build.audio_mix_unlock
+        && am.rva + am.bytes.len() <= size
+        && am.tail + am.tail_len <= size
+    {
+        if am.no_output.rva + am.no_output.entry.len() <= size {
+            // SAFETY: image matches build BLAKE3 and no title thread runs yet;
+            // `hook_entry` verifies `entry` before installing the trampoline.
+            if let Err(why) = unsafe {
+                victory_loader::callhook::hook_entry(
+                    base + am.no_output.rva,
+                    am.no_output.entry,
+                    audio_output_mode,
+                )
+            } {
+                eprintln!("audio mix      output mode watch left off: {why}");
+            }
+        }
+        // SAFETY: bounds checked against `size` above on the mapped image.
+        let tail = unsafe { std::slice::from_raw_parts((base + am.tail) as *const u8, am.tail_len) };
+        if blake3::hash(tail).to_hex().as_str() != am.tail_blake3 {
+            eprintln!("audio mix      lock guard left off: unexpected unlocking exit at +{:#x}", am.tail);
+        } else if let Some(patched) = am.patched() {
+            // SAFETY: verified target epilogue BLAKE3 and `patch_bytes` verifies
+            // `am.bytes` at `base + am.rva` before rewriting the 6-byte `je rel32`.
+            match unsafe { victory_loader::callhook::patch_bytes(base + am.rva, &am.bytes, &patched) } {
+                Ok(()) => {
+                    println!("audio mix      no-output stream lock guard active (VICTORY_AUDIO_MIX_GUARD=0 disables)");
+                }
+                Err(why) => {
+                    eprintln!("audio mix      lock guard left off: {why}");
+                }
             }
         }
     }

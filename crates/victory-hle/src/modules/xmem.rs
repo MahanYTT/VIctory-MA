@@ -547,43 +547,94 @@ pub fn reserve_title_spare() {
 /// refusal.
 static LOW_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
+/// Candidate fallback sizes (MiB) tried for [`LOW_SPARE`] so RX 9070 XT / AMD
+/// or ASLR-fragmented `< 4 GiB` spaces still keep a `>= 256 MiB` cushion when
+/// a full 512 MiB block does not fit (`gamingwithhomie/larp` 151d91f).
+fn low_spare_candidates_mb(asked_mb: usize) -> [usize; 3] {
+    if asked_mb == 0 {
+        return [0, 0, 0];
+    }
+    [
+        asked_mb,
+        if asked_mb > 384 { 384 } else { 0 },
+        if asked_mb > 256 { 256 } else { 0 },
+    ]
+}
+
 /// Reserves [`LOW_SPARE`]; called by [`reserve_title_spare`].
 fn reserve_low_spare() {
-    let mb = std::env::var("VICTORY_LOW_SPARE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(512);
+    let mb = std::env::var("VICTORY_LOW_SPARE_MB")
+        .ok()
+        .or_else(|| std::env::var("VICTORY_LOW_WINDOW_MB").ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512);
     if mb == 0 {
         return;
     }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: 0x1_0000 as *mut c_void,
         HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
+        Alignment: 2 << 20,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // SAFETY: a fresh reservation; the parameter points at `requirements`,
-    // which outlives the call.
-    let at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), mb << 20, MEM_RESERVE | 0x10_0000, PAGE_NOACCESS, &mut parameter, 1) };
-    if at.is_null() {
-        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
-        return;
-    }
-    *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
-    tracing::info!(mb, at = format_args!("{at:p}"), "address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
-}
-
-/// Gives [`TITLE_SPARE`] and [`LOW_SPARE`] back: whether there was one.
-fn release_title_spare() -> bool {
-    let mut freed = false;
-    for spare in [&TITLE_SPARE, &LOW_SPARE] {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        if *spare != 0 {
-            // SAFETY: our own reservation, nothing in it.
-            freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
-            *spare = 0;
+    for candidate_mb in low_spare_candidates_mb(mb) {
+        if candidate_mb == 0 {
+            continue;
+        }
+        for top_down in [0x10_0000u32, 0u32] {
+            // SAFETY: a fresh virtual-only reservation; `parameter` points at
+            // `requirements`, which outlives the call.
+            let at = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    candidate_mb << 20,
+                    MEM_RESERVE | top_down,
+                    PAGE_NOACCESS,
+                    &mut parameter,
+                    1,
+                )
+            };
+            if !at.is_null() {
+                *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+                tracing::info!(
+                    mb = candidate_mb,
+                    at = format_args!("{at:p}"),
+                    "address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)"
+                );
+                return;
+            }
         }
     }
-    freed
+    tracing::warn!(
+        mb,
+        error = %std::io::Error::last_os_error(),
+        "no address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)"
+    );
+}
+
+fn release_one_spare(spare: &std::sync::Mutex<usize>) -> bool {
+    let mut guard = spare.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == 0 {
+        return false;
+    }
+    // SAFETY: our own virtual-only reservation, nothing mapped inside it.
+    let ok = unsafe { VirtualFree(*guard as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *guard = 0;
+    ok
+}
+
+/// Gives back only the spare matching the window (`LOW_SPARE` below 4 GiB,
+/// `TITLE_SPARE` above 4 GiB) so an above-4GiB refusal never destroys the
+/// `< 4 GiB` 32-bit descriptor-heap cushion before the title asks for it.
+fn release_spare_for_window(highest: usize) -> bool {
+    if highest <= u32::MAX as usize {
+        release_one_spare(&LOW_SPARE)
+    } else {
+        release_one_spare(&TITLE_SPARE)
+    }
 }
 
 /// The largest free run of addresses in [`lowest`, `highest`], and how many
@@ -1029,7 +1080,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
-        let spare = release_title_spare();
+        let spare = release_spare_for_window(highest);
         if spare {
             at = allocate(kind);
         }
@@ -5164,9 +5215,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if is_placeholder_op && in_private_heap(address as usize, size) {
         return 1;
     }
-    // Splitting and joining placeholders changes nothing they show.
-    if !is_placeholder_op {
-        victory_gpu::title_memory_freed(address as usize, size);
+    // Splitting and joining placeholders changes nothing they show. Pass
+    // `region_size` (non-zero on `MEM_RELEASE` with `size == 0`) so GPU
+    // shadows and HWRT acceleration structures covering the region are retired.
+    if !is_placeholder_op && region_size > 0 {
+        victory_gpu::title_memory_freed(address as usize, region_size);
     }
     let ok = if is_release && region_size > 0 {
         let (_changing, mut physical) = remapping_and_views(&[(address as usize, region_size)]);
@@ -7801,5 +7854,14 @@ mod abi {
         let tail = WorkingSetTail::with_peak(5 << 30);
         assert_eq!(tail.title_used_peak, 5 << 30);
         assert_eq!(tail.direct_storage_used, 0);
+    }
+
+    #[test]
+    fn low_spare_candidates_cascade_cleanly() {
+        assert_eq!(low_spare_candidates_mb(512), [512, 384, 256]);
+        assert_eq!(low_spare_candidates_mb(400), [400, 384, 256]);
+        assert_eq!(low_spare_candidates_mb(300), [300, 0, 256]);
+        assert_eq!(low_spare_candidates_mb(192), [192, 0, 0]);
+        assert_eq!(low_spare_candidates_mb(0), [0, 0, 0]);
     }
 }

@@ -2139,15 +2139,15 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the file and the destination (`gamingwithhomie/larp` af51f8f,
+/// GPL-3.0-or-later). Plain file reads bounce through an owned scratch
+/// buffer, physical page sources gather into one, and `ZLIB | BCPACK`
+/// holds the inflated intermediate stream alongside the compressed source.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file_or_paged = request.options & MEMORY_SOURCE == 0 || request.options & PAGE_SOURCE != 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file_or_paged) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: unsubmitted commands are discarded, while already-submitted
@@ -2784,6 +2784,9 @@ extern "system" fn cancel_with_tag(this: QueueRef, mask: u64, value: u64) {
             .pending_decompression_requests
             .saturating_sub(cancelled_decompression);
         if !removed_reads.is_empty() {
+            if std::mem::take(&mut lanes.starved) || lanes.lanes.values().any(|l| !l.reads.is_empty()) {
+                scheduler.work.notify_all();
+            }
             scheduler.finished.notify_all();
         }
     }
@@ -2964,8 +2967,26 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         if swizzle != SWIZZLE_NONE && !size.is_multiple_of(swizzle_tile_size(swizzle)) {
             return Err(fail(E_INVALIDARG, "unaligned swizzle size"));
         }
+        // Bounce plain file reads through `Scratch` before touching title
+        // pages (`af51f8f`): kernel `ReadFile` does not enter our VEH page
+        // guard if a concurrent GPU sweep re-protects a block mid-I/O, and
+        // unreading title memory across blocking disk I/O avoids `&mut [u8]`
+        // aliasing with GPU upload readers. `read_into` keeps `GUEST_WIN32_READS`
+        // semantics intact.
+        let bounce = if options & MEMORY_SOURCE == 0 {
+            let mut data = Scratch::reused(size);
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            landed();
+            Some(data)
+        } else {
+            None
+        };
         return into_destination(request, size, |out| {
-            read_into(request, out)?;
+            if let Some(data) = &bounce {
+                out[..size].copy_from_slice(&data[..size]);
+            } else {
+                read_into(request, out)?;
+            }
             if swizzle != SWIZZLE_NONE {
                 unswizzle_in_place(swizzle, &mut out[..size])?;
             }
@@ -3516,12 +3537,14 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
-        // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            victory_gpu::stream_memory_written(request.destination as usize, len, false);
-        } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
+        if filled.is_ok() {
+            // Again now that the bytes are there: a texture looked at in between
+            // was uploaded without them (`xmem::pages_written`).
+            if super::xmem::stream_notice() {
+                victory_gpu::stream_memory_written(request.destination as usize, len, false);
+            } else {
+                victory_gpu::title_memory_written(request.destination as usize, len, false);
+            }
         }
         return filled;
     }
@@ -4544,6 +4567,20 @@ mod tests {
             "raw guest destination must never use native memcpy");
         assert!(GUEST_WIN32_READS.load(Ordering::Relaxed) > guest_reads);
         assert!(files.native.get().is_none(), "raw guest read must not initialize native bridge");
+        // Verify staging_bytes charges plain file bounce, physical page source, and ZLIB+BCPACK intermediate.
+        let mut base_req = r;
+        base_req.source_size = 8 << 20;
+        base_req.intermediate_size = 24 << 20;
+        base_req.options = 0;
+        assert_eq!(staging_bytes(&base_req), 8 << 20);
+        base_req.options = MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&base_req), 0);
+        base_req.options = MEMORY_SOURCE | PAGE_SOURCE;
+        assert_eq!(staging_bytes(&base_req), 8 << 20);
+        base_req.options = ZLIB | 2;
+        assert_eq!(staging_bytes(&base_req), 32 << 20);
+        base_req.options = MEMORY_SOURCE | ZLIB | 2;
+        assert_eq!(staging_bytes(&base_req), 24 << 20);
         let mut inflated = vec![0u8; plain.len()];
         let r = request(ZLIB, inflated.as_mut_ptr().cast(), inflated.len(), source,
             plain.len() as u64, packed.len());

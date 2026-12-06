@@ -21,13 +21,16 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::{MAX_FRAMES, locate, unwind_copy};
 
-/// The most of a stack copied for a walk ([rames_of]), and the zeros after.
+/// The most of a stack copied for a walk (`frames_of`), the guard prefix
+/// before `buf_lo`, and the zeroed slack after `len`.
+const COPY_GUARD_PREFIX: usize = 256;
 const COPY_BYTES: usize = 512 << 10;
 const COPY_SLACK: usize = 64 << 10;
 
 thread_local! {
     /// A walking thread's copy of the stack it walks, made before any suspend.
-    static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
+    static COPY: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(vec![0; COPY_GUARD_PREFIX + COPY_BYTES + COPY_SLACK]);
 }
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
@@ -190,6 +193,8 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let _ = (low, high);
     let copied = COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
+        copy[..COPY_GUARD_PREFIX].fill(0);
+        let body = &mut copy[COPY_GUARD_PREFIX..];
         let mut got = None;
         // SAFETY: reads and resumes the thread suspended above; nothing until
         // the resume allocates or takes a lock the thread could hold.
@@ -200,14 +205,14 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
                 let mut read = 0usize;
                 let ok = rsp >= low
                     && want > 0
-                    && ReadProcessMemory(GetCurrentProcess(), rsp as *const c_void, copy.as_mut_ptr().cast(), want, &mut read) != 0;
+                    && ReadProcessMemory(GetCurrentProcess(), rsp as *const c_void, body.as_mut_ptr().cast(), want, &mut read) != 0;
                 got = Some(if ok { want } else { read });
             }
             ResumeThread(thread);
         }
         if let Some(len) = got {
-            copy[len..].fill(0);
-            unwind_copy(context.0, &copy, len, &mut frames);
+            body[len..].fill(0);
+            unwind_copy(context.0, body, len, &mut frames);
         }
         got.is_some()
     });

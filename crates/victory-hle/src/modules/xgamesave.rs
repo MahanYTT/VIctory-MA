@@ -242,6 +242,18 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Verify the manifest belongs to this container folder before pruning
+        // older versions (`gamingwithhomie/larp` 4a13f4b, GPL-3.0-or-later):
+        // otherwise a foreign/copied manifest at `v{number}` would delete the
+        // slot's real older saves before `current_named` filters it out.
+        let expected = container_dir(Path::new(""), &name);
+        if !dir
+            .file_name()
+            .zip(expected.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
         // Older versions go as far as they can. The newest readable one is
         // the container whatever is left below it, and a file another
         // program holds without letting it be deleted fails the removal:
@@ -1918,6 +1930,28 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// A newer version directory holding another slot's manifest must not
+    /// prune valid older versions of this slot (`4a13f4b`).
+    #[test]
+    fn foreign_newer_manifest_does_not_retire_valid_older_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("good save"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        commit(&slot, 4, "OtherSlot", "foreign", &[("a", Source::Data(b"wrong"))]).unwrap();
+        assert_eq!(
+            state(root),
+            Some(("one".into(), vec![("a".into(), "good save".into())]))
+        );
+        assert!(slot.join("v1").is_dir());
+        assert_eq!(update(root, "five", &[("a", Some("next save"))]), S_OK);
+        assert!(slot.join("v5").is_dir());
+        assert_eq!(
+            state(root),
+            Some(("five".into(), vec![("a".into(), "next save".into())]))
+        );
     }
 }
 

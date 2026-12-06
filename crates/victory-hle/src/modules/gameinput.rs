@@ -81,7 +81,7 @@ mod menu_pad;
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
-pub(crate) fn stop_rumble() {
+pub fn stop_rumble() {
     #[cfg(windows)]
     if playstation::stop_rumble() {
         // Their readers send it with their next report.
@@ -493,10 +493,16 @@ fn fallback_with_bindings(
             .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
     };
     let driving = seat == VehicleSeat::Driver;
+    let driving_reserved = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x20 | 0xA0..=0xA3);
+    let space_held = keys.iter().any(|k| k.virtual_key == 0x20);
     if only_bindings && let Some((bound_buttons, bound_axes)) = profile {
-        let buttons = bound_buttons
+        let mut buttons = bound_buttons
             .iter()
+            .filter(|&&(vk, _)| !(driving && driving_reserved(vk)))
             .fold(0u32, |all, &(vk, bit)| if bound_held(vk) { all | bit } else { all });
+        if driving && space_held {
+            buttons |= A;
+        }
         let axis = |idx: usize| -> f32 {
             if bound_axes[idx].iter().copied().any(bound_held) {
                 1.0
@@ -538,14 +544,21 @@ fn fallback_with_bindings(
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
+            !(driving && driving_reserved(vk)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flat_map(|b| b.iter()).fold(buttons, |all, &(vk, bit)| {
-        // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
-        // by their virtual key.
-        if bound_held(vk) { all | bit } else { all }
-    });
+    let mut buttons = bound
+        .iter()
+        .flat_map(|b| b.iter())
+        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)))
+        .fold(buttons, |all, &(vk, bit)| {
+            // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
+            // by their virtual key.
+            if bound_held(vk) { all | bit } else { all }
+        });
+    if driving && space_held {
+        buttons |= A;
+    }
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
@@ -3011,13 +3024,14 @@ fn overlay_mouse_mapping(
 ) -> (u32, f32, f32) {
     let mmb_btn = if mmb { RIGHT_STICK } else { 0 };
     if seat == VehicleSeat::Driver {
+        // Do not map RMB to LEFT_SHOULDER while driving (`gamingwithhomie/larp`
+        // eca5641): holding LB opens the radial weapon wheel, which sets
+        // `wheel_active = true`, immediately dropping LB and strobing the wheel
+        // open/closed every frame. Bound weapon-wheel keys (`Tab`) handle LB cleanly.
         if wheel_active {
             (mmb_btn, 0.0, 0.0)
         } else {
             let mut buttons = mmb_btn;
-            if rmb {
-                buttons |= LEFT_SHOULDER;
-            }
             if lmb {
                 buttons |= RIGHT_SHOULDER;
             }
@@ -5709,11 +5723,22 @@ mod tests {
         assert_eq!(driver_pitch.left_y, 1.0);
         assert_eq!(driver_pitch.buttons, 0); // LShift/RShift -> L3 & RCtrl -> R3 suppressed
 
-        // Driver mouse buttons when wheel closed: RMB -> LB, LMB -> RB, MMB -> R3.
+        // Driver mouse buttons when wheel closed: LMB -> RB, MMB -> R3, RMB never strobes LB.
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::Driver, false, true, true, true),
-            (LEFT_SHOULDER | RIGHT_SHOULDER | RIGHT_STICK, 0.0, 0.0)
+            (RIGHT_SHOULDER | RIGHT_STICK, 0.0, 0.0)
         );
+        // Space while driving presses A handbrake even when Space is bound to X on foot.
+        let bound_space_x = [(0x20u8, X)];
+        let empty_axes: [Vec<u8>; 6] = Default::default();
+        let driver_space = fallback_with_bindings(
+            &[key(0x20)],
+            VehicleSeat::Driver,
+            Some((&bound_space_x, &empty_axes)),
+            false,
+        );
+        assert_eq!(driver_space.buttons & A, A);
+        assert_eq!(driver_space.buttons & X, 0);
         // Driver mouse buttons when wheel open: LB/RB and LT/RT stay unmapped.
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::Driver, true, true, true, false),

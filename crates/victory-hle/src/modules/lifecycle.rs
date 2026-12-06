@@ -445,6 +445,25 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
+/// Detaches Windows IME from `hwnd` (`VICTORY_IME_DETACH=0` disables;
+/// `gamingwithhomie/larp` 24699cf, GPL-3.0-or-later) so CJK input methods
+/// (MS Pinyin, Sogou, MS IME) never steal WASD/Shift keys on systems where
+/// `en-US` (`0x0409`) is not installed.
+fn detach_ime(hwnd: HWND) {
+    if !enabled("VICTORY_IME_DETACH") || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window on this thread; passing null HIMC with
+    // flags=0 detaches the IME context from `hwnd` only.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
 fn english_input() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
     if !enabled("VICTORY_IME_ENGLISH") {
@@ -745,6 +764,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            detach_ime(hwnd);
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
@@ -828,6 +848,7 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+        detach_ime(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {

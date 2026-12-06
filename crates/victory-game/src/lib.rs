@@ -40,6 +40,10 @@ pub struct KnownBuild {
     /// (`VICTORY_VIEW_FINISH_GUARD=0` disables), preventing infinite instance-map
     /// hash probes after the chapter 1 binoculars scene.
     pub view_finish: Option<ViewFinish>,
+    /// Checked early-return jump target for the title's audio output mix when
+    /// running without an active playback stream (`VICTORY_AUDIO_MIX_GUARD=0`
+    /// disables; `gamingwithhomie/larp` 1822959, GPL-3.0-or-later).
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
 }
 
 /// Entry signature of a title function detoured before execution begins.
@@ -48,6 +52,32 @@ pub struct FunctionHook {
     pub rva: usize,
     pub entry: &'static [u8],
     pub rip_relative: &'static [usize],
+}
+
+/// Audio mix early-return lock-release guard (`gamingwithhomie/larp` 1822959,
+/// GPL-3.0-or-later). When host playback initialization fails and the title
+/// runs without an output stream, `rva` jumps past the stream-manager unlock
+/// and deadlocks the audio thread (~frame 82 at `+0x4DC_BC9D`); retargeting
+/// that `je rel32` to the function's own unlocking exit `tail` releases the
+/// lock cleanly.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    pub tail: usize,
+    pub tail_len: usize,
+    pub tail_blake3: &'static str,
+    pub no_output: FunctionHook,
+}
+
+impl AudioMixUnlock {
+    /// Returns the 6-byte `je rel32` branching from `self.rva` to `self.tail`.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
 }
 
 /// Native first-person camera selector hook (`gamingwithhomie/larp` PR #86,
@@ -325,6 +355,18 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         pool_stride_at: 8,
         pool_generations_at: 0x28,
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        tail: 0x526_7C7F,
+        tail_len: 30,
+        tail_blake3: "85528d2e9e29f4a3a54230e519a240971cf3060023fc5d688a5a6d3bbe95d79f",
+        no_output: FunctionHook {
+            rva: 0x5A6_5430,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and
@@ -479,5 +521,26 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_mix_early_return_retargets_to_unlocking_exit() {
+        for build in KNOWN_BUILDS {
+            let Some(p) = build.audio_mix_unlock else { continue };
+            assert_eq!(p.tail_blake3.len(), 64);
+            assert!(p.tail_blake3.bytes().all(|b| b.is_ascii_hexdigit()));
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84]);
+            assert!(next + old > p.tail as i64);
+            let new = p.patched().expect("unlocking exit within rel32 reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let retail = identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|b| b.audio_mix_unlock)
+            .expect("retail audio_mix_unlock");
+        assert_eq!(retail.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
     }
 }

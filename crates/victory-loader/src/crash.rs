@@ -867,6 +867,7 @@ pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &m
                 break;
             }
             let frame_register = byte[0] & 0x0F;
+            let frame_offset = usize::from(byte[0] >> 4) * 16;
             if frame_register != 0 {
                 let value = match frame_register {
                     1 => context.Rcx,
@@ -886,7 +887,7 @@ pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &m
                     15 => context.R15,
                     _ => context.Rax,
                 } as usize;
-                if value < low || value >= high {
+                if !establisher_in_bounds(value, frame_offset, low, high) {
                     break;
                 }
             }
@@ -950,16 +951,28 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
-            // SAFETY: as in `unwind_into`.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
+            // SAFETY: `entry` was returned by `RtlLookupFunctionEntry` for `image`;
+            // read byte 3 (`FrameRegister` | `FrameOffset << 4`) via `read_memory`
+            // because `unwind_copy` runs after `ResumeThread` and a module could unmap.
+            let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress };
+            let Some(frame_reg_addr) = image
+                .checked_add(u64::from(unwind_rva))
+                .and_then(|info| info.checked_add(3))
+            else {
+                break;
             };
+            let mut byte = [0u8; 1];
+            if !read_memory(frame_reg_addr, &mut byte) {
+                break;
+            }
+            let frame_register = byte[0] & 0x0F;
+            let frame_offset = usize::from(byte[0] >> 4) * 16;
             if frame_register != 0 {
                 let register = match frame_register {
                     1 => &mut context.Rcx,
                     2 => &mut context.Rdx,
                     3 => &mut context.Rbx,
+                    4 => &mut context.Rsp,
                     5 => &mut context.Rbp,
                     6 => &mut context.Rsi,
                     7 => &mut context.Rdi,
@@ -975,7 +988,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                 };
                 *register = moved(*register);
                 let at = *register as usize;
-                if at < buf_lo || at >= buf_hi {
+                if !establisher_in_bounds(at, frame_offset, buf_lo, buf_hi) {
                     break;
                 }
             }
@@ -1002,6 +1015,15 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Checks that `RtlVirtualUnwind`'s establisher frame (`reg - frame_offset`)
+/// and at least two saved 64-bit slots lie inside `[lo, hi]`.
+fn establisher_in_bounds(reg: usize, frame_offset: usize, lo: usize, hi: usize) -> bool {
+    let Some(establisher) = reg.checked_sub(frame_offset) else {
+        return false;
+    };
+    establisher >= lo && establisher.checked_add(16).is_some_and(|end| end <= hi)
 }
 
 /// `module+rva`, or the bare address.
@@ -1821,5 +1843,17 @@ mod tests {
             assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn establisher_bounds_reject_frame_offset_underflow_and_top_edge() {
+        let (lo, hi) = (0x10_0000usize, 0x18_0000usize);
+        // FrameOffset = 8 (128 bytes): RBP = lo + 16 would read at lo - 112 (underflow).
+        assert!(!super::establisher_in_bounds(lo + 16, 128, lo, hi));
+        assert!(super::establisher_in_bounds(lo + 128, 128, lo, hi));
+        // Top of buffer must hold at least 16 bytes for saved frame/return slot.
+        assert!(!super::establisher_in_bounds(hi - 8, 0, lo, hi));
+        assert!(super::establisher_in_bounds(hi - 16, 0, lo, hi));
+        assert!(!super::establisher_in_bounds(64, 128, 0, hi));
     }
 }
