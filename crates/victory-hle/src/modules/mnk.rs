@@ -1,6 +1,6 @@
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, DOWN, ExtraBindings, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VIEW, X, Y, flight_pad,
 };
 use std::sync::atomic::{
     AtomicU32,
@@ -163,13 +163,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ExtraBindings {
-    pub walk: Vec<u8>,
-    pub horn: Vec<u8>,
-    pub radio: Vec<u8>,
-    pub headlights: Vec<u8>,
-}
+use victory_gpu::input::binding_key as key;
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
@@ -178,69 +172,6 @@ struct Bindings {
     sensitivity: f32,
 }
 
-fn key(name: &str) -> Option<u8> {
-    let name = name.trim().to_ascii_uppercase();
-    if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
-        return Some(name.as_bytes()[0]);
-    }
-    if let Some(hex) = name.strip_prefix("0X") {
-        return u8::from_str_radix(hex, 16)
-            .ok()
-            .filter(|v| *v > 0 && *v < 255);
-    }
-    if let Some(fnum) = name.strip_prefix('F').and_then(|s| s.parse::<u8>().ok()).filter(|&n| (1..=12).contains(&n)) {
-        return Some(0x70 + fnum - 1);
-    }
-    if let Some(num) = name.strip_prefix("NUM").or_else(|| name.strip_prefix("NUMPAD")).and_then(|s| s.parse::<u8>().ok()).filter(|&n| n <= 9) {
-        return Some(0x60 + num);
-    }
-    Some(match name.as_str() {
-        "MOUSE1" | "LMB" => 1,
-        "MOUSE2" | "RMB" => 2,
-        "MOUSE3" | "MMB" => 4,
-        "MOUSE4" | "XBUTTON1" => 5,
-        "MOUSE5" | "XBUTTON2" => 6,
-        "WHEELUP" => WHEEL_UP,
-        "WHEELDOWN" => WHEEL_DOWN,
-        "BACKSPACE" | "BACK" => 8,
-        "TAB" => 9,
-        "ENTER" | "RETURN" => 13,
-        "SHIFT" => 16,
-        "LSHIFT" | "LEFTSHIFT" | "LEFT_SHIFT" => 0xA0,
-        "RSHIFT" | "RIGHTSHIFT" | "RIGHT_SHIFT" => 0xA1,
-        "CTRL" | "CONTROL" => 17,
-        "LCTRL" | "LEFTCTRL" | "LEFT_CTRL" => 0xA2,
-        "RCTRL" | "RIGHTCTRL" | "RIGHT_CTRL" => 0xA3,
-        "ALT" => 18,
-        "LALT" | "LEFTALT" | "LEFT_ALT" => 0xA4,
-        "RALT" | "RIGHTALT" | "RIGHT_ALT" => 0xA5,
-        "CAPSLOCK" | "CAPS" => 20,
-        "ESC" | "ESCAPE" => 27,
-        "SPACE" | "SPACEBAR" => 32,
-        "PAGEUP" | "PGUP" => 33,
-        "PAGEDOWN" | "PGDN" => 34,
-        "END" => 35,
-        "HOME" => 36,
-        "LEFT" | "ARROW_LEFT" => 37,
-        "UP" | "ARROW_UP" => 38,
-        "RIGHT" | "ARROW_RIGHT" => 39,
-        "DOWN" | "ARROW_DOWN" => 40,
-        "INSERT" | "INS" => 45,
-        "DELETE" | "DEL" => 46,
-        "MINUS" | "-" => 0xBD,
-        "EQUALS" | "PLUS" | "=" => 0xBB,
-        "COMMA" | "," => 0xBC,
-        "PERIOD" | "DOT" | "." => 0xBE,
-        "SLASH" | "/" => 0xBF,
-        "SEMICOLON" | ";" => 0xBA,
-        "LBRACKET" | "[" => 0xDB,
-        "RBRACKET" | "]" => 0xDD,
-        "BACKSLASH" | "\\" => 0xDC,
-        "GRAVE" | "TILDE" | "`" => 0xC0,
-        "QUOTE" | "'" => 0xDE,
-        _ => return None,
-    })
-}
 
 pub(crate) fn decode_ini_bytes(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
@@ -293,6 +224,14 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let lower = out.to_ascii_lowercase();
+        if let Some(i) = victory_gpu::input::FLIGHT_BINDINGS.iter().position(|name| name.eq_ignore_ascii_case(out)) {
+            b.extra.flight[i].extend(keys);
+            continue;
+        }
+        if let Some(i) = victory_gpu::input::DRAG_BINDINGS.iter().position(|name| name.eq_ignore_ascii_case(out)) {
+            b.extra.drag[i].extend(keys);
+            continue;
+        }
         match lower.as_str() {
             "walk" => {
                 b.extra.walk.extend(keys);
@@ -424,6 +363,31 @@ pub(crate) fn extra_profile() -> Option<ExtraBindings> {
     config().map(|b| b.extra.clone())
 }
 
+pub(super) fn drag_stick(stick: &mut [f32; 2], held: bool, delta: [i32; 2]) -> [f32; 2] {
+    if !held {
+        *stick = [0.0; 2];
+        return *stick;
+    }
+    for (position, movement) in stick.iter_mut().zip(delta) {
+        *position += movement as f32 / 400.0;
+    }
+    let length = stick[0].hypot(stick[1]);
+    if length > 1.0 {
+        *stick = stick.map(|axis| axis / length);
+    }
+    if length <= 0.02 {
+        [0.0; 2]
+    } else {
+        stick.map(|axis| axis * ((0.24 + 0.76 * length.min(1.0)) / length.min(1.0)))
+    }
+}
+
+pub(crate) fn drag_held(held: impl Fn(u8) -> bool) -> [bool; 2] {
+    config().map_or([false; 2], |b| {
+        std::array::from_fn(|i| b.extra.drag[i].iter().copied().any(&held))
+    })
+}
+
 pub(crate) fn enabled() -> bool {
     config().is_some()
 }
@@ -436,6 +400,7 @@ struct Mouse {
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
+    drag: [[f32; 2]; 2],
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
@@ -522,7 +487,7 @@ impl Mouse {
         }
     }
 }
-pub(super) fn sample() -> Option<PadState> {
+pub(super) fn sample(pilot: bool) -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
     // F1 open or window being dragged/resized: leave the cursor free.
@@ -553,6 +518,11 @@ pub(super) fn sample() -> Option<PadState> {
     let elapsed = m
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
+    let drag = b.extra.drag.each_ref().map(|binds| binds.iter().any(|&vk| {
+        // SAFETY: plain key-state query for an explicitly bound virtual key.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }));
+    let mut drag_delta = [0; 2];
     if elapsed >= Duration::from_millis(8) {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered {
@@ -561,7 +531,8 @@ pub(super) fn sample() -> Option<PadState> {
             [0, 0]
         };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        drag_delta = [delta[0], delta[1].saturating_neg()];
+        m.update_look(if drag[0] || drag[1] { [0, 0] } else { delta }, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
     static START: OnceLock<Instant> = OnceLock::new();
@@ -581,15 +552,17 @@ pub(super) fn sample() -> Option<PadState> {
             if is_mouse_button(vk) { down || latched(vk) } else { down }
         }
     };
+    let flight_key = |vk| pilot && b.extra.flight.iter().flatten().any(|&key| key == vk);
+    let ordinary = |vk| !flight_key(vk) && held(vk);
     let axes = b
         .axes
         .each_ref()
-        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
-    Some(PadState {
+        .map(|keys| u8::from(keys.iter().copied().any(ordinary)) as f32);
+    let mut pad = PadState {
         buttons: b
             .buttons
             .iter()
-            .filter(|(vk, _)| held(*vk))
+            .filter(|(vk, _)| ordinary(*vk))
             .fold(0, |v, (_, bit)| v | bit),
         left_trigger: axes[0],
         right_trigger: axes[1],
@@ -597,7 +570,21 @@ pub(super) fn sample() -> Option<PadState> {
         left_y: axes[5] - axes[4],
         right_x: m.stick[0],
         right_y: m.stick[1],
-    })
+    };
+    if pilot {
+        pad = flight_pad(pad, &b.extra.flight, held);
+    }
+    let left = drag_stick(&mut m.drag[0], drag[0], drag_delta);
+    let right = drag_stick(&mut m.drag[1], drag[1], drag_delta);
+    if drag[0] {
+        [pad.left_x, pad.left_y] = left;
+    }
+    if drag[1] {
+        [pad.right_x, pad.right_y] = right;
+    } else if drag[0] {
+        [pad.right_x, pad.right_y] = [0.0; 2];
+    }
+    Some(pad)
 }
 
 #[cfg(test)]

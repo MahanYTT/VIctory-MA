@@ -19,6 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::font::{Canvas, Rgb, blend_rgb, bpp, glyph, theme};
 use super::{Host, HostList, transition};
 
+mod share;
+
 const ROWS: usize = 20;
 const COLUMNS: u32 = 60;
 const PRELOAD: usize = 0;
@@ -31,6 +33,8 @@ const CLOSE: usize = 6;
 const SAVE_QUIT: usize = 7;
 const SAVE_RESTART: usize = 8;
 const SAVE_NEXT: usize = 9;
+const EXPORT_SETTINGS: usize = 10;
+const IMPORT_SETTINGS: usize = 11;
 const IMPORT_NAME: usize = 56;
 const SCENE_DRAWS: u64 = 100;
 const UPLOADS: usize = 4;
@@ -1075,7 +1079,7 @@ const ABOUT_SAVE_QUIT: [&str; 3] = [
     "",
 ];
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 12] = [
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
@@ -1086,6 +1090,8 @@ const ACTIONS: [&str; 10] = [
     "SAVE AND CLOSE GAME",
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
+    "EXPORT SETTINGS AND BINDINGS",
+    "IMPORT SETTINGS AND BINDINGS",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1264,8 +1270,8 @@ fn action_badge(act_idx: usize) -> (&'static str, Rgb, Rgb) {
         PRELOAD => ("BUILD", theme::CYAN, theme::BADGE_CYAN_BG),
         CLEAR => ("CLEAR", theme::AMBER, theme::BADGE_AMBER_BG),
         RESET => ("RESET", theme::AMBER, theme::BADGE_AMBER_BG),
-        EXPORT => ("EXPORT", theme::CYAN, theme::BADGE_CYAN_BG),
-        IMPORT => ("IMPORT", theme::CYAN, theme::BADGE_CYAN_BG),
+        EXPORT | EXPORT_SETTINGS => ("EXPORT", theme::CYAN, theme::BADGE_CYAN_BG),
+        IMPORT | IMPORT_SETTINGS => ("IMPORT", theme::CYAN, theme::BADGE_CYAN_BG),
         LOGS => ("ZIP", theme::CYAN, theme::BADGE_CYAN_BG),
         _ => ("CLOSE", theme::MUTED, theme::WELL),
     }
@@ -3191,7 +3197,7 @@ impl Menu {
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        match share::store(&path, &text) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -3351,6 +3357,55 @@ impl Menu {
         }
     }
 
+    fn share_settings(&mut self, export: bool) {
+        let result = (|| {
+            let Some(path) = share::choose(export)? else {
+                return Ok("SETTINGS FILE DIALOG CANCELLED".to_owned());
+            };
+            let mut bindings = binds::Binds::profile();
+            if export {
+                share::write(&path, &self.values, bindings.as_ref())?;
+                return Ok("SETTINGS EXPORTED".to_owned());
+            }
+            let profile = share::read(&path)?;
+            if !profile.bindings.is_empty() && bindings.is_none() {
+                return Err(std::io::Error::other("no local bindings file"));
+            }
+            let previous = self.values.clone();
+            for (index, value) in profile.settings {
+                self.values[index] = value;
+            }
+            self.clamp_for_caps();
+            let changed: Vec<_> = self.values.iter().zip(&previous).enumerate()
+                .filter_map(|(i, (after, before))| (after != before).then_some(i))
+                .collect();
+            if !changed.is_empty() && !self.save() {
+                self.values = previous;
+                return Err(std::io::Error::other("could not save imported settings"));
+            }
+            let mut restart = 0;
+            for &i in &changed {
+                if live(&ITEMS[i]) {
+                    self.apply_live(i);
+                } else {
+                    restart += 1;
+                }
+            }
+            if !profile.bindings.is_empty() && bindings.as_mut().is_some_and(|binds| !binds.import(&profile.bindings)) {
+                return Err(std::io::Error::other("settings saved but bindings could not be written"));
+            }
+            let binds = profile.bindings.len();
+            Ok(format!("IMPORTED {} SETTINGS, {binds} BINDINGS, {restart} NEED RESTART", changed.len()))
+        })();
+        self.note = match result {
+            Ok(note) => note,
+            Err(error) => {
+                tracing::warn!(%error, export, "settings profile operation failed");
+                format!("SETTINGS FILE ERROR: {error}").chars().take(COLUMNS as usize).collect()
+            }
+        };
+    }
+
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
             self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
@@ -3481,6 +3536,13 @@ impl Menu {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
         };
+        if share::releasing() {
+            let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
+            PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
+            let _ = crate::take_settings_menu_pointer();
+            let _ = crate::take_settings_menu_wheel_notches();
+            return None;
+        }
         if Self::open() {
             let pointer_events = crate::take_settings_menu_pointer();
             if !pointer_events.is_empty()
@@ -3691,6 +3753,11 @@ impl Menu {
                     }
                     RESET => self.reset(),
                     EXPORT => self.export_save(),
+                    EXPORT_SETTINGS | IMPORT_SETTINGS => {
+                        self.share_settings(self.at - ITEMS.len() == EXPORT_SETTINGS);
+                        self.changed = true;
+                        break;
+                    }
                     LOGS => self.zip_logs(),
                     IMPORT => {
                         self.read_imports();
@@ -3969,8 +4036,33 @@ mod binds {
             Some(Binds { file, text, at: 0, waiting: None })
         }
 
+        pub(super) fn profile() -> Option<Self> {
+            Self::open().or_else(|| {
+                let file = super::settings_file()?.with_file_name("bindings.ini");
+                let text = super::read_text_lossy(&file)?;
+                Some(Self { file, text, at: 0, waiting: None })
+            })
+        }
+
+        pub(super) fn saved_value(&self, name: &str) -> Option<String> {
+            self.text.lines().rev().find_map(|line| setting(line, name)).map(|v| v.trim().to_ascii_uppercase())
+        }
+
         pub(super) fn value(&self, name: &str) -> String {
-            self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
+            self.saved_value(name).unwrap_or_default()
+        }
+
+        pub(super) fn import(&mut self, bindings: &std::collections::BTreeMap<&str, String>) -> bool {
+            let mut text = self.text.clone();
+            for (&name, value) in bindings {
+                text = with(&text, name, value);
+            }
+            if super::share::store(&self.file, &text).is_err() {
+                return false;
+            }
+            self.text = text;
+            crate::MNK_BINDINGS_CHANGED.fetch_add(1, Release);
+            true
         }
 
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
@@ -4015,7 +4107,7 @@ mod binds {
     }
 
     fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-        let (k, v) = line.split('#').next()?.split_once('=')?;
+        let (k, v) = line.split(['#', ';']).next()?.split_once('=')?;
         k.trim().eq_ignore_ascii_case(name).then_some(v)
     }
 

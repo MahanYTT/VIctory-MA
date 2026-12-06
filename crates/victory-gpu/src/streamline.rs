@@ -2838,7 +2838,7 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
         depth,
         motion,
         camera: up.camera,
-        frame_ms: up.frame_ms,
+        frame_ms: if up.frame_ms.is_finite() && up.frame_ms > 0.0 { up.frame_ms } else { 1000.0 / 60.0 },
         view_space_to_meters: up.view_space_to_meters,
         pose: None,
     });
@@ -2867,7 +2867,19 @@ unsafe impl Send for FgSnapshot {}
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Sync for FgSnapshot {}
 
-struct KeptResource(ID3D12Resource);
+enum KeptResource {
+    Texture(ID3D12Resource),
+    Hudless(Arc<HudlessSlot>),
+}
+
+impl KeptResource {
+    fn retire(self) {
+        match self {
+            Self::Texture(texture) => crate::host::retire(texture),
+            Self::Hudless(slot) => crate::host::retire(slot.texture.clone()),
+        }
+    }
+}
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for KeptResource {}
@@ -2916,14 +2928,14 @@ fn snapshot_presented(snapshot: Option<&FgSnapshot>, kept: Vec<KeptResource>) {
     };
     if value == FG_SNAPSHOT_SIGNALLED.load(Relaxed) {
         for item in kept {
-            crate::host::retire(item.0);
+            item.retire();
         }
         reap_tagged_in_flight();
         return;
     }
     let Some(host) = crate::host::host() else {
         for item in kept {
-            crate::host::retire(item.0);
+            item.retire();
         }
         return;
     };
@@ -2937,14 +2949,11 @@ fn snapshot_presented(snapshot: Option<&FgSnapshot>, kept: Vec<KeptResource>) {
     // SAFETY: the queue and fence are live and this is after Present.
     if fence.is_some_and(|fence| unsafe { host.queue().Signal(fence, value) }.is_ok()) {
         FG_SNAPSHOT_SIGNALLED.store(value, Relaxed);
-        if !kept.is_empty() {
-            lock(&FG_TAGGED_IN_FLIGHT).push_back((value, kept));
-        }
     } else {
-        once!(warn, "DLSS Frame Generation: could not signal the input snapshot fence");
-        for item in kept {
-            crate::host::retire(item.0);
-        }
+        once!(warn, "Frame generation: could not signal the input fence");
+    }
+    if !kept.is_empty() {
+        lock(&FG_TAGGED_IN_FLIGHT).push_back((value, kept));
     }
     reap_tagged_in_flight();
 }
@@ -3057,9 +3066,9 @@ impl Source {
 
     fn kept_resource(&self) -> Option<KeptResource> {
         match self {
-            Source::Host(t) => Some(KeptResource(t.texture.clone())),
+            Source::Host(t) => Some(KeptResource::Texture(t.texture.clone())),
             Source::Snapshot(_, _) => None,
-            Source::Fixed(t, _) => Some(KeptResource(t.clone())),
+            Source::Fixed(t, _) => Some(KeptResource::Texture(t.clone())),
         }
     }
 }
@@ -3606,7 +3615,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
     let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
-    options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    options.pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
@@ -3709,38 +3718,35 @@ static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
 static SHOWN: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
-    id: u64,
-    /// The host texture copied (its address).
-    target: usize,
-    texture: ID3D12Resource,
-}
-
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Copied {}
-
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-/// The four textures the copies go to in turn (enough depth for frames in
-/// flight across recording, execution, and frame generation), with their size
-/// and format.
-const HUDLESS_RING: usize = 4;
-
-struct HudlessTextures {
+/// A submitted producer or live consumer keeps the slot reserved until its
+/// queue work has completed. The pool holds the last reference when idle.
+pub(crate) struct HudlessSlot {
+    pub(crate) texture: ID3D12Resource,
     size: [u32; 2],
-    format: i32,
-    textures: [ID3D12Resource; HUDLESS_RING],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    producer: AtomicU64,
 }
 
+// SAFETY: D3D12 resources are free-threaded; the submission stamp is atomic.
+unsafe impl Send for HudlessSlot {}
 // SAFETY: as above.
-unsafe impl Send for HudlessTextures {}
+unsafe impl Sync for HudlessSlot {}
 
-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+struct PendingHudless {
+    id: u64,
+    target: usize,
+    slot: std::sync::Weak<HudlessSlot>,
+}
+
+static HUD_PENDING: Mutex<Vec<PendingHudless>> = Mutex::new(Vec::new());
+static HUD_SUBMITTED: Mutex<Vec<(usize, Arc<HudlessSlot>)>> = Mutex::new(Vec::new());
+static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+const HUDLESS_SLOTS: usize = 6;
+static HUD_TEXTURES: Mutex<Vec<Arc<HudlessSlot>>> = Mutex::new(Vec::new());
+
+pub(crate) fn retain_hudless_after_present(slot: Arc<HudlessSlot>) {
+    snapshot_presented(None, vec![KeptResource::Hudless(slot)]);
+}
 
 // Since the last line about it (every ten seconds): copies recorded, presents
 // tagged with one, presents with frame generation on that had none, composite
@@ -3803,7 +3809,7 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -3811,12 +3817,17 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
-    list.keep(&copy);
+    unsafe { list.list.CopyResource(&copy.texture, texture) };
+    list.keep(&copy.texture);
+    let at_submit = copy.clone();
+    list.at_submit(move || {
+        at_submit.producer.store(crate::host::submissions().0, Release);
+    });
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    let slot = Arc::downgrade(&copy);
+    pending.retain(|c| c.slot.strong_count() > 1 && !c.slot.ptr_eq(&slot));
+    pending.push(PendingHudless { id, target: shown, slot });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
@@ -3834,10 +3845,9 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (copy `id`'s), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// Reserves an idle slot in the swap chain's format. When all slots are
+/// busy, the caller leaves this frame untagged.
+fn hudless_texture(target: &ID3D12Resource) -> Option<Arc<HudlessSlot>> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -3856,25 +3866,34 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut textures = lock(&HUD_TEXTURES);
-    if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let device = &crate::host::host()?.device;
-        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make(), make(), make()) {
-            (Ok(a), Ok(b), Ok(c), Ok(d)) => {
-                if let Some(old) = textures.replace(HudlessTextures { size, format: format.0, textures: [a, b, c, d] }) {
-                    for tex in old.textures {
-                        crate::host::retire(tex);
-                    }
-                }
-            }
-            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-                once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
-                return None;
-            }
+    reap_tagged_in_flight();
+    let mut slots = lock(&HUD_TEXTURES);
+    let shape_matches = |slot: &HudlessSlot| slot.size == size && slot.format == format;
+    let finished = crate::host::submissions().1;
+    slots.retain(|slot| {
+        shape_matches(slot) || !snapshot_reusable(Arc::strong_count(slot), true, slot.producer.load(Acquire), finished)
+    });
+    if let Some(slot) = slots.iter().find(|slot| {
+        snapshot_reusable(Arc::strong_count(slot), shape_matches(slot), slot.producer.load(Acquire), finished)
+    }) {
+        slot.producer.store(0, Relaxed);
+        return Some(slot.clone());
+    }
+    if slots.len() >= HUDLESS_SLOTS {
+        return None;
+    }
+    let device = &crate::host::host()?.device;
+    match texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST) {
+        Ok(texture) => {
+            let slot = Arc::new(HudlessSlot { texture, size, format, producer: AtomicU64::new(0) });
+            slots.push(slot.clone());
+            Some(slot)
+        }
+        Err(e) => {
+            once!(warn, error = %e, "Frame generation: could not allocate a HUDless slot");
+            None
         }
     }
-    textures.as_ref().map(|t| t.textures[(id as usize) % HUDLESS_RING].clone())
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -3885,12 +3904,12 @@ pub(crate) fn hudless_submitted(id: u64) {
         let at = pending.iter().position(|c| c.id == id);
         at.map(|i| pending.swap_remove(i))
     };
-    if let Some(copied) = copied {
+    if let Some(copied) = copied && let Some(slot) = copied.slot.upgrade() {
         let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
+        if submitted.len() >= SHOWN.len() {
             submitted.remove(0);
         }
-        submitted.push(copied);
+        submitted.push((copied.target, slot));
     }
 }
 
@@ -3903,15 +3922,16 @@ pub(crate) fn enable_hudless_if(on: bool) {
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface.
-pub(crate) fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn hudless_for(shown: &ID3D12Resource) -> Option<Arc<HudlessSlot>> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
-    first.map(|c| c.texture)
+    let first = submitted.iter().position(|(target, slot)| *target == shown && slot.producer.load(Acquire) != 0)
+        .map(|index| submitted.remove(index).1);
+    submitted.retain(|(target, slot)| *target != shown || slot.producer.load(Acquire) == 0);
+    first
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
@@ -4171,9 +4191,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // interface plane its colour and alpha (premultiplied, as `compose`
             // blends it).
             let (scene, ui) = if planes.overlay.is_some() {
-                kept.push(KeptResource(planes.base.0.clone()));
+                kept.push(KeptResource::Texture(planes.base.0.clone()));
                 if let Some((over, _)) = overlay {
-                    kept.push(KeptResource(over.clone()));
+                    kept.push(KeptResource::Texture(over.clone()));
                 }
                 let scene = abi::Resource::texture(planes.base.0.as_raw(), planes.base.1);
                 let ui = overlay.map(|(over, state)| abi::Resource::texture(over.as_raw(), state));
@@ -4183,9 +4203,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 // front of the interface composite (ours, always a copy's
                 // destination; Streamline holds it until the tags of the frame
                 // go).
-                kept.push(KeptResource(copy.clone()));
+                kept.push(KeptResource::Hudless(copy.clone()));
                 HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
-                (Some(abi::Resource::texture(copy.as_raw(), COPY_DEST)), None)
+                (Some(abi::Resource::texture(copy.texture.as_raw(), COPY_DEST)), None)
             } else {
                 if hudless_wanted() {
                     HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
@@ -4933,14 +4953,12 @@ pub(crate) fn shutdown() -> Result<Option<i32>, FrameGenStopError> {
     pending().clear();
     lock(&HUD_SUBMITTED).clear();
     lock(&HUD_PENDING).clear();
-    if let Some(old) = lock(&HUD_TEXTURES).take() {
-        for tex in old.textures {
-            crate::host::retire(tex);
-        }
+    for old in lock(&HUD_TEXTURES).drain(..) {
+        crate::host::retire(old.texture.clone());
     }
     for (_, kept) in lock(&FG_TAGGED_IN_FLIGHT).drain(..) {
         for item in kept {
-            crate::host::retire(item.0);
+            item.retire();
         }
     }
     lock(&FG_SNAPSHOT_POOL).clear();
@@ -5931,6 +5949,18 @@ mod failing_tests {
         assert!(!snapshot_reusable(1, true, 5, 4));
         assert!(snapshot_reusable(1, true, 5, 5));
         assert!(snapshot_reusable(1, true, 0, 0));
+    }
+
+    #[test]
+    fn hudless_ring_exhaustion_resize_and_consumer_retirement() {
+        use super::{HUDLESS_SLOTS, snapshot_reusable};
+        let slots = [6, 8, 8, 9, 10, 11];
+        assert_eq!(slots.len(), HUDLESS_SLOTS);
+        let counts = [2, 1, 1, 1, 1, 1];
+        assert!(!slots.iter().zip(counts).any(|(&producer, refs)| snapshot_reusable(refs, true, producer, 7)));
+        assert!(!snapshot_reusable(2, false, 6, 12));
+        assert!(!snapshot_reusable(2, true, 6, 12));
+        assert!(snapshot_reusable(1, true, 6, 12));
     }
 
     #[test]

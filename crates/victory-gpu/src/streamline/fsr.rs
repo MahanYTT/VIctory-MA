@@ -46,6 +46,7 @@ const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
+const DISPATCH_GENERATE: u64 = 0x0002_0003;
 const DISPATCH_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 /// `ffxCreateContextDescFrameGenerationHudless` (a header and one format, laid
@@ -314,6 +315,20 @@ struct ConfigureFrameGeneration {
 }
 
 #[repr(C)]
+struct Generate {
+    header: Header,
+    command_list: *mut c_void,
+    picture: Resource,
+    outputs: [Resource; 4],
+    count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: Rect,
+    frame_id: u64,
+}
+
+#[repr(C)]
 struct PrepareV2 {
     header: Header,
     frame_id: u64,
@@ -380,6 +395,7 @@ struct PendingConfigure {
     swap_chain: IDXGISwapChain3,
     on: bool,
     hudless: Option<(ID3D12Resource, u32)>,
+    hudless_lease: Option<std::sync::Arc<super::HudlessSlot>>,
     two_planes: bool,
     size: [u32; 2],
     debug: u32,
@@ -405,6 +421,7 @@ struct Live {
     pending: Option<PendingConfigure>,
     /// Keeps the hudless texture passed to `ffxConfigure` alive through `Present`.
     presented_hudless: Option<ID3D12Resource>,
+    presented_hudless_lease: Option<std::sync::Arc<super::HudlessSlot>>,
     ml: Option<MlProviders>,
     missing_camera: camera::MissingCameraWarning,
     reset_history: bool,
@@ -855,6 +872,7 @@ fn make_swap_chain(
         refused: None,
         pending: None,
         presented_hudless: None,
+        presented_hudless_lease: None,
         ml,
         missing_camera: Default::default(),
         reset_history: true,
@@ -931,7 +949,6 @@ pub(crate) fn drop_swap_chain() {
 /// it and its presents in flight are waited for first. Whether there was one.
 fn retire(ffx: &Ffx, live: &mut Live) -> bool {
     live.pending = None;
-    live.presented_hudless = None;
     live.reset_history = true;
     live.first_present_count = None;
     let Some((context, ..)) = live.framegen.as_mut() else { return false };
@@ -964,6 +981,8 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
     }
     // SAFETY: the proxy has disabled generation and drained every queued present.
     unsafe { (ffx.destroy)(&mut **context, std::ptr::null()) };
+    live.presented_hudless = None;
+    live.presented_hudless_lease = None;
     live.framegen = None;
     live.refused = None;
     ON.store(false, Relaxed);
@@ -972,6 +991,17 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
 
 unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
+    // SAFETY: FidelityFX supplies a dispatch description; its header
+    // identifies the full Generate layout before we read its fields.
+    if unsafe { params.as_ref() }.is_some_and(|desc| desc.kind == DISPATCH_GENERATE) {
+        // SAFETY: the header checked above names Generate. The callback
+        // owns the mutable description for this invocation.
+        let frame = unsafe { &mut *params.cast::<Generate>() };
+        if let Some((transfer, luminance)) = hdr_transfer(frame.picture.description.format, crate::hdr::hdr_active()) {
+            frame.transfer = transfer;
+            frame.luminance = luminance;
+        }
+    }
     // SAFETY: `user` is the boxed frame generation context the configuration
     // named; `params` the swap chain's dispatch description.
     let code = unsafe { (ffx.dispatch)(user.cast(), params) };
@@ -1014,10 +1044,12 @@ pub(crate) fn before_present(
     }
     let Some(ffx) = FFX.get() else { return };
     // (Taken at every present: the copies of a texture not presented go.)
+    let mut hudless_lease = None;
     let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
         Some((base.0.clone(), base.1))
     } else if super::hudless_wanted() {
-        super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+        hudless_lease = super::hudless_for(base.0);
+        hudless_lease.as_ref().map(|copy| (copy.texture.clone(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
     } else {
         None
     };
@@ -1227,6 +1259,7 @@ pub(crate) fn before_present(
     live.pending = Some(PendingConfigure {
         swap_chain: swap_chain.clone(),
         on: prepared && wanted,
+        hudless_lease: hudless.as_ref().and(hudless_lease),
         hudless,
         two_planes,
         size,
@@ -1279,6 +1312,7 @@ pub(crate) fn configure_for_present() {
     }
     let on = pending.on && code == OK;
     let had_hudless = pending.hudless.is_some();
+    live.presented_hudless_lease = if on { pending.hudless_lease } else { None };
     live.presented_hudless = if on { pending.hudless.map(|(t, _)| t) } else { None };
     if live.ml.is_some() {
         live.reset_history = !on;
@@ -1310,10 +1344,15 @@ pub(crate) fn configure_for_present() {
 
 /// Once the ML generation callback has run, log the proxy's completed present count too.
 pub(crate) fn presented(swap_chain: &IDXGISwapChain3, frame: u64) {
-    if !ml_active() { return; }
     let Some(ffx) = FFX.get() else { return };
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };
+    if let Some(slot) = live.presented_hudless_lease.take() {
+        // Configure disables asynchronous workloads, so this signal follows
+        // the HUDless reads on the game's presentation queue.
+        super::retain_hudless_after_present(slot);
+    }
+    if !ml_active() { return; }
     let Some(baseline) = live.first_present_count else { return };
     let generated = GENERATED_DISPATCHES.load(Relaxed).saturating_sub(live.generated_start);
     if live.reported_presents || generated < 3 {
@@ -1405,6 +1444,26 @@ fn view_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
+#[cfg(test)]
+#[test]
+fn distinguishes_hdr10_scrgb_and_sdr_frame_generation_surfaces() {
+    let pq = surface_format(DXGI_FORMAT_R10G10B10A2_UNORM);
+    let sc_rgb = surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    assert_eq!(hdr_transfer(pq, false), None);
+    assert_eq!(hdr_transfer(pq, true), Some((1, [0.0, 10000.0])));
+    assert_eq!(hdr_transfer(sc_rgb, false), Some((2, [0.0, 80.0])));
+}
+
+fn hdr_transfer(format: u32, hdr_active: bool) -> Option<(u32, [f32; 2])> {
+    if format == surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        Some((2, [0.0, 80.0])) // scRGB: 1.0 is 80 nits
+    } else if hdr_active && format == surface_format(DXGI_FORMAT_R10G10B10A2_UNORM) {
+        Some((1, [0.0, 10000.0])) // ST.2084 PQ
+    } else {
+        None
+    }
+}
+
 /// The frame generation context's flags from the title's upscaler's (the
 /// same meanings, other bits) and our back buffer.
 fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
@@ -1421,9 +1480,7 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
     if camera.flags & plan::FFX_DEPTH_INFINITE != 0 {
         flags |= FG_DEPTH_INFINITE;
     }
-    // (The title's upscaler takes the scene before its tone mapping; what we
-    // present is after it: high dynamic range only for a float back buffer.)
-    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+    if hdr_transfer(surface_format(format), crate::hdr::hdr_active()).is_some() {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
     flags
@@ -1590,6 +1647,9 @@ mod tests {
     fn layouts_match_the_headers() {
         // x64 sizes of the C structures (FidelityFX SDK 2.x headers).
         assert_eq!(size_of::<Header>(), 16);
+        assert_eq!(size_of::<Generate>(), 312);
+        assert_eq!(std::mem::offset_of!(Generate, transfer), 272);
+        assert_eq!(std::mem::offset_of!(Generate, frame_id), 304);
         assert_eq!(size_of::<ResourceDescription>(), 32);
         assert_eq!(size_of::<Resource>(), 48);
         assert_eq!(size_of::<CreateFrameGeneration>(), 40);

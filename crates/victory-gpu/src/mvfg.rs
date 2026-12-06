@@ -44,12 +44,26 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const TIE: usize = 8;
+const PASSES: usize = 9;
 
 // Shader flag bits.
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_PQ: u32 = 512;
+
+fn transfer_flags(format: DXGI_FORMAT) -> u32 {
+    match read_format(format) {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => F_HDR,
+        DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::hdr_active() => F_PQ,
+        _ => 0,
+    }
+}
+
+fn pyramid_extent(size: [u32; 2], level: usize) -> [u32; 2] {
+    size.map(|axis| axis.div_ceil(1 << level))
+}
 
 fn parse_switches(list: &str) -> u32 {
     let mut flags = 0;
@@ -270,7 +284,6 @@ pub(crate) struct Context {
     dilated: ID3D12Resource,
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
-    level_size: Vec<[u32; 2]>,
     history: Mutex<History>,
     pub(crate) memory: u64,
 }
@@ -359,7 +372,7 @@ impl Context {
         let elements = u64::from(render[0]) * u64::from(render[1]);
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: elements * 4,
+            Width: elements * 8,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -371,18 +384,13 @@ impl Context {
         };
         let keys = make_resource(device, &keys_desc, state, "scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
-        let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
         for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
-            }
+            let s = pyramid_extent(render, l);
             levels.push(make_resource(device, &texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "motion pyramid level")?);
-            level_size.push(s);
         }
         let picture = make_resource(device, &texture_desc(size, write_format(format), D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "history picture")?;
         let bpp = if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
-        let memory = 8 * elements * 2 + elements * 4 + bpp * u64::from(size[0]) * u64::from(size[1]);
+        let memory = 8 * elements * 2 + elements * 8 + bpp * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             size,
             format,
@@ -390,7 +398,6 @@ impl Context {
             dilated,
             keys,
             levels,
-            level_size,
             history: Mutex::new(History {
                 picture,
                 depth: None,
@@ -450,12 +457,9 @@ impl Context {
             return Err("missing history depth/motion textures".to_owned());
         };
         let show_b = !history.valid || f.reset;
-        let mut flags = switches();
+        let mut flags = switches() | transfer_flags(f.format);
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
-        }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -522,7 +526,7 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: self.render[0] * self.render[1],
+                        NumElements: self.render[0] * self.render[1] * 2,
                         ..Default::default()
                     },
                 },
@@ -560,14 +564,15 @@ impl Context {
                 if !show_b {
                     dispatch(CLEAR, table, &c, f.render);
                     dispatch(KEYS, table, &c, f.render);
+                    dispatch(TIE, table, &c, f.render);
                     dispatch(SCATTER, table, &c, f.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch(DOWN, table, &c, pyramid_extent(f.render, l + 1));
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, pyramid_extent(f.render, l));
                     }
                     c.level = 0;
                 }
@@ -624,10 +629,7 @@ pub(crate) fn interface(
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut flags = 0;
-    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        flags |= F_HDR;
-    }
+    let flags = transfer_flags(format);
     let constants = Constants { osz: size, flags, ..Default::default() };
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv_desc = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -693,7 +695,15 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_mvfg_passes_compile_with_fxc() {
+    fn pyramid_extent_uses_the_active_rectangle_and_rounds_up() {
+        assert_eq!(pyramid_extent([1921, 1079], 0), [1921, 1079]);
+        assert_eq!(pyramid_extent([1921, 1079], 1), [961, 540]);
+        assert_eq!(pyramid_extent([1921, 1079], LEVELS), [31, 17]);
+        assert_eq!(pyramid_extent([1, 1], LEVELS), [1, 1]);
+    }
+
+    #[test]
+    fn all_mvfg_passes_compile_with_fxc() {
         for pass in 0..PASSES {
             let source = format!("#define PASS {pass}\n{SOURCE}");
             let label = format!("mvfg-test-{pass}");

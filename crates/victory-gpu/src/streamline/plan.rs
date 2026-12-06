@@ -372,7 +372,10 @@ impl Camera {
     /// scale back.
     pub fn mvec_scale(&self, multiplier: [f32; 2]) -> [f32; 2] {
         let size = self.motion_size();
-        [0, 1].map(|i| self.motion_scale[i] * multiplier[i] / size[i].max(1) as f32)
+        [0, 1].map(|i| {
+            let scaled = self.motion_scale[i] * multiplier[i] / size[i].max(1) as f32;
+            if scaled.is_finite() && scaled != 0.0 { scaled } else { 1.0 / size[i].max(1) as f32 }
+        })
     }
 
     /// The common constants of a frame. The title names no camera matrices:
@@ -391,7 +394,10 @@ impl Camera {
             clip_to_lens_clip: IDENTITY,
             clip_to_prev_clip: IDENTITY,
             prev_clip_to_clip: IDENTITY,
-            jitter_offset: [self.jitter[0] * jitter_multiplier[0], self.jitter[1] * jitter_multiplier[1]],
+            jitter_offset: [0, 1].map(|i| {
+                let jitter = self.jitter[i] * jitter_multiplier[i];
+                if jitter.is_finite() { jitter } else { 0.0 }
+            }),
             mvec_scale: self.mvec_scale(mvec_multiplier),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: [0.0, 0.0, 0.0],

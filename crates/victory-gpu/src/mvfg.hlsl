@@ -16,6 +16,7 @@
 //   4 down      - pyramid downsample (farthest valid child)
 //   5 up        - pyramid upsample (holes inherit parent)
 //   6 resolve   - warp/blend frame at output resolution with occlusion & static-text guards
+//   8 tie - find a unique writer for each winning scatter score
 //   7 interface - re-composite the title's unmoved interface onto generated frames (`mvfg::interface`)
 
 cbuffer Constants : register(b0)
@@ -35,6 +36,7 @@ cbuffer Constants : register(b0)
 
 // Flags
 #define F_DEPTH_INVERTED 1u
+#define F_PQ 512u      // picture is HDR10 PQ
 #define F_HDR 2u       // picture is linear scRGB (half float), not display-encoded
 #define F_SHOW_B 4u    // no history (first frame, reset): generated frame is B
 #define F_NOGAP 8u
@@ -73,8 +75,28 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+float2 mA(int2 q)
+{
+    return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA) *
+           (float2(rsz) / float2(max(rszA, uint2(1, 1))));
+}
 
+uint2 pyramid_extent(uint l)
+{
+    const uint step = 1u << l;
+    return (rsz + step - 1u) / step;
+}
+
+float3 pq_encode(float3 lin)
+{
+    const float3 y = pow(saturate(lin * (80.0 / 10000.0)), 0.1593017578);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float3 pq_decode(float3 e)
+{
+    const float3 p = pow(saturate(e), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
+}
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -138,11 +160,13 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
-    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+    const uint i = 2u * (uint(o.y) * rsz.x + uint(o.x));
+    keys[i] = 0u;
+    keys[i + 1u] = 0u;
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
-#elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
-void splat(float2 pos, uint key, float4 v)
+#elif PASS == 2 || PASS == 3 || PASS == 8 // ---------------- scatter: B's texels to their place at time t ----------------
+void splat(float2 pos, uint key, uint source, float4 v)
 {
     const int2 f = int2(floor(pos));
     for (int j = 0; j < 4; ++j)
@@ -150,12 +174,20 @@ void splat(float2 pos, uint key, float4 v)
         const int2 q = f + int2(j & 1, j >> 1);
         if (q.x < 0 || q.y < 0 || q.x >= int(rsz.x) || q.y >= int(rsz.y))
             continue;
-        const uint i = uint(q.y) * rsz.x + uint(q.x);
+        const uint i = 2u * (uint(q.y) * rsz.x + uint(q.x));
 #if PASS == 2
         uint was;
         InterlockedMax(keys[i], key, was);
-#else
+#elif PASS == 8
+        // Separate the tiebreak from score reduction so an old equal-score
+        // writer cannot publish after a higher score has replaced it.
         if (keys[i] == key)
+        {
+            uint was;
+            InterlockedMax(keys[i + 1u], source, was);
+        }
+#else
+        if (keys[i + 1u] == source)
             lvl[0][q] = v;
 #endif
     }
@@ -175,23 +207,23 @@ void splat(float2 pos, uint key, float4 v)
         const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
         key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
     }
-    splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+    const uint source = id.y * rsz.x + id.x + 1u;
+    splat(float2(o) + (1.0 - t) * v.xy, key, source, float4(v.xy, v.z, 1.0));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
+    const uint2 src = pyramid_extent(level);
+    const uint2 dst = pyramid_extent(level + 1);
     const int2 o = int2(id.xy);
-    if (o.x >= int(dw) || o.y >= int(dh))
+    if (any(id.xy >= dst))
         return;
     float4 best = float4(0.0, 0.0, 0.0, 0.0);
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        if (any(uint2(q) >= src))
             continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
@@ -205,30 +237,19 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
+    const uint2 fine = pyramid_extent(level);
+    const uint2 parent = pyramid_extent(level + 1);
     const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
+    if (any(id.xy >= fine))
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl[level + 1][min(o / 2, int2(parent) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colours are processed in 0..255 display-encoded units (PQ for linear scRGB HDR).
-float3 pq_encode(float3 lin)
-{
-    const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);
-    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
-}
-float3 pq_decode(float3 e)
-{
-    const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);
-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
-}
 float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
@@ -247,7 +268,7 @@ float4 out_of(float3 c, float a)
 {
     if ((flags & F_HDR) != 0u)
         return float4(pq_decode(c / 255.0), a);
-    return float4(saturate(c / 255.0), a / 255.0);
+    return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
 bool near_edge(bool inA_, int2 q, float zP)
 {
@@ -275,7 +296,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     float4 v = lvl[0][r];
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    const bool hole = keys[2u * (uint(r.y) * rsz.x + uint(r.x))] == 0u;
     bool offB = false;
     if (hole && (flags & F_NOCORE) == 0u)
     {
@@ -462,12 +483,21 @@ bool near_edge(bool inA_, int2 q, float zP)
         return;
     const float4 shown = frameA.Load(int3(p, 0));
     const float3 bare = frameB.Load(int3(p, 0)).rgb;
-    const float3 d = abs(shown.rgb - bare);
+    const bool pq = (flags & F_PQ) != 0u;
+    const float3 shown_linear = pq ? pq_decode(shown.rgb) : shown.rgb;
+    const float3 bare_linear = pq ? pq_decode(bare) : bare;
+    const float3 d = abs(shown_linear - bare_linear);
     float w = max(d.r, max(d.g, d.b));
-    if ((flags & F_HDR) != 0u)
-        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+    if ((flags & (F_HDR | F_PQ)) != 0u)
+        w /= max(1.0, max(max(shown_linear.r, max(shown_linear.g, shown_linear.b)),
+                          max(bare_linear.r, max(bare_linear.g, bare_linear.b))));
     w = saturate(w * 64.0);
     if (w > 0.0)
-        outImg[p] = lerp(outImg[p], shown, w);
+    {
+        const float4 generated = outImg[p];
+        outImg[p] = pq
+            ? float4(pq_encode(lerp(pq_decode(generated.rgb), shown_linear, w)), lerp(generated.a, shown.a, w))
+            : lerp(generated, shown, w);
+    }
 }
 #endif

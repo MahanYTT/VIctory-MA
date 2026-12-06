@@ -894,7 +894,7 @@ mod host {
 
     use super::{
         DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
-        resolve_trigger_transition, rumble_report_ex, serial_mac, triggers,
+        effect_off, resolve_trigger_transition, rumble_report_ex, serial_mac, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1291,6 +1291,7 @@ mod host {
         let mut sent_triggers = Triggers::default();
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
@@ -1391,6 +1392,7 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         lock().retain(|pad| pad.id != id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -1400,6 +1402,17 @@ mod host {
                 }
             }
             CloseHandle(handle);
+        }
+    }
+
+    fn release_adaptive_triggers(handle: HANDLE, wrote: HANDLE, pad: Sony, bluetooth: bool, length: usize) {
+        if pad != Sony::DualSense || length == 0 || wrote.is_null() {
+            return;
+        }
+        let off = Triggers { left: effect_off(), right: effect_off() };
+        let report = rumble_report_ex(pad, bluetooth, length, 0, 0, off, None);
+        if !write(handle, wrote, &report) {
+            tracing::debug!(bluetooth, "DualSense adaptive-trigger release did not go out");
         }
     }
 

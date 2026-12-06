@@ -187,6 +187,7 @@ struct State {
     engine: Option<Engine>,
     current: Option<Arc<PictureSet>>,
     pending: Option<PendingSchedule>,
+    hudless_read: Option<Arc<crate::streamline::HudlessSlot>>,
     swap_chain: Option<IDXGISwapChain3>,
     tearing: bool,
     waiting: VecDeque<(Instant, Shown)>,
@@ -342,6 +343,7 @@ impl State {
             engine: None,
             current: None,
             pending: None,
+            hudless_read: None,
             swap_chain: None,
             tearing: false,
             waiting: VecDeque::new(),
@@ -646,10 +648,12 @@ pub(crate) fn before_present(
     }
     let total_x = wanted_total_x();
     // Always drain `hudless_for` on 1-plane presents so stale copies never pile up.
+    let mut hudless_lease = None;
     let pulled_hudless: Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> = if two_planes {
         hudless_src.map(|(r, s)| (r.clone(), s))
     } else if let Some((base, _)) = hudless_src && crate::streamline::hudless_wanted() {
-        crate::streamline::hudless_for(base).map(|c| (c, D3D12_RESOURCE_STATE_COPY_DEST))
+        hudless_lease = crate::streamline::hudless_for(base);
+        hudless_lease.as_ref().map(|slot| (slot.texture.clone(), D3D12_RESOURCE_STATE_COPY_DEST))
     } else {
         None
     };
@@ -878,6 +882,9 @@ pub(crate) fn before_present(
         res
     };
 
+    if use_hudless {
+        st.hudless_read = hudless_lease;
+    }
     if let Err(why) = gen_result {
         st.record_failure(backend, &why);
         return;
@@ -908,6 +915,9 @@ pub(crate) fn schedule_rest(host: &Host, swap_chain: &IDXGISwapChain3, tearing: 
     }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = guard.as_mut() else { return };
+    if let Some(slot) = st.hudless_read.take() {
+        crate::streamline::retain_hudless_after_present(slot);
+    }
     let Some(pending) = st.pending.take() else { return };
 
     let now = Instant::now();

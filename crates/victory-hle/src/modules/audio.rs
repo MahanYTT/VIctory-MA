@@ -732,9 +732,45 @@ struct Slot {
     refilled: std::sync::atomic::AtomicBool,
 }
 
+/// Restricts flushing subnormal floats to audio work on the calling thread.
+pub(super) struct AudioDenormals {
+    #[cfg(target_arch = "x86_64")]
+    mxcsr: u32,
+}
+
+impl AudioDenormals {
+    pub(super) fn flush() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut mxcsr = 0;
+            // SAFETY: STMXCSR/ LDMXCSR access live stack values. SSE2 is a
+            // baseline x86-64 feature and only FTZ/DAZ are changed.
+            unsafe {
+                std::arch::asm!("stmxcsr [{address}]", address = in(reg) &mut mxcsr, options(nostack, preserves_flags));
+                let flush = mxcsr | 0x8040u32;
+                std::arch::asm!("ldmxcsr [{address}]", address = in(reg) &flush, options(nostack, preserves_flags));
+            }
+            Self { mxcsr }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self {}
+    }
+}
+
+impl Drop for AudioDenormals {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: this restores the value read from the same thread.
+        unsafe {
+            std::arch::asm!("ldmxcsr [{address}]", address = in(reg) &self.mxcsr, options(nostack, preserves_flags));
+        }
+    }
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    frame_pcm: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -906,6 +942,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder,
             pcm: VecDeque::new(),
+            frame_pcm: Vec::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -1253,9 +1290,10 @@ fn decode_step(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(2, 26, 6, 0);
     }
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let pcm = &mut voice.frame_pcm;
+    pcm.clear();
     voice.trace.frames = voice.trace.frames.saturating_add(1);
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         context.set_field(2, 26, 5, PARSER_DECODE_ERROR);
         context.set_field(2, 31, 1, 1);
@@ -1469,6 +1507,7 @@ fn wake_decoder() {
         Some(t) => t.clone(),
         None => match std::thread::Builder::new().name("victory XMA decoder".into()).spawn(|| {
             audio_thread_priority();
+            let _denormals = AudioDenormals::flush();
             let mut busy = Vec::new();
             loop {
                 #[cfg(feature = "diagnostics")]
@@ -2237,6 +2276,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_pcm: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2310,6 +2350,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_pcm: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2544,6 +2585,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_pcm: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2668,6 +2710,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_pcm: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

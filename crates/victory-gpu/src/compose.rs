@@ -167,11 +167,14 @@ float4 ps(V v) : SV_Target {
             scene_pq = linear_to_pq(pq_to_linear(scene_pq) * exposure);
         }
         float a = clean1(o.a);
-        if (a <= 0.0 && all(clean(o.rgb) == 0.0)) {
+        if (a <= 0.0) {
             return float4(scene_pq, 1);
         }
         float3 scene_nits = pq_to_linear(scene_pq);
-        float3 ui_nits = mul(BT709_TO_BT2020, pow(clean(o.rgb), 2.2)) * paper_white;
+        // The sampled plane is premultiplied in SDR. Decode its straight
+        // colour and apply alpha in the same luminance domain as the scene.
+        float3 ui_nits = mul(BT709_TO_BT2020, pow(saturate(clean(o.rgb) / max(a, 1e-4)), 2.2))
+            * (a * paper_white);
         return float4(linear_to_pq(ui_nits + scene_nits * (1.0 - a)), 1);
     }
     // VICTORY_EXPOSURE: scale linear light (gamma 2.2), before the lift and the interface.

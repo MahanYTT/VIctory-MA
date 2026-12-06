@@ -163,7 +163,12 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             *lock(&SUBMITTED) = Some(Noted { id:NEXT_ID.fetch_add(1,Relaxed)+1,
                 depth:Source::Fixed(fixture.depth.clone(),SHADER_READ),
                 motion:Source::Fixed(fixture.motion.clone(),SHADER_READ),camera,frame_ms:16.7,view_space_to_meters:1.0,pose:None });
-            lock(&HUD_SUBMITTED).push(Copied { id:frame,target:fixture.base.as_raw() as usize,texture:fixture.hud.clone() });
+            lock(&HUD_SUBMITTED).push((fixture.base.as_raw() as usize, Arc::new(HudlessSlot {
+                texture: fixture.hud.clone(),
+                size: output,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                producer: AtomicU64::new(1),
+            })));
             // (A synthetic frame, never a movie.)
             host.present_planes(&fixture.base, SHADER_READ, None, frame, false).ok_or("present/resize failed")?;
             }

@@ -482,17 +482,44 @@ pub fn bindings_only() -> bool {
     *ON
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExtraBindings {
+    pub walk: Vec<u8>,
+    pub horn: Vec<u8>,
+    pub radio: Vec<u8>,
+    pub headlights: Vec<u8>,
+    pub flight: [Vec<u8>; 10],
+    pub drag: [Vec<u8>; 2],
+}
+
+fn flight_pad(mut pad: PadState, flight: &[Vec<u8>; 10], held: impl Fn(u8) -> bool) -> PadState {
+    let on = |idx: usize| f32::from(u8::from(flight[idx].iter().copied().any(&held)));
+    pad.right_trigger = pad.right_trigger.max(on(0));
+    pad.left_trigger = pad.left_trigger.max(on(1));
+    pad.left_y = (pad.left_y + on(4) - on(5)).clamp(-1.0, 1.0);
+    pad.left_x = (pad.left_x + on(7) - on(6)).clamp(-1.0, 1.0);
+    for (idx, bit) in [(2, X), (3, B), (8, RIGHT_SHOULDER), (9, LEFT_STICK)] {
+        if on(idx) > 0.0 {
+            pad.buttons |= bit;
+        }
+    }
+    pad
+}
+
 fn fallback_with_bindings(
     keys: &[KeyState],
     seat: VehicleSeat,
     profile: Option<(&[(u8, u32)], &[Vec<u8>; 6])>,
-    extra: Option<&mnk::ExtraBindings>,
+    extra: Option<&ExtraBindings>,
     only_bindings: bool,
 ) -> PadState {
     let bound_held = |vk: u8| {
         keys.iter()
             .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
     };
+    let flight = extra.filter(|_| seat == VehicleSeat::AircraftPilot).map(|ex| &ex.flight);
+    let flight_key = |vk| flight.is_some_and(|f| f.iter().flatten().any(|&bound| same_key(bound, vk)));
+    let apply_flight = |pad| flight.map_or(pad, |flight| flight_pad(pad, flight, bound_held));
     let driving = seat == VehicleSeat::Driver && keyboard_driving();
     let veh_override_vk = |vk: u8| {
         driving
@@ -529,10 +556,10 @@ fn fallback_with_bindings(
     if only_bindings && let Some((bound_buttons, bound_axes)) = profile {
         let buttons = bound_buttons
             .iter()
-            .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk))
+            .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk) && !flight_key(vk))
             .fold(0u32, |all, &(vk, bit)| if bound_held(vk) { all | bit } else { all });
         let axis = |idx: usize| -> f32 {
-            if bound_axes[idx].iter().copied().any(bound_held) {
+            if bound_axes[idx].iter().copied().any(|vk| !flight_key(vk) && bound_held(vk)) {
                 1.0
             } else {
                 0.0
@@ -544,7 +571,7 @@ fn fallback_with_bindings(
             (axis(0), axis(1), axis(5) - axis(4))
         };
         return scale_key_sticks_live(
-            apply_extra_vehicle_and_walk(PadState {
+            apply_flight(apply_extra_vehicle_and_walk(PadState {
                 buttons,
                 left_trigger,
                 right_trigger,
@@ -552,12 +579,12 @@ fn fallback_with_bindings(
                 left_y,
                 right_x: 0.0,
                 right_y: 0.0,
-            }),
+            })),
             true,
         );
     }
     let on_key = |vk: u8| -> f32 {
-        if keys.iter().any(|k| pad_key(k) == vk) {
+        if !flight_key(vk) && keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
@@ -569,13 +596,13 @@ fn fallback_with_bindings(
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && driving_reserved(vk)) && !veh_override_vk(vk) && !rebound(vk) && on_key(vk) != 0.0
+            !(driving && driving_reserved(vk)) && !veh_override_vk(vk) && !flight_key(vk) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
     let mut buttons = bound
         .iter()
         .flat_map(|b| b.iter())
-        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk))
+        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && !veh_override_vk(vk) && !flight_key(vk))
         .fold(buttons, |all, &(vk, bit)| {
             if bound_held(vk) { all | bit } else { all }
         });
@@ -596,7 +623,7 @@ fn fallback_with_bindings(
         )
     };
     scale_key_sticks_live(
-        apply_extra_vehicle_and_walk(PadState {
+        apply_flight(apply_extra_vehicle_and_walk(PadState {
             buttons,
             left_trigger,
             right_trigger,
@@ -604,7 +631,7 @@ fn fallback_with_bindings(
             left_y,
             right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
             right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
-        }),
+        })),
         true,
     )
 }
@@ -612,7 +639,7 @@ fn fallback_with_bindings(
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
+    if !native_mouse_enabled() && let Some(state) = mnk::sample(seat == VehicleSeat::AircraftPilot) {
         return scale_key_sticks_live(state, false);
     }
     #[cfg(windows)]
@@ -622,7 +649,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     #[cfg(windows)]
     let extra = mnk::extra_profile();
     #[cfg(not(windows))]
-    let extra: Option<mnk::ExtraBindings> = None;
+    let extra: Option<ExtraBindings> = None;
     fallback_with_bindings(
         keys,
         seat,
@@ -3502,7 +3529,7 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
         return (0, 0);
     }
     #[cfg(windows)]
-    if crate::mousehook::is_radial_wheel_active() {
+    if crate::mousehook::is_radial_wheel_active() || STICK_DRAG_ACTIVE.load(Ordering::Acquire) {
         return (0, 0);
     }
     {
@@ -3963,6 +3990,9 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     }
 }
 
+#[cfg(windows)]
+static STICK_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 #[cfg(any(windows, test))]
 mod xinput_route;
 
@@ -4264,6 +4294,28 @@ mod host {
                 )
             };
 
+            let drag = if mode == super::InputMode::Gameplay {
+                super::mnk::drag_held(|vk| {
+                    // SAFETY: plain key-state query for an explicitly bound virtual key.
+                    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+                })
+            } else {
+                [false; 2]
+            };
+            let sticks: [[f32; 2]; 2] = {
+                static STICKS: std::sync::Mutex<[[f32; 2]; 2]> = std::sync::Mutex::new([[0.0; 2]; 2]);
+                let active = drag[0] || drag[1];
+                super::STICK_DRAG_ACTIVE.store(active, Ordering::Release);
+                let mut sticks = super::lock(&STICKS);
+                let delta = if active {
+                    *super::lock(&super::BLEND_LATCH) = (0, 0, 0, 0);
+                    [super::RAW_DX.swap(0, Ordering::AcqRel), super::RAW_DY.swap(0, Ordering::AcqRel).saturating_neg()]
+                } else {
+                    [0; 2]
+                };
+                std::array::from_fn(|i| super::mnk::drag_stick(&mut sticks[i], drag[i], delta))
+            };
+
             let ui_mode = if focused.is_some() {
                 super::resolve_ui_mode(f1_open, super::menu_mouse_enabled(), map_active, in_menu)
             } else {
@@ -4406,9 +4458,10 @@ mod host {
                             buttons,
                             left_trigger,
                             right_trigger,
-                            right_x: wheel.right_x,
-                            right_y: wheel.right_y,
-                            ..Default::default()
+                            left_x: sticks[0][0],
+                            left_y: sticks[0][1],
+                            right_x: if drag[1] { sticks[1][0] } else { wheel.right_x },
+                            right_y: if drag[1] { sticks[1][1] } else { wheel.right_y },
                         },
                         lt_override: wheel.lt_override,
                         rt_override: wheel.rt_override,
@@ -5934,6 +5987,18 @@ mod tests {
         assert_eq!(first.rt_override, Some(1.0));
         assert_eq!((ws.cx, ws.cy), (0.0, 0.0));
         assert!(ws.cursor_initialized);
+    }
+
+    #[test]
+    fn flight_bindings_override_regular_keys_only_in_the_pilot_seat() {
+        let mut extra = ExtraBindings::default();
+        extra.flight[2].push(b'W');
+        let keys = [key(b'W')];
+        let normal = fallback_with_bindings(&keys, VehicleSeat::None, None, Some(&extra), false);
+        assert_eq!(normal.left_y, 1.0);
+        let pilot = fallback_with_bindings(&keys, VehicleSeat::AircraftPilot, None, Some(&extra), false);
+        assert_eq!(pilot.left_y, 0.0);
+        assert_ne!(pilot.buttons & X, 0);
     }
 
     #[test]

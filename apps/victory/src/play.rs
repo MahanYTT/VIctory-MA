@@ -2252,11 +2252,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
-    // VICTORY_MNK_BINDINGS already set (--set) names another file.
-    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+    // VICTORY_MNK_BINDINGS already set (--set) names another file. Keep a
+    // local profile available to F1 import/export while M&K is disabled.
+    if !s.contains_key("VICTORY_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
         let _ = default_bindings(&file);
-        if file.is_file() {
+        if file.is_file() && s.get("VICTORY_MNK").is_some_and(|v| v == "1") {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }

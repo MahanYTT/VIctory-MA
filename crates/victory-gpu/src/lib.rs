@@ -51,6 +51,7 @@ pub mod title_settings;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod input;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 /// Without diagnostics the timing wrappers of [`copystat`] just run the call.
