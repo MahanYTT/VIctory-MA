@@ -1,3 +1,5 @@
+//! Ported from VIctory-MA (tyr0nsur/VIctory-MA, crates/victory-game/src/prompts/font.rs, GPL-3.0-or-later).
+
 //! Glyph outlines from the host's fonts, for the key caps' labels. It reads
 //! outlines through GDI and draws nothing.
 
@@ -25,9 +27,9 @@ enum Face {
 }
 
 impl Face {
-    /// Host faces in preference order (from `gamingwithhomie/larp` PR #143,
-    /// `5c925a0`, GPL-3.0-or-later): Wine lacks both Segoe faces but ships
-    /// Tahoma, DejaVu Sans (arrows/symbols), and MS Gothic (Enter sign).
+    /// The faces to ask for, in order. Wine has neither Segoe face; it has
+    /// Tahoma, and the Linux fonts it can see often include DejaVu Sans, which
+    /// has both signs. MS Gothic, which Proton ships, has the sign of Enter.
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::Letters => &["Segoe UI", "Tahoma"],
@@ -72,8 +74,8 @@ struct Font {
 }
 
 impl Font {
-    /// Opens the first requested face present on the host, falling back to the
-    /// primary name so GDI chooses a substitute if none match verbatim.
+    /// The first of the face's names the host has, or the first name, which
+    /// GDI then draws with a face of its own choosing.
     fn open(face: Face) -> Option<Self> {
         let names = face.names();
         names
@@ -82,10 +84,10 @@ impl Font {
             .or_else(|| Self::open_named(names[0]))
     }
 
-    /// Whether GDI selected the exact face `name` we asked for.
+    /// Whether GDI gave this font the face `name` asked for.
     fn is_named(&self, name: &str) -> bool {
         let mut got = [0u16; 64];
-        // SAFETY: `got` holds `got.len()` UTF-16 code units; `self.dc` is valid.
+        // SAFETY: the buffer has room for the count given.
         let len = unsafe { GetTextFaceW(self.dc, got.len() as i32, got.as_mut_ptr()) };
         let len = usize::try_from(len).unwrap_or(0).min(got.len());
         String::from_utf16_lossy(&got[..len])

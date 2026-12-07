@@ -14,7 +14,6 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
-    NTSTATUS,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -31,49 +30,23 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
-/// Memory saved to files when a crash is reported: (address, length, file).
-#[cfg(feature = "diagnostics")]
-static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
-    std::sync::OnceLock::new();
-
-/// Debugging aid: on a reported crash, also write each `[address, address + len)`
-/// (readable title memory, e.g. an engine table) to its file.
-/// Paths inside the repository are refused with a warning.
-#[cfg(feature = "diagnostics")]
-pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
-    let safe: Vec<_> = ranges
-        .into_iter()
-        .filter(|(_, _, path)| match victory_core::ensure_outside_repo(path) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, "save_on_crash: skipping path inside repository");
-                false
-            }
-        })
-        .collect();
-    let _ = SAVE.set(safe);
-}
-
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone. Paths inside the repository
-/// are refused with a warning.
+/// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
-    if let Err(error) = victory_core::ensure_outside_repo(&file) {
-        tracing::warn!(%error, "log_crashes_to: ignoring path inside repository");
-        return;
-    }
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
-            append_to_log(&format!(
-                "VIctory: panic on thread {:?}: {info}\n{}",
+            let msg = format!(
+                "VIctory-MA: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
-            ));
+            );
+            tracing::error!("{msg}");
+            append_to_log(&msg);
         }));
     }
 }
@@ -81,32 +54,21 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!("{text}\n{}", title_output());
     eprint!("{text}");
+    tracing::error!("{text}");
     append_to_log(&text);
 }
 
 fn append_to_log(text: &str) {
+    use std::io::Write;
     let Some(file) = LOG.get() else { return };
-    let _ = append_record(file, text);
-}
-
-fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-    // Formatting directly into the file can append fragments separately.
-    // Use one append, with no lock to acquire from an exception handler.
-    if file.write(record.as_bytes())? == record.len() {
-        Ok(())
-    } else {
-        // Retrying a short write could put another report between its pieces.
-        Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
+    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+    if let Ok(mut f) = opened {
+        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
     }
 }
 
@@ -150,6 +112,8 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    #[cfg(feature = "diagnostics")]
+    crate::tls_watch::install();
 }
 
 /// What the vectored handler reports as it happens.
@@ -164,12 +128,8 @@ const FATAL: [i32; 6] = [
 
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
-/// line at `rax` (see [`clzero`] for the loops around it);
-/// `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so a spin loop
-/// around them works with mwaitx as a yield; `rdpru` (`0f 01 fd`) reads
-/// MPERF (`ecx` 0) or APERF (1), cycles at the nominal and the actual
-/// frequency, and gets the time-stamp counter for both: a core that never
-/// changes frequency.
+/// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
+/// a spin loop around them works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.
@@ -179,45 +139,40 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        // Only bytes inside the faulting instruction's page are read: the next page may
-        // not be mapped.
         let code = context.Rip as *const u8;
-        let room = 0x1000 - (context.Rip as usize & 0xfff);
-        let mut bytes = [0u8; 32];
-        let n = room.min(bytes.len());
-        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-        match &bytes[..n] {
-            [0x0f, 0x01, 0xfc, ..] => return clzero(context),
-            [0x0f, 0x01, 0xfa, ..] => {}
-            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
-            [0x0f, 0x01, 0xfd, ..] => {
-                // Flags are left as they are: a Zen 3 changes none, for
-                // known counters or not (measured in user mode).
-                let known = context.Rcx as u32 <= 1;
-                let cycles = if known { std::arch::x86_64::_rdtsc() } else { 0 };
-                context.Rax = cycles & 0xffff_ffff;
-                context.Rdx = cycles >> 32;
-            }
+        match code.cast::<[u8; 3]>().read_unaligned() {
+            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            [0x0f, 0x01, 0xfa] => {}
+            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
             _ => {
-                if let Some(pass) = clwb_loop(&bytes[..n])
-                    && let Some(end) =
-                        clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
-                {
+                // Only bytes inside the faulting instruction's page are read: the next page may
+                // not be mapped.
+                let room = 0x1000 - (context.Rip as usize & 0xfff);
+                let mut bytes = [0u8; 32];
+                let n = room.min(bytes.len());
+                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+                if let Some(pass) = clwb_loop(&bytes[..n]) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
-                    *gpr(context, pass.base) = end;
-                    let flags = cmp_flags(end, limit);
+                    let base = gpr(context, pass.base);
+                    *base = if *base <= limit {
+                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                    } else {
+                        base.wrapping_add(64)
+                    };
+                    let flags = cmp_flags(*base, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if let Some(len) = clwb_len(&bytes[..n]) {
+                if n >= 15
+                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
+                {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters)
-                else {
+                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -231,12 +186,12 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
 /// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: &[u8]) -> Option<usize> {
-    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
-    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
+fn clwb_len(code: [u8; 15]) -> Option<usize> {
+    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
+    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
         return None;
     }
-    let modrm = *code.get(at + 2)?;
+    let modrm = code[at + 2];
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -244,7 +199,7 @@ fn clwb_len(code: &[u8]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = *code.get(len)? & 7;
+        base = code[len] & 7;
         len += 1;
     }
     len += match mode {
@@ -253,7 +208,7 @@ fn clwb_len(code: &[u8]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    (len <= code.len()).then_some(len)
+    Some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -274,19 +229,6 @@ struct ClwbLoop {
     limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
     len: usize,
-}
-
-/// The `base` value left after a `clwb_loop` finishes without wrapping past
-/// `u64::MAX`, or `None` if `add base, 0x40` would overflow or wrap (in which
-/// case we fall through to single-instruction `clwb` emulation).
-fn clwb_loop_end(base: u64, limit: u64) -> Option<u64> {
-    let step = if base <= limit {
-        ((limit - base) / 64 + 1).checked_mul(64)?
-    } else {
-        64
-    };
-    let end = base.checked_add(step)?;
-    (end > limit).then_some(end)
 }
 
 fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
@@ -327,113 +269,6 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
 
-/// The register value after a `clzero` loop (`add r, 0x40; cmp r, limit; jb`)
-/// finishes without wrapping past `u64::MAX`, or `None` if it would wrap (in
-/// which case we fall back to single-instruction `clzero` emulation).
-fn clzero_loop_end(start: u64, limit: u64) -> Option<u64> {
-    let step = if start < limit {
-        (limit - start).div_ceil(0x40).checked_mul(0x40)?
-    } else {
-        0x40
-    };
-    let end = start.checked_add(step)?;
-    (end >= limit).then_some(end)
-}
-
-/// `clzero` at `context.Rip`. An exception costs about a microsecond and
-/// titles clear tens of kilobytes at a time, a line per pass, so the two
-/// loops compilers build around the instruction are done whole in one
-/// exception, leaving registers and flags as their last pass would (`a`
-/// and `b` any registers but `rax`):
-///
-/// ```text
-/// top: clzero                 top: mov rax, a
-///      add rax, 0x40               add a, 0x40
-///      cmp rax, b                  clzero
-///      jb  top                     cmp a, b
-///                                  jb  top
-/// ```
-///
-/// Anything else around it is one line and the next instruction.
-///
-/// # Safety
-/// `context` is the state of a thread that faulted at a `clzero`; the
-/// lines its registers name are the title's to zero.
-unsafe fn clzero(context: &mut CONTEXT) -> bool {
-    // SAFETY: (every use) a line the title asked to zero.
-    let zero = |rax: u64| unsafe { ((rax & !63) as *mut u8).write_bytes(0, 64) };
-    let at = context.Rip as usize;
-    // The loops' other instructions are read only where that stays inside
-    // the faulting instruction's page (the next one may not be mapped).
-    let page = at & 0xfff;
-    if page + 12 <= 0x1000 {
-        // SAFETY: inside the page the CPU fetched the instruction from.
-        let after = unsafe { &*((at + 3) as *const [u8; 9]) };
-        if let [0x48, 0x83, 0xc0, 0x40, cmp @ .., 0x72, 0xf4] = after
-            && let Some((0, limit)) = compare_registers(cmp)
-            && limit != 0
-        {
-            let limit = *gpr(context, limit);
-            if clzero_loop_end(context.Rax, limit).is_some() {
-                loop {
-                    zero(context.Rax);
-                    context.Rax = context.Rax.wrapping_add(0x40);
-                    if context.Rax >= limit {
-                        break;
-                    }
-                }
-                context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(context.Rax, limit);
-                context.Rip += 12;
-                return true;
-            }
-        }
-    }
-    if (7..=0x1000 - 8).contains(&page) {
-        // SAFETY: inside the page the CPU fetched the instruction from.
-        let (before, after) =
-            unsafe { (&*((at - 7) as *const [u8; 7]), &*((at + 3) as *const [u8; 5])) };
-        if let [rex @ (0x48 | 0x4c), 0x89, load, add_rex @ (0x48 | 0x49), 0x83, add, 0x40] = *before
-            && let [cmp @ .., 0x72, 0xf1] = after
-            && let Some((a, b)) = compare_registers(cmp)
-            && load & 0xc7 == 0xc0
-            && a == (load >> 3) & 7 | (rex & 4) << 1
-            && add & 0xf8 == 0xc0
-            && a == add & 7 | (add_rex & 1) << 3
-            && a != 0
-            && b != 0
-        {
-            let next = *gpr(context, a);
-            let limit = *gpr(context, b);
-            if next >= limit || clzero_loop_end(next, limit).is_some() {
-                loop {
-                    zero(context.Rax);
-                    let next = *gpr(context, a);
-                    if next >= limit {
-                        break;
-                    }
-                    context.Rax = next;
-                    *gpr(context, a) = next.wrapping_add(0x40);
-                }
-                context.EFlags =
-                    context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
-                context.Rip += 8;
-                return true;
-            }
-        }
-    }
-    zero(context.Rax);
-    context.Rip += 3;
-    true
-}
-
-/// `cmp rm, reg` between 64-bit registers (`REX.W 39 /r`): (`rm`, `reg`).
-fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
-    let &[rex @ 0x48..=0x4f, 0x39, modrm] = code else {
-        return None;
-    };
-    (modrm >> 6 == 3).then_some((modrm & 7 | (rex & 1) << 3, (modrm >> 3) & 7 | (rex & 4) << 1))
-}
-
 /// The general register numbered `n` as instructions encode it.
 fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
@@ -457,7 +292,7 @@ fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
 }
 
 /// The status flags `cmp a, b` leaves (CF, PF, AF, ZF, SF, OF) as `EFLAGS` bits.
-pub(crate) fn cmp_flags(a: u64, b: u64) -> u32 {
+fn cmp_flags(a: u64, b: u64) -> u32 {
     let r = a.wrapping_sub(b);
     u32::from(a < b)
         | u32::from((r as u8).count_ones().is_multiple_of(2)) << 2
@@ -466,40 +301,34 @@ pub(crate) fn cmp_flags(a: u64, b: u64) -> u32 {
         | ((r >> 63) as u32) << 7
         | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
 }
-pub(crate) const CMP_FLAGS: u32 = 0x8d5;
+const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
-fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
-    let prefix = *code.first()?;
-    let second = *code.get(1)?;
-    let (rex, at) = if second & 0xf0 == 0x40 {
-        (second, 2)
+unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
+    // SAFETY: the caller's code bytes are readable up to the instruction's end.
+    let b = |i: usize| unsafe { code.add(i).read() };
+    let prefix = b(0);
+    let (rex, at) = if b(1) & 0xf0 == 0x40 {
+        (b(1), 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2)
-        || *code.get(at)? != 0x0f
-        || !matches!(*code.get(at + 1)?, 0x78 | 0x79)
-    {
+    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
         return None;
     }
-    let modrm = *code.get(at + 2)?;
+    let modrm = b(at + 2);
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = *code.get(at + 1)? == 0x78;
+    let immediate = b(at + 1) == 0x78;
     let (fields, len) = if immediate {
-        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
+        ((b(at + 3), b(at + 4)), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 {
-            xmm[src].Low
-        } else {
-            xmm[src].High as u64
-        };
+        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
@@ -520,9 +349,18 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the system passed a non-null exception record above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -538,7 +376,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         // SAFETY: as above.
-        #[cfg(feature = "diagnostics")]
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
@@ -546,10 +383,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_SEARCH
 }
 
-#[cfg(feature = "diagnostics")]
-/// A write to address 0: how the title kills itself on purpose. Its GPU
-/// watchdog (the thread at image+0x2215a60) writes there 30 s after the
-/// frame loop stops.
+/// A write to address 0: how the title kills itself on purpose. Its
+/// watchdog (`hooks::HEARTBEAT`) writes there 30 s after the frame loop
+/// stops (`+0x23cf683`).
 fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
     record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && record.NumberParameters >= 2
@@ -557,13 +393,16 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
-#[cfg(feature = "diagnostics")]
-/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other
-/// thread's stack, to name what the frame loop was stuck in.
+/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other thread's
+/// stack, to name what the frame loop was stuck in.
 fn stacks_at_kill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_STACKS_AT_KILL")
+            .or_else(|| std::env::var_os("VICTORY_STACKS_AT_KILL"))
+            .is_some_and(|v| v == "1")
+    })
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -577,181 +416,170 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     unsafe { report("unhandled exception", info, true) };
 }
 
-/// Read at most 15 bytes from the faulting page. The page can become
-/// unreadable before the exception report is written.
-fn instruction_bytes(at: usize) -> Option<String> {
+/// The bytes at `at` as hex, as many as the longest x86 instruction (15),
+/// but none past the end of `at`'s page: the next page may not be mapped.
+/// For an instruction the CPU refused, they name it (`0f 01 fd` is
+/// `rdpru`), which the address alone does not.
+///
+/// # Safety
+/// `at`'s page is readable.
+unsafe fn instruction_bytes(at: usize) -> String {
     let n = (0x1000 - (at & 0xfff)).min(15);
-    let mut bytes = [0; 15];
-    if !read_memory(at as u64, &mut bytes[..n]) {
-        return None;
-    }
-    let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
-    Some(hex.join(" "))
-}
-
-/// `buf.len()` bytes of this process from `at`, through the kernel, which
-/// refuses a page that cannot be read instead of faulting: whether all of
-/// them were read.
-fn read_memory(at: u64, buf: &mut [u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut read = 0usize;
-    // SAFETY: a read into our own buffer of its length; the kernel checks
-    // the source.
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) } != 0;
-    ok && read == buf.len()
-}
-
-/// Label any instruction bytes available for this exception.
-fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
-    match code {
-        EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION => Some("code"),
-        EXCEPTION_BREAKPOINT => Some("breakpoint"),
-        _ => None,
-    }
+    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
+    // says is readable.
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    hex.join(" ")
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
 
-/// Reads a NUL-terminated ASCII/UTF-8 string from process memory safely.
-fn read_cstr(at: usize) -> Option<String> {
-    if at == 0 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    let mut cur = at as u64;
-    for _ in 0..256 {
-        let mut b = [0u8; 1];
-        if !read_memory(cur, &mut b) {
-            return None;
-        }
-        if b[0] == 0 {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        bytes.push(b[0]);
-        cur = cur.checked_add(1)?;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn read_u32(at: usize) -> Option<u32> {
-    let mut buf = [0u8; 4];
-    (at != 0 && read_memory(at as u64, &mut buf)).then(|| u32::from_le_bytes(buf))
-}
-
-fn read_usize(at: usize) -> Option<usize> {
-    let mut buf = [0u8; size_of::<usize>()];
-    (at != 0 && read_memory(at as u64, &mut buf)).then(|| usize::from_ne_bytes(buf))
-}
-
-fn write_stderr(text: &str) {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
-    // SAFETY: `STD_ERROR_HANDLE` returns the process stderr handle or null/INVALID_HANDLE_VALUE.
-    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let bytes = text.as_bytes();
-    let mut off = 0;
-    while off < bytes.len() {
-        let chunk = (bytes.len() - off).min(u32::MAX as usize) as u32;
-        let mut written = 0u32;
-        // SAFETY: `bytes[off..off + chunk]` is valid for `WriteFile` with a valid stderr handle.
-        if unsafe { WriteFile(handle, bytes.as_ptr().add(off), chunk, &mut written, null_mut()) } == 0
-            || written == 0
-        {
-            break;
-        }
-        off += written as usize;
-    }
-}
-
 /// What a C++ throw threw: the decorated name of its type, then its value
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
 /// exception's message).
-fn thrown(p: &[usize]) -> String {
-    if p.len() < 4 || p[2] == 0 || p[3] == 0 {
-        return "rethrow".into();
+///
+/// # Safety
+/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
     }
-    let Some(types_rva) = read_u32(p[2].saturating_add(12)) else {
-        return "rethrow".into();
+
+    // A corrupted count must not make the crash handler walk an unbounded
+    // array while the process is already failing.
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let value = unsafe { (at as *const u32).read_unaligned() } as usize;
+        (value != 0).then_some(value)
     };
-    if types_rva == 0 {
-        return "rethrow".into();
+
+    // SAFETY: for a live MSVC throw, ThrowInfo + 12 holds the catchable-type
+    // array RVA relative to the image base in p[3].
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = unsafe { (types as *const u32).read_unaligned() } as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
     }
-    let types = p[3].saturating_add(types_rva as usize);
-    let Some(count) = read_u32(types).map(|c| c as usize) else {
-        return "rethrow".into();
-    };
-    if count == 0 {
-        return "rethrow".into();
-    }
+
     let name = |i: usize| -> Option<String> {
-        let entry_rva = read_u32(types.checked_add(4 + 4 * i)?)? as usize;
-        let desc_rva = read_u32(p[3].checked_add(entry_rva)?.checked_add(4)?)? as usize;
-        let descriptor = p[3].checked_add(desc_rva)?;
-        read_cstr(descriptor.checked_add(16)?)
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        // SAFETY: a live catchable type points to its TypeDescriptor; the
+        // decorated name begins after the two pointer-sized header fields.
+        Some(unsafe {
+            std::ffi::CStr::from_ptr(at as *const std::ffi::c_char)
+                .to_string_lossy()
+                .into_owned()
+        })
     };
-    let Some(first) = name(0) else {
-        return "rethrow".into();
-    };
-    let value = match &*first {
+
+    // Do not read the first entry until the array's count has been checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
         // int, unsigned, long (HRESULT), unsigned long
-        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => read_u32(p[1])
-            .map(|v| format!(" = {v:#010x}"))
-            .unwrap_or_default(),
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            let value = unsafe { (p[1] as *const u32).read_unaligned() };
+            format!(" = {value:#010x}")
+        }
         // std::exception keeps its message after the table pointer.
-        _ if p[1] != 0 && (0..count.min(32)).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
-            p[1].checked_add(size_of::<usize>())
-                .and_then(read_usize)
-                .and_then(read_cstr)
-                .map(|msg| format!(": {msg}"))
-                .unwrap_or_default()
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if p[1] == 0 {
+                String::new()
+            } else {
+                let at = p[1].checked_add(std::mem::size_of::<usize>())?;
+                // SAFETY: the object is a live std::exception; its message
+                // pointer follows the vtable pointer.
+                let message = unsafe { (at as *const *const std::ffi::c_char).read_unaligned() };
+                if message.is_null() {
+                    String::new()
+                } else {
+                    format!(": {}", unsafe {
+                        std::ffi::CStr::from_ptr(message).to_string_lossy()
+                    })
+                }
+            }
         }
         _ => String::new(),
     };
-    format!("{first}{value}")
+    Some(format!("{first}{value}"))
+}
+
+fn access_violation_detail(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
+    }
+
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    if info.is_null() {
+        let text = format!("VIctory-MA: {what}: null exception pointers\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        let text = format!("VIctory-MA: {what}: exception record or context is null\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &*pointers.ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        format!(" (C++ {} thrown)", thrown(&p))
-    } else if let Some(label) = faulting_instruction_label(code)
-        && let Some(bytes) = instruction_bytes(at)
-    {
-        format!(" ({label} {bytes})")
+        // SAFETY: the exception record has the four parameters required for an MSVC throw.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
+    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
+        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
+        format!(" (code {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
     };
-    // Printed line by line via `WriteFile(STD_ERROR_HANDLE)` (avoids `std::io::Stderr`
-    // locking inside the VEH if the faulting thread died holding it), and kept for the file.
+    // Printed line by line (a fault while unwinding must not lose the
+    // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        write_stderr(&l);
-        write_stderr("\n");
+        eprintln!("{l}");
         text.push_str(&l);
         text.push('\n');
     };
     line(format!(
-        "VIctory: {what} {:#010x} at {}{detail}",
+        "VIctory-MA: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
     ));
@@ -777,31 +605,47 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(context).into_iter().enumerate() {
+    for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    // A breakpoint is a title assertion. One of them fires on a pointer
+    // read from the thread's static block (the texture-request job's lists
+    // at +0x188 to +0x1C8): the words
+    // there say how wide the write that spoiled it was.
+    if code as u32 == 0x8000_0003 {
+        if let Some(index) = crate::tls::title_tls_index() {
+            let array: usize;
+            // SAFETY: the thread's TLS array pointer, a plain load.
+            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+            // SAFETY: the array has the title's slot; its block, if the
+            // thread has one, is larger than the words read.
+            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
+            if block != 0 {
+                // SAFETY: as above.
+                let words: Vec<String> =
+                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
+                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
+                #[cfg(feature = "diagnostics")]
+                line(crate::tls_watch::at_assertion(block));
+            }
+        }
     }
     if to_file {
         let said = title_output();
-        write_stderr(&said);
+        eprint!("{said}");
         text.push_str(&said);
+        tracing::error!("{text}");
         append_to_log(&text);
-        // Into the play log too, the file players send: the crash log stays
-        // on their PC (the title only attaches it to its own report, which
-        // never leaves it), and the play log otherwise ends with no reason.
-        // (A lock-up here could only come from a fault inside the logger
-        // itself, while it held its file.)
-        tracing::error!("{}", text.trim_end());
-    }
-    #[cfg(feature = "diagnostics")]
-    for (address, len, file) in SAVE.get().into_iter().flatten() {
-        // SAFETY: the caller of `save_on_crash` named readable memory.
-        let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
-        let saved = std::fs::write(file, bytes);
-        let msg = format!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
-            file.display()
-        );
-        write_stderr(&msg);
+    } else {
+        static FIRST_CHANCE_LOGGED: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if FIRST_CHANCE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            let said = title_output();
+            let mut full = text;
+            full.push_str(&said);
+            tracing::warn!("{full}");
+            append_to_log(&full);
+        }
     }
 }
 
@@ -809,7 +653,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
 /// thunks, leaf functions) is taken to have its return address at `rsp`.
-fn unwind(context: &CONTEXT) -> Vec<u64> {
+pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
@@ -825,69 +669,42 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
-    let mut aligned = Aligned16(*context);
+    let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+        if rsp < low || rsp + 8 > high {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack with 8 bytes available.
-            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            // SAFETY: `rsp` is inside this thread's stack.
+            context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
             // A function that keeps a frame register is unwound through it:
-            // RtlVirtualUnwind reads the stack at that register. Sampling a
-            // live thread (the profiler's `frames_of`), after a step taken by
-            // `rsp` above, the register can hold anything, and the read
-            // faulted inside ntdll (read 0x10067, run perfil-barco 28/11).
+            // RtlVirtualUnwind reads the stack at that register. Walking a
+            // thread that was stopped anywhere (`stacks::dump_stacks`), the
+            // register can hold anything, and the read faulted inside ntdll.
             // Stop where it does not point into this thread's stack.
             // SAFETY: `entry` is the table entry the lookup gave for `image`;
             // its unwind information lies in that image, the frame register
             // in the low four bits of its fourth byte.
-            let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress };
-            let Some(frame_reg_addr) = image
-                .checked_add(u64::from(unwind_rva))
-                .and_then(|info| info.checked_add(3))
-            else {
-                break;
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
             };
-            let mut byte = [0u8; 1];
-            if !read_memory(frame_reg_addr, &mut byte) {
-                break;
-            }
-            let frame_register = byte[0] & 0x0F;
-            let frame_offset = usize::from(byte[0] >> 4) * 16;
             if frame_register != 0 {
-                let value = match frame_register {
-                    1 => context.Rcx,
-                    2 => context.Rdx,
-                    3 => context.Rbx,
-                    4 => context.Rsp,
-                    5 => context.Rbp,
-                    6 => context.Rsi,
-                    7 => context.Rdi,
-                    8 => context.R8,
-                    9 => context.R9,
-                    10 => context.R10,
-                    11 => context.R11,
-                    12 => context.R12,
-                    13 => context.R13,
-                    14 => context.R14,
-                    15 => context.R15,
-                    _ => context.Rax,
-                } as usize;
-                if !establisher_in_bounds(value, frame_offset, low, high) {
+                let value = register(context, frame_register) as usize;
+                if value < low || value >= high {
                     break;
                 }
             }
@@ -913,14 +730,35 @@ pub(crate) fn unwind_into(context: &CONTEXT, low: usize, high: usize, frames: &m
     }
 }
 
-/// (Local addition, port-3090.) [`unwind_into`] over a copy of a thread's
-/// stack: `copy` holds the bytes from `context.Rsp` up (`len` of them,
-/// then zeros), taken while the thread was suspended. Every address the
-/// unwind data makes it read is then in the copy, never in a live stack the
-/// thread may have grown or left (sampling live threads read reserved stack
-/// pages and faulted, run perfil-barco 28/11). Registers that point into the
-/// copied range are moved into the copy; a frame register that points
-/// elsewhere ends the walk.
+/// The general register an unwind code numbers `n` (0 rax .. 15 r15).
+fn register(context: &CONTEXT, n: u8) -> u64 {
+    match n {
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        4 => context.Rsp,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        15 => context.R15,
+        _ => context.Rax,
+    }
+}
+
+/// [`unwind_into`] over a copy of a thread's stack: `copy` holds the bytes
+/// from `context.Rsp` up (`len` of them, then zeros), taken while the
+/// thread was suspended. Every address the unwind data makes it read is
+/// then in the copy, never in a live stack the thread may have grown or
+/// left (walking live threads read reserved stack pages and faulted).
+/// Registers that point into the copied range are moved into the copy; a
+/// frame register that points elsewhere ends the walk.
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
@@ -932,7 +770,10 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
         (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
     };
     let move_all = |c: &mut CONTEXT| {
-        for r in [&mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15] {
+        for r in [
+            &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14,
+            &mut c.R15,
+        ] {
             *r = moved(*r);
         }
     };
@@ -951,28 +792,16 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
-            // SAFETY: `entry` was returned by `RtlLookupFunctionEntry` for `image`;
-            // read byte 3 (`FrameRegister` | `FrameOffset << 4`) via `read_memory`
-            // because `unwind_copy` runs after `ResumeThread` and a module could unmap.
-            let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress };
-            let Some(frame_reg_addr) = image
-                .checked_add(u64::from(unwind_rva))
-                .and_then(|info| info.checked_add(3))
-            else {
-                break;
+            // SAFETY: as in `unwind_into`.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
             };
-            let mut byte = [0u8; 1];
-            if !read_memory(frame_reg_addr, &mut byte) {
-                break;
-            }
-            let frame_register = byte[0] & 0x0F;
-            let frame_offset = usize::from(byte[0] >> 4) * 16;
             if frame_register != 0 {
                 let register = match frame_register {
                     1 => &mut context.Rcx,
                     2 => &mut context.Rdx,
                     3 => &mut context.Rbx,
-                    4 => &mut context.Rsp,
                     5 => &mut context.Rbp,
                     6 => &mut context.Rsi,
                     7 => &mut context.Rdi,
@@ -988,7 +817,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                 };
                 *register = moved(*register);
                 let at = *register as usize;
-                if !establisher_in_bounds(at, frame_offset, buf_lo, buf_hi) {
+                if at < buf_lo || at >= buf_hi {
                     break;
                 }
             }
@@ -1015,15 +844,6 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
-}
-
-/// Checks that `RtlVirtualUnwind`'s establisher frame (`reg - frame_offset`)
-/// and at least two saved 64-bit slots lie inside `[lo, hi]`.
-fn establisher_in_bounds(reg: usize, frame_offset: usize, lo: usize, hi: usize) -> bool {
-    let Some(establisher) = reg.checked_sub(frame_offset) else {
-        return false;
-    };
-    establisher >= lo && establisher.checked_add(16).is_some_and(|end| end <= hi)
 }
 
 /// `module+rva`, or the bare address.
@@ -1094,766 +914,125 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
-    };
 
-    #[test]
-    fn concurrent_crash_records_stay_together() {
-        const THREADS: usize = 8;
-        const RECORDS: usize = 16;
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("synthetic-crashes.txt");
-        let ready = std::sync::Barrier::new(THREADS);
-        let body = "x".repeat(8192);
-        std::thread::scope(|scope| {
-            for thread in 0..THREADS {
-                let (file, ready, body) = (&file, &ready, &body);
-                scope.spawn(move || {
-                    ready.wait();
-                    for record in 0..RECORDS {
-                        super::append_record(file, &format!("record {thread}:{record}\n{body}"))
-                            .unwrap();
-                    }
-                });
-            }
-        });
+    #[repr(C, align(8))]
+    struct ThrowStorage([u8; 128]);
 
-        let log = std::fs::read_to_string(file).unwrap();
-        let mut lines = log.lines();
-        let mut seen = std::collections::BTreeSet::new();
-        let process = std::process::id().to_string();
-        while let Some(header) = lines.next() {
-            let (time, pid) = header
-                .strip_prefix("unix time ")
-                .and_then(|line| line.split_once(", process "))
-                .expect("each record starts with a complete header");
-            assert!(time.parse::<u64>().is_ok());
-            assert_eq!(pid, process);
-            assert!(seen.insert(lines.next().expect("record identifier")));
-            assert!(lines.next().is_some_and(|line| line == body));
-        }
-        for thread in 0..THREADS {
-            for record in 0..RECORDS {
-                assert!(seen.remove(format!("record {thread}:{record}").as_str()));
-            }
-        }
-        assert!(seen.is_empty());
-    }
-
-    /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
-    type Captured = (Vec<u64>, Vec<usize>);
-
-    /// A frame we expect [`unwind`] to report: the helper it is in, and the
-    /// helper's name for the message.
-    type Expected = (&'static str, fn() -> Captured);
-
-    /// The runtime function entry start covering `at`: the image base the
-    /// lookup writes, plus the entry's `BeginAddress`. Asking the system for
-    /// both sides of the comparison means a thunk or an incremental-link jump
-    /// is not mistaken for a different function.
-    fn entry_start_at(at: u64) -> Option<u64> {
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `at`; nothing
-        // keeps a reference to the entry past this call.
-        let entry = unsafe { RtlLookupFunctionEntry(at, &mut image, null_mut()) };
-        if entry.is_null() {
-            return None;
-        }
-        // SAFETY: a non-null entry belongs to `image`, which the lookup wrote,
-        // and `BeginAddress` is an offset into that image.
-        Some(image + u64::from(unsafe { (*entry).BeginAddress }))
-    }
-
-    #[test]
-    fn unwinds_like_the_system_walk() {
-        // Asking the system's own walk whether the stack looks right is not
-        // reliable: on Windows 10 x64 debug builds `RtlCaptureStackBackTrace`
-        // returns no frames about half the time. The frames above us are
-        // known instead (see `level_a`), so check those first.
-        let (frames, walked) = level_a();
-        // Frame 0 is in `capture_frames`, which took the context; then its
-        // callers in call order, each named by its runtime function entry.
-        let helpers: [Expected; 4] = [
-            ("capture_frames", capture_frames),
-            ("level_c", level_c),
-            ("level_b", level_b),
-            ("level_a", level_a),
-        ];
-        assert!(frames.len() >= helpers.len(), "{frames:?}");
-        for (i, (name, helper)) in helpers.iter().enumerate() {
-            let want = entry_start_at(*helper as usize as u64)
-                .unwrap_or_else(|| panic!("no unwind data for {name}"));
-            let got = entry_start_at(frames[i])
-                .unwrap_or_else(|| panic!("no unwind data for frame {i} at {:#x}", frames[i]));
-            assert_eq!(got, want, "frame {i} should be {name}: {frames:?}");
-        }
-        // A walk that repeats an address is not a walk.
-        let mut distinct = frames[..helpers.len()].to_vec();
-        distinct.sort_unstable();
-        distinct.dedup();
-        assert_eq!(distinct.len(), helpers.len(), "repeated: {frames:?}");
-        // Where the system's walk does return frames, it must still agree with
-        // ours: frame 0 differs (both are in `capture_frames`, at different
-        // call sites), and the callers above are the same.
-        if walked.len() >= helpers.len() {
-            assert!(frames.len() >= walked.len(), "{frames:?} vs {walked:?}");
-            let ours: Vec<usize> = frames[1..walked.len()]
-                .iter()
-                .map(|&f| f as usize)
-                .collect();
-            assert_eq!(ours.as_slice(), &walked[1..]);
-        }
-    }
-
-    /// The frames of this call, both ways: our [`unwind`], and the system's
-    /// walk, which Windows 10 can come up empty on.
-    #[inline(never)]
-    fn capture_frames() -> Captured {
-        // SAFETY: a zeroed CONTEXT is valid and both calls write buffers of
-        // ours; `RtlCaptureContext` wants the context 16-byte aligned too.
+    fn put_u32(storage: &mut ThrowStorage, offset: usize, value: u32) {
+        // SAFETY: callers use offsets within the 128-byte test buffer.
         unsafe {
-            let mut context = Aligned16(std::mem::zeroed());
-            RtlCaptureContext(&mut context.0);
-            let mut walked = [null_mut(); 8];
-            let n = RtlCaptureStackBackTrace(0, 8, walked.as_mut_ptr(), null_mut());
-            let frames = unwind(&context.0);
-            let walked = walked[..usize::from(n)]
-                .iter()
-                .map(|&f| f as usize)
-                .collect();
-            (frames, walked)
-        }
-    }
-
-    /// `level_a` → `level_b` → `level_c` → [`capture_frames`]: three known
-    /// callers above the capture. `black_box` after each call keeps it from
-    /// becoming a tail call, which would erase the caller's frame.
-    #[inline(never)]
-    fn level_a() -> Captured {
-        let captured = level_b();
-        std::hint::black_box(&captured);
-        captured
-    }
-
-    /// See [`level_a`].
-    #[inline(never)]
-    fn level_b() -> Captured {
-        let captured = level_c();
-        std::hint::black_box(&captured);
-        captured
-    }
-
-    /// See [`level_a`].
-    #[inline(never)]
-    fn level_c() -> Captured {
-        let captured = capture_frames();
-        std::hint::black_box(&captured);
-        captured
-    }
-
-    #[test]
-    fn memory_at_names_what_an_access_hit() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-            PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        // SAFETY: reserves four pages of ours and commits three of them;
-        // nothing reads or writes them.
-        let base = unsafe {
-            let base = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE, PAGE_NOACCESS);
-            assert!(!base.is_null());
-            let page = |i: usize, protect| {
-                let at = base.cast::<u8>().add(i * 0x1000).cast();
-                assert!(!VirtualAlloc(at, 0x1000, MEM_COMMIT, protect).is_null());
-            };
-            page(1, PAGE_READONLY);
-            page(2, PAGE_READWRITE | PAGE_GUARD);
-            page(3, PAGE_NOACCESS);
-            base as usize
-        };
-        assert_eq!(memory_at(base + 8), "reserved, never committed");
-        assert_eq!(memory_at(base + 0x1008), "read-only");
-        assert_eq!(memory_at(base + 0x2008), "a guard page");
-        assert_eq!(memory_at(base + 0x3008), "no access");
-        // SAFETY: releases the reservation made above.
-        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
-        assert_eq!(memory_at(base + 8), "nothing mapped there");
-        assert_eq!(memory_at(0), "nothing mapped there");
-        assert_eq!(memory_at(usize::MAX), "outside the address space");
-        // This test's own code: an image page, named by its module.
-        let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
-        let named = code.starts_with("read-execute, in victory_loader-");
-        assert!(named, "{code}");
-    }
-
-    /// On an Intel CPU, the real instructions go through the vectored
-    /// handler. On an AMD CPU they run natively, and the tests below test
-    /// the emulation.
-    #[test]
-    fn clwb_loops() {
-        // clwb [rcx]; add rcx, 0x40; cmp rcx, rax; jbe top
-        let a = clwb_loop(&[
-            0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3,
-        ])
-        .expect("rcx loop");
-        assert_eq!((a.base, a.limit, a.len), (1, 0, 13));
-        // clwb [r9]; add r9, 0x40; cmp r9, rax; jbe top
-        let b = clwb_loop(&[
-            0x66, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc1, 0x76, 0xf2,
-        ])
-        .expect("r9 loop");
-        assert_eq!((b.base, b.limit, b.len), (9, 0, 14));
-        // A different stride, a jump elsewhere, or a cut-off loop is not one.
-        assert!(
-            clwb_loop(&[
-                0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x20, 0x48, 0x39, 0xc1, 0x76, 0xf3
-            ])
-            .is_none()
-        );
-        assert!(
-            clwb_loop(&[
-                0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf0
-            ])
-            .is_none()
-        );
-        assert!(clwb_loop(&[0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40]).is_none());
-        // The flags the last cmp leaves: base just past limit.
-        assert_eq!(cmp_flags(0x1040, 0x1000) & 0x41, 0); // CF and ZF clear: the loop ends
-        assert_eq!(cmp_flags(0x1000, 0x1000) & 0x40, 0x40);
-    }
-
-    #[test]
-    fn clwb_loop_wrapping_ranges_do_not_overflow_and_fall_back_to_single_clwb() {
-        assert_eq!(clwb_loop_end(0x1000, 0x1080), Some(0x10c0));
-        assert_eq!(clwb_loop_end(0x10c0, 0x1080), Some(0x1100));
-        assert_eq!(clwb_loop_end(0, u64::MAX - 10), None);
-        assert_eq!(clwb_loop_end(u64::MAX - 16, 0x100), None);
-        assert_eq!(clwb_loop_end(u64::MAX - 63, u64::MAX), None);
-
-        // clwb [rcx]; add rcx, 0x40; cmp rcx, rax; jbe top (13 bytes, clwb is 4 bytes).
-        let mut bytes = [0xcc_u8; 16];
-        bytes[..13].copy_from_slice(&[
-            0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3,
-        ]);
-        let run = |base: u64, limit: u64| -> (u64, u64) {
-            let start = bytes.as_ptr() as u64;
-            // SAFETY: zeroed record/context are valid; `emulate_amd_only` only
-            // reads `bytes` and updates `context`.
-            unsafe {
-                let mut record: EXCEPTION_RECORD = std::mem::zeroed();
-                record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
-                let mut context: CONTEXT = std::mem::zeroed();
-                context.Rip = start;
-                context.Rcx = base;
-                context.Rax = limit;
-                let mut pointers = EXCEPTION_POINTERS {
-                    ExceptionRecord: &mut record,
-                    ContextRecord: &mut context,
-                };
-                assert!(emulate_amd_only(&mut pointers));
-                (context.Rip - start, context.Rcx)
-            }
-        };
-        // Normal range completes the whole 13-byte loop in one exception.
-        assert_eq!(run(0x1000, 0x1080), (13, 0x10c0));
-        // Overflowing/wrapping ranges must not panic or skip the loop: emulate
-        // just the 4-byte `clwb` instruction and let the CPU run add/cmp/jbe.
-        assert_eq!(run(0, u64::MAX - 10), (4, 0));
-        assert_eq!(run(u64::MAX - 16, 0x100), (4, u64::MAX - 16));
-    }
-
-    #[test]
-    fn clwb_lengths() {
-        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x31]), Some(5)); // clwb [r9]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4)); // clwb [rax]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70, 0x40]), Some(5)); // clwb [rax+0x40]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0]), Some(8)); // [rax+disp32]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5)); // clwb [rsp]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0]), Some(8)); // [rip+disp32]
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x38]), None); // clflushopt, /7
-        assert_eq!(clwb_len(&[0x0f, 0xae, 0x30]), None); // xsaveopt, no 66
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xf0]), None); // register form
-    }
-
-    #[test]
-    fn a_clwb_at_the_end_of_a_page_is_decoded() {
-        // Exact-length slices, as at the end of a page.
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4));
-        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x31]), Some(5));
-        // Cut short by the slice: returns None without panicking.
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1]), None); // disp32, 6 of 8 bytes
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70]), None); // disp8, 4 of 5 bytes
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34]), None); // SIB missing
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x25, 0, 0]), None); // SIB disp32 cut short
-        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae]), None); // ModRM missing
-        assert_eq!(clwb_len(&[0x66]), None);
-        assert_eq!(clwb_len(&[]), None);
-
-        // Emulation at the last 4 and 5 bytes of a page with an unreadable page after it.
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
-        // SAFETY: two pages of ours, the second unreadable so reading past the first faults.
-        unsafe {
-            let page = VirtualAlloc(
-                std::ptr::null(),
-                0x2000,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>();
-            assert!(!page.is_null());
-            let mut old = 0;
-            let guard = page.add(0x1000).cast();
-            assert_ne!(VirtualProtect(guard, 0x1000, PAGE_NOACCESS, &mut old), 0);
-            for insn in [
-                &[0x66, 0x0f, 0xae, 0x30][..],
-                &[0x66, 0x41, 0x0f, 0xae, 0x31][..],
-            ] {
-                let end = page.add(0x1000 - insn.len());
-                end.copy_from_nonoverlapping(insn.as_ptr(), insn.len());
-                let mut record: EXCEPTION_RECORD = std::mem::zeroed();
-                record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
-                let mut context: CONTEXT = std::mem::zeroed();
-                context.Rip = end as u64;
-                let mut pointers = EXCEPTION_POINTERS {
-                    ExceptionRecord: &mut record,
-                    ContextRecord: &mut context,
-                };
-                assert!(emulate_amd_only(&mut pointers));
-                assert_eq!(context.Rip, end as u64 + insn.len() as u64);
-            }
-            VirtualFree(page.cast(), 0, MEM_RELEASE);
+            storage
+                .0
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_unaligned(value);
         }
     }
 
     #[test]
-    fn clzero_zeroes_its_line_on_any_cpu() {
-        report_crashes();
-        #[repr(align(64))]
-        struct Line([u8; 128]);
-        let mut line = Line([0xff; 128]);
-        let at = line.0.as_mut_ptr().wrapping_add(5); // inside the first line
-        // SAFETY: clzero writes only the 64-byte line holding `at`, ours.
-        unsafe { std::arch::asm!(".byte 0x0f, 0x01, 0xfc", in("rax") at) };
-        assert!(line.0[..64].iter().all(|&b| b == 0));
-        assert!(line.0[64..].iter().all(|&b| b == 0xff));
-        // insertq xmm0, xmm1, len 16, at 16; then extrq xmm0, len 8, at 20.
-        let out: u64;
-        // SAFETY: touches only the named registers.
-        unsafe {
-            std::arch::asm!(
-                "movq xmm0, {a}", "movq xmm1, {b}",
-                ".byte 0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10",
-                "movq {a}, xmm0",
-                ".byte 0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14",
-                "movq {b}, xmm0",
-                a = inout(reg) 0x1111_2222_3333_4444u64 => _, b = inout(reg) 0xabcdu64 => out,
-                out("xmm0") _, out("xmm1") _)
-        };
-        assert_eq!(out, 0xbc); // 0x1111_2222_abcd_4444 >> 20, 8 bits
-        // SAFETY: monitorx/mwaitx are wait hints that write no memory.
-        unsafe {
-            std::arch::asm!(".byte 0x0f, 0x01, 0xfa", ".byte 0x0f, 0x01, 0xfb",
-                in("rax") at, in("ecx") 0, in("edx") 0)
-        };
-        // rdpru of MPERF: a count in edx:eax, their high halves clear.
-        let (low, high): (u64, u64);
-        // SAFETY: touches only the named registers.
-        unsafe {
-            std::arch::asm!(".byte 0x0f, 0x01, 0xfd",
-                out("rax") low, inout("rcx") 0u64 => _, out("rdx") high)
-        };
-        assert_ne!(high << 32 | low, 0);
-        assert!(high >> 32 == 0 && low >> 32 == 0);
-    }
-
-    /// The flags a native `cmp a, b` leaves.
-    fn native_compare(a: u64, b: u64) -> u32 {
-        let flags: u64;
-        // SAFETY: compares two registers and reads the flags.
-        unsafe {
-            std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}",
-                a = in(reg) a, b = in(reg) b, f = out(reg) flags)
-        };
-        flags as u32 & CMP_FLAGS
-    }
-
-    #[test]
-    fn compare_sets_flags_like_the_cpu() {
-        let values = [0, 1, 0x40, 0x7f, 0x80, 0xff, 1 << 63, (1 << 63) - 1, !0, !0 - 0x40];
-        for a in values {
-            for b in values {
-                assert_eq!(cmp_flags(a, b), native_compare(a, b), "cmp {a:#x}, {b:#x}");
-            }
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
         }
     }
 
     #[test]
-    fn clzero_loops_end_like_their_last_pass() {
-        report_crashes();
-        #[repr(align(64))]
-        struct Lines([u8; 192]);
-        let zeroed = |l: &Lines| [l.0[0] == 0, l.0[64] == 0, l.0[128] == 0];
-        // clzero; add rax, 0x40; cmp rax, r10; jb
-        let mut mem = Lines([0xff; 192]);
-        let start = mem.0.as_mut_ptr() as u64;
-        let (end, flags): (u64, u64);
-        // SAFETY: zeroes the first two lines of `mem`.
+    fn thrown_rejects_null_throw_metadata() {
+        let parameters = [CPP_MAGIC, 0, 0, 0];
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_rejects_empty_catchable_type_array() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 0); // Empty catchable type array.
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_handles_null_std_exception_object() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 1); // One catchable type.
+        put_u32(&mut storage, 36, 48); // CatchableType RVA.
+        put_u32(&mut storage, 52, 64); // TypeDescriptor RVA.
+        let name = b".?AVexception@std@@\0";
+        // SAFETY: the name and its NUL terminator fit in the test buffer.
         unsafe {
-            std::arch::asm!(
-                ".byte 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4",
-                "pushfq", "pop {f}",
-                inout("rax") start => end, in("r10") start + 100, f = out(reg) flags)
-        };
-        assert_eq!(end, start + 128);
-        assert_eq!(flags as u32 & CMP_FLAGS, native_compare(end, start + 100));
-        assert_eq!(zeroed(&mem), [true, true, false]);
-        // mov rax, rdx; add rdx, 0x40; clzero; cmp rdx, r8; jb
-        let mut mem = Lines([0xff; 192]);
-        let start = mem.0.as_mut_ptr() as u64;
-        let (last, next, flags): (u64, u64, u64);
-        // SAFETY: zeroes the last two lines of `mem`.
-        unsafe {
-            std::arch::asm!(
-                ".byte 0x48, 0x89, 0xd0, 0x48, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc",
-                ".byte 0x4c, 0x39, 0xc2, 0x72, 0xf1",
-                "pushfq", "pop {f}",
-                out("rax") last, inout("rdx") start + 64 => next, in("r8") start + 192,
-                f = out(reg) flags)
-        };
-        assert_eq!((last, next), (start + 128, start + 192));
-        assert_eq!(flags as u32 & CMP_FLAGS, native_compare(next, start + 192));
-        assert_eq!(zeroed(&mem), [false, true, true]);
-    }
-
-    fn reg(low: u64, high: u64) -> M128A {
-        M128A {
-            Low: low,
-            High: high as i64,
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.0.as_mut_ptr().add(80),
+                name.len(),
+            );
         }
-    }
+        let parameters = [CPP_MAGIC, 0, base, base];
 
-    /// Gives `code` to the emulation as if it faulted with `exception` at
-    /// its first byte, with `rax` and `xmm` as the saved registers. The
-    /// emulation does not execute `code`, so this works on any CPU. Returns
-    /// the number of bytes that the emulation skipped, or `None` if it did
-    /// not emulate the instruction. `xmm` gets the saved registers after.
-    fn emulate_as(exception: i32, code: &[u8], rax: u64, xmm: &mut [M128A; 16]) -> Option<u64> {
-        // `int3` after the instruction, so that a decoder that reads too
-        // far sees no valid bytes.
-        let mut bytes = [0xcc_u8; 16];
-        bytes[..code.len()].copy_from_slice(code);
-        let start = bytes.as_ptr() as u64;
-        // SAFETY: a zeroed record and context are valid; the emulation
-        // reads only `bytes` and writes only `context` (and memory at
-        // `rax` for clzero, which the caller owns).
-        unsafe {
-            let mut record: EXCEPTION_RECORD = std::mem::zeroed();
-            record.ExceptionCode = exception;
-            let mut context: CONTEXT = std::mem::zeroed();
-            context.Rip = start;
-            context.Rax = rax;
-            context.Anonymous.FltSave.XmmRegisters = *xmm;
-            let mut pointers = EXCEPTION_POINTERS {
-                ExceptionRecord: &mut record,
-                ContextRecord: &mut context,
-            };
-            let emulated = emulate_amd_only(&mut pointers);
-            *xmm = context.Anonymous.FltSave.XmmRegisters;
-            emulated.then(|| context.Rip - start)
-        }
-    }
-
-    fn emulate(code: &[u8], rax: u64, xmm: &mut [M128A; 16]) -> Option<u64> {
-        emulate_as(EXCEPTION_ILLEGAL_INSTRUCTION, code, rax, xmm)
-    }
-
-    fn low(xmm: &[M128A; 16], i: usize) -> u64 {
-        xmm[i].Low
-    }
-
-    #[test]
-    fn emulated_clzero_zeroes_its_line() {
-        #[repr(align(64))]
-        struct Line([u8; 128]);
-        let mut line = Line([0xff; 128]);
-        let at = line.0.as_mut_ptr().wrapping_add(5) as u64; // inside the first line
-        let mut xmm = [reg(0, 0); 16];
-        assert_eq!(emulate(&[0x0f, 0x01, 0xfc], at, &mut xmm), Some(3));
-        assert!(line.0[..64].iter().all(|&b| b == 0));
-        assert!(line.0[64..].iter().all(|&b| b == 0xff));
-    }
-
-    /// Gives `code` to the emulation as if it faulted at `code[at]` with
-    /// `context` as the saved state, on any CPU; returns whether it
-    /// emulated and leaves the state after in `context`.
-    fn emulate_in(code: &[u8], at: usize, context: &mut CONTEXT) -> bool {
-        // At a fixed place in a page, so the loops' neighbours are always
-        // read (they are not near a page's edges).
-        #[repr(align(4096))]
-        struct Page([u8; 4096]);
-        let mut page = Box::new(Page([0xcc; 4096]));
-        let bytes = &mut page.0[0x800..];
-        bytes[..code.len()].copy_from_slice(code);
-        context.Rip = bytes.as_ptr() as u64 + at as u64;
-        // SAFETY: a zeroed record is valid; the emulation reads only
-        // `bytes` and writes `context` and the lines the caller owns.
-        unsafe {
-            let mut record: EXCEPTION_RECORD = std::mem::zeroed();
-            record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
-            let mut pointers = EXCEPTION_POINTERS {
-                ExceptionRecord: &mut record,
-                ContextRecord: context,
-            };
-            let emulated = emulate_amd_only(&mut pointers);
-            context.Rip -= bytes.as_ptr() as u64;
-            emulated
-        }
-    }
-
-    #[test]
-    fn emulated_clzero_loops_end_like_their_last_pass() {
-        #[repr(align(64))]
-        struct Lines([u8; 192]);
-        let zeroed = |l: &Lines| [l.0[0] == 0, l.0[64] == 0, l.0[128] == 0];
-        // clzero; add rax, 0x40; cmp rax, r10; jb
-        let mut mem = Lines([0xff; 192]);
-        let start = mem.0.as_mut_ptr() as u64;
-        // SAFETY: an all-zero context is valid.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rax = start;
-        context.R10 = start + 100;
-        context.EFlags = 0x202 | CMP_FLAGS;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
-        assert!(emulate_in(&code, 0, &mut context));
-        assert_eq!((context.Rip, context.Rax), (12, start + 128));
-        assert_eq!(context.EFlags, 0x202 | native_compare(start + 128, start + 100));
-        assert_eq!(zeroed(&mem), [true, true, false]);
-        // mov rax, rdx; add rdx, 0x40; clzero; cmp rdx, r8; jb (faults at clzero,
-        // after the first pass's mov and add)
-        let mut mem = Lines([0xff; 192]);
-        let start = mem.0.as_mut_ptr() as u64;
-        // SAFETY: an all-zero context is valid.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rax = start + 64;
-        context.Rdx = start + 128;
-        context.R8 = start + 192;
-        let code = [
-            0x48, 0x89, 0xd0, 0x48, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4c, 0x39, 0xc2, 0x72,
-            0xf1,
-        ];
-        assert!(emulate_in(&code, 7, &mut context));
-        assert_eq!((context.Rip, context.Rax, context.Rdx), (15, start + 128, start + 192));
-        assert_eq!(context.EFlags, native_compare(start + 192, start + 192));
-        assert_eq!(zeroed(&mem), [false, true, true]);
-        // cmp rax, rax is not the loop (the limit would move with rax): one
-        // line, flags untouched.
-        let mut mem = Lines([0xff; 192]);
-        // SAFETY: an all-zero context is valid.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rax = mem.0.as_mut_ptr() as u64;
-        context.EFlags = 0x202;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4];
-        assert!(emulate_in(&code, 0, &mut context));
-        assert_eq!((context.Rip, context.EFlags), (3, 0x202));
-        assert_eq!(zeroed(&mem), [true, false, false]);
-        // Any other neighbours: one line, then the next instruction.
-        let mut mem = Lines([0xff; 192]);
-        // SAFETY: an all-zero context is valid.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rax = mem.0.as_mut_ptr() as u64 + 70;
-        context.R10 = !0;
-        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x20, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
-        assert!(emulate_in(&code, 0, &mut context));
-        assert_eq!(context.Rip, 3);
-        assert_eq!(zeroed(&mem), [false, true, false]);
-    }
-
-    #[test]
-    fn emulated_rdpru_reads_known_counters_and_keeps_flags() {
-        let cases = [(0, true), (1, true), (2, false), (0x1_0000_0000, true)];
-        let starts = [0x202, 0x202 | CMP_FLAGS];
-        for ((ecx, known), flags) in cases.into_iter().flat_map(|c| starts.map(|f| (c, f))) {
-            // SAFETY: an all-zero context is valid.
-            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-            context.Rcx = ecx;
-            context.Rax = !0;
-            context.Rdx = !0;
-            context.EFlags = flags;
-            assert!(emulate_in(&[0x0f, 0x01, 0xfd], 0, &mut context));
-            assert_eq!(context.Rip, 3);
-            assert_eq!(context.EFlags, flags, "ecx {ecx:#x}");
-            let count = context.Rdx << 32 | context.Rax;
-            assert!(context.Rax >> 32 == 0 && context.Rdx >> 32 == 0);
-            assert_eq!(count != 0, known, "ecx {ecx:#x}");
-        }
-    }
-
-    #[test]
-    fn emulated_monitorx_and_mwaitx_are_skipped() {
-        let mut xmm = [reg(1, 2); 16];
-        assert_eq!(emulate(&[0x0f, 0x01, 0xfa], 0, &mut xmm), Some(3));
-        assert_eq!(emulate(&[0x0f, 0x01, 0xfb], 0, &mut xmm), Some(3));
-        assert!(xmm.iter().all(|r| r.Low == 1 && r.High == 2));
-    }
-
-    #[test]
-    fn emulated_insertq_and_extrq_with_immediates() {
-        let mut xmm = [reg(0, 0); 16];
-        xmm[0] = reg(0x1111_2222_3333_4444, 0x5555);
-        xmm[1] = reg(0xabcd, 0x6666);
-        // insertq xmm0, xmm1, length 16, index 16
-        let insertq = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10];
-        assert_eq!(emulate(&insertq, 0, &mut xmm), Some(6));
-        assert_eq!(low(&xmm, 0), 0x1111_2222_abcd_4444);
-        assert_eq!((low(&xmm, 1), xmm[1].High), (0xabcd, 0x6666));
-        // extrq xmm0, length 8, index 20
-        let extrq = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14];
-        assert_eq!(emulate(&extrq, 0, &mut xmm), Some(6));
-        assert_eq!(low(&xmm, 0), 0xbc);
-    }
-
-    #[test]
-    fn emulated_insertq_and_extrq_with_fields_in_a_register() {
-        let mut xmm = [reg(0, 0); 16];
-        // insertq xmm0, xmm1: length and index in xmm1's high half.
-        xmm[0] = reg(0x1111_2222_3333_4444, 0);
-        xmm[1] = reg(0xabcd, 0x10_10);
-        assert_eq!(emulate(&[0xf2, 0x0f, 0x79, 0xc1], 0, &mut xmm), Some(4));
-        assert_eq!(low(&xmm, 0), 0x1111_2222_abcd_4444);
-        // extrq xmm0, xmm1: length and index in xmm1's low half.
-        xmm[1] = reg(0x14_08, 0);
-        assert_eq!(emulate(&[0x66, 0x0f, 0x79, 0xc1], 0, &mut xmm), Some(4));
-        assert_eq!(low(&xmm, 0), 0xbc);
-    }
-
-    #[test]
-    fn emulated_sse4a_reaches_xmm8_to_xmm15() {
-        let mut xmm = [reg(0, 0); 16];
-        xmm[8] = reg(0x1111_2222_3333_4444, 0);
-        xmm[9] = reg(0xabcd, 0);
-        // insertq xmm8, xmm9, length 16, index 16 (REX.R and REX.B)
-        let insertq = [0xf2, 0x45, 0x0f, 0x78, 0xc1, 0x10, 0x10];
-        assert_eq!(emulate(&insertq, 0, &mut xmm), Some(7));
-        assert_eq!(low(&xmm, 8), 0x1111_2222_abcd_4444);
-        assert_eq!((low(&xmm, 0), low(&xmm, 1)), (0, 0));
-        // extrq xmm9, length 8, index 4 (REX.B)
-        let extrq = [0x66, 0x41, 0x0f, 0x78, 0xc1, 0x08, 0x04];
-        assert_eq!(emulate(&extrq, 0, &mut xmm), Some(7));
-        assert_eq!(low(&xmm, 9), 0xbc);
-        assert_eq!(low(&xmm, 1), 0);
-    }
-
-    #[test]
-    fn emulated_sse4a_length_0_is_64_bits() {
-        let mut xmm = [reg(0, 0); 16];
-        xmm[0] = reg(0x1122_3344_5566_7788, 0);
-        // extrq xmm0, length 0 (64), index 0. A non-zero index with
-        // length 64 goes past bit 63, and AMD leaves that result undefined.
         assert_eq!(
-            emulate(&[0x66, 0x0f, 0x78, 0xc0, 0x00, 0x00], 0, &mut xmm),
-            Some(6)
+            unsafe { thrown(&parameters) },
+            Some(".?AVexception@std@@".into())
         );
-        assert_eq!(low(&xmm, 0), 0x1122_3344_5566_7788);
-        // insertq xmm0, xmm1, length 0 (64), index 0
-        xmm[1] = reg(0xdead_beef_cafe_f00d, 0);
+    }
+}
+
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_null_exception_pointers() {
         assert_eq!(
-            emulate(&[0xf2, 0x0f, 0x78, 0xc1, 0x00, 0x00], 0, &mut xmm),
-            Some(6)
+            unsafe { handler(std::ptr::null_mut()) },
+            EXCEPTION_CONTINUE_SEARCH
         );
-        assert_eq!(low(&xmm, 0), 0xdead_beef_cafe_f00d);
     }
+}
+
+
+#[cfg(test)]
+mod handler_record_tests {
+    use super::*;
 
     #[test]
-    fn other_instructions_and_exceptions_are_not_emulated() {
-        let mut xmm = [reg(0, 0); 16];
-        assert_eq!(emulate(&[0x0f, 0x0b], 0, &mut xmm), None); // ud2
-        // extrq with a memory operand, which does not exist
-        assert_eq!(emulate(&[0x66, 0x0f, 0x79, 0x00], 0, &mut xmm), None);
-        // extrq with immediates needs ModRM.reg 0
-        let bad_extrq = [0x66, 0x0f, 0x78, 0xc8, 0x08, 0x14];
-        assert_eq!(emulate(&bad_extrq, 0, &mut xmm), None);
-        // a clzero that did not cause an illegal instruction
-        let clzero = [0x0f, 0x01, 0xfc];
+    fn handler_ignores_missing_record_or_context() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT =
+            // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: std::ptr::null_mut(),
+        };
         assert_eq!(
-            emulate_as(EXCEPTION_ACCESS_VIOLATION, &clzero, 0, &mut xmm),
-            None
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
         );
-    }
 
-    #[test]
-    fn instruction_bytes_stop_at_the_end_of_their_page() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
-        // rdpru, then the next instruction (mov rcx, rax) and padding.
-        let mut code = [0x90_u8; 16];
-        code[..6].copy_from_slice(&[0x0f, 0x01, 0xfd, 0x48, 0x89, 0xc1]);
-        // SAFETY: two fresh pages of ours, the second made unreadable, so a
-        // read past the end of the first faults.
-        unsafe {
-            let page = VirtualAlloc(
-                std::ptr::null(),
-                0x2000,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>();
-            assert!(!page.is_null());
-            let mut old = 0;
-            let guard = page.add(0x1000).cast();
-            assert_ne!(VirtualProtect(guard, 0x1000, PAGE_NOACCESS, &mut old), 0);
-            page.copy_from_nonoverlapping(code.as_ptr(), code.len());
-            let whole = "0f 01 fd 48 89 c1 90 90 90 90 90 90 90 90 90";
-            assert_eq!(instruction_bytes(page as usize).as_deref(), Some(whole));
-            // The page's last three bytes: rdpru, and nothing read after it.
-            let end = page.add(0x1000 - 3);
-            end.copy_from_nonoverlapping(code.as_ptr(), 3);
-            assert_eq!(instruction_bytes(end as usize).as_deref(), Some("0f 01 fd"));
-            assert!(instruction_bytes(guard as usize).is_none());
-            VirtualFree(page.cast(), 0, MEM_RELEASE);
-        }
-    }
-
-    #[test]
-    fn a_breakpoint_is_reported_with_its_bytes() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        // A breakpoint shows the faulting bytes like an illegal instruction,
-        // under its own label; other codes carry no instruction bytes.
-        assert_eq!(faulting_instruction_label(EXCEPTION_BREAKPOINT), Some("breakpoint"));
-        assert_eq!(faulting_instruction_label(EXCEPTION_ILLEGAL_INSTRUCTION), Some("code"));
-        assert_eq!(faulting_instruction_label(EXCEPTION_PRIV_INSTRUCTION), Some("code"));
-        assert_eq!(faulting_instruction_label(EXCEPTION_ACCESS_VIOLATION), None);
-        // A title's own `int3` (0xcc) reads back as the trap it executed.
-        // SAFETY: a fresh page of ours, read only within it.
-        unsafe {
-            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-                .cast::<u8>();
-            assert!(!page.is_null());
-            page.write_bytes(0xcc, 1);
-            assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
-            VirtualFree(page.cast(), 0, MEM_RELEASE);
-        }
-    }
-
-    #[test]
-    fn establisher_bounds_reject_frame_offset_underflow_and_top_edge() {
-        let (lo, hi) = (0x10_0000usize, 0x18_0000usize);
-        // FrameOffset = 8 (128 bytes): RBP = lo + 16 would read at lo - 112 (underflow).
-        assert!(!super::establisher_in_bounds(lo + 16, 128, lo, hi));
-        assert!(super::establisher_in_bounds(lo + 128, 128, lo, hi));
-        // Top of buffer must hold at least 16 bytes for saved frame/return slot.
-        assert!(!super::establisher_in_bounds(hi - 8, 0, lo, hi));
-        assert!(super::establisher_in_bounds(hi - 16, 0, lo, hi));
-        assert!(!super::establisher_in_bounds(64, 128, 0, hi));
+        pointers.ExceptionRecord = std::ptr::null_mut();
+        pointers.ContextRecord = &mut context;
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
     }
 }

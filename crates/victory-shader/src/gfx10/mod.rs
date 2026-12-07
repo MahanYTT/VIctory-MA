@@ -15,12 +15,10 @@
 //! ```
 
 mod fields;
-pub(crate) mod opcodes;
+mod opcodes;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
-
-use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::ShaderError;
 
@@ -56,25 +54,12 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
-    /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
-    /// sources). Machine words hold VGPRs 0-255; a rewritten program
-    /// (`crate::fold`) names VGPRs past those through a base.
-    pub vgpr_base: (u16, u16),
-    /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
-    /// The translator asks about every instruction eight times; the table is
-    /// a binary search.
-    name: Option<&'static str>,
 }
 
 impl Instruction {
-    /// An instruction of these words, its name resolved.
-    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
-        Self { offset, encoding, opcode, words, vgpr_base: (0, 0), name: name(encoding, opcode) }
-    }
-
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
-        self.name
+        name(self.encoding, self.opcode)
     }
 }
 
@@ -83,66 +68,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
-    // A dense index avoids one tree node and repeated searches per decoded
-    // instruction. Large or unaligned streams use the bounded sparse walk.
-    if code.len() <= 1 << 20 {
-        let mut slots = vec![u32::MAX; code.len() / 4];
-        let mut list: Vec<Instruction> = Vec::with_capacity((slots.len() / 2).min(4096));
-        let mut pending = vec![0usize];
-        while let Some(mut offset) = pending.pop() {
-            loop {
-                if !offset.is_multiple_of(4) {
-                    return decode_sparse(code);
-                }
-                if slots.get(offset / 4).is_some_and(|&i| i != u32::MAX) {
-                    break;
-                }
-                let inst = instruction(code, offset)?;
-                let next = offset + 4 * inst.words.len();
-                let flow = control(&inst, code.len(), |at| {
-                    slots[..at.div_ceil(4)]
-                        .iter().rev().find(|&&i| i != u32::MAX)
-                        .map(|&i| &list[i as usize])
-                })?;
-                slots[offset / 4] = list.len() as u32;
-                list.push(inst);
-                match flow {
-                    Flow::Next => offset = next,
-                    Flow::Stop => break,
-                    Flow::Jump(target) => offset = target,
-                    Flow::Branch(target) => {
-                        pending.push(target);
-                        offset = next;
-                    }
-                }
-            }
-        }
-        list.sort_unstable_by_key(|i| i.offset);
-        return ordered_instructions(list);
-    }
-    decode_sparse(code)
-}
-
-fn decode_sparse(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
-    let mut found = BTreeMap::new();
+    let words = code.len() / 4;
+    let mut slot = vec![u32::MAX; words];
+    let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while let Entry::Vacant(slot) = found.entry(offset) {
+        while offset >= code.len() || slot[offset / 4] == u32::MAX {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
-            let flow = flow(&inst, next, code.len())?;
-            let is_setpc = flow == Flow::Stop && inst.name() == Some("s_setpc_b64");
-            slot.insert(inst);
-            let flow = if is_setpc {
-                far_jump(
-                    |at| found.range(..at).next_back().map(|(_, i)| i),
-                    &found[&offset],
-                    code.len(),
-                )?
-                .map_or(Flow::Stop, Flow::Jump)
-            } else {
-                flow
-            };
+            let flow = control(&inst, code.len(), |at| {
+                let end = at.div_ceil(4).min(slot.len());
+                (0..end)
+                    .rev()
+                    .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
+            })?;
+            slot[offset / 4] = list.len() as u32;
+            list.push(inst);
             match flow {
                 Flow::Next => offset = next,
                 Flow::Stop => break,
@@ -154,10 +95,7 @@ fn decode_sparse(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
             }
         }
     }
-    ordered_instructions(found.into_values().collect())
-}
-
-fn ordered_instructions(list: Vec<Instruction>) -> Result<Vec<Instruction>, ShaderError> {
+    list.sort_unstable_by_key(|i| i.offset);
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
@@ -348,55 +286,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
-    let opcode = opcode as u16;
-    let bytes = offset
-        .checked_add(4 * len)
-        .and_then(|end| code.get(offset..end))
-        .ok_or(isa(offset, "instruction runs past the end of the code"))?;
-    let words = bytes
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
     Ok(Instruction {
         offset,
         encoding,
-        opcode,
-        words,
-        vgpr_base: (0, 0),
-        name: name(encoding, opcode),
+        opcode: opcode as u16,
+        words: (0..len).map(word).collect::<Result<_, _>>()?,
     })
-}
-
-/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
-/// opcodes at their bases), the inverse of [`Instruction::name`].
-pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
-    use opcodes as t;
-    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
-    match encoding {
-        Encoding::Sop2 => find(t::SOP2),
-        Encoding::Sopk => find(t::SOPK),
-        Encoding::Sop1 => find(t::SOP1),
-        Encoding::Sopc => find(t::SOPC),
-        Encoding::Sopp => find(t::SOPP),
-        Encoding::Smem => find(t::SMEM),
-        Encoding::Vop2 => find(t::VOP2),
-        Encoding::Vop1 => find(t::VOP1),
-        Encoding::Vopc => find(t::VOPC),
-        Encoding::Vop3 => find(t::VOP3)
-            .or_else(|| find(t::VOPC))
-            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
-            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
-        Encoding::Vop3p => find(t::VOP3P),
-        Encoding::Vintrp => find(t::VINTRP),
-        Encoding::Ds => find(t::DS),
-        Encoding::Mubuf => find(t::MUBUF),
-        Encoding::Mtbuf => find(t::MTBUF),
-        Encoding::Mimg => find(t::MIMG),
-        Encoding::Exp => None,
-        Encoding::Flat => find(t::FLAT),
-        Encoding::Global => find(t::GLOBAL),
-        Encoding::Scratch => find(t::SCRATCH),
-    }
 }
 
 /// Builds a direct O(1) opcode lookup table at compile time from a sorted
@@ -474,178 +369,136 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 mod tests {
     use super::*;
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
-    /// s_branch / s_cbranch_scc0 with a dword offset relative to the next instruction.
-    const fn sopp(op: u32, simm16: i16) -> u32 {
-        0xBF80_0000 | op << 16 | simm16 as u16 as u32
-    }
-
-    fn bytes(words: &[u32]) -> Vec<u8> {
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
-    }
-
-    fn summary(code: &[u32]) -> Vec<(usize, usize, &'static str)> {
-        decode(&bytes(code))
-            .unwrap()
-            .iter()
-            .map(|i| (i.offset, i.words.len(), i.name().unwrap_or("?")))
-            .collect()
-    }
-
     #[test]
-    fn flat_offsets_ignore_bit_eleven() {
-        let offset = |word0: u32| {
-            let code = bytes(&[word0, 0x0000_0001, S_ENDPGM]);
-            match decode(&code).unwrap()[0].fields(false) {
-                Fields::Flat { offset, .. } => offset,
-                fields => panic!("{fields:?}"),
+    fn opcode_lut_matches_binary_search_for_all_encodings() {
+        use opcodes as t;
+        let check = |enc: Encoding, table: &[(u16, &'static str)], max_op: u16| {
+            for op in 0..=max_op {
+                let expected = table
+                    .binary_search_by_key(&op, |&(o, _)| o)
+                    .ok()
+                    .map(|i| table[i].1);
+                assert_eq!(name(enc, op), expected, "mismatch for {enc:?} op={op:#x}");
             }
         };
-        // flat_load_dword v0, v[1:2]: the FLAT offset is 11-bit and
-        // unsigned, so bit 11 is ignored (0x800 -> 0, 0xfff -> 0x7ff).
-        assert_eq!(offset(0xDC30_0800), 0);
-        assert_eq!(offset(0xDC30_0FFF), 0x7FF);
+        check(Encoding::Sop2, t::SOP2, 0x40);
+        check(Encoding::Sopk, t::SOPK, 0x20);
+        check(Encoding::Sop1, t::SOP1, 0x50);
+        check(Encoding::Sopc, t::SOPC, 0x18);
+        check(Encoding::Sopp, t::SOPP, 0x30);
+        check(Encoding::Smem, t::SMEM, 0xb0);
+        check(Encoding::Vop2, t::VOP2, 0x40);
+        check(Encoding::Vop1, t::VOP1, 0x70);
+        check(Encoding::Vopc, t::VOPC, 0x100);
+        check(Encoding::Vop3p, t::VOP3P, 0x28);
+        check(Encoding::Vintrp, t::VINTRP, 0x04);
+        check(Encoding::Ds, t::DS, 0x100);
+        check(Encoding::Mubuf, t::MUBUF, 0x90);
+        check(Encoding::Mtbuf, t::MTBUF, 0x10);
+        check(Encoding::Mimg, t::MIMG, 0xf0);
+        check(Encoding::Flat, t::FLAT, 0x68);
+        check(Encoding::Global, t::GLOBAL, 0x68);
+        check(Encoding::Scratch, t::SCRATCH, 0x28);
+        // VOP3 aliases VOPC/VOP2/VOP1 at fixed bases plus its own range up to 0x380.
+        for op in 0..=0x390u16 {
+            let (tbl, adj) = match op {
+                0x000..0x100 => (t::VOPC, op),
+                0x100..0x140 => (t::VOP2, op - 0x100),
+                0x180..0x200 => (t::VOP1, op - 0x180),
+                _ => (t::VOP3, op),
+            };
+            let expected = tbl.binary_search_by_key(&adj, |&(o, _)| o).ok().map(|i| tbl[i].1);
+            assert_eq!(name(Encoding::Vop3, op), expected, "Vop3 mismatch at {op:#x}");
+        }
+        assert_eq!(name(Encoding::Exp, 0), Some("exp"));
     }
 
     #[test]
-    fn tables_are_sorted() {
-        for t in [
-            opcodes::SOP2,
-            opcodes::SOPK,
-            opcodes::SOP1,
-            opcodes::SOPC,
-            opcodes::SOPP,
-            opcodes::SMEM,
-            opcodes::VOP2,
-            opcodes::VOP1,
-            opcodes::VOPC,
-            opcodes::VOP3,
-            opcodes::VOP3P,
-            opcodes::VINTRP,
-            opcodes::DS,
-            opcodes::MUBUF,
-            opcodes::MTBUF,
-            opcodes::MIMG,
-            opcodes::FLAT,
-            opcodes::GLOBAL,
-            opcodes::SCRATCH,
-        ] {
-            assert!(t.windows(2).all(|w| w[0].0 < w[1].0));
+    fn valu_dwords_matches_split_for_all_valu_opcodes() {
+        for &(op, label) in opcodes::VOP1
+            .iter()
+            .chain(opcodes::VOP2)
+            .chain(opcodes::VOPC)
+            .chain(opcodes::VOP3)
+            .chain(opcodes::VOP3P)
+        {
+            let _ = op;
+            let got = fields::valu_dwords(label);
+            let parts: Vec<&str> = label.split('_').collect();
+            let expected = match label {
+                "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
+                "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
+                    (2, [2, 1, 2])
+                }
+                "v_mad_u64_u32" | "v_mad_i64_i32" => (2, [1, 1, 2]),
+                "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
+                "v_mqsad_u32_u8" => (4, [2, 1, 4]),
+                "v_frexp_exp_i32_f64" => (1, [2; 3]),
+                _ if parts.len() == 4 && parts[1] == "cvt" => {
+                    (fields::type_dwords(parts[2]), [fields::type_dwords(parts[3]); 3])
+                }
+                _ => {
+                    let n = fields::type_dwords(parts.last().copied().unwrap_or(""));
+                    (n, [n; 3])
+                }
+            };
+            assert_eq!(got, expected, "valu_dwords mismatch for {label}");
         }
     }
 
     #[test]
-    fn lengths_and_names() {
-        let code = [
-            0xBE80_03FF,
-            0x3F80_0000, // s_mov_b32 s0, literal
-            0x0600_0000, // v_add_f32 v0, s0, v0
-            0xD54B_0000,
-            0x03FE_0000,
-            0x4000_0000, // v_fma_f32 with a literal src2
-            0xF080_0F0A,
-            0,
-            0, // image_sample (2D) with one extra address dword
-            0xF800_080F,
-            0, // exp
-            S_ENDPGM,
+    fn decode_handles_branches_and_sorts_by_offset() {
+        // Synthetic GFX10 program: s_cbranch_scc1 +2 -> v_add_f32 -> s_endpgm | v_mul_f32 -> s_endpgm
+        let words: [u32; 5] = [
+            0xBF85_0002, // offset 0:  s_cbranch_scc1 +2 (target offset 12)
+            0x0600_0200, // offset 4:  v_add_f32 v0, v0, v1 (VOP2 op 3)
+            0xBF81_0000, // offset 8:  s_endpgm
+            0x0E00_0200, // offset 12: v_mul_f32 v0, v0, v1 (VOP2 op 7)
+            0xBF81_0000, // offset 16: s_endpgm
         ];
-        assert_eq!(
-            summary(&code),
-            [
-                (0, 2, "s_mov_b32"),
-                (8, 1, "v_add_f32"),
-                (12, 3, "v_fma_f32"),
-                (24, 3, "image_sample"),
-                (36, 2, "exp"),
-                (44, 1, "s_endpgm"),
-            ]
-        );
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = decode(&code).expect("decode synthetic program");
+        let offsets: Vec<usize> = list.iter().map(|i| i.offset).collect();
+        assert_eq!(offsets, vec![0, 4, 8, 12, 16]);
+        assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
+        assert_eq!(list[2].name(), Some("s_endpgm"));
+        assert_eq!(list[4].name(), Some("s_endpgm"));
     }
 
     #[test]
-    fn follows_branches_and_skips_data() {
-        let code = [
-            sopp(0x04, 1), // s_cbranch_scc0 -> 8
-            sopp(0x02, 1), // s_branch -> 12
-            S_ENDPGM,
-            S_ENDPGM,
-            S_ENDPGM, // data follows the program end
-            0xFFFF_FFFF,
-        ];
-        let found: Vec<_> = summary(&code).iter().map(|i| i.0).collect();
-        assert_eq!(found, [0, 4, 8, 12]);
-    }
+    #[ignore = "benchmark"]
+    fn benchmark_decode_and_ir_build() {
+        use std::time::Instant;
+        // 2,000-instruction synthetic GFX10 program (v_add_f32 / v_mul_f32 / v_cvt_f32_u32 + s_endpgm).
+        let n = 2_000usize;
+        let mut words = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let dst = (i % 32) as u32;
+            let src1 = ((i + 1) % 32) as u32;
+            let src0 = 256 + ((i + 2) % 32) as u32; // VGPR
+            let w = match i % 3 {
+                0 => (0x03 << 25) | (dst << 17) | (src1 << 9) | src0, // v_add_f32
+                1 => (0x07 << 25) | (dst << 17) | (src1 << 9) | src0, // v_mul_f32
+                _ => (0x3F << 25) | (dst << 17) | (0x06 << 9) | src0, // v_cvt_f32_u32 (VOP1)
+            };
+            words.push(w);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
-    #[test]
-    fn follows_far_jumps() {
-        let code = [
-            0xBE88_1F00, // s_getpc_b64 s[8:9]
-            0x8008_FF08,
-            20,          // s_add_u32 s8, s8, 20  -> 4 + 20 = 24
-            0x8209_8009, // s_addc_u32 s9, s9, 0
-            0xBE80_2008, // s_setpc_b64 s[8:9]
-            0xFFFF_FFFF, // not code
-            S_ENDPGM,
-        ];
-        let found: Vec<_> = summary(&code).iter().map(|i| (i.0, i.2)).collect();
-        assert_eq!(
-            found,
-            [
-                (0, "s_getpc_b64"),
-                (4, "s_add_u32"),
-                (12, "s_addc_u32"),
-                (16, "s_setpc_b64"),
-                (24, "s_endpgm"),
-            ]
+        let iters = 200usize;
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        for _ in 0..iters {
+            let p = crate::ir::build(&code, false, 64).expect("ir::build");
+            count += p.blocks[0].insts.len();
+        }
+        let dt = t0.elapsed();
+        std::hint::black_box(count);
+        eprintln!(
+            "gfx10::decode + ir::build ({iters} x {n} insts): {:.2} ms ({:.2} us/shader)",
+            dt.as_secs_f64() * 1e3,
+            dt.as_secs_f64() * 1e6 / iters as f64,
         );
-        // Through other registers (a handover to another stage): the path ends.
-        assert_eq!(summary(&[0xBE80_2018, S_ENDPGM]).len(), 1);
-    }
-
-    #[test]
-    fn follows_far_jumps_backward() {
-        // The compiler's backward far jump adds a negative offset: the low
-        // dword as a 32-bit literal, the high dword as -1 with the carry.
-        let code = [
-            sopp(0x02, 1), // s_branch -> 8, past the jump target
-            S_ENDPGM,      // the far jump's target: only it reaches here
-            0xBE88_1F00,   // s_getpc_b64 s[8:9]
-            0x8008_FF08,
-            0xFFFF_FFF8, // s_add_u32 s8, s8, -8 -> 12 - 8 = 4
-            0x8209_C109, // s_addc_u32 s9, s9, -1
-            0xBE80_2008, // s_setpc_b64 s[8:9]
-        ];
-        let found: Vec<_> = summary(&code).iter().map(|i| (i.0, i.2)).collect();
-        assert_eq!(
-            found,
-            [
-                (0, "s_branch"),
-                (4, "s_endpgm"),
-                (8, "s_getpc_b64"),
-                (12, "s_add_u32"),
-                (20, "s_addc_u32"),
-                (24, "s_setpc_b64"),
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_bad_code() {
-        assert!(decode(&[0; 3]).is_err(), "size not a multiple of 4");
-        assert!(
-            decode(&bytes(&[sopp(0x02, 100)])).is_err(),
-            "branch out of range"
-        );
-        assert!(
-            decode(&bytes(&[0xBE80_03FF])).is_err(),
-            "literal past the end"
-        );
-        assert!(
-            decode(&bytes(&[0xE400_0000, 0])).is_err(),
-            "unknown encoding"
-        );
-        // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
-        assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
     }
 }

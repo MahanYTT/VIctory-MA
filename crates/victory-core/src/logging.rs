@@ -1,31 +1,24 @@
 //! One tracing setup for every binary.
 //!
-//! Filter with `VICTORY_LOG` (falls back to `RUST_LOG`), e.g.
-//! `VICTORY_LOG=victory_loader=trace,info`. Debug and trace output exist
-//! only in builds with the `diagnostics` feature; a plain release build
-//! logs info and above whatever the filter asks for.
+//! Filter with `VICTORY_LOG` (falls back to `VICTORY_LOG`, then `RUST_LOG`),
+//! e.g. `VICTORY_LOG=victory_loader=trace,info`. A plain release build logs
+//! info and above whatever the filter asks for; a build with the `diagnostics`
+//! feature can log every level and by default logs the layer's own debug
+//! lines too.
 //!
-//! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
-//! colours (`victory play` names one for each start).
-//!
-//! Lines are written by a thread of their own: the thread that logs only
-//! hands its formatted line over. Written where they were logged, every line
-//! was a write to the console's pipe on that thread, which a launcher that
-//! reads the pipe line by line (`play-nvidia.ps1`) held up when it fell
-//! behind: the submitting thread and the title's threads stood in a log
-//! call, and the frames' statistics, some eighty lines every five seconds,
-//! were a hitch of 30-40 ms in every five-second window (RTX 5060 Laptop,
-//! Ryzen 7 H 260). A line that finds the queue full is dropped and counted,
-//! never waited for. `VICTORY_LOG_SYNC=1`: written where they are logged,
-//! as before.
+//! Every run also writes plain-text logs automatically to
+//! `%LOCALAPPDATA%\victory\logs\victory-ma-play-<YYYYMMDD-HHMMSS>-<pid>.log`
+//! (or `VICTORY_LOG_FILE`), rewriting internal `victory_*` crate target prefixes
+//! to `victory_*`.
 
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::time::{Duration, Instant};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -36,204 +29,241 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-/// Lines waiting for the writing thread at most.
-const QUEUE: usize = 16_384;
+/// The filter without `VICTORY_LOG` / `VICTORY_LOG`: info, and in a diagnostics
+/// build the debug lines of the layer's own crates.
+const DEFAULT: &str = if cfg!(feature = "diagnostics") {
+    "info,victory=debug"
+} else {
+    "info"
+};
 
-/// Lines dropped because the queue was full, since the last time that was said.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+const TARGET_REWRITES: [(&str, &str); 10] = [
+    ("victory_pipeline", "victory_pipeline"),
+    ("victory_formats", "victory_formats"),
+    ("victory_shader", "victory_shader"),
+    ("victory_loader", "victory_loader"),
+    ("victory_core", "victory_core"),
+    ("victory_game", "victory_game"),
+    ("victory_gpu", "victory_gpu"),
+    ("victory_hle", "victory_hle"),
+    ("victory_pe", "victory_pe"),
+    (" victory::", " victory::"),
+];
 
-enum Message {
-    Line(To, Vec<u8>),
-    Flush(SyncSender<()>),
+fn normalize_filter(spec: &str) -> String {
+    let mut out = spec.to_owned();
+    for (raw_target, canonical_target) in TARGET_REWRITES {
+        if raw_target.starts_with(' ') {
+            continue;
+        }
+        out = out.replace(canonical_target, raw_target);
+    }
+    out
 }
 
-static LOG_QUEUE: OnceLock<SyncSender<Message>> = OnceLock::new();
+fn rewrite_targets(text: &str) -> String {
+    let mut out = text.to_owned();
+    for (from, to) in TARGET_REWRITES {
+        if out.contains(from) {
+            out = out.replace(from, to);
+        }
+    }
+    out
+}
 
-/// Waits for queued lines to reach stderr and the log file, up to `timeout`.
-/// The synchronous subscriber writes each line on the calling thread.
-pub fn flush(timeout: Duration) {
-    if let Some(queue) = LOG_QUEUE.get() {
-        let _ = flush_queue(queue, timeout);
+fn strip_ansi(text: &str) -> String {
+    let mut clean = Vec::with_capacity(text.len());
+    let raw = text.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x1B && raw.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < raw.len() && !(0x40..=0x7E).contains(&raw[i]) {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+        } else if raw[i] == 0x1B {
+            i = (i + 2).min(raw.len());
+        } else {
+            clean.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(clean).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+#[cfg(windows)]
+fn local_timestamp() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut st = SystemTime::default();
+    // SAFETY: `st` is a properly aligned stack `SYSTEMTIME` out-parameter.
+    unsafe { GetLocalTime(&raw mut st) };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        st.year, st.month, st.day, st.hour, st.minute, st.second
+    )
+}
+
+#[cfg(not(windows))]
+fn local_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn auto_log_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VICTORY_LOG_FILE")
+        && let Some(trimmed) = path.to_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(trimmed));
+    }
+    let dir = crate::config::default_dir("logs").ok()?;
+    let stamp = local_timestamp();
+    Some(dir.join(format!("victory-ma-play-{stamp}-{}.log", std::process::id())))
+}
+
+fn open_log_file() -> Option<Arc<Mutex<File>>> {
+    let path = auto_log_path()?;
+    if crate::policy::ensure_outside_repo(&path).is_err() {
+        return None;
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .ok()?;
+    Some(Arc::new(Mutex::new(file)))
+}
+
+#[derive(Clone)]
+struct TeeMakeWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+impl<'a> MakeWriter<'a> for TeeMakeWriter {
+    type Writer = TeeWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeWriter {
+            stderr: io::stderr(),
+            file: self.file.clone(),
+            pending: Vec::new(),
+        }
     }
 }
 
-fn flush_queue(queue: &SyncSender<Message>, timeout: Duration) -> bool {
-    let start = Instant::now();
-    let (ack, done) = std::sync::mpsc::sync_channel(1);
-    let mut message = Message::Flush(ack);
-    loop {
-        match queue.try_send(message) {
-            Ok(()) => return done.recv_timeout(timeout.saturating_sub(start.elapsed())).is_ok(),
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(pending)) => message = pending,
+struct TeeWriter {
+    stderr: io::Stderr,
+    file: Option<Arc<Mutex<File>>>,
+    pending: Vec<u8>,
+}
+
+impl TeeWriter {
+    fn emit_chunk(stderr: &mut impl Write, file: Option<&Mutex<File>>, chunk: &[u8]) {
+        let text = String::from_utf8_lossy(chunk);
+        let rewritten = rewrite_targets(&text);
+        let _ = stderr.write_all(rewritten.as_bytes());
+        if let Some(file) = file {
+            let plain = strip_ansi(&rewritten);
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.write_all(plain.as_bytes());
+            }
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return false;
+    }
+
+    fn drain_complete_lines(&mut self) {
+        if let Some(pos) = self.pending.iter().rposition(|&b| b == b'\n') {
+            let chunk: Vec<u8> = self.pending.drain(..=pos).collect();
+            Self::emit_chunk(&mut self.stderr, self.file.as_deref(), &chunk);
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+
+    fn flush_remaining(&mut self) {
+        if !self.pending.is_empty() {
+            let chunk = std::mem::take(&mut self.pending);
+            Self::emit_chunk(&mut self.stderr, self.file.as_deref(), &chunk);
+        }
     }
 }
 
-/// Where a line goes.
-#[derive(Clone, Copy)]
-enum To {
-    Console,
-    File,
-}
-
-/// A formatted line on its way to the writing thread: sent when the layer is
-/// done writing it (dropped).
-struct Line {
-    to: To,
-    bytes: Vec<u8>,
-    queue: SyncSender<Message>,
-}
-
-impl Write for Line {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(buf);
+impl Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        self.drain_complete_lines();
+        // Always return the original input byte count (`write_all` panics on a larger count).
         Ok(buf.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_remaining();
+        let _ = self.stderr.flush();
+        if let Some(file) = &self.file
+            && let Ok(mut guard) = file.lock()
+        {
+            let _ = guard.flush();
+        }
         Ok(())
     }
 }
 
-impl Drop for Line {
+impl Drop for TeeWriter {
     fn drop(&mut self) {
-        if self.bytes.is_empty() {
-            return;
-        }
-        let bytes = std::mem::take(&mut self.bytes);
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send(Message::Line(self.to, bytes)) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
+        self.flush_remaining();
     }
 }
 
-/// Makes a [`Line`] for each event, for one destination.
-struct Queued {
-    to: To,
-    queue: SyncSender<Message>,
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
-    type Writer = Line;
-    fn make_writer(&'a self) -> Line {
-        Line { to: self.to, bytes: Vec::with_capacity(256), queue: self.queue.clone() }
-    }
-}
-
-/// The writing thread: lines in the order they were handed over, to the
-/// console and the file; a note of lines dropped, when there were some.
-fn write_lines(lines: Receiver<Message>, mut file: Option<std::fs::File>) {
-    let mut console = std::io::stderr();
-    while let Ok(message) = lines.recv() {
-        match message {
-            Message::Line(To::Console, bytes) => {
-                let _ = console.write_all(&bytes);
-            }
-            Message::Line(To::File, bytes) => {
-                if let Some(file) = file.as_mut() {
-                    let _ = file.write_all(&bytes);
-                }
-            }
-            Message::Flush(ack) => {
-                let _ = console.flush();
-                if let Some(file) = file.as_mut() {
-                    let _ = file.flush();
-                }
-                let _ = ack.send(());
-                continue;
-            }
-        }
-        let dropped = DROPPED.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
-            let _ = console.write_all(note.as_bytes());
-            if let Some(file) = file.as_mut() {
-                let _ = file.write_all(note.as_bytes());
-            }
-        }
-    }
-}
-
-pub fn init(default_level: &str) {
+pub fn init() {
     let filter = std::env::var("VICTORY_LOG")
+        .or_else(|_| std::env::var("VICTORY_LOG"))
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(default_level));
-    // (Opened again right after it was made: a virus scanner may hold a new
-    // file for a moment, so a refusal is tried again a few times.)
-    let open = |path: &std::ffi::OsString| {
-        let mut tries = 0;
-        loop {
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => return Some(file),
-                Err(_) if tries < 20 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) => {
-                    eprintln!("VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only");
-                    return None;
-                }
-            }
-        }
+        .and_then(|v| EnvFilter::try_new(normalize_filter(&v)).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let make = TeeMakeWriter {
+        file: open_log_file(),
     };
-    let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-    let sync = std::env::var_os("VICTORY_LOG_SYNC").is_some_and(|v| v == "1");
-    if !sync {
-        let (queue, lines) = std::sync::mpsc::sync_channel::<Message>(QUEUE);
-        let has_file = file.is_some();
-        let writer_file = file;
-        let started = std::thread::Builder::new()
-            .name("victory-log".to_owned())
-            .spawn(move || write_lines(lines, writer_file))
-            .is_ok();
-        if started {
-            let file_layer = has_file.then(|| {
-                tracing_subscriber::fmt::layer()
-                    .with_target(true)
-                    .with_ansi(false)
-                    .with_writer(Queued { to: To::File, queue: queue.clone() })
-            });
-            if tracing_subscriber::registry()
-                .with(CAP)
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue: queue.clone() }))
-                .with(file_layer)
-                .try_init()
-                .is_ok()
-            {
-                let _ = LOG_QUEUE.set(queue);
-            }
-            return;
-        }
-        // No thread for the lines: written where they are logged after all
-        // (the file was handed to the thread that did not start).
-        let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-        init_sync(filter, file);
-        return;
-    }
-    init_sync(filter, file);
-}
-
-/// Lines written where they are logged (`VICTORY_LOG_SYNC=1`), as before.
-fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
-    let file = file.map(|file| {
-        tracing_subscriber::fmt::layer()
-            .with_target(true)
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-    });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
-        .with(file)
+        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(make))
         .try_init();
 }
 
@@ -242,23 +272,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flush_acknowledges_after_writing_queued_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let file = std::fs::File::create(&path).unwrap();
-        let (queue, lines) = std::sync::mpsc::sync_channel(2);
-        queue.try_send(Message::Line(To::File, b"before exit\n".to_vec())).unwrap();
-        let writer = std::thread::spawn(move || write_lines(lines, Some(file)));
-        assert!(flush_queue(&queue, Duration::from_secs(2)));
-        assert_eq!(std::fs::read(path).unwrap(), b"before exit\n");
-        drop(queue);
-        writer.join().unwrap();
+    fn rewrites_victory_targets_to_victory_and_normalizes_filters() {
+        assert_eq!(
+            rewrite_targets("2026-12-07T00:00:00Z INFO victory_gpu::host: ready in victory_hle::runtime ( victory::run)"),
+            "2026-12-07T00:00:00Z INFO victory_gpu::host: ready in victory_hle::runtime ( victory::run)"
+        );
+        assert_eq!(
+            normalize_filter("victory_gpu=debug,victory_loader=trace,info"),
+            "victory_gpu=debug,victory_loader=trace,info"
+        );
     }
 
     #[test]
-    fn flush_times_out_when_the_queue_is_full() {
-        let (queue, _lines) = std::sync::mpsc::sync_channel(1);
-        queue.try_send(Message::Line(To::File, vec![b'x'])).unwrap();
-        assert!(!flush_queue(&queue, Duration::ZERO));
+    fn strips_ansi_for_plain_log_files_while_preserving_tee_write_len() {
+        let input = "\x1b[32mINFO\x1b[0m victory_gpu::host: frame=60.0\n";
+        let mut stderr_buf = Vec::new();
+        let mut file_buf = Vec::new();
+        let text = String::from_utf8_lossy(input.as_bytes());
+        let rewritten = rewrite_targets(&text);
+        stderr_buf.write_all(rewritten.as_bytes()).unwrap();
+        file_buf.write_all(strip_ansi(&rewritten).as_bytes()).unwrap();
+
+        assert!(String::from_utf8(stderr_buf).unwrap().contains("victory_gpu::host"));
+        assert_eq!(
+            String::from_utf8(file_buf).unwrap(),
+            "INFO victory_gpu::host: frame=60.0\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("victory-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("test.log");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .unwrap();
+        let arc = Arc::new(Mutex::new(file));
+        let mut writer = TeeWriter {
+            stderr: io::stderr(),
+            file: Some(arc),
+            pending: Vec::new(),
+        };
+        // Expanded targets ("victory_pipeline" -> "victory_pipeline") must not panic write_all.
+        writer.write_all(b"victory_pipeline: ok\n").unwrap();
+        writer.flush().unwrap();
+        let recorded = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recorded, "victory_pipeline: ok\n");
     }
 }

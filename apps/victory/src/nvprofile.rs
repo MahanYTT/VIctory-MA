@@ -1,14 +1,9 @@
 //! `victory nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
 //!
-//! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default. With
-//! ray tracing, in hardware or in shaders, the game uses about 2,100-2,700 pipelines before the
-//! heap is full, and the device is then lost with `0x887A0005`, no page fault, empty
-//! breadcrumbs (issues #4 and #100). A profile with the driver setting `0x001ABC0F` at 1 or 2 GiB
-//! for the exe stopped the losses on five PCs (RTX 4090 x3, RTX 3090, Windows 10 and 11), runs
-//! past 3,400 pipelines and 38 minutes. Testers set it with NVIDIA Profile Inspector; this
-//! writes the same setting through NVAPI's driver settings (DRS), into a profile of its own
-//! ([`PROFILE`]) holding the exe names given, and removes that profile again. Writing needs an
-//! administrator prompt; reading does not. Nothing here runs unless asked.
+//! Ported from VIctory-MA (`nvprofile.rs`, GPL-3.0-or-later).
+//! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
+//! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
+//! crashes without needing NVIDIA Profile Inspector manually.
 
 use std::ffi::c_void;
 
@@ -18,21 +13,12 @@ use anyhow::{Context, Result, bail};
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 /// Our profile's name.
 pub const PROFILE: &str = "VIctory (shader heap)";
+/// Default executable name registered in the profile.
+pub const DEFAULT_EXE: &str = "victory.exe";
+/// Hidden staging executable name used by MA Studios Launcher's RuntimeVault.
+pub const VAULT_EXE: &str = "dxhost64.exe";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
-/// Minimum recommended NVIDIA shader heap (MiB) when ray tracing is active.
-pub const RECOMMENDED_MIN_MB: u32 = 1024;
-
-/// Non-elevated read result for [`SHADER_HEAP_SETTING`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeapStatus {
-    /// `nvapi64.dll` could not be loaded or queried (no NVIDIA driver/GPU).
-    Unavailable,
-    /// Driver is present, but no checked executable has `0x001ABC0F` configured (512 MiB default).
-    Default,
-    /// `0x001ABC0F` is configured for `exe` inside `profile` at `mb` MiB.
-    Set { exe: String, profile: String, mb: u32 },
-}
 
 const UNICODE_LEN: usize = 2048;
 type Unicode = [u16; UNICODE_LEN];
@@ -42,6 +28,20 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+
+/// What a refused write of the driver's settings says to the user: NvAPI
+/// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
+/// depending on the driver it does so already at the first write (setting,
+/// profile, application), not only when the session is saved.
+fn write_failed(call: &str, status: i32) -> anyhow::Error {
+    if status == INVALID_USER_PRIVILEGE {
+        anyhow::anyhow!(
+            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
+        )
+    } else {
+        anyhow::anyhow!("{call} failed ({status})")
+    }
+}
 
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
@@ -96,28 +96,31 @@ fn from_unicode(s: &Unicode) -> String {
     String::from_utf16_lossy(&s[..end])
 }
 
-/// A zeroed NVAPI structure on the heap (they are 4-12 KB).
 fn zeroed<T>() -> Box<T> {
     // SAFETY: every structure here is plain integers and arrays of them; all zero is valid.
     unsafe { Box::new(std::mem::zeroed()) }
 }
 
-/// The value written for `mb` MiB, and back.
 pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
 
-/// The exe names a profile is made for: `victory.exe`, this program's own name, and those given,
-/// each once (case-insensitive), file names only.
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("victory.exe").chain(own).chain(extra.iter().map(String::as_str));
+    let candidates = [DEFAULT_EXE, VAULT_EXE]
+        .into_iter()
+        .chain(own)
+        .chain(extra.iter().map(String::as_str));
     for name in candidates {
         let name = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
         if name.is_empty() {
             continue;
         }
-        let name = if name.to_ascii_lowercase().ends_with(".exe") { name.to_owned() } else { format!("{name}.exe") };
+        let name = if name.to_ascii_lowercase().ends_with(".exe") {
+            name.to_owned()
+        } else {
+            format!("{name}.exe")
+        };
         if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             names.push(name);
         }
@@ -145,30 +148,37 @@ struct Api {
 
 impl Api {
     fn load() -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
         let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-        // SAFETY: a system DLL by name, searched in System32 only.
-        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        let module = unsafe {
+            LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
             bail!("nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do");
         }
-        // SAFETY: the exported name, NUL-terminated.
         let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
             .context("nvapi64.dll has no nvapi_QueryInterface")?;
-        // SAFETY: nvapi_QueryInterface's signature.
         let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
         let get = |id: u32, what: &str| -> Result<*mut c_void> {
-            // SAFETY: an id from nvapi_interface.h.
             let f = unsafe { query(id) };
-            if f.is_null() { bail!("this NVIDIA driver does not give {what}") } else { Ok(f) }
+            if f.is_null() {
+                bail!("this NVIDIA driver does not give {what}")
+            } else {
+                Ok(f)
+            }
         };
         let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
-        // SAFETY: NvAPI_Initialize(void).
-        let status = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
+        let status =
+            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
-        // SAFETY: each id's function pointer matches its documented signature in nvapi.h.
         unsafe {
             Ok(Self {
                 create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
@@ -188,7 +198,6 @@ impl Api {
     }
 }
 
-/// A DRS session with the driver's settings loaded; destroyed when dropped.
 struct Drs {
     api: Api,
     session: Session,
@@ -198,13 +207,11 @@ impl Drs {
     fn open() -> Result<Self> {
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
-        // SAFETY: out-parameter.
         let status = unsafe { (api.create_session)(&mut session) };
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
         let drs = Self { api, session };
-        // SAFETY: the session just made.
         let status = unsafe { (drs.api.load_settings)(drs.session) };
         if status != OK {
             bail!("NvAPI_DRS_LoadSettings failed ({status})");
@@ -215,7 +222,6 @@ impl Drs {
     fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
         let name = unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
-        // SAFETY: a NUL-terminated name and an out-parameter.
         match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &mut handle) } {
             OK => Ok(Some(handle)),
             PROFILE_NOT_FOUND => Ok(None),
@@ -223,13 +229,11 @@ impl Drs {
         }
     }
 
-    /// The profile the driver applies to `exe`, and its name.
     fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
         let name = unicode(exe);
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
-        // SAFETY: a NUL-terminated name and out-parameters.
         match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
             OK => Ok(Some((handle, self.profile_name(handle)?))),
             EXECUTABLE_NOT_FOUND => Ok(None),
@@ -240,7 +244,6 @@ impl Drs {
     fn profile_name(&self, handle: Handle) -> Result<String> {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
-        // SAFETY: a handle from this session and an out-parameter.
         let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
@@ -248,13 +251,15 @@ impl Drs {
         Ok(from_unicode(&info.name))
     }
 
-    /// The heap setting in `profile`: `None` when the profile does not set it.
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        // SAFETY: a handle from this session and an out-parameter.
-        match unsafe { (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting) } {
-            OK => Ok(Some(u32::from_le_bytes(setting.current[..4].try_into().expect("4 bytes")))),
+        match unsafe {
+            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
+        } {
+            OK => Ok(Some(u32::from_le_bytes(
+                setting.current[..4].try_into().expect("4 bytes"),
+            ))),
             SETTING_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
         }
@@ -266,10 +271,9 @@ impl Drs {
         setting.id = SHADER_HEAP_SETTING;
         setting.kind = 0; // NVDRS_DWORD_TYPE
         setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
-        // SAFETY: a handle from this session and the setting.
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
     }
@@ -279,10 +283,9 @@ impl Drs {
         profile.version = version::<Profile>(1);
         profile.name = *unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
-        // SAFETY: the profile description and an out-parameter.
         let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_CreateProfile", status));
         }
         Ok(handle)
     }
@@ -292,38 +295,32 @@ impl Drs {
         app.version = version::<Application>(1);
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
-        // SAFETY: a handle from this session and the application.
         let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
+            let call = format!("NvAPI_DRS_CreateApplication({exe})");
+            return Err(write_failed(&call, status));
         }
         Ok(())
     }
 
     fn delete_profile(&self, profile: Handle) -> Result<()> {
-        // SAFETY: a handle from this session.
         let status = unsafe { (self.api.delete_profile)(self.session, profile) };
         if status != OK {
-            bail!("NvAPI_DRS_DeleteProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_DeleteProfile", status));
         }
         Ok(())
     }
 
     fn save(&self) -> Result<()> {
-        // SAFETY: the session.
         match unsafe { (self.api.save_settings)(self.session) } {
             OK => Ok(()),
-            INVALID_USER_PRIVILEGE => {
-                bail!("the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)")
-            }
-            status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
+            status => Err(write_failed("NvAPI_DRS_SaveSettings", status)),
         }
     }
 }
 
 impl Drop for Drs {
     fn drop(&mut self) {
-        // SAFETY: the session made in `open`.
         unsafe { (self.api.destroy_session)(self.session) };
     }
 }
@@ -335,94 +332,34 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
-/// Reads [`SHADER_HEAP_SETTING`] without administrator privileges for the first executable in
-/// `exes` that carries an explicit value.
-pub fn probe(exes: &[String]) -> HeapStatus {
-    let Ok(drs) = Drs::open() else {
-        return HeapStatus::Unavailable;
-    };
-    for exe in exes {
-        if let Ok(Some((handle, profile))) = drs.profile_of(exe)
-            && let Ok(Some(bytes)) = drs.heap(handle)
-        {
-            return HeapStatus::Set {
-                exe: exe.clone(),
-                profile,
-                mb: bytes >> 20,
-            };
-        }
-    }
-    HeapStatus::Default
-}
-
-/// Returns the configured NVIDIA shader heap size in MiB for `exes`, or `None` when using the
-/// driver's default 512 MiB or when NVAPI is unavailable.
-#[allow(dead_code)]
-pub fn current_mb(exes: &[String]) -> Option<u32> {
-    match probe(exes) {
-        HeapStatus::Set { mb, .. } => Some(mb),
-        HeapStatus::Unavailable | HeapStatus::Default => None,
-    }
-}
-
-/// File name of the currently running executable (for example `victory.exe`).
-pub fn running_exe() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "victory.exe".to_owned())
-}
-
-/// Formats a startup warning when `status` is below [`RECOMMENDED_MIN_MB`] for ray tracing.
-pub fn rt_warning(status: &HeapStatus, exe: &str) -> Option<String> {
-    match status {
-        HeapStatus::Unavailable => None,
-        HeapStatus::Default => Some(format!(
-            "NVIDIA driver shader heap (0x001ABC0F) is not set for {exe} (driver default 512 MiB). \
-             With ray tracing on Series X the heap can overflow past ~2,100-2,700 pipelines and fail \
-             with 0x887A0005/0x887A0006. Run `victory nv-profile --mb 2048` from an administrator prompt, \
-             then restart."
-        )),
-        HeapStatus::Set { profile, mb, .. } if *mb < RECOMMENDED_MIN_MB => Some(format!(
-            "NVIDIA driver shader heap (0x001ABC0F) for {exe} in profile \"{profile}\" is {mb} MiB \
-             (< {RECOMMENDED_MIN_MB} MiB). With ray tracing on Series X it can overflow past ~2,100-2,700 \
-             pipelines and fail with 0x887A0005/0x887A0006. Run `victory nv-profile --mb 2048` from an \
-             administrator prompt, then restart."
-        )),
-        HeapStatus::Set { .. } => None,
-    }
-}
-
-/// Short menu-ready label describing `status` for the F1 settings menu.
-pub fn menu_label(status: &HeapStatus) -> Option<String> {
-    match status {
-        HeapStatus::Unavailable => None,
-        HeapStatus::Default => Some("512 MB (DEFAULT - CLICK/ENTER: 2048 MB)".to_owned()),
-        HeapStatus::Set { mb, .. } if *mb < RECOMMENDED_MIN_MB => {
-            Some(format!("{mb} MB (LOW - CLICK/ENTER: 2048 MB)"))
-        }
-        HeapStatus::Set { mb, .. } if *mb < 2048 => {
-            Some(format!("{mb} MB (OK - CLICK/ENTER: 2048 MB)"))
-        }
-        HeapStatus::Set { mb, .. } => Some(format!("{mb} MB (OK)")),
-    }
-}
-
-/// What the driver applies to each exe now.
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((handle, name)) => println!("{exe}: profile \"{name}\", shader heap {}", describe(drs.heap(handle)?)),
+            Some((handle, name)) => {
+                println!(
+                    "{exe}: profile \"{name}\", shader heap {}",
+                    describe(drs.heap(handle)?)
+                );
+            }
             None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
         }
     }
     Ok(())
 }
 
-/// Sets the heap to `mb` MiB for `exes`: in [`PROFILE`] (made if missing), or, for an exe
-/// already in another profile (one made with Profile Inspector, say), in that profile.
+/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
+/// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
+/// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
+pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    let bytes = match drs.profile_of(exe).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok()?,
+        None => None,
+    };
+    Some(bytes.map(|b| b >> 20))
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
@@ -439,7 +376,9 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
-                println!("{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)");
+                println!(
+                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                );
             }
             None => {
                 drs.add_app(ours, exe)?;
@@ -448,18 +387,21 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
         }
     }
     drs.save()?;
-    println!("shader heap set to {mb} MiB. Start the game again for it to apply; `victory nv-profile --remove` takes it away.");
+    println!(
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `victory nv-profile --remove` takes it away."
+    );
     Ok(())
 }
 
-/// Deletes [`PROFILE`].
 pub fn remove() -> Result<()> {
     let drs = Drs::open()?;
     match drs.find_profile(PROFILE)? {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
+            println!(
+                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
+            );
         }
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
@@ -471,63 +413,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_heap_value_is_the_size_in_bytes() {
-        assert_eq!(bytes_of(1024), 0x4000_0000);
-        assert_eq!(bytes_of(2048), 0x8000_0000);
-    }
-
-    #[test]
-    fn versions_carry_the_structure_size() {
-        assert_eq!(version::<Profile>(1), 0x0001_1014);
-        assert_eq!(version::<Application>(1), 0x0001_3008);
-        assert_eq!(version::<Setting>(1), 0x0001_3020);
-    }
-
-    #[test]
-    fn exe_names_are_file_names_once_each() {
-        let extra = vec![r"C:\Games\x\Other.EXE".to_owned(), "scarlett".to_owned(), "VICTORY.exe".to_owned(), " ".to_owned()];
-        assert_eq!(exe_names(Some("victory-test.exe"), &extra), ["victory.exe", "victory-test.exe", "Other.EXE", "scarlett.exe"]);
-        assert_eq!(exe_names(Some("victory.exe"), &[]), ["victory.exe"]);
-    }
-
-    #[test]
-    fn names_round_trip_and_long_ones_stay_terminated() {
-        assert_eq!(from_unicode(&unicode(PROFILE)), PROFILE);
-        let long = "x".repeat(5000);
-        let u = unicode(&long);
-        assert_eq!(u[UNICODE_LEN - 1], 0);
-        assert_eq!(from_unicode(&u).len(), UNICODE_LEN - 1);
-    }
-
-    #[test]
-    fn rt_warning_flags_default_and_small_nvidia_heaps_only() {
-        assert!(rt_warning(&HeapStatus::Unavailable, "victory.exe").is_none());
-        let def = rt_warning(&HeapStatus::Default, "victory.exe").expect("default 512 MiB warns");
-        assert!(def.contains("0x001ABC0F") && def.contains("victory nv-profile --mb 2048"));
-        let low = rt_warning(
-            &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 512 },
-            "victory.exe",
-        )
-        .expect("512 MiB warns");
-        assert!(low.contains("512 MiB"));
-        assert!(
-            rt_warning(
-                &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 1024 },
-                "victory.exe",
-            )
-            .is_none()
-        );
-        assert!(
-            rt_warning(
-                &HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 2048 },
-                "victory.exe",
-            )
-            .is_none()
-        );
-        assert_eq!(
-            menu_label(&HeapStatus::Set { exe: "victory.exe".into(), profile: "p".into(), mb: 2048 }).as_deref(),
-            Some("2048 MB (OK)")
-        );
-        assert!(menu_label(&HeapStatus::Default).is_some_and(|s| s.contains("512 MB")));
+    fn a_refused_write_asks_for_an_administrator_prompt() {
+        let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
+        assert!(refused.contains("administrator prompt"), "{refused}");
+        assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
+        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
+        assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
     }
 }

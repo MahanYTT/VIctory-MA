@@ -1,28 +1,36 @@
-//! HDR10 presentation (`VICTORY_HDR=1`): queries the host display's HDR10
-//! luminance via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and
-//! configures the swap chain colour space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+//! HDR10 presentation (`VICTORY_HDR=1`): queries the host display's HDR luminance
+//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
+//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
-//! Ported from `gamingwithhomie/larp` (`crates/larp-gpu/src/hdr.rs`, GPL-3.0-or-later),
-//! with live `VICTORY_HDR_PAPER_WHITE` tuning from the F1 settings menu.
+//! Ported from VIctory-MA (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
-#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
-#[cfg(windows)]
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PAPER_WHITE_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
 
+/// Whether HDR10 output was opted in via `VICTORY_HDR=1`.
+pub fn hdr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+    })
+}
+
+/// Whether a `VICTORY_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set VICTORY_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `VICTORY_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
     value.trim() == "1"
 }
@@ -35,40 +43,35 @@ fn parse_paper_white(value: Option<&str>) -> f32 {
         .clamp(80.0, 500.0)
 }
 
-/// Whether HDR10 output was opted in via `VICTORY_HDR=1`.
-pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_HDR").is_ok_and(|v| asked_on(&v)))
-}
-
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper-white brightness in nits on an HDR10 output (`VICTORY_HDR_PAPER_WHITE`, `80..=500`, default `150`).
+/// SDR UI paper white brightness in nits on an HDR10 output (`VICTORY_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
-    let bits = PAPER_WHITE_BITS.load(Ordering::Relaxed);
-    if bits != u32::MAX {
+    let bits = PAPER_WHITE.load(Ordering::Relaxed);
+    if bits != 0 {
         return f32::from_bits(bits);
     }
-    let init = parse_paper_white(std::env::var("VICTORY_HDR_PAPER_WHITE").ok().as_deref());
-    let _ = PAPER_WHITE_BITS.compare_exchange(
-        u32::MAX,
-        init.to_bits(),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
+    let init = parse_paper_white(
+        std::env::var("VICTORY_HDR_PAPER_WHITE")
+            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
+            .ok()
+            .as_deref(),
     );
-    f32::from_bits(PAPER_WHITE_BITS.load(Ordering::Relaxed))
+    match PAPER_WHITE.compare_exchange(0, init.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => init,
+        Err(existing) => f32::from_bits(existing),
+    }
 }
 
-/// Live-updates SDR UI paper-white brightness in nits (`80..=500`).
+/// Live-updates SDR UI paper white brightness in nits (`80..=500`).
 pub fn set_paper_white(nits: f32) {
     let clamped = if nits.is_finite() { nits.clamp(80.0, 500.0) } else { 150.0 };
-    PAPER_WHITE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    PAPER_WHITE.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
-#[cfg(windows)]
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     // SAFETY: standard DXGI enumeration of adapter 0 output 0.
     unsafe {
@@ -81,8 +84,7 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `VICTORY_HDR=1` and the Windows display is in HDR10 mode.
-#[cfg(windows)]
+/// `VICTORY_HDR=1` and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -103,11 +105,12 @@ pub fn display_info() -> Option<[f32; 3]> {
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             tracing::warn!(
                 color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR10 mode; falling back to SDR"
+                "HDR: Windows display is not in HDR mode; falling back to SDR"
             );
             return None;
         }
         let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
@@ -135,14 +138,8 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
-#[cfg(not(windows))]
-pub fn display_info() -> Option<[f32; 3]> {
-    None
-}
-
-/// Configures the swap chain colour space for HDR10 when `VICTORY_HDR=1` is active
+/// Configures the swap chain color space for HDR10 when `VICTORY_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-#[cfg(windows)]
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
@@ -164,10 +161,12 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_on, parse_paper_white};
+    use super::{PAPER_WHITE, asked_on, paper_white, parse_paper_white, set_paper_white};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set VICTORY_HDR=1 && victory.exe ...` in cmd leaves `1 `.
         for v in ["1", "1 ", " 1", "\t1\r\n"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
@@ -177,11 +176,22 @@ mod tests {
     }
 
     #[test]
-    fn paper_white_clamps_to_safe_nit_range() {
+    fn paper_white_clamps_to_safe_nit_range_and_updates_live() {
         assert_eq!(parse_paper_white(None), 150.0);
         assert_eq!(parse_paper_white(Some("200")), 200.0);
         assert_eq!(parse_paper_white(Some("10")), 80.0);
         assert_eq!(parse_paper_white(Some("9000")), 500.0);
         assert_eq!(parse_paper_white(Some("NaN")), 150.0);
+
+        let prev = PAPER_WHITE.swap(0, Ordering::Relaxed);
+        set_paper_white(220.0);
+        assert_eq!(paper_white(), 220.0);
+        set_paper_white(10.0);
+        assert_eq!(paper_white(), 80.0);
+        set_paper_white(9000.0);
+        assert_eq!(paper_white(), 500.0);
+        set_paper_white(f32::NAN);
+        assert_eq!(paper_white(), 150.0);
+        PAPER_WHITE.store(prev, Ordering::Relaxed);
     }
 }

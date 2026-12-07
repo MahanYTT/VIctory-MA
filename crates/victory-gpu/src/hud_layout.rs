@@ -1,86 +1,63 @@
-//! Ultrawide HUD / minimap placement and scale (`VICTORY_HUD_PLACEMENT`, `VICTORY_HUD_SCALE`),
-//! applied on the legacy `3840x2160` UI surface before composition.
-//!
-//! Ported from `gamingwithhomie/larp` (`crates/larp-gpu/src/hud_layout.rs`, GPL-3.0-or-later).
-
-use std::sync::OnceLock;
+//! Experimental minimap placement and scale, applied before HUD composition.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-static EDGES: AtomicU32 = AtomicU32::new(u32::MAX);
-static SCALE: AtomicU32 = AtomicU32::new(u32::MAX);
-static NATIVE_OUTPUT: AtomicU64 = AtomicU64::new(0);
-static ENABLED_ONCE: OnceLock<()> = OnceLock::new();
-static VIRTUAL_HUD: OnceLock<bool> = OnceLock::new();
+static EDGES: AtomicBool = AtomicBool::new(false);
+static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static LIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
 
-fn parse_edges(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "edges" | "edge"))
+pub fn enable_live(stage: (u32, u32)) {
+    set_active_virtual_size(stage);
+    LIVE.store(true, Ordering::Release);
 }
 
-fn parse_scale(value: Option<&str>) -> f32 {
-    value
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(1.0)
-        .clamp(0.5, 1.5)
+pub fn live() -> bool {
+    LIVE.load(Ordering::Acquire)
 }
 
-fn ensure_init() {
-    ENABLED_ONCE.get_or_init(|| {
-        let edges = parse_edges(std::env::var("VICTORY_HUD_PLACEMENT").ok().as_deref());
-        let scale = parse_scale(std::env::var("VICTORY_HUD_SCALE").ok().as_deref());
-        let _ = EDGES.compare_exchange(u32::MAX, u32::from(edges), Ordering::Relaxed, Ordering::Relaxed);
-        let _ = SCALE.compare_exchange(u32::MAX, scale.to_bits(), Ordering::Relaxed, Ordering::Relaxed);
-    });
+pub fn set_active_virtual_size(stage: (u32, u32)) {
+    ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
 }
 
-/// Records the active patched native output resolution `(width, height)`.
-pub fn set_native_output(output: (u32, u32)) {
-    ensure_init();
-    NATIVE_OUTPUT.store(u64::from(output.0) | (u64::from(output.1) << 32), Ordering::Release);
+pub fn active_virtual_size() -> Option<(u32, u32)> {
+    let value = ACTIVE_STAGE.load(Ordering::Acquire);
+    (value != 0).then_some((value as u32, (value >> 32) as u32))
 }
 
-/// Returns the active patched native output resolution `(width, height)`, if set.
-pub fn native_output() -> Option<(u32, u32)> {
-    let raw = NATIVE_OUTPUT.load(Ordering::Acquire);
-    (raw != 0).then_some((raw as u32, (raw >> 32) as u32))
+pub fn ask_placement(value: f64) {
+    EDGES.store(value == 1.0, Ordering::Relaxed);
 }
 
-/// Live-sets HUD placement (`true` = screen edges, `false` = centered 16:9).
-pub fn set_placement_edges(edges: bool) {
-    ensure_init();
-    EDGES.store(u32::from(edges), Ordering::Relaxed);
+pub fn ask_scale(value: f64) {
+    let value = if value.is_finite() { value.clamp(0.5, 1.5) as f32 } else { 1.0 };
+    SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// Live-sets HUD / minimap scale (`0.5..=1.5`).
-pub fn set_scale(scale: f32) {
-    ensure_init();
-    let clamped = if scale.is_finite() { scale.clamp(0.5, 1.5) } else { 1.0 };
-    SCALE.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Whether screen-edge HUD placement is currently selected.
-pub fn selected_edges() -> bool {
-    ensure_init();
-    EDGES.load(Ordering::Relaxed) == 1
-}
-
-/// Current HUD scale factor (`0.5..=1.5`).
-pub fn current_scale() -> f32 {
-    ensure_init();
-    f32::from_bits(SCALE.load(Ordering::Relaxed))
-}
-
-/// Whether `VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1` is opted in for map-hover coordinate remapping.
+/// `VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
+/// once for the run. Every reader of the switch asks here, so all agree.
 pub fn virtual_hud() -> bool {
-    *VIRTUAL_HUD.get_or_init(|| {
-        std::env::var("VICTORY_EXPERIMENTAL_VIRTUAL_HUD")
-            .ok()
-            .is_some_and(|v| v.trim() == "1")
+    static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VIRTUAL.get_or_init(|| {
+        let value = std::env::var("VICTORY_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        virtual_hud_said(value.as_deref())
     })
 }
 
-/// Virtual stage dimensions `(width, height)` for `output`, `edges`, and `scale`.
-pub fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Option<(u32, u32)> {
+fn virtual_hud_said(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+pub(crate) fn active() -> bool {
+    !virtual_hud()
+        && victory_core::NATIVE_OUTPUT.get().is_some()
+        && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
+}
+
+/// Virtual dimensions used for layout. A larger virtual surface makes the
+/// authored UI proportionally smaller when the title maps it to the output.
+/// The centered mode uses the 16:9 authored stage, while the edge mode
+/// spans the actual output aspect ratio.
+pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Option<(u32, u32)> {
     let (width, height) = output;
     if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=1.5).contains(&scale) {
         return None;
@@ -97,42 +74,30 @@ pub fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Option<(u32,
     Some((base_width.round() as u32, base_height.round() as u32))
 }
 
-/// Selected virtual stage dimensions for `output` under current HUD settings.
+/// Whether the screen-edge layout was selected for this run.
+pub fn selected_edges() -> bool {
+    EDGES.load(Ordering::Relaxed)
+}
+
+/// Read the choices fixed for this run before title initialization.
 pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
-    virtual_size(output, selected_edges(), current_scale())
+    virtual_size(
+        output,
+        EDGES.load(Ordering::Relaxed),
+        f32::from_bits(SCALE.load(Ordering::Relaxed)),
+    )
 }
 
-pub(crate) fn active() -> bool {
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    let Some((w, h)) = native_output() else {
-        return false;
-    };
-    let wider = u64::from(w) * 9 != u64::from(h) * 16;
-    let on = !virtual_hud() && (wider || selected_edges() || (current_scale() - 1.0).abs() > 1e-4);
-    if on && !LOGGED.swap(true, Ordering::Relaxed) {
-        tracing::info!(
-            output = ?(w, h),
-            edges = selected_edges(),
-            scale = current_scale(),
-            "HUD layout viewport adjustment active"
-        );
-    }
-    on
-}
-
-#[cfg(windows)]
 pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() {
-        return None;
-    }
-    let (width, height) = native_output()?;
+    if !active() { return None; }
+    let &(width, height) = victory_core::NATIVE_OUTPUT.get()?;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
     let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { current_scale() } else { 1.0 };
-    let edges = minimap && selected_edges();
+    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
+    let edges = minimap && EDGES.load(Ordering::Relaxed);
     virtual_size((width, height), edges, scale)?;
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
@@ -144,21 +109,21 @@ pub(crate) fn viewport(
     })
 }
 
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_edges, parse_scale, virtual_size};
+    use super::{virtual_hud_said, virtual_size};
 
+    /// cmd keeps the space in `set VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1 && victory ...`.
     #[test]
-    fn parses_placement_and_scale_variants() {
-        assert!(parse_edges(Some("edges")));
-        assert!(parse_edges(Some(" 1 ")));
-        assert!(!parse_edges(Some("centered")));
-        assert!(!parse_edges(Some("0")));
-        assert!(!parse_edges(None));
-        assert_eq!(parse_scale(None), 1.0);
-        assert_eq!(parse_scale(Some("0.75")), 0.75);
-        assert_eq!(parse_scale(Some("0.1")), 0.5);
-        assert_eq!(parse_scale(Some("9.0")), 1.5);
+    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
+        for on in ["1", "1 ", " 1", "1\r\n"] {
+            assert!(virtual_hud_said(Some(on)), "{on:?} turns it on");
+        }
+        for off in ["0", "", " ", "10", "on"] {
+            assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
+        }
+        assert!(!virtual_hud_said(None));
     }
 
     #[test]

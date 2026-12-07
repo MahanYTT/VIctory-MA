@@ -8,16 +8,7 @@
 //! holds a display deferral for the title that is running.
 //!
 //! [`hold`] takes that request on the host, and holds it for as long as its
-//! guard lives. `VICTORY_KEEP_AWAKE=0` leaves the power plan its own timeouts.
-
-/// Whether the screen is held on for the run (`VICTORY_KEEP_AWAKE=0`: not).
-pub fn asked() -> bool {
-    asked_for(std::env::var("VICTORY_KEEP_AWAKE").ok().as_deref())
-}
-
-fn asked_for(value: Option<&str>) -> bool {
-    value != Some("0")
-}
+//! guard lives.
 
 /// A display and sleep request, held until it is let go.
 #[cfg(windows)]
@@ -37,15 +28,15 @@ pub struct Awake;
 pub fn hold() -> Option<Awake> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Power::{
-        PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
-        PowerSetRequest,
+        PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
+        PowerRequestSystemRequired, PowerSetRequest,
     };
     use windows_sys::Win32::System::Threading::{
         POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
     };
 
     // What `powercfg /requests` shows as the reason.
-    let mut reason: Vec<u16> = "VIctory: the title is running\0".encode_utf16().collect();
+    let mut reason: Vec<u16> = "VIctory-MA: the title is running\0".encode_utf16().collect();
     let mut context = REASON_CONTEXT {
         Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
         ..Default::default()
@@ -63,10 +54,7 @@ pub fn hold() -> Option<Awake> {
             tracing::info!(flag, "the screen's power request was refused");
             // SAFETY: as above, and it is not handed out.
             unsafe {
-                windows_sys::Win32::System::Power::PowerClearRequest(
-                    request,
-                    PowerRequestDisplayRequired,
-                );
+                PowerClearRequest(request, PowerRequestDisplayRequired);
                 CloseHandle(request);
             }
             return None;
@@ -101,13 +89,6 @@ impl Drop for Awake {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_switch_is_on_unless_asked_off() {
-        assert!(asked_for(None));
-        assert!(asked_for(Some("1")));
-        assert!(!asked_for(Some("0")));
-    }
-
     #[cfg(windows)]
     #[test]
     fn a_request_is_taken_and_let_go() {
@@ -119,5 +100,11 @@ mod tests {
         if let Some(held) = hold() {
             drop(held);
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_hold_returns_none() {
+        assert!(hold().is_none());
     }
 }

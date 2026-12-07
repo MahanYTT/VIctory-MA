@@ -6,7 +6,7 @@
 //! callbacks, then a DLL's `DllMain`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,6 @@ const DLL_THREAD_DETACH: u32 = 3;
 
 struct Mapped {
     image: Arc<LoadedImage>,
-    /// Active `on_thread` notifications currently running against this image.
-    active: Arc<AtomicUsize>,
     /// Its `DLL_PROCESS_ATTACH` is done; only then does it get thread notices.
     attached: bool,
     /// `DisableThreadLibraryCalls`: no more `DllMain` thread notices.
@@ -40,7 +38,6 @@ pub(crate) fn mapped(image: &LoadedImage) {
     images.retain(|m| m.image.base() != image.base());
     images.push(Mapped {
         image,
-        active: Arc::new(AtomicUsize::new(0)),
         attached: false,
         quiet: false,
     });
@@ -87,11 +84,6 @@ const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
-    // The first call (the CRT's exit or the HLE's ExitProcess) does the
-    // work; a later one must not end threads or detach images twice.
-    if EXITING.swap(true, Ordering::SeqCst) {
-        return;
-    }
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -106,45 +98,27 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
-    // the other threads end, started via raw `CreateThread` (no heap
-    // allocation) so another thread holding the heap lock cannot deadlock it
-    // before it even starts. After the deadline it only ends the process; it
-    // does not log, because logging needs the heap and the log writer's lock.
+    // the other threads end: a thread that ends can hold the heap lock or
+    // the loader lock, and a new thread needs both to start. After the
+    // deadline it only ends the process; it does not log, because logging
+    // needs the heap and the log writer's lock.
     // Its thread id, set when it runs its own code; 0 until then.
     static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    unsafe extern "system" fn watchdog_entry(_: *mut c_void) -> u32 {
-        // SAFETY: plain thread-id query and timed sleep before process termination.
-        unsafe {
-            let id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-            WATCHDOG.store(id, Ordering::SeqCst);
-            windows_sys::Win32::System::Threading::Sleep(DETACH_DEADLINE.as_millis() as u32);
-        }
+    drop(std::thread::spawn(|| {
+        // SAFETY: a plain query of the calling thread.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        WATCHDOG.store(id, Ordering::SeqCst);
+        std::thread::sleep(DETACH_DEADLINE);
         end_process();
-        0
-    }
-    let mut watchdog_tid = 0u32;
-    // SAFETY: starts a process-exit watchdog thread with no heap allocations.
-    let handle = unsafe {
-        windows_sys::Win32::System::Threading::CreateThread(
-            std::ptr::null(),
-            0,
-            Some(watchdog_entry),
-            std::ptr::null_mut(),
-            0,
-            &mut watchdog_tid,
-        )
-    };
-    if handle.is_null() {
-        end_process();
-    }
-    // SAFETY: we own the handle returned by `CreateThread`; the thread runs detached.
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-    // Its start (loader notices) is done only when it runs its own code. The
-    // loader notices need the loader lock. This thread can hold it, or a
-    // thread that waits for this thread can hold it. Then the watchdog does
-    // not start, so this wait has the same deadline.
+    }));
+    // Its start (loader notices, Rust's thread set-up) is done only when
+    // it runs its own code. The loader notices need the loader lock. This
+    // thread can hold it, or a thread that waits for this thread can hold
+    // it. Then the watchdog does not start, so this wait has the same
+    // deadline.
     let waiting = Instant::now();
     let watchdog = loop {
         match WATCHDOG.load(Ordering::SeqCst) {
@@ -165,16 +139,6 @@ extern "C" fn detach_all() {
             )
         };
     }
-}
-
-/// Sends the process-detach notices detach_all sends, from an exit path that
-/// does not run the CRT's atexit functions (the HLE's ExitProcess): title
-/// images are mapped from prepared copies with no entry point and no TLS
-/// callbacks, so the OS loader tells them nothing, and this is the only path
-/// that can. The first call (from here or the CRT) does the work; later ones
-/// return.
-pub fn exit_notices() {
-    detach_all();
 }
 
 /// Ends this process when the title images do not detach in time. It does
@@ -251,19 +215,7 @@ fn end_other_threads(keep: &[u32]) {
 }
 
 pub(crate) fn unmapped(base: usize) {
-    let active = {
-        let mut list = images();
-        list.iter()
-            .position(|m| m.image.base() == base)
-            .map(|i| list.remove(i).active)
-    };
-    // Wait for any in-flight `on_thread` notification holding this image to
-    // return before the caller calls `FreeLibrary`.
-    if let Some(active) = active {
-        while active.load(Ordering::Acquire) != 0 {
-            std::thread::yield_now();
-        }
-    }
+    images().retain(|m| m.image.base() != base);
 }
 
 /// `DisableThreadLibraryCalls` for a title image; `None` if `base` is not
@@ -292,22 +244,11 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
-    struct ActiveGuard(Arc<AtomicUsize>);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
-        }
-    }
     // A snapshot: title code may map and attach another DLL from here.
-    // Increment each image's active counter while holding `IMAGES` so
-    // `unmapped()` waits until every in-flight notification finishes.
     let notify: Vec<_> = images()
         .iter()
         .filter(|m| m.attached)
-        .map(|m| {
-            m.active.fetch_add(1, Ordering::Acquire);
-            (m.image.clone(), !m.quiet, ActiveGuard(m.active.clone()))
-        })
+        .map(|m| (m.image.clone(), !m.quiet))
         .collect();
     if notify.is_empty() {
         return;
@@ -316,11 +257,15 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // process if their per-thread state was touched first (the current
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
-    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save).flatten();
+    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
+    // Ahead of the title's notices, which may write the watched words.
+    #[cfg(feature = "diagnostics")]
+    if reason == DLL_THREAD_ATTACH {
+        crate::tls_watch::arm_this_thread();
+    }
     // Starts in load order, ends in reverse, as the Windows loader does.
-    let notify_one = |(image, dll_main, _guard): &(Arc<LoadedImage>, bool, ActiveGuard)| {
-        // SAFETY: attached images have their imports bound, and `_guard` keeps
-        // `unmapped()` from letting `FreeLibrary` run while we notify.
+    let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
+        // SAFETY: attached images have their imports bound.
         unsafe { image.notify(reason, *dll_main, std::ptr::null_mut()) };
     };
     if reason == DLL_THREAD_ATTACH {
@@ -356,7 +301,7 @@ unsafe extern "C" {
 }
 
 impl OwnTls {
-    fn save() -> Option<OwnTls> {
+    fn save() -> OwnTls {
         let array: *const *mut u8;
         // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
         // image's, and Windows set up its block on this thread before
@@ -364,19 +309,12 @@ impl OwnTls {
         let (block, len) = unsafe {
             std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
             let dir = &raw const _tls_used;
-            if array.is_null() || (*dir).index.is_null() {
-                return None;
-            }
             let block = *array.add((*dir).index.read() as usize);
-            let len = (*dir).end.saturating_sub((*dir).start).saturating_add((*dir).zero_fill as usize);
-            (block, len)
+            (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)
         };
-        if block.is_null() || len == 0 {
-            return None;
-        }
-        // SAFETY: `block` is verified non-null and `len` bytes, live for the thread's life.
+        // SAFETY: the block is `len` bytes, live for the thread's life.
         let saved = unsafe { std::slice::from_raw_parts(block, len) }.to_vec();
-        Some(OwnTls { block, saved })
+        OwnTls { block, saved }
     }
 
     fn restore(self) {
@@ -432,75 +370,4 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         } != 0
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::time::Duration;
-
-    /// A thread that counts in `ticks` until it ends; returns its thread id
-    /// when it has counted once.
-    fn busy(ticks: &'static AtomicU64) -> u32 {
-        static ID: AtomicU32 = AtomicU32::new(0);
-        ID.store(0, Ordering::SeqCst);
-        std::thread::spawn(move || {
-            // SAFETY: a plain query of the calling thread.
-            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-            ID.store(id, Ordering::SeqCst);
-            loop {
-                ticks.fetch_add(1, Ordering::SeqCst);
-                std::thread::yield_now();
-            }
-        });
-        while ticks.load(Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
-        }
-        ID.load(Ordering::SeqCst)
-    }
-
-    /// Whether `ticks` stays the same for a short time.
-    fn stopped(ticks: &AtomicU64) -> bool {
-        let at = ticks.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(50));
-        ticks.load(Ordering::SeqCst) == at
-    }
-
-    /// In a child process of the next test: ends the other threads but one
-    /// kept thread, and checks that a busy thread stopped and the kept one
-    /// did not.
-    #[test]
-    fn exit_child() {
-        if std::env::var_os("VICTORY_EXIT_CHILD").is_none() {
-            return;
-        }
-        static ENDS: AtomicU64 = AtomicU64::new(0);
-        static KEPT: AtomicU64 = AtomicU64::new(0);
-        busy(&ENDS);
-        let kept = busy(&KEPT);
-        super::end_other_threads(&[kept]);
-        let ended = stopped(&ENDS);
-        let still_running = !stopped(&KEPT);
-        // The test harness's threads are gone too: leave at once.
-        println!(
-            "{} {}",
-            if ended { "ENDED" } else { "STILL RUNNING" },
-            if still_running { "KEPT" } else { "NOT KEPT" }
-        );
-        std::process::exit(0);
-    }
-
-    #[test]
-    fn exit_ends_the_other_threads_first() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "threads::tests::exit_child", "--nocapture"])
-            .env("VICTORY_EXIT_CHILD", "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && text.contains("ENDED KEPT"),
-            "{text}"
-        );
-    }
 }

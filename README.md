@@ -343,7 +343,7 @@ VIctory-MA stands on the work of the broader VIctory community and preserves ful
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** — High-performance renderer base (native Series X 1440p, GPU-side memory compares, card steps, descriptor/write-watch architecture, and light estimates).
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** and contributors — Original VIctory compatibility layer (native x86-64 loader, console HLE, D3D12.X backend, and RDNA2→DXIL shader translator).
 - **Community forks & contributors** whose research and PRs shaped the codebase:
-  - [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) (MVFG 2x–4x motion-vector frame generation, DittoSR FidelityFX integration, Wave64 32-lane retry, Chapter 1 view-finish guard, live first-person camera toggle, NVAPI CPU-Visible VRAM, and Wine/Proton ergonomics; GPL-3.0-or-later)
+  - [MahanYTT/VIctory-MA](https://github.com/MahanYTT/VIctory-MA) (MVFG 2x–4x motion-vector frame generation, DittoSR FidelityFX integration, Wave64 32-lane retry, Chapter 1 view-finish guard, live first-person camera toggle, NVAPI CPU-Visible VRAM, and Wine/Proton ergonomics; GPL-3.0-or-later)
   - [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (two-plane Series S UI composition, face network fixes)
   - [codec-d/cool_fox](https://github.com/codec-d/cool_fox) & [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (renderer & AMD DXIL shader fixes)
   - [DexNom/VIctory](https://github.com/DexNom/VIctory) (upscaler/FidelityFX path research & shader size queries)

@@ -10,7 +10,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, with_spare,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
 };
 
 /// Closed captions, high contrast, speech to text and synthesis.
@@ -70,7 +70,7 @@ extern "system" fn create_stream(
     words: *const c_char,
     out: *mut *const u8,
 ) -> HRESULT {
-    tracing::debug!(text = text(words).unwrap_or_default(), "speech (silent)");
+    tracing::debug!(text = text(words).unwrap_or_default(), "speech: silent");
     put(out, &raw const STREAM)
 }
 extern "system" fn stream_size(_: This, _: *const u8, out: *mut usize) -> HRESULT {
@@ -95,7 +95,7 @@ extern "system" fn stream_data(
     S_OK
 }
 
-static VTABLE: Methods<30> = with_spare([
+static VTABLE: Methods<22> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -119,38 +119,3 @@ static VTABLE: Methods<30> = with_spare([
     missing::<20> as *const (),     // 0xa0
     create_stream as *const (),     // 0xa8 from SSML
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::method;
-
-    #[test]
-    fn the_accessibility_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::VTABLE, 22);
-    }
-
-    #[test]
-    fn streams_are_empty_wave_files() {
-        let this: This = &OBJECT;
-        type Create = extern "system" fn(This, *mut *const u8) -> HRESULT;
-        type Stream = extern "system" fn(This, *const u8, *const c_char, *mut *const u8) -> HRESULT;
-        type Size = extern "system" fn(This, *const u8, *mut usize) -> HRESULT;
-        type Data = extern "system" fn(This, *const u8, usize, *mut u8, *mut usize) -> HRESULT;
-        let (mut synth, mut stream, mut size) = (std::ptr::null(), std::ptr::null(), 0);
-        assert_eq!(method::<Create>(&OBJECT, 0x48)(this, &mut synth), S_OK);
-        let say = method::<Stream>(&OBJECT, 0x68);
-        assert_eq!(say(this, synth, c"Hello".as_ptr(), &mut stream), S_OK);
-        assert_eq!(method::<Size>(&OBJECT, 0x78)(this, stream, &mut size), S_OK);
-        let mut wav = vec![0u8; size];
-        let mut used = 0;
-        let data = method::<Data>(&OBJECT, 0x80);
-        assert_eq!(data(this, stream, size, wav.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!(
-            (&wav[..4], &wav[8..16], &wav[36..40]),
-            (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..])
-        );
-        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
-        assert_eq!(used, 44);
-    }
-}

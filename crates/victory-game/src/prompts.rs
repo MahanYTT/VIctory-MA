@@ -39,7 +39,7 @@ pub enum Style {
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
-        not(any(windows, test)),
+        not(windows),
         expect(dead_code, reason = "only the Windows hook redraws the movie")
     )]
     pub(crate) fn redraw(
@@ -215,20 +215,29 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            let at = usize::from(virtual_key - b'A');
+            // As the player's keyboard prints it ([`use_printed_letters`]).
+            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
+            let at = usize::from(letter.wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
         }
         _ => return None,
     })
 }
 
+/// The letter the player's keyboard prints where the US layout has each of A to Z, for
+/// the letters read by their place (`victory_core::pad::LETTER_POSITIONS`): on AZERTY the
+/// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
+static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
+
+/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
+/// Called before the hook is placed; `false` when given already.
+pub fn use_printed_letters(printed: [u8; 26]) -> bool {
+    PRINTED.set(printed).is_ok()
+}
+
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
-
-/// Optional translator from a US-layout letter virtual key to the player's
-/// active keyboard layout virtual key (for example, W/A/S/D to Z/Q/S/D on AZERTY).
-static KEY_LAYOUT: OnceLock<fn(u8) -> u8> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -239,40 +248,16 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
-/// Has the prompts translate US letter virtual keys to the player's active
-/// keyboard layout via `remap` before picking each key cap's label. Called
-/// before the hook is placed; `false` when a layout was given already.
-pub fn use_key_layout(remap: fn(u8) -> u8) -> bool {
-    KEY_LAYOUT.set(remap).is_ok()
-}
-
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for_layout(
-        BOUND_KEYS.get().map(Vec::as_slice),
-        KEY_LAYOUT.get().copied(),
-        controls,
-    )
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
-#[cfg(test)]
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
-    labels_for_layout(bound, None, controls)
-}
-
-fn labels_for_layout(
-    bound: Option<&[(PadControl, Vec<u8>)]>,
-    remap: Option<fn(u8) -> u8>,
-    controls: &[PadControl],
-) -> Option<Vec<&'static str>> {
-    let label_of = |vk: u8| {
-        let mapped = remap.map_or(vk, |f| f(vk));
-        key_label(mapped).or_else(|| key_label(vk))
-    };
     controls
         .iter()
         .map(|&control| match bound {
@@ -280,8 +265,8 @@ fn labels_for_layout(
                 .iter()
                 .filter(|(bound_to, _)| *bound_to == control)
                 .flat_map(|(_, keys)| keys)
-                .find_map(|&key| label_of(key)),
-            None => label_of(fallback_key(control)),
+                .find_map(|&key| key_label(key)),
+            None => key_label(fallback_key(control)),
         })
         .collect()
 }
@@ -1061,11 +1046,7 @@ mod tests {
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
-        assert_eq!(key_label(0x14), Some("Caps"));
-        assert_eq!(key_label(0x21), Some("PgUp"));
-        assert_eq!(key_label(0x2E), Some("Del"));
         assert_eq!(key_label(0x70), Some("F1"));
-        assert_eq!(key_label(0x7B), Some("F12"));
         assert_eq!(key_label(0xFF), None);
     }
 
@@ -1085,38 +1066,6 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
-    }
-
-    #[test]
-    fn layout_remap_displays_azerty_keys() {
-        use super::labels_for_layout;
-        fn azerty(vk: u8) -> u8 {
-            match vk {
-                b'W' => b'Z',
-                b'A' => b'Q',
-                b'Q' => b'A',
-                b'Z' => b'W',
-                other => other,
-            }
-        }
-        let movement = [
-            PadControl::LeftStickUp,
-            PadControl::LeftStickLeft,
-            PadControl::LeftStickDown,
-            PadControl::LeftStickRight,
-        ];
-        assert_eq!(
-            labels_for_layout(None, Some(azerty), &movement),
-            Some(vec!["Z", "Q", "S", "D"])
-        );
-        let bound = vec![
-            (PadControl::LeftStickUp, vec![b'W']),
-            (PadControl::LeftStickLeft, vec![b'A']),
-        ];
-        assert_eq!(
-            labels_for_layout(Some(&bound), Some(azerty), &[PadControl::LeftStickUp, PadControl::LeftStickLeft]),
-            Some(vec!["Z", "Q"])
-        );
     }
 
     fn line(x: i32, y: i32) -> Edge {

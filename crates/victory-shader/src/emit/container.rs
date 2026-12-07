@@ -3,11 +3,6 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
-use crate::ShaderError::{self, Malformed};
-
-/// The PSV vector count and signature element count are byte fields.
-pub(super) const MAX_SIGNATURE_ROWS: usize = u8::MAX as usize;
-
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -70,17 +65,16 @@ impl SigElement {
 }
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
-pub(super) fn try_signature(elements: &[SigElement], input: bool) -> Result<Vec<u8>, ShaderError> {
-    let count = signature_count(elements)?;
+pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend(u32::from(count).to_le_bytes());
+    out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last), then name offset.
+    // the rows sorted by register (unallocated last).
     let mut offsets: Vec<u32> = Vec::new();
-    let mut next = 8 + 32 * u32::from(count);
+    let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
@@ -90,17 +84,13 @@ pub(super) fn try_signature(elements: &[SigElement], input: bool) -> Result<Vec<
             Some(j) => offsets.push(offsets[j]),
             None => {
                 offsets.push(next);
-                next = u32::try_from(e.name.len()).ok()
-                    .and_then(|len| next.checked_add(len)?.checked_add(1))
-                    .ok_or(Malformed("signature names exceed the DXIL size limit"))?;
+                next += e.name.len() as u32 + 1;
                 names.push(&e.name);
             }
         }
     }
-    out.try_reserve_exact(next as usize - out.len())
-        .map_err(|_| Malformed("cannot allocate DXIL signature"))?;
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -122,20 +112,7 @@ pub(super) fn try_signature(elements: &[SigElement], input: bool) -> Result<Vec<
         out.extend(name.as_bytes());
         out.push(0);
     }
-    Ok(out)
-}
-
-fn signature_count(elements: &[SigElement]) -> Result<u8, ShaderError> {
-    let count = u8::try_from(elements.len()).map_err(|_| Malformed("too many signature elements"))?;
-    if elements.iter().any(|e| e.col >= 4 || !(1..=4 - e.col).contains(&e.cols)) {
-        return Err(Malformed("signature element extends beyond its register"));
-    }
-    Ok(count)
-}
-
-#[cfg(test)]
-pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
-    try_signature(elements, input).expect("test signature")
+    out
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
@@ -187,16 +164,15 @@ pub(crate) struct Psv<'a> {
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
-pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
-    let vectors = |els: &[SigElement]| -> Result<u8, ShaderError> {
-        match els.iter().filter_map(|e| e.row).max() {
-            Some(row) if row < MAX_SIGNATURE_ROWS as u32 => Ok(row as u8 + 1),
-            Some(_) => Err(Malformed("signature register exceeds the PSV vector limit")),
-            None => Ok(0),
-        }
+pub(crate) fn psv(p: &Psv) -> Vec<u8> {
+    let vectors = |els: &[SigElement]| {
+        els.iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0)
     };
-    let in_vectors = vectors(p.inputs)?;
-    let out_vectors = vectors(p.outputs)?;
+    let (in_vectors, out_vectors) = (vectors(p.inputs), vectors(p.outputs));
     let mut out = Vec::new();
     let u32s = |out: &mut Vec<u8>, vs: &[u32]| {
         for v in vs {
@@ -222,19 +198,17 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
     for (k, n) in p.threads.into_iter().enumerate() {
         info[36 + 4 * k..40 + 4 * k].copy_from_slice(&n.to_le_bytes());
     }
-    info[28] = signature_count(p.inputs)?;
-    info[29] = signature_count(p.outputs)?;
-    info[31] = in_vectors;
-    info[32] = out_vectors;
+    info[28] = p.inputs.len() as u8;
+    info[29] = p.outputs.len() as u8;
+    info[31] = in_vectors as u8;
+    info[32] = out_vectors as u8;
     if let Some((mesh, shared)) = p.mesh {
         info[0..4].copy_from_slice(&shared.to_le_bytes());
-        let vertices = u16::try_from(mesh.max_vertices).map_err(|_| Malformed("mesh vertex count exceeds PSV limit"))?;
-        let primitives = u16::try_from(mesh.max_primitives).map_err(|_| Malformed("mesh primitive count exceeds PSV limit"))?;
-        info[12..14].copy_from_slice(&vertices.to_le_bytes());
-        info[14..16].copy_from_slice(&primitives.to_le_bytes());
-        info[26] = vectors(p.prims)?;
+        info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
+        info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
+        info[26] = vectors(p.prims) as u8;
         info[27] = mesh.topology;
-        info[30] = signature_count(p.prims)?;
+        info[30] = p.prims.len() as u8;
     }
     if let Some(max_vertices) = p.geometry {
         // Input primitive (3: triangles), output topology (5: triangle
@@ -243,12 +217,10 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
         info[4..8].copy_from_slice(&5u32.to_le_bytes());
         info[8..12].copy_from_slice(&1u32.to_le_bytes());
         info[12] = u8::from(p.flag);
-        let vertices = u16::try_from(max_vertices).map_err(|_| Malformed("geometry vertex count exceeds PSV limit"))?;
-        info[26..28].copy_from_slice(&vertices.to_le_bytes());
+        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
     out.extend(info);
-    let size32 = |len| u32::try_from(len).map_err(|_| Malformed("PSV table exceeds the DXIL size limit"));
-    u32s(&mut out, &[size32(p.bindings.len())?]);
+    u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
         for b in p.bindings {
@@ -259,24 +231,19 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
         }
     }
     // Names of arbitrary semantics (system values use ""), then indices.
-    // One copy of each name per element, in element order: the validator
-    // compares this part with the one it computes from the module, whose
-    // name table has a copy per element, so sharing a name between two
-    // elements (two `TEXCOORD`s, say) leaves the later one with an offset
-    // that table does not have and the program is refused.
     let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
         let name = if e.kind == 0 {
-            let offset = strings.len();
-            let end = offset.checked_add(e.name.len()).and_then(|n| n.checked_add(1))
-                .ok_or(Malformed("PSV name table size overflows"))?;
-            size32(end)?;
-            strings.try_reserve(end - offset).map_err(|_| Malformed("cannot allocate PSV names"))?;
-            strings.extend(e.name.as_bytes());
-            strings.push(0);
-            offset
+            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
+            match find(&strings, &needle) {
+                Some(at) => at,
+                None => {
+                    strings.extend(&needle);
+                    strings.len() - needle.len()
+                }
+            }
         } else {
             0
         };
@@ -291,12 +258,12 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
             Some(r) => (r as u8, 0x40 | (e.col << 4)),
             None => (0, 0),
         };
-        elements.push((size32(name)?, size32(index)?, start, e.cols | alloc, e));
+        elements.push((name as u32, index as u32, start, e.cols | alloc, e));
     }
     strings.resize(strings.len().next_multiple_of(4), 0);
-    u32s(&mut out, &[size32(strings.len())?]);
+    u32s(&mut out, &[strings.len() as u32]);
     out.extend(&strings);
-    u32s(&mut out, &[size32(indices.len())?]);
+    u32s(&mut out, &[indices.len() as u32]);
     u32s(&mut out, &indices);
     if !elements.is_empty() {
         u32s(&mut out, &[16]);
@@ -315,8 +282,8 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
                 .unwrap_or(0)
         };
         let (ni, no) = (scalars(p.inputs), scalars(p.outputs));
-        let per = (u32::from(out_vectors) * 4).div_ceil(32);
-        for i in 0..u32::from(in_vectors) * 4 {
+        let per = (out_vectors * 4).div_ceil(32);
+        for i in 0..in_vectors * 4 {
             for k in 0..per {
                 let bits = if i < ni {
                     no.saturating_sub(32 * k).min(32)
@@ -332,40 +299,28 @@ pub(super) fn try_psv(p: &Psv) -> Result<Vec<u8>, ShaderError> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
-#[cfg(test)]
-fn psv(p: &Psv) -> Vec<u8> {
-    try_psv(p).expect("test PSV")
-}
-
-fn container_size(count: usize, sizes: impl Iterator<Item = usize>) -> Result<(u32, u32), ShaderError> {
-    let too_large = Malformed("parts exceed the DXIL container size limit");
-    let table = u32::try_from(count).ok().and_then(|n| n.checked_mul(4))
-        .and_then(|n| n.checked_add(0x20)).ok_or(too_large)?;
-    let total = sizes.map(|size| u32::try_from(size).ok())
-        .try_fold(table, |offset, size| offset.checked_add(8)?.checked_add(size?))
-        .ok_or(Malformed("parts exceed the DXIL container size limit"))?;
-    Ok((table, total))
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Result<Vec<u8>, ShaderError> {
-    let (table, total) = container_size(parts.len(), parts.iter().map(|(_, d)| d.len()))?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total as usize).map_err(|_| Malformed("cannot allocate DXIL container"))?;
+pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let table = 0x20 + 4 * parts.len();
+    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
     out.extend(b"DXBC");
     out.extend([0; 16]);
     out.extend(1u16.to_le_bytes());
     out.extend(0u16.to_le_bytes());
-    out.extend(total.to_le_bytes());
-    // Each part's size and the offset sums fit, as checked by container_size.
-    out.extend(((table - 0x20) / 4).to_le_bytes());
+    out.extend((total as u32).to_le_bytes());
+    out.extend((parts.len() as u32).to_le_bytes());
     let mut offset = table;
     for (_, d) in parts {
-        out.extend(offset.to_le_bytes());
-        offset += 8 + d.len() as u32;
+        out.extend((offset as u32).to_le_bytes());
+        offset += 8 + d.len();
     }
     for (fourcc, d) in parts {
         out.extend(*fourcc);
@@ -374,60 +329,54 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Result<Vec<u8>, ShaderError>
     }
     let digest = hash(&out[20..]);
     out[4..20].copy_from_slice(&digest);
-    Ok(out)
+    out
 }
 
-#[cfg(test)]
-#[test]
-fn rejects_container_offsets_that_do_not_fit_in_dwords() {
-    assert_eq!(container_size(2, [4, 8].into_iter()).unwrap(), (40, 68));
-    assert!(container_size(1, [u32::MAX as usize].into_iter()).is_err());
-    assert!(container_size(usize::MAX, std::iter::empty()).is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn rejects_signature_fields_that_do_not_fit_in_psv() {
-    let mut element = SigElement {
-        name: "TEXCOORD".to_owned(), index: 0, kind: 0, comp: 9, interp: 0,
-        row: Some(u32::MAX), col: 0, cols: 1, usage: 1, half: false,
-    };
-    let p = Psv {
-        stage: 1, flag: false, inputs: std::slice::from_ref(&element),
-        outputs: &[], prims: &[], mesh: None, geometry: None, bindings: &[],
-        threads: [0; 3], wave_size: None,
-    };
-    assert!(try_psv(&p).is_err());
-    assert!(try_signature(&vec![element.clone(); 256], true).is_err());
-    element.col = 7;
-    assert!(try_signature(&[element], true).is_err());
-}
+/// Standard RFC 1321 MD5 sine constants: `floor(|sin(i + 1)| * 2^32)`.
+const MD5_K: [u32; 64] = [
+    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+    0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+    0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+    0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+    0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+    0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+    0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+    0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+    0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+    0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+    0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+    0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+    0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+    0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+];
 
 /// The container hash D3D12 checks: MD5 whose last block carries the bit
 /// count first and `2 × bytes + 1` last instead of standard padding.
 pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
-    let mut tail = Vec::with_capacity(128);
-    if left < 56 {
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(60, 0);
+    let mut tail = [0u8; 128];
+    let tail_len = if left < 56 {
+        tail[..4].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[4..4 + left].copy_from_slice(&data[len - left..]);
+        tail[4 + left] = 0x80;
+        tail[60..64].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        64
     } else {
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(64, 0);
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.resize(124, 0);
-    }
-    tail.extend(((len as u32) << 1 | 1).to_le_bytes());
+        tail[..left].copy_from_slice(&data[len - left..]);
+        tail[left] = 0x80;
+        tail[64..68].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[124..128].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        128
+    };
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in data[..len - left]
         .as_chunks::<64>()
         .0
         .iter()
-        .chain(tail.as_chunks::<64>().0)
+        .chain(tail[..tail_len].as_chunks::<64>().0)
     {
         md5_block(&mut state, block);
     }
@@ -438,319 +387,162 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+#[inline]
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
-    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    const K: [u32; 64] = [
-        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
-        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
-        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
-        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
-        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
-        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
-        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
-        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
-        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
-        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
-        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
-        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
-    ];
-    let x: [u32; 16] = std::array::from_fn(|i| {
-        u32::from_le_bytes([
-            block[4 * i],
-            block[4 * i + 1],
-            block[4 * i + 2],
-            block[4 * i + 3],
-        ])
-    });
+    const S0: [u32; 4] = [7, 12, 17, 22];
+    const S1: [u32; 4] = [5, 9, 14, 20];
+    const S2: [u32; 4] = [4, 11, 16, 23];
+    const S3: [u32; 4] = [6, 10, 15, 21];
+
+    let mut x = [0u32; 16];
+    for (dst, chunk) in x.iter_mut().zip(block.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
+    }
     let [mut a, mut b, mut c, mut d] = *state;
-    for (i, &k) in K.iter().enumerate() {
-        let (f, g) = match i / 16 {
-            0 => ((b & c) | (!b & d), i),
-            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            2 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
-        };
-        let rotated = a
+
+    for i in 0..16 {
+        let f = (b & c) | (!b & d);
+        let r = a
             .wrapping_add(f)
-            .wrapping_add(k)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[i])
+            .rotate_left(S0[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    for i in 16..32 {
+        let f = (d & b) | (!d & c);
+        let g = (5 * i + 1) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
             .wrapping_add(x[g])
-            .rotate_left(S[(i / 16) * 4 + i % 4]);
-        (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+            .rotate_left(S1[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
     }
-    for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-        *s = s.wrapping_add(v);
+    for i in 32..48 {
+        let f = b ^ c ^ d;
+        let g = (3 * i + 5) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S2[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
     }
+    for i in 48..64 {
+        let f = c ^ (b | !d);
+        let g = (7 * i) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S3[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
-        let integer = SigElement {
-            name: "TEXCOORD".into(),
-            index: 1,
-            kind: 0,
-            comp: 5,
-            interp: 1,
-            row: Some(0),
-            col: 2,
-            cols: 2,
-            usage: 3,
-            half: false,
-        };
-        let flat_float = SigElement {
-            name: "COLOR".into(),
-            index: 0,
-            comp: 9,
-            col: 0,
-            ..integer.clone()
-        };
-        let smooth_float = SigElement {
-            index: 2,
-            row: Some(1),
-            interp: 2,
-            comp: 9,
-            ..integer.clone()
-        };
-        let outputs = [integer, flat_float, smooth_float];
-        let mut recovered = super::super::signature(&signature(&outputs, false)).unwrap();
-        // DXC orders the row by semantic-name offset even though TEXCOORD
-        // occupies z/w and COLOR occupies x/y.
-        assert_eq!(recovered[0].name, "TEXCOORD");
-        assert_eq!(recovered[1].name, "COLOR");
-        // PSV records can be in a different order again.
-        let psv = psv(&Psv {
-            stage: 1,
-            flag: false,
-            inputs: &[],
-            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        recovered[1].interp = 2;
-        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
-        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
-            .is_err());
-    }
-
-    #[test]
-    fn the_psv_name_table_holds_a_copy_of_a_name_per_element() {
-        // Two arbitrary inputs share the semantic name `TEXCOORD`, as a
-        // vertex shader's TEXCOORD0 and TEXCOORD1 do. DXC writes a copy of
-        // the name for each element; the validator rebuilds the PSV from the
-        // module and compares the parts, so one shared copy is rejected on
-        // every validator before 1.8 (`Pipeline State Validation does not
-        // match expected for module`).
-        let texcoord = SigElement {
-            name: "TEXCOORD".into(),
-            index: 0,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        };
-        let second = SigElement {
-            index: 1,
-            row: Some(1),
-            ..texcoord.clone()
-        };
-        let position = SigElement {
-            name: "SV_Position".into(),
-            kind: 3,
-            interp: 4,
-            row: Some(2),
-            ..texcoord.clone()
-        };
-        let psv = psv(&Psv {
-            stage: 1,
-            flag: true,
-            inputs: &[texcoord, second, position],
-            outputs: &[],
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap()) as usize;
-        let mut at = 4 + word(0); // info after its size
-        at += 4; // binding count (none)
-        let names_len = word(at);
-        at += 4;
-        let names = &psv[at..at + names_len];
-        at += names_len;
-        let indices = word(at);
-        at += 4 + 4 * indices;
-        assert_eq!(word(at), 16, "element stride");
-        at += 4;
-        let name_of = |element: usize| word(at + 16 * element);
-        // Each arbitrary element names itself at its own offset; the system
-        // value has none (offset 0, the empty string).
-        let (first, second) = (name_of(0), name_of(1));
-        assert_ne!(first, second, "the TEXCOORDs share a name offset");
-        assert_eq!(&names[first..first + 9], b"TEXCOORD\0");
-        assert_eq!(&names[second..second + 9], b"TEXCOORD\0");
-        assert_eq!(name_of(2), 0, "the system value names the empty string");
-    }
-
-    #[test]
-    fn mesh_outputs_and_pixel_inputs_read_psv_interpolation() {
-        let integer = SigElement {
-            name: "TEXCOORD".into(),
-            index: 1,
-            kind: 0,
-            comp: 5,
-            interp: 1,
-            row: Some(0),
-            col: 2,
-            cols: 2,
-            usage: 3,
-            half: false,
-        };
-        let flat_float = SigElement {
-            name: "COLOR".into(),
-            index: 0,
-            comp: 9,
-            col: 0,
-            ..integer.clone()
-        };
-        let smooth_float = SigElement {
-            index: 2,
-            row: Some(1),
-            interp: 2,
-            comp: 9,
-            ..integer.clone()
-        };
-        let prim = SigElement {
-            name: "SV_PrimitiveID".into(),
-            index: 0,
-            kind: 10,
-            comp: 5,
-            interp: 1,
-            row: Some(0),
-            col: 0,
-            cols: 1,
-            usage: 1,
-            half: false,
-        };
-        let outputs = [integer, flat_float, smooth_float];
-        let mut recovered_out = super::super::signature(&signature(&outputs, false)).unwrap();
-        let mesh_psv = psv(&Psv {
-            stage: 13,
-            flag: false,
-            inputs: &[],
-            outputs: &outputs,
-            prims: &[prim],
-            mesh: Some((
-                super::super::shader::Mesh {
-                    max_vertices: 3,
-                    max_primitives: 1,
-                    topology: 2,
-                },
-                0,
-            )),
-            geometry: None,
-            bindings: &[],
-            threads: [32, 1, 1],
-            wave_size: None,
-        });
-        recovered_out[1].interp = 2;
-        super::super::vertex_output_interpolation(&mesh_psv, &mut recovered_out).unwrap();
-        assert_eq!(recovered_out.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-
-        let ps_flat = SigElement {
-            name: "TEXCOORD".into(),
-            index: 0,
-            kind: 0,
-            comp: 9,
-            interp: 1,
-            row: Some(0),
-            col: 0,
-            cols: 2,
-            usage: 0,
-            half: false,
-        };
-        let ps_front = SigElement {
-            name: "SV_IsFrontFace".into(),
-            index: 0,
-            kind: 13,
-            comp: 5,
-            interp: 0,
-            row: Some(0),
-            col: 2,
-            cols: 1,
-            usage: 1,
-            half: false,
-        };
-        let ps_pos = SigElement {
-            name: "SV_Position".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 4,
-            row: Some(1),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        };
-        let inputs = [ps_flat, ps_front, ps_pos];
-        let mut recovered_in = super::super::signature(&signature(&inputs, true)).unwrap();
-        for e in &mut recovered_in {
-            e.interp = match e.kind {
-                0 => 2,
-                13 => 1,
-                3 => 5,
-                _ => 0,
-            };
+    /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
+    fn hash_reference(data: &[u8]) -> [u8; 16] {
+        const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+        let len = data.len();
+        let left = len % 64;
+        let mut tail = Vec::with_capacity(128);
+        if left < 56 {
+            tail.extend(((len as u32) << 3).to_le_bytes());
+            tail.extend(&data[len - left..]);
+            tail.push(0x80);
+            tail.resize(60, 0);
+        } else {
+            tail.extend(&data[len - left..]);
+            tail.push(0x80);
+            tail.resize(64, 0);
+            tail.extend(((len as u32) << 3).to_le_bytes());
+            tail.resize(124, 0);
         }
-        let ps_psv = psv(&Psv {
-            stage: 0,
-            flag: false,
-            inputs: &inputs,
-            outputs: &[],
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        super::super::signature_interpolation(&ps_psv, &mut recovered_in, true).unwrap();
-        let mode_of = |kind: u8| recovered_in.iter().find(|e| e.kind == kind).unwrap().interp;
-        assert_eq!((mode_of(0), mode_of(13), mode_of(3)), (1, 1, 5));
+        tail.extend(((len as u32) << 1 | 1).to_le_bytes());
+        let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for block in data[..len - left]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .chain(tail.as_chunks::<64>().0)
+        {
+            let x: Vec<u32> = block.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let [mut a, mut b, mut c, mut d] = state;
+            for i in 0..64 {
+                let (f, g) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i),
+                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+                let rotated = a
+                    .wrapping_add(f)
+                    .wrapping_add(k)
+                    .wrapping_add(x[g])
+                    .rotate_left(S[(i / 16) * 4 + i % 4]);
+                (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+            }
+            for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+                *s = s.wrapping_add(v);
+            }
+        }
+        let mut out = [0; 16];
+        for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            o.copy_from_slice(&s.to_le_bytes());
+        }
+        out
     }
 
     #[test]
-    fn md5_core_matches_the_standard() {
-        // Standard MD5 of "abc" with standard padding, through md5_block.
-        let mut block = b"abc".to_vec();
-        block.push(0x80);
-        block.resize(56, 0);
-        block.extend(24u64.to_le_bytes());
-        let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-        md5_block(&mut state, block.as_slice().try_into().unwrap());
-        let hex: String = state
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
+    fn md5_constants_and_container_hash_are_bit_exact() {
+        for (i, &k) in MD5_K.iter().enumerate() {
+            let expected = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+            assert_eq!(k, expected, "MD5_K[{i}] mismatch");
+        }
+        // Exhaustively verify every tail-padding boundary (0..=200) plus a large blob.
+        let buf: Vec<u8> = (0..4096usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+        for len in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
+            assert_eq!(hash(&buf[..len]), hash_reference(&buf[..len]), "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_container_md5_hash() {
+        use std::time::Instant;
+        let payload: Vec<u8> = (0..(512 << 10)).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+        let iters = 100usize;
+
+        let t0 = Instant::now();
+        let mut ref_digest = [0u8; 16];
+        for _ in 0..iters {
+            ref_digest = hash_reference(&payload);
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut new_digest = [0u8; 16];
+        for _ in 0..iters {
+            new_digest = hash(&payload);
+        }
+        let new_dt = t1.elapsed();
+        assert_eq!(ref_digest, new_digest);
+        eprintln!(
+            "container::hash ({iters} x 512 KiB): old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
     }
 }

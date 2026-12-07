@@ -1,15 +1,20 @@
 //! Rule #1, enforced at runtime: game-derived data never lands in the repo.
 //!
-//! Everything VIctory produces from the user's files (converted assets,
+//! Everything VIctory-MA produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"
 //! as the files themselves. Every tool that writes such output must call
-//! [`ensure_outside_repo`] on the destination first. The static half of the
-//! rule is `cargo xtask policy`, which checks what git tracks.
+//! [`ensure_outside_repo`] on the destination first.
 
 use std::path::{Component, Path, PathBuf};
 
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
+/// Legacy marker file also recognized at the root of a source tree.
+const LEGACY_ROOT_MARKER: &str = ".victory-root";
+
+fn has_root_marker(dir: &Path) -> bool {
+    dir.join(ROOT_MARKER).is_file() || dir.join(LEGACY_ROOT_MARKER).is_file()
+}
 
 /// The source tree this binary was compiled from.
 fn compiled_workspace_root() -> PathBuf {
@@ -20,9 +25,8 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
-         ({root}). Keep game files, caches and outputs outside the repository \
-         (see docs/asset-policy.md)"
+        "refusing to use {path} for game-derived data: it is inside the VIctory-MA source tree \
+         ({root}). Keep game files, caches and outputs outside the repository"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
     #[error("cannot resolve {path}: {source}")]
@@ -32,17 +36,17 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every VIctory source tree.
+/// Returns `Ok` only if `path` is outside every VIctory-MA source tree.
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
+/// 2. none of its ancestors contains the [`ROOT_MARKER`] (or legacy `.victory-root`) file (catches
 ///    other clones/copies of the repository).
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
+        && has_root_marker(&root)
         && resolved.starts_with(&root)
     {
         return Err(PolicyError::InsideRepo {
@@ -52,7 +56,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if has_root_marker(ancestor) {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -62,17 +66,10 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// True if `path` is `root` or lies below it, after resolving symlinks and
-/// `..` (neither path has to exist yet). Compares whole components, so
-/// `cache-old` is not inside `cache`.
-pub fn is_within(path: &Path, root: &Path) -> Result<bool, PolicyError> {
-    Ok(resolve(path)?.starts_with(resolve(root)?))
-}
-
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
-    let mut current = if path.is_absolute() {
+    let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
@@ -83,23 +80,7 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
             .join(path)
     };
 
-    // If lexical normalization collapses `..` over a non-existent tail,
-    // previously unexamined existing prefixes (such as a symlink or junction
-    // pointing into the repo) may now be exposed. Re-canonicalize the longest
-    // existing prefix of the normalized path until it settles (bounded to
-    // avoid infinite loops).
-    for _ in 0..8 {
-        let (out, normalized) = resolve_once(&current, path)?;
-        if normalized == out || normalized == current {
-            return Ok(normalized);
-        }
-        current = normalized;
-    }
-    Ok(current)
-}
-
-fn resolve_once(absolute: &Path, original: &Path) -> Result<(PathBuf, PathBuf), PolicyError> {
-    let mut existing = absolute;
+    let mut existing = absolute.as_path();
     let mut rest = Vec::new();
     loop {
         match std::fs::canonicalize(existing) {
@@ -108,22 +89,16 @@ fn resolve_once(absolute: &Path, original: &Path) -> Result<(PathBuf, PathBuf), 
                 for component in rest.iter().rev() {
                     out.push(component);
                 }
-                let normalized = normalize(&out);
-                return Ok((out, normalized));
+                return Ok(normalize(&out));
             }
             Err(source) => match (existing.parent(), existing.file_name()) {
                 (Some(parent), Some(name)) => {
                     rest.push(name.to_os_string());
                     existing = parent;
                 }
-                // `file_name()` is None for a trailing `..`; keep it so `normalize` resolves it.
-                (Some(parent), None) if existing.ends_with("..") => {
-                    rest.push("..".into());
-                    existing = parent;
-                }
                 _ => {
                     return Err(PolicyError::Io {
-                        path: original.to_path_buf(),
+                        path: path.to_path_buf(),
                         source,
                     });
                 }
@@ -151,6 +126,13 @@ fn normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-core-policy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch folder");
+        dir
+    }
+
     #[test]
     fn rejects_paths_inside_this_repo() {
         let inside = compiled_workspace_root().join("cache").join("textures");
@@ -158,92 +140,24 @@ mod tests {
             ensure_outside_repo(&inside),
             Err(PolicyError::InsideRepo { .. })
         ));
-        let sneaky = std::env::temp_dir().join("..").join("x"); // sanity: no panic
-        let _ = ensure_outside_repo(&sneaky);
     }
 
     #[test]
-    fn rejects_dotdot_escapes_back_into_repo() {
-        let root = compiled_workspace_root();
-        let path = root
-            .join("crates")
-            .join("..")
-            .join("not-yet-created")
-            .join("out");
-        assert!(ensure_outside_repo(&path).is_err());
-    }
-
-    #[test]
-    fn rejects_other_clones_via_marker() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
-        assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
+    fn rejects_other_clones_via_both_markers() {
+        for (i, marker) in [ROOT_MARKER, LEGACY_ROOT_MARKER].into_iter().enumerate() {
+            let dir = scratch(&format!("marker-{i}"));
+            std::fs::write(dir.join(marker), b"").expect("write marker");
+            let res = ensure_outside_repo(&dir.join("cache"));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(matches!(res, Err(PolicyError::InsideRepo { .. })), "marker {marker}");
+        }
     }
 
     #[test]
     fn accepts_unrelated_directories() {
-        let tmp = tempfile::tempdir().unwrap();
-        ensure_outside_repo(&tmp.path().join("does").join("not").join("exist")).unwrap();
-    }
-
-    #[test]
-    fn resolves_dot_dot_in_a_path_that_does_not_exist_yet() {
-        let base = std::env::temp_dir().join("victory-policy-no-such");
-        let path = base.join("a").join("..").join("b");
-        let resolved = resolve(&path).expect("a `..` in the missing tail must resolve lexically");
-        assert_eq!(resolved, resolve(&base.join("b")).unwrap());
-    }
-
-    #[test]
-    fn re_canonicalizes_after_missing_dot_dot_in_tail() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_repo = tempfile::tempdir().unwrap();
-        std::fs::write(fake_repo.path().join(ROOT_MARKER), "").unwrap();
-        let repo_sub = fake_repo.path().join("crates");
-        std::fs::create_dir(&repo_sub).unwrap();
-
-        let canon_tmp = std::fs::canonicalize(tmp.path()).unwrap();
-        let existing_sub = tmp.path().join("RealSub");
-        std::fs::create_dir(&existing_sub).unwrap();
-
-        // Lexical `missing/..` before an existing directory must still
-        // canonicalize that directory (including case on Windows).
-        let via_missing = canon_tmp
-            .join("missing")
-            .join("..")
-            .join("RealSub")
-            .join("out");
-        assert_eq!(
-            resolve(&via_missing).unwrap(),
-            resolve(&existing_sub.join("out")).unwrap()
-        );
-
-        // A symlink or junction into a repo subdirectory placed after
-        // `missing/..` must not bypass `ensure_outside_repo`.
-        let link = tmp.path().join("link-to-sub");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&repo_sub, &link).is_ok();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&repo_sub, &link).is_ok()
-            || std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&link)
-                .arg(&repo_sub)
-                .output()
-                .is_ok_and(|o| o.status.success());
-
-        if linked {
-            let sneaky = canon_tmp
-                .join("missing")
-                .join("..")
-                .join("link-to-sub")
-                .join("out");
-            let result = ensure_outside_repo(&sneaky);
-            let _ = std::fs::remove_dir(&link);
-            assert!(
-                matches!(result, Err(PolicyError::InsideRepo { .. })),
-                "symlink/junction after missing/.. bypassed repo check: {result:?}"
-            );
-        }
+        let dir = scratch("unrelated");
+        let res = ensure_outside_repo(&dir.join("does").join("not").join("exist"));
+        let _ = std::fs::remove_dir_all(&dir);
+        res.expect("unrelated directory outside repo is accepted");
     }
 }

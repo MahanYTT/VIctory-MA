@@ -1,50 +1,43 @@
-// mvfg.hlsl - vendor-agnostic frame generation from the title's motion vectors and depth
-// (`crate::mvfg`), ported from gamingwithhomie/larp (PR #98 & PR #170, GPL-3.0-or-later),
-// originally adapted from the PS5 frame generator (ps5-mvfg fork, native/m3b3/mvfg.comp).
-// One source, compiled once per pass with PASS defined (FXC cs_5_1, DXC cs_6_0 fallback).
+// mvfg.hlsl - victory's own frame generation from the title's motion vectors and depth (crate::mvfg). Ported from the
+// PS5 frame generator of the same title (ps5-mvfg fork, native/m3b3/mvfg.comp); the rules and their numbers were tuned
+// there against real frames. One source, compiled once per pass with PASS defined.
 //
-// Convention: motion vectors in render pixels after the title's scale, pointing from frame B
-// (newer, t = 1) to frame A (older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at
-// the near plane and 0 at the far plane (the title's own depth where inverted, else 1 - depth),
-// so "farther" is "smaller" in every comparison.
+// Convention: motion vectors in render pixels after the title's scale, pointing from frame B (the newer, t = 1) to
+// frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
+// (the title's own depth where it is inverted, else 1 - depth), so "farther" is "smaller" in every comparison.
 //
-// Passes:
-//   0 clear     - zero scatter keys and pyramid level 0 before each generated frame
-//   1 prep      - dilate B's motion by nearest depth (with edge separation)
-//   2 keys      - scatter B's texels to time t (2x2 footprint, nearest wins via InterlockedMax)
-//   3 scatter   - write winning motion vectors into level 0
-//   4 down      - pyramid downsample (farthest valid child)
-//   5 up        - pyramid upsample (holes inherit parent)
-//   6 resolve   - warp/blend frame at output resolution with occlusion & static-text guards
-//   8 tie - find a unique writer for each winning scatter score
-//   7 interface - re-composite the title's unmoved interface onto generated frames (`mvfg::interface`)
+// passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
+// 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 8 tie (unique writer per winning score),
+// 3 scatter motion (the winners), 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent),
+// 6 resolve at the picture's size; 7 the title's interface put back over a frame generated from pictures without it
+// (crate::mvfg::interface).
 
 cbuffer Constants : register(b0)
 {
-    uint2 rsz;      // size of B's motion and depth in use (render pixels)
-    uint2 rszA;     // A's size
-    uint2 osz;      // output picture size
+    uint2 rsz;      // the size of B's motion and depth in use (render pixels)
+    uint2 rszA;     // A's
+    uint2 osz;      // the picture's size
     float2 vscale;  // B's motion vectors to render pixels
-    float2 vscaleA; // A's scale
-    float t;        // generated frame time, 0 (A) to 1 (B)
+    float2 vscaleA; // A's
+    float t;        // this generated frame's time, 0 (A) to 1 (B)
     uint level;     // passes 4 and 5: the finer level of the two
     uint flags;
-    float nearp;    // near and far plane distances
+    float nearp;    // the near and far plane distances
     float farp;
     uint pad0;
 };
 
-// Flags
+// flags
 #define F_DEPTH_INVERTED 1u
-#define F_PQ 512u      // picture is HDR10 PQ
-#define F_HDR 2u       // picture is linear scRGB (half float), not display-encoded
-#define F_SHOW_B 4u    // no history (first frame, reset): generated frame is B
+#define F_PQ 512u      // the picture is HDR10 PQ
+#define F_HDR 2u       // the picture is linear scRGB (half float), not display-encoded
+#define F_SHOW_B 4u    // no history (first frame, reset): the generated frame is B
 #define F_NOGAP 8u
 #define F_NOEDGE 16u
 #define F_NOSHADE 32u
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
-#define F_MVFLIP 256u  // flip incoming motion vector direction
+#define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -97,6 +90,7 @@ float3 pq_decode(float3 e)
     const float3 p = pow(saturate(e), 1.0 / 78.84375);
     return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
 }
+
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -116,8 +110,9 @@ float3 pq_decode(float3 e)
                 bm = mB(q);
             }
         }
-    // Edge texels can carry mixed foreground/background motion; where a clearly farther
-    // sample lies within 2 texels, pick the near texel whose motion diverges most from it.
+    // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
+    // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
+    // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
     if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
         const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
@@ -200,8 +195,10 @@ void splat(float2 pos, uint key, uint source, float4 v)
     const float4 v = dil[o];
     if (v.w < 0.5)
         return;
-    // Nearest texel wins; depths within 20% tie (log steps), and slower texel wins ties.
-    uint key = 1u; // sky (depth 0) still counts
+    // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
+    // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
+    // screen is what was in front.
+    uint key = 1u; // the sky (depth 0) still counts
     if (v.z > 0.0)
     {
         const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
@@ -249,7 +246,8 @@ void splat(float2 pos, uint key, uint source, float4 v)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
-// Colours are processed in 0..255 display-encoded units (PQ for linear scRGB HDR).
+// Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
+// for a linear HDR one), so every threshold means what it meant on the PS5.
 float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
@@ -270,6 +268,8 @@ float4 out_of(float3 c, float a)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
+// is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
+// carries its color: soft edges)
 bool near_edge(bool inA_, int2 q, float zP)
 {
     for (int k = 0; k < 4; ++k)
@@ -294,9 +294,13 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
+    // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
+    // turning): B's own motion here
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
     const bool hole = keys[2u * (uint(r.y) * rsz.x + uint(r.x))] == 0u;
+    // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
+    // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
     if (hole && (flags & F_NOCORE) == 0u)
     {
@@ -330,6 +334,10 @@ bool near_edge(bool inA_, int2 q, float zP)
             M = n;
         }
     }
+    // A gap (nothing of B lands here: it was hidden in B, so it is background). The pyramid's fill often hands it the
+    // motion of the object that left, a block-shaped ghost beside the character on camera turns. Candidates: that fill,
+    // then A's own motion followed to this place; a candidate is valid when A, where it lands, moves the way it
+    // assumes; of the valid ones the farthest wins.
     if (hole && !offB && (flags & F_NOGAP) == 0u)
     {
         float2 cm = v.xy;
@@ -367,16 +375,19 @@ bool near_edge(bool inA_, int2 q, float zP)
     const bool inA = all(qA >= float2(0.0, 0.0)) && all(qA < lim);
     const bool inB = all(qB >= float2(0.0, 0.0)) && all(qB < lim);
     bool visA = inA;
-    float softA = 1.0;
-    float2 mA_land = float2(1e4, 1e4);
+    float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
+    float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
     const bool visB0 = !hole && inB;
     if (visA)
     {
+        // is the point hidden in A by something nearer, or did A show something much farther there?
         const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
         const float zA = meters(rzA(ra)), zP = meters(v.z);
+        // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
+        // a car's bumper and the road under it are almost equally far: compare A's own motion there too
         if (visA && visB0)
         {
             const float lim_m = max(4.0, 0.6 * length(v.xy));
@@ -385,6 +396,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     const float dA0 = rzA(int2(float2(p) / scA));
     bool visB = visB0;
+    // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
+    // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
         const float zE = meters(v.z);
@@ -395,17 +408,23 @@ bool near_edge(bool inA_, int2 q, float zP)
         else if (eB && !eA)
             visB = false;
     }
+    // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
     const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
+    // neither usable: if only one of the two samples is inside the frame, take that one
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
     const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
+    // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
+    // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
+    // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
+    // real frames, take that place itself.
     if ((flags & F_NOSHADE) == 0u)
     {
         bool want = false;
@@ -427,6 +446,7 @@ bool near_edge(bool inA_, int2 q, float zP)
             {
                 const float2 mBq = mB(int2(qB / sc));
                 want = length(mBq - v.xy) < 0.35 * length(v.xy) + 2.0;
+                // B moves faster there than the guess: followed with B's own motion, this place is past the frame edge
                 if (!want && (flags & F_NOCORE) == 0u)
                 {
                     const float2 u = c - (1.0 - t) * mBq * sc;
@@ -448,10 +468,15 @@ bool near_edge(bool inA_, int2 q, float zP)
             }
         }
     }
+    // B's part is past the frame edge and A, where the sample lands, shows something that stands still on screen (the
+    // car): neither frame has this place, so the same place in both
     if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
+    // a thin near thing (a pole, a wire) passing between its places in A and B: both frames show the far background
     const float z0 = min(meters(dA0), meters(rzB(r)));
     const bool thin = visA && visB && z0 > 15.0 && meters(v.z) < z0 * 0.9;
+    // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
+    // 2 px away unchanged between A and B
     bool text_here = false;
     if (du < 2.5 && length(m) > 2.0 && !thin)
     {
@@ -466,6 +491,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     if (text_here)
         o = (a0 + b0) * 0.5;
+    // overlays the vectors do not describe: both warped samples valid but clearly disagreeing while the same place
+    // barely changed -> the same place
     else if (visA && visB && !thin)
     {
         const float3 dwv = abs(cA.rgb - cB.rgb);
@@ -475,7 +502,10 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     outImg[p] = out_of(o.rgb, b0.a);
 }
-#elif PASS == 7 // ---------------- interface: re-composite unmoved UI over generated frame ----------------
+#elif PASS == 7 // ---------------- interface: the title's interface over a generated frame ----------------
+// (crate::mvfg::interface) frameA the title's picture, frameB the same without its interface (crate::hudless): the
+// generated frame was made from pictures without it, so where the two differ the interface is put back from the
+// picture, unmoved, in proportion to the difference (its edges and translucent parts partly).
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);

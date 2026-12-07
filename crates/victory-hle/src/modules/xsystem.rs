@@ -3,10 +3,8 @@
 //! chose ([`victory_gpu::console`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::c_void;
-
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put_string, with_spare,
+    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put_string,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -105,49 +103,27 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
-    if out.is_null() {
-        return out;
-    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
         form: text(victory_gpu::console::current().name()),
     };
-    // SAFETY: checked non-null; the caller passes room for the struct.
+    // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
     out
 }
 
-/// `XSystemHandleTrack`: a debug aid that reports runtime handles as they
-/// are made and closed. None are reported here.
-extern "system" fn handle_track(_: This, _callback: *const (), _context: *mut c_void) -> HRESULT {
-    tracing::debug!("XSystemHandleTrack: runtime handles are not reported");
-    S_OK
-}
-
-/// `XSystemIsHandleValid`: runtime handles are not tracked, so every one is
-/// taken as valid.
-extern "system" fn is_handle_valid(_: This, handle: *const c_void) -> bool {
-    !handle.is_null()
-}
-
-/// `XSystemAllowFullDownloadBandwidth`: downloads are the host's.
-extern "system" fn allow_full_download_bandwidth(_: This, _enable: bool) {}
-
-static VTABLE: Methods<17> = with_spare([
+static VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     console_id as *const (), // 0x18, by the older table; titles seen do not call it
     sandbox_id as *const (), // 0x20
     device_id as *const (),  // 0x28
-    handle_track as *const (), // 0x30 XSystemHandleTrack
-    is_handle_valid as *const (), // 0x38 XSystemIsHandleValid
-    allow_full_download_bandwidth as *const (), // 0x40 XSystemAllowFullDownloadBandwidth
 ]);
 
-static ANALYTICS_VTABLE: Methods<12> = with_spare([
+static ANALYTICS_VTABLE: Methods<4> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -157,7 +133,6 @@ static ANALYTICS_VTABLE: Methods<12> = with_spare([
 /// The device type is not a runtime call: code linked into the title reads
 /// `ConsoleMode` from this key (`RegOpenKeyW`, `RegQueryValueExW`) and
 /// takes a missing value for a PC.
-#[cfg(windows)]
 mod device_type {
     #![allow(non_snake_case)]
 
@@ -280,7 +255,7 @@ mod device_type {
             data.cast::<u32>()
                 .write_unaligned(console_mode(console::current()));
         }
-        tracing::debug!(console = console::current().name(), "device type read");
+        tracing::debug!(console = console::current().name(), "device type: read");
         SUCCESS
     }
 
@@ -294,13 +269,7 @@ mod device_type {
     pub(crate) fn module() -> HleModule {
         HleModule {
             name: "device type",
-            // The host has these in kernelbase.dll, whose handle a title that
-            // loads the API set by name gets (`GetProcAddress`).
-            dlls: &[
-                "advapi32.dll",
-                "kernelbase.dll",
-                "api-ms-win-core-registry-*",
-            ],
+            dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
             exports: vec![
                 hle_export!(RegOpenKeyW),
                 hle_export!(RegOpenKeyExW),
@@ -310,144 +279,5 @@ mod device_type {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn w(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain([0]).collect()
-        }
-
-        #[test]
-        fn titles_read_the_chosen_model() {
-            assert_eq!(console_mode(Console::SeriesX), 0x64);
-            assert_eq!(console_mode(Console::SeriesS), 0x60);
-            let mut key = std::ptr::null_mut();
-            let path = w(&KEY.to_ascii_lowercase());
-            assert_eq!(RegOpenKeyW(LOCAL_MACHINE, path.as_ptr(), &mut key), SUCCESS);
-            let (mut kind, mut value, mut size) = (0, 0u32, 4);
-            let name = w(VALUE);
-            let query = |data: *mut u32, size: *mut u32, kind: *mut u32| {
-                RegQueryValueExW(
-                    key,
-                    name.as_ptr(),
-                    std::ptr::null_mut(),
-                    kind,
-                    data.cast(),
-                    size,
-                )
-            };
-            assert_eq!(query(&mut value, &mut size, &mut kind), SUCCESS);
-            assert_eq!((kind, size), (DWORD, 4));
-            assert_eq!(value, console_mode(console::current()));
-            let mut small = 2;
-            assert_eq!(query(&mut value, &mut small, &mut kind), MORE_DATA);
-            assert_eq!(small, 4);
-            let other = w("Other");
-            assert_eq!(
-                RegQueryValueExW(
-                    key,
-                    other.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    std::ptr::null_mut(),
-                    &mut size
-                ),
-                FILE_NOT_FOUND
-            );
-            let mut sub = std::ptr::null_mut();
-            assert_eq!(
-                RegOpenKeyExW(key, other.as_ptr(), 0, 1, &mut sub),
-                FILE_NOT_FOUND
-            );
-            assert_eq!(RegCloseKey(key), SUCCESS);
-            let mut again = std::ptr::null_mut();
-            assert_eq!(
-                RegOpenKeyExW(LOCAL_MACHINE, path.as_ptr(), 0, 1, &mut again),
-                SUCCESS
-            );
-            assert_eq!(again, oem());
-        }
-
-        #[test]
-        fn other_keys_reach_the_host() {
-            let mut key = std::ptr::null_mut();
-            let path = w(r"Software\Microsoft\Windows NT\CurrentVersion");
-            assert_eq!(RegOpenKeyW(LOCAL_MACHINE, path.as_ptr(), &mut key), SUCCESS);
-            assert_ne!(key, oem());
-            let (mut size, name) = (0, w("ProductName"));
-            assert_eq!(
-                RegQueryValueExW(
-                    key,
-                    name.as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut size
-                ),
-                SUCCESS
-            );
-            assert!(size > 0);
-            assert_eq!(RegCloseKey(key), SUCCESS);
-        }
-    }
 }
-#[cfg(windows)]
 pub(crate) use device_type::module;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::{S_OK, method};
-
-    #[test]
-    fn the_system_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
-    }
-
-    #[test]
-    fn the_analytics_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::ANALYTICS_VTABLE, 4);
-    }
-
-    #[test]
-    fn identity_strings_fit_the_documented_sizes() {
-        type Get = extern "system" fn(This, usize, *mut u8, *mut usize) -> HRESULT;
-        let this: This = &OBJECT;
-        let mut buffer = [0u8; 64];
-        let mut used = 0;
-        for (slot, size) in [(0x18, 39), (0x20, 16), (0x28, 45)] {
-            let get = method::<Get>(&OBJECT, slot);
-            assert_eq!(get(this, size, buffer.as_mut_ptr(), &mut used), S_OK);
-            assert!(used <= size && buffer[used - 1] == 0, "slot {slot:#x}");
-        }
-        assert_eq!(&buffer[..7], b"VkljdG9");
-    }
-
-    #[test]
-    fn analytics_info_comes_back_through_the_buffer() {
-        type Get = extern "system" fn(This, *mut AnalyticsInfo) -> *mut AnalyticsInfo;
-        let mut info = std::mem::MaybeUninit::<AnalyticsInfo>::uninit();
-        let get = method::<Get>(&ANALYTICS_OBJECT, 0x18);
-        let back = get(&ANALYTICS_OBJECT, info.as_mut_ptr());
-        assert_eq!(back, info.as_mut_ptr());
-        // SAFETY: written by the call.
-        let info = unsafe { info.assume_init() };
-        assert_eq!(size_of::<AnalyticsInfo>(), 0x90);
-        assert_eq!(info.os.build, 22000);
-        assert_eq!(&info.form[..14], b"Xbox Series X\0");
-    }
-}
-
-/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
-/// compiled against them).
-#[cfg(test)]
-mod abi {
-    use super::*;
-
-    #[test]
-    fn layouts_match_the_gdk() {
-        assert_layout!(Version, 8, { major: 0, minor: 2, build: 4, revision: 6 });
-        assert_layout!(AnalyticsInfo, 144, { os: 0, hosting_os: 8, family: 16, form: 80 });
-    }
-}

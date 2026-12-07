@@ -8,46 +8,30 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
 pub mod dstorage;
-#[cfg(windows)]
-pub mod fidelityfx;
-#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
-#[cfg(windows)]
-pub mod icon;
 pub mod kernel;
-#[cfg(windows)]
 pub mod lifecycle;
-#[cfg(windows)]
 pub mod media;
-#[cfg(windows)]
 pub mod net;
-pub mod rpcrt4;
+pub mod placement;
 pub mod speech;
-#[cfg(windows)]
-pub mod theme;
 pub mod storage;
+pub mod theme;
+pub mod waits;
 pub mod xasync;
-#[cfg(windows)]
-pub mod xboxbvh;
 pub mod xg;
-#[cfg(windows)]
-pub mod xaudio2;
-pub mod xcurl;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-#[cfg(windows)]
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
@@ -55,14 +39,15 @@ pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
 
-pub use gameinput::{
-    TrainerPad, bindings_only, layout_key, set_trainer_pad_open, trainer_enabled, trainer_pad,
-    trainer_pad_open,
-};
-
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
+    all_with(xmem::report_title_memory())
+}
+
+/// The modules; the title's `VirtualFree` is hooked only when it is told its
+/// own memory (`title_memory`, `VICTORY_TITLE_MEMORY=title`).
+pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     let mut all = vec![
         kernel::module(),
         xgameruntime::module(),
@@ -71,33 +56,53 @@ pub(crate) fn all() -> Vec<HleModule> {
         audio::module(),
         dsp::module(),
         xg::module(),
+        apu::module(),
+        media::module(),
+        dstorage::module(),
+        files::module(),
+        lifecycle::module(),
+        net::module(),
+        placement::module(),
+        waits::module(),
+        xmem::module(),
+        xsystem::module(),
     ];
-    #[cfg(windows)]
-    all.push(apu::module());
-    #[cfg(windows)]
-    all.push(media::module());
-    #[cfg(windows)]
-    all.push(media::readers());
-    #[cfg(windows)]
-    all.push(xaudio2::module());
-    all.push(xcurl::module());
-    #[cfg(windows)]
-    all.push(dstorage::module());
-    #[cfg(windows)]
-    all.push(files::module());
-    #[cfg(windows)]
-    all.push(lifecycle::module());
-    #[cfg(windows)]
-    all.push(net::module());
-    all.push(rpcrt4::module());
-    #[cfg(windows)]
-    all.push(xmem::module());
-    #[cfg(windows)]
-    all.push(xsystem::module());
-    // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
-    #[cfg(windows)]
-    if victory_gpu::hwrt::requested() {
-        all.push(xboxbvh::module());
+    if title_memory {
+        all.push(xmem::release_module());
     }
     all
+}
+
+/// `VICTORY_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`
+/// for mod menus (Z-ROX) so controller navigation inside the menu is held back from the title.
+pub(crate) fn trainer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        trainer_said(std::env::var_os("VICTORY_TRAINER").as_deref())
+            || trainer_said(std::env::var_os("DARNER_TRAINER").as_deref())
+    })
+}
+
+/// Whether a value of `VICTORY_TRAINER` turns it on.
+fn trainer_said(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+#[test]
+fn the_trainer_switch_ignores_surrounding_whitespace() {
+    use std::ffi::OsStr;
+    // cmd keeps the space in `set VICTORY_TRAINER=1 && victory ...`.
+    for on in ["1", "1 ", " 1", "1\r\n"] {
+        assert!(trainer_said(Some(OsStr::new(on))), "{on:?} turns it on");
+    }
+    for off in ["0", "", " ", "10", "on"] {
+        assert!(
+            !trainer_said(Some(OsStr::new(off))),
+            "{off:?} leaves it off"
+        );
+    }
+    assert!(!trainer_said(None));
 }

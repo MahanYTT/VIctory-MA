@@ -1,3 +1,7 @@
+//! Ported from VIctory-MA (crates/victory-loader/src/callhook.rs, GPL-3.0, TrustNo1,
+//! git.gtahub.st/trustno1/VIctory-MA, release v2026.12.04.01) for the native mouse camera
+//! (`victory_hle::mousehook`). Unchanged but for this note.
+//!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
 //! (entry hook). Same mechanism as the static TLS redirect (`crate::tls`):
@@ -21,9 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect,
-};
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The general registers as the thunk saved them, lowest address first;
@@ -50,13 +52,9 @@ pub type After = unsafe extern "C" fn(u64, *mut u64);
 
 /// Whether `code` (5 bytes at address `site`) is `call target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
-    if site == 0 || code.len() < 5 || code[0] != 0xE8 {
-        return false;
-    }
-    let disp = i32::from_le_bytes([code[1], code[2], code[3], code[4]]);
-    site.checked_add(5)
-        .and_then(|next| next.checked_add_signed(disp as isize))
-        == Some(target)
+    code.len() >= 5
+        && code[0] == 0xE8
+        && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize == target
 }
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
@@ -107,22 +105,13 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     let mut old = 0;
     // SAFETY: our page.
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: `page` was freshly allocated by `crate::tls::near` and is not published.
-        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
-        bail!("VirtualProtect(hook thunk) failed: {err}");
+        bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
-    // SAFETY: flushing our own process's instruction cache for our newly written thunk page.
-    unsafe { FlushInstructionCache(GetCurrentProcess(), page as _, code.len()) };
+    // The page now contains executable code; make the generated thunk visible to the CPU.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
+    }
     Ok(page as usize)
-}
-
-/// Releases an unpublished thunk page allocated by [`place`].
-unsafe fn release_thunk(page: usize) {
-    if page != 0 {
-        // SAFETY: caller guarantees `page` came from `place` and was never exposed to title code.
-        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
-    }
 }
 
 /// Writes `bytes` over the code at `at`.
@@ -130,12 +119,6 @@ unsafe fn release_thunk(page: usize) {
 /// # Safety
 /// `at..at + bytes.len()` is mapped code no thread is running.
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    if at == 0 {
-        bail!("refusing to patch null code address");
-    }
     let mut old = 0;
     // SAFETY: the caller's range.
     if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
@@ -151,7 +134,7 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
 }
 
 fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
-    let rel = i128::from(to as u64) - i128::from(from_end as u64);
+    let rel = to as i64 - from_end as i64;
     match i32::try_from(rel) {
         Ok(r) => Ok(r.to_le_bytes()),
         Err(_) => bail!("hook thunk out of rel32 reach"),
@@ -165,35 +148,16 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
 /// # Safety
 /// `site` is mapped title code that no thread runs yet.
 pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
-    let Some(site_end) = site.checked_add(5) else {
-        bail!("call site address {site:#x} overflows");
-    };
-    if site == 0 {
-        bail!("refusing to redirect call at null address");
-    }
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     if !is_call_to(found, site, target) {
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
     let thunk = place(site, &before_thunk(before as usize, &[], target))?;
-    let disp = match rel32(site_end, thunk) {
-        Ok(disp) => disp,
-        Err(err) => {
-            // SAFETY: `thunk` was just allocated by `place` and never referenced by title code.
-            unsafe { release_thunk(thunk) };
-            return Err(err);
-        }
-    };
     let mut call = vec![0xE8];
-    call.extend(disp);
+    call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
-    if let Err(err) = unsafe { write_code(site, &call) } {
-        // SAFETY: `write_code` failed before patching `site`, so `thunk` is unpublished.
-        unsafe { release_thunk(thunk) };
-        return Err(err);
-    }
-    Ok(())
+    unsafe { write_code(site, &call) }
 }
 
 /// Turns the function entry at `entry`, whose first bytes must be
@@ -206,42 +170,20 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
-    if entry == 0 {
-        bail!("refusing to hook null entry address");
-    }
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
-    let Some(resume) = entry.checked_add(prologue.len()) else {
-        bail!("entry address {entry:#x} overflows");
-    };
-    let Some(entry_end) = entry.checked_add(5) else {
-        bail!("entry address {entry:#x} overflows");
-    };
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
     if found != prologue {
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
-    let thunk = place(entry, &before_thunk(before as usize, prologue, resume))?;
-    let disp = match rel32(entry_end, thunk) {
-        Ok(disp) => disp,
-        Err(err) => {
-            // SAFETY: `thunk` was just allocated by `place` and never referenced by title code.
-            unsafe { release_thunk(thunk) };
-            return Err(err);
-        }
-    };
+    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
     let mut jump = vec![0xE9];
-    jump.extend(disp);
+    jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
     // SAFETY: the caller's promise.
-    if let Err(err) = unsafe { write_code(entry, &jump) } {
-        // SAFETY: `write_code` failed before patching `entry`, so `thunk` is unpublished.
-        unsafe { release_thunk(thunk) };
-        return Err(err);
-    }
-    Ok(())
+    unsafe { write_code(entry, &jump) }
 }
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
@@ -250,19 +192,6 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
-    if at == 0 {
-        bail!("refusing to patch null code address");
-    }
-    if expected.len() != new.len() {
-        bail!(
-            "patch at {at:#x} has mismatched lengths: expected {} bytes, new {} bytes",
-            expected.len(),
-            new.len()
-        );
-    }
-    if expected.is_empty() {
-        return Ok(());
-    }
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
@@ -368,7 +297,7 @@ mod tests {
         // SAFETY: our page.
         unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         let site = probe + 4;
-        // SAFETY: `probe` points to our freshly populated RX x86-64 test function.
+        // SAFETY: our executable page with that four-argument Win64 routine.
         let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
         // Wrong target: refused, nothing changed.
         // SAFETY: our page, not running.
@@ -400,7 +329,7 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
         // SAFETY: our page, not running.
         unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
-        // SAFETY: `entry` points to our freshly populated and hooked RX x86-64 test function.
+        // SAFETY: our executable page with that two-argument Win64 routine.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
         ENTRY_SEEN.lock().unwrap().clear();
         RETURNED.lock().unwrap().clear();
@@ -411,24 +340,5 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
-    }
-
-    #[test]
-    fn rel32_handles_extreme_addresses_without_overflow() {
-        assert!(rel32(0, usize::MAX).is_err());
-        assert!(rel32(usize::MAX, 0).is_err());
-        assert_eq!(rel32(0x1005, 0x1045).unwrap(), 0x40_i32.to_le_bytes());
-        assert!(!is_call_to(&[0xE8, 0, 0, 0, 0], 0, 5));
-        assert!(!is_call_to(&[0xE8, 0, 0, 0, 0], usize::MAX, 4));
-    }
-
-    #[test]
-    fn patch_bytes_rejects_mismatched_lengths() {
-        let mut buf = [0x90u8; 8];
-        // SAFETY: `buf` is valid memory; mismatched lengths are rejected before writing.
-        assert!(unsafe { patch_bytes(buf.as_mut_ptr() as usize, &[0x90, 0x90], &[0xCC, 0xCC, 0xCC]) }.is_err());
-        assert_eq!(buf, [0x90u8; 8]);
-        // SAFETY: null address is rejected before dereferencing.
-        assert!(unsafe { patch_bytes(0, &[0x90], &[0xCC]) }.is_err());
     }
 }

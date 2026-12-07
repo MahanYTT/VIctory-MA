@@ -1,24 +1,19 @@
 //! Fingerprint-versioned `warm-bad.txt` quarantine and in-process VEH guard for
-//! host shader compiler crashes during pipeline creation.
-//!
-//! Ported from `eikkapine/jaxe` (`amd 09023980`) and `gamingwithhomie/larp`
-//! (`amd-test`), keeping `victory-gpu`'s `Queue::release_claimed`, `WAITING`,
-//! and worker-slot accounting consistent when a worker freezes inside a faulted
-//! driver frame.
+//! host shader compiler crashes (`amdxc64.dll`) during pipeline creation.
 //!
 //! - `warm-bad.txt` entries carry `<key> fp=<16-hex-fingerprint> <reason>` so
-//!   updates to the translator, crate build, GPU vendor, or driver version retry
-//!   previously quarantined pipelines automatically, while manual bare-key
-//!   lines remain quarantined regardless of fingerprint (`VICTORY_WARM_BAD=0`
-//!   leaves the list unread).
-//! - While a pipeline worker compiles inside the driver (`Compile::begin`), an
-//!   in-process vectored exception handler catches low-address access violations
-//!   (`EXCEPTION_ACCESS_VIOLATION` with fault address `< 0x10000`) on that
-//!   worker, signals `victory-pipeline-watch` with zero allocations/locks in the
-//!   handler, and parks the faulted worker thread safely so the watcher can
-//!   quarantine the key, wake waiting draws, release queue counters, spawn a
-//!   replacement worker, and detect a driver-lock hang after 120 s
-//!   (`VICTORY_COMPILER_GUARD=0` disables the VEH guard).
+//!   updates to the translator, crate build, shader replacements, GPU vendor,
+//!   or driver version retry previously quarantined pipelines automatically,
+//!   while manual bare-key lines remain quarantined regardless of fingerprint
+//!   (`VICTORY_WARM_BAD=0` / `VICTORY_WARM_BAD=0` leaves the list unread).
+//! - While a pipeline worker compiles inside the AMD D3D12 driver
+//!   (`Compile::begin`), a first-handler vectored exception handler catches
+//!   null/low-address access violations (`EXCEPTION_ACCESS_VIOLATION` with
+//!   fault address `< 0x10000`) inside `amdxc64.dll` on that worker, signals
+//!   `victory-pipeline-watch` with zero allocations/locks in the handler, and
+//!   parks the faulted worker thread safely so the watcher can quarantine the
+//!   key immediately, wake waiting draws, release queue counters, and spawn a
+//!   replacement worker (`VICTORY_COMPILER_GUARD=0` disables the VEH guard).
 
 #![cfg(windows)]
 
@@ -33,11 +28,11 @@ use super::Shader;
 pub(crate) const WARM_BAD_FILE: &str = "warm-bad.txt";
 
 const MAX_SLOTS: usize = 256;
-const MAX_REPLACEMENTS: u64 = 4;
-static COMPILER_MODULE: AtomicUsize = AtomicUsize::new(0);
-static COMPLETED_COMPILES: AtomicU64 = AtomicU64::new(0);
+const MAX_REPLACEMENTS: u64 = 128;
 const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
 
+static COMPILER_MODULE: AtomicUsize = AtomicUsize::new(0);
+static COMPLETED_COMPILES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -61,17 +56,26 @@ pub(super) struct ActiveJob {
 }
 
 fn warm_bad_disabled() -> bool {
-    std::env::var("VICTORY_WARM_BAD").is_ok_and(|v| v.trim() == "0")
+    victory_core::switch::env("VICTORY_WARM_BAD")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 pub(super) fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        victory_core::switch::env("VICTORY_COMPILER_GUARD")
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 pub(super) fn amd_host() -> bool {
     static AMD: OnceLock<bool> = OnceLock::new();
     *AMD.get_or_init(|| crate::host::host().is_some_and(crate::host::Host::is_amd))
+}
+
+/// True when the in-process AMD compiler VEH guard is active.
+pub(super) fn guard_active() -> bool {
+    CRASH_EVENT.load(Ordering::Acquire) != 0
 }
 
 fn driver_version() -> i64 {
@@ -94,8 +98,11 @@ fn driver_version() -> i64 {
 
 fn warm_fingerprint() -> String {
     let mut h = blake3::Hasher::new();
-    h.update(env!("VICTORY_TRANSLATOR").as_bytes());
+    for source in victory_shader::sources() {
+        h.update(source.as_bytes());
+    }
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(&crate::shader_replace::identity());
     h.update(&[u8::from(amd_host())]);
     h.update(&driver_version().to_le_bytes());
     h.finalize().to_hex()[..16].to_owned()
@@ -151,7 +158,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
         if warm_bad_disabled() {
             return HashSet::new();
         }
-        let listed = super::library::folder()
+        let listed = super::blobs::dir()
             .and_then(|d| std::fs::read_to_string(d.join(WARM_BAD_FILE)).ok())
             .unwrap_or_default();
         if listed.is_empty() {
@@ -216,7 +223,8 @@ impl Compile {
         shaders: String,
         recover: Box<dyn FnOnce() + Send>,
     ) -> Compile {
-        if slot < MAX_SLOTS && CRASH_EVENT.load(Ordering::Acquire) != 0
+        if slot < MAX_SLOTS
+            && CRASH_EVENT.load(Ordering::Acquire) != 0
             && compiler_module() != 0
         {
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,7 +258,7 @@ pub(super) fn guard_start(waiting_count: fn() -> u64) {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Threading::CreateEventW;
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !guard_on() || !amd_host() || crate::resource::on_wine() {
+    if !guard_on() || !amd_host() || crate::host::on_wine() {
         return;
     }
     ONCE.call_once(|| {
@@ -260,20 +268,22 @@ pub(super) fn guard_start(waiting_count: fn() -> u64) {
             tracing::warn!("no event for driver compiler crash guard: compiler crashes are not caught");
             return;
         }
-        CRASH_EVENT.store(event as usize, Ordering::Release);
+        let event_addr = event as usize;
         let spawned = std::thread::Builder::new()
             .name("victory-pipeline-watch".into())
-            .spawn(move || watch(waiting_count));
+            .spawn(move || watch(event_addr, waiting_count));
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "no watcher thread for driver compiler crash guard");
             return;
         }
-        // SAFETY: `compiler_crashed` lives for the process lifetime.
+        CRASH_EVENT.store(event_addr, Ordering::Release);
+        // SAFETY: `compiler_crashed` lives for the process lifetime; `1` puts it ahead of Breakpad.
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
         tracing::info!(
-            "driver compiler crash guard active on pipeline workers (VICTORY_COMPILER_GUARD=0 to disable)"
+            max_replacements = MAX_REPLACEMENTS,
+            "AMD driver compiler crash guard active on pipeline workers (VICTORY_COMPILER_GUARD=0 to disable)"
         );
     });
 }
@@ -285,7 +295,7 @@ fn compiler_module() -> usize {
     if cached != 0 {
         return cached;
     }
-    // SAFETY: name is a null-terminated literal. The D3D12 device holds the driver loaded.
+    // SAFETY: name is a NUL-terminated wide literal; the D3D12 device holds the driver loaded.
     let handle = unsafe {
         windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("amdxc64.dll"))
     };
@@ -300,32 +310,38 @@ unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
+    const CONTINUE_SEARCH: i32 = 0;
+    if info.is_null() {
+        return CONTINUE_SEARCH;
+    }
     // SAFETY: OS passes valid `EXCEPTION_POINTERS` during SEH dispatch.
     unsafe {
+        if (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() {
+            return CONTINUE_SEARCH;
+        }
         let record = &*(*info).ExceptionRecord;
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || record.NumberParameters < 2
             || record.ExceptionInformation[1] >= 0x10000
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            return CONTINUE_SEARCH;
         }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
-            return EXCEPTION_CONTINUE_SEARCH;
+            return CONTINUE_SEARCH;
         }
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
         if slot >= MAX_SLOTS {
-            return EXCEPTION_CONTINUE_SEARCH;
+            return CONTINUE_SEARCH;
         }
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         let module = COMPILER_MODULE.load(Ordering::Acquire);
         let mut region = MEMORY_BASIC_INFORMATION::default();
         if module == 0
             || VirtualQuery(record.ExceptionAddress, &mut region, std::mem::size_of_val(&region)) == 0
             || region.AllocationBase as usize != module
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            return CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
@@ -342,14 +358,13 @@ unsafe extern "system" fn compiler_crashed(
     }
 }
 
-fn watch(waiting_count: fn() -> u64) {
+fn watch(event: usize, waiting_count: fn() -> u64) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let created = || COMPLETED_COMPILES.load(Ordering::Relaxed);
     let mut since: Option<(Instant, u64)> = None;
     loop {
-        let event = CRASH_EVENT.load(Ordering::Acquire);
         let wait_ms = if since.is_some() { 5_000 } else { INFINITE };
-        // SAFETY: `CRASH_EVENT` handle remains valid for process lifetime.
+        // SAFETY: `event` handle remains valid for the process lifetime.
         unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, wait_ms) };
         for (slot, crashed) in CRASHED.iter().enumerate() {
             if crashed.swap(false, Ordering::AcqRel) {
@@ -365,9 +380,9 @@ fn watch(waiting_count: fn() -> u64) {
                 since = Some((Instant::now(), then));
             } else if at.elapsed() >= STUCK_AFTER_CRASH {
                 crate::host::fail(format_args!(
-                    "pipelines: none created in {} s since driver compiler crashed, with {} waiting: \
+                    "pipelines: none created in {} s since AMD driver compiler crashed, with {} waiting: \
                      driver stuck inside crashed compile; quarantined pipeline recorded in warm-bad.txt \
-                     (VICTORY_COMPILER_GUARD=0 to disable guard)",
+                     (relaunch to continue from cache; VICTORY_COMPILER_GUARD=0 to disable guard)",
                     STUCK_AFTER_CRASH.as_secs(),
                     waiting
                 ));
@@ -385,37 +400,41 @@ fn lost(slot: usize) {
         return;
     };
     let fault_count = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    let addr = FAULT_ADDR[slot].load(Ordering::Relaxed);
+    let module_base = COMPILER_MODULE.load(Ordering::Acquire) as u64;
+    let offset = rip.saturating_sub(module_base);
     tracing::error!(
         key = %job.key,
         shaders = %job.shaders,
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
-        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "AMD driver compiler crashed making a pipeline (VICTORY_COMPILER_GUARD=0 to disable recovery)"
+        rip = format_args!("amdxc64.dll+{offset:#x}"),
+        address = format_args!("{addr:#x}"),
+        caught = fault_count,
+        "AMD driver compiler crashed making a pipeline; quarantining in warm-bad.txt and continuing (VICTORY_COMPILER_GUARD=0 to disable)"
     );
-    if !warm_bad_disabled() && let Some(dir) = super::library::folder() {
-        use std::io::Write;
-        let path = dir.join(WARM_BAD_FILE);
-        let fp = warm_fingerprint();
-        let data = std::fs::read_to_string(&path).unwrap_or_default();
-        let strike = format!("# strike {} fp={fp}", job.key);
-        let second = data.lines().any(|line| line.trim() == strike);
-        if !second || bad_keys(|keys| keys.insert(job.key.clone())) {
-            let line = if second {
-                let reason = format!("ended the compiler twice: {}", job.shaders);
-                format_bad_entry(&job.key, &fp, &reason)
-            } else {
-                strike
-            };
+    if !warm_bad_disabled() {
+        let newly_inserted = bad_keys(|keys| keys.insert(job.key.clone()));
+        if newly_inserted && let Some(dir) = super::blobs::dir() {
+            use std::io::Write;
+            let path = dir.join(WARM_BAD_FILE);
+            let fp = warm_fingerprint();
+            let reason = format!("amdxc64.dll+{offset:#x} (read {addr:#x}): {}", job.shaders);
+            let line = format_bad_entry(&job.key, &fp, &reason);
             // Start on a fresh line even after a previously interrupted append.
-            if let Err(error) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            if let Err(error) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
                 .and_then(|mut file| writeln!(file, "\n{line}"))
             {
-                tracing::warn!(%error, "could not record AMD compiler crash");
+                tracing::warn!(%error, "could not record AMD compiler crash in warm-bad.txt");
             }
         }
     }
     if fault_count > MAX_REPLACEMENTS {
-        crate::host::fail(format_args!("AMD shader compiler exceeded {MAX_REPLACEMENTS} worker replacements"));
+        crate::host::fail(format_args!(
+            "AMD shader compiler exceeded {MAX_REPLACEMENTS} worker replacements in one run (relaunch to continue with warm-bad.txt quarantine)"
+        ));
     }
     (job.recover)();
 }
@@ -435,7 +454,7 @@ mod tests {
         let k_bare = "1".repeat(32);
         let k_bad_tag = "2".repeat(32);
 
-        let warm_line = format_bad_entry(&k_warm, "8899aabbccddeeff", "hung for 180 s");
+        let warm_line = format_bad_entry(&k_warm, "8899aabbccddeeff", "amdxc64.dll+0x1234");
         assert_eq!(warm_line.split(' ').next(), Some(k_warm.as_str()));
         let stale_line = format_bad_entry(&k_stale, "0011223344556677", "exit code: 0xc0000005");
         let no_reason_line = format_bad_entry(&k_no_reason, "8899aabbccddeeff", "");

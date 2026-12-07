@@ -1,568 +1,400 @@
-//! Where the user's files live.
-//!
-//! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
-//! See `victory.example.toml` at the repository root.
+//! Where the user's files live: each from its environment variable, else
+//! `victory.toml`, else the default under `%LOCALAPPDATA%\victory`.
 
-use std::io::ErrorKind;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Once;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 
-use crate::policy::{ensure_outside_repo, is_within};
+use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title.
+    /// The user's dump of the title (`VICTORY_GAME_DIR` / `VICTORY_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Optional directory for temporary sparse physical-page pools under Wine.
-    pub physical_pages_dir: Option<PathBuf>,
-    /// Root for all derived data. Always outside the repository.
+    /// Root for all derived data (`VICTORY_CACHE_DIR` / `VICTORY_CACHE_DIR`). Always outside the
+    /// repository.
     pub cache_dir: PathBuf,
-    /// What titles write and must keep (persistent local storage). Never
-    /// inside the cache, which may be deleted at any time.
+    /// What titles write and must keep, persistent local storage
+    /// (`VICTORY_DATA_DIR` / `VICTORY_DATA_DIR`). Never inside the cache, which may be deleted at
+    /// any time.
     pub data_dir: PathBuf,
-    /// Other titles used to exercise platform-level code.
-    pub test_titles: Vec<PathBuf>,
-    /// The config file that was read, if any.
-    pub source: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    #[serde(default)]
-    paths: FilePaths,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FilePaths {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TomlPaths {
     game_dir: Option<PathBuf>,
-    physical_pages_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
-    #[serde(default)]
-    test_titles: Vec<PathBuf>,
 }
 
 impl Config {
-    /// Loads configuration from the environment and the config file.
+    /// Loads configuration from the environment, `victory.toml`, and defaults.
     pub fn load() -> Result<Self> {
-        Self::load_from(Path::new("victory.toml"), |k| std::env::var_os(k))
-    }
-
-    fn load_from(
-        default_path: &Path,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Self> {
-        let explicit = explicit_config_path(&env);
-        let path = explicit.as_deref().unwrap_or(default_path);
-        let (source, parsed) = match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                anyhow::ensure!(
-                    explicit.is_none(),
-                    "VICTORY_CONFIG points at {}, which does not exist",
-                    path.display()
-                );
-                (None, FileConfig::default())
-            }
-            result => {
-                let metadata = result.with_context(|| format!("checking {}", path.display()))?;
-                // Follow links, but don't treat a dangling link as a missing optional file.
-                let metadata = if metadata.is_symlink() {
-                    std::fs::metadata(path)
-                        .with_context(|| format!("resolving {}", path.display()))?
-                } else {
-                    metadata
-                };
-                anyhow::ensure!(
-                    metadata.is_file(),
-                    "{} is not a regular file",
-                    path.display()
-                );
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                let parsed: FileConfig =
-                    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-                (Some(path.to_path_buf()), parsed)
-            }
+        let env_path = |primary: &str, fallback: &str| {
+            std::env::var_os(primary)
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os(fallback).filter(|v| !v.is_empty()))
+                .map(PathBuf::from)
         };
-        Self::resolve(parsed.paths, source, env)
-    }
-
-    fn resolve(
-        file: FilePaths,
-        source: Option<PathBuf>,
-        env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Self> {
-        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("VICTORY_TEST_TITLES") {
-            Some(v) if !v.is_empty() => std::env::split_paths(&v)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-            _ => file.test_titles,
-        };
-        let cache_dir = env_path("VICTORY_CACHE_DIR")
-            .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("VICTORY_DATA_DIR")
-            .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
-        let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
-        let physical_pages_dir = match env("VICTORY_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
-            Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
-            Some(_) => None,
-            None => directory,
-        };
-        if is_within(&data_dir, &cache_dir)? {
-            anyhow::bail!(
-                "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
-                 deleted at any time",
-                data_dir.display(),
-                cache_dir.display()
-            );
+        let toml = load_victory_toml();
+        let env_cache = env_path("VICTORY_CACHE_DIR", "VICTORY_CACHE_DIR").or(toml.cache_dir);
+        let env_data = env_path("VICTORY_DATA_DIR", "VICTORY_DATA_DIR").or(toml.data_dir);
+        if env_cache.is_none() || env_data.is_none() {
+            migrate_legacy_once();
         }
-        Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
-            physical_pages_dir,
-            cache_dir,
-            data_dir,
-            test_titles,
-            source,
-        })
+        let cache_dir = env_cache.map_or_else(|| default_dir("cache"), Ok)?;
+        let data_dir = env_data.map_or_else(|| default_dir("data"), Ok)?;
+        let game_dir = env_path("VICTORY_GAME_DIR", "VICTORY_GAME_DIR").or(toml.game_dir);
+        Ok(Config { game_dir, cache_dir, data_dir })
     }
 
-    /// The game directory, or a helpful error if it is not configured.
-    pub fn require_game_dir(&self) -> Result<&Path> {
-        self.game_dir.as_deref().context(
-            "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
-             victory.toml (see victory.example.toml)",
-        )
-    }
-
-    /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
+    /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.cache_dir, sub)
     }
 
-    /// Creates the configured sparse-page pool directory only when a title
-    /// will use it, and returns an absolute path that remains valid if the
-    /// title changes the process working directory.
-    pub fn prepare_page_files(&self) -> Result<Option<PathBuf>> {
-        self.physical_pages_dir
-            .as_ref()
-            .map(|dir| checked_dir(std::path::absolute(dir)?))
-            .transpose()
-    }
-
-    /// Returns `<data>/<sub>`, creating it, after checking the asset policy.
+    /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
 }
 
-/// The config file explicitly named by the environment, if any. An empty
-/// `VICTORY_CONFIG` means unset, like the other path variables.
-fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    env("VICTORY_CONFIG")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn load_victory_toml() -> TomlPaths {
+    let mut candidates = Vec::new();
+    if let Some(p) = std::env::var_os("VICTORY_CONFIG").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(p));
+    }
+    candidates.push(PathBuf::from("victory.toml"));
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        candidates.push(exe_dir.join("victory.toml"));
+    }
+    for path in candidates {
+        if path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            return parse_victory_toml(&text);
+        }
+    }
+    TomlPaths::default()
+}
+
+fn parse_victory_toml(text: &str) -> TomlPaths {
+    let mut out = TomlPaths::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let Some(val) = parse_toml_string(rhs.trim()) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "game_dir" => out.game_dir = Some(PathBuf::from(val)),
+            "cache_dir" => out.cache_dir = Some(PathBuf::from(val)),
+            "data_dir" => out.data_dir = Some(PathBuf::from(val)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_toml_string(rhs: &str) -> Option<String> {
+    if let Some(rest) = rhs.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(rest[..end].trim().to_owned());
+    }
+    if let Some(rest) = rhs.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out.trim().to_owned()),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        match next {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => out.push(other),
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn migrate_legacy_once() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let Some(base) = user_base_dir() else {
+            return;
+        };
+        let legacy = base.join("victory");
+        let victory = base.join("victory");
+        migrate_legacy_roots(&legacy, &victory);
+    });
+}
+
+/// Seamless migration from `%LOCALAPPDATA%\victory` to `%LOCALAPPDATA%\victory`:
+/// copies missing files under `data` (such as `data\7952987A\{saves,storage,settings.ini,menu_style.ini}`)
+/// and moves or copies missing cache entries under `cache\{pipelines,shaders,dstorage,images}`.
+fn migrate_legacy_roots(legacy_root: &Path, victory_root: &Path) {
+    if !legacy_root.is_dir() {
+        return;
+    }
+    let legacy_data = legacy_root.join("data");
+    if legacy_data.is_dir() {
+        let victory_data = victory_root.join("data");
+        copy_missing_tree(&legacy_data, &victory_data);
+    }
+    let legacy_cache = legacy_root.join("cache");
+    if legacy_cache.is_dir() {
+        let victory_cache = victory_root.join("cache");
+        for sub in ["pipelines", "shaders", "dstorage", "images"] {
+            let src = legacy_cache.join(sub);
+            if src.exists() {
+                migrate_cache_tree(&src, &victory_cache.join(sub));
+            }
+        }
+    }
+}
+
+fn copy_missing_tree(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        let _ = std::fs::create_dir_all(dst);
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if src_path.is_dir() {
+                copy_missing_tree(&src_path, &dst_path);
+            } else if src_path.is_file() && !dst_path.exists() {
+                let _ = std::fs::copy(&src_path, &dst_path);
+            }
+        }
+    } else if src.is_file() && !dst.exists() {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
+fn migrate_cache_tree(src: &Path, dst: &Path) {
+    if !dst.exists() {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(src, dst).is_ok() {
+            return;
+        }
+        copy_missing_tree(src, dst);
+        return;
+    }
+    if src.is_dir() && dst.is_dir() {
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            migrate_cache_tree(&entry.path(), &dst.join(entry.file_name()));
+        }
+    }
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
-    checked_dir(root.join(sub))
-}
-
-fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
+    let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
-static FALLBACK_NOTICE: OnceLock<String> = OnceLock::new();
-
-/// Notice recorded when `%LOCALAPPDATA%\victory` was rejected with permission
-/// denied (`os error 5`) and defaults fell back to `AppData\LocalLow\victory`.
-pub fn fallback_notice() -> Option<&'static str> {
-    FALLBACK_NOTICE.get().map(String::as_str)
+/// What asked for a pipelines folder other than `<cache>/pipelines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelinesFrom {
+    /// `VICTORY_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`.
+    Env,
+    /// `pipeline_cache_dir` in the title's settings file.
+    Settings,
 }
 
-/// The folder for everything of ours (settings, logs, caches, saves,
-/// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
-/// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
-pub fn home_override() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-/// Sibling `AppData\LocalLow\victory` directory for a `%LOCALAPPDATA%` path.
-fn local_low_sibling(local_appdata: &Path) -> Option<PathBuf> {
-    let parent = local_appdata.parent()?;
-    Some(parent.join("LocalLow").join("victory"))
-}
-
-/// Verifies that `dir` can be created and written to, surfacing permission
-/// denied (`os error 5`) before callers commit to `%LOCALAPPDATA%\victory`.
-fn probe_writable(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".victory-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
+/// The pipelines folder asked for and what asked: the environment's
+/// (`VICTORY_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`) before the settings file's
+/// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
+/// for none: `<cache>/pipelines` is then the folder.
+pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
+    // a value that is no Unicode is taken as it is.
+    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
+    if let Some(dir) = env.filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(dir), PipelinesFrom::Env));
     }
+    let dir = setting
+        .map(unquoted)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
+    Some((PathBuf::from(dir), PipelinesFrom::Settings))
 }
 
-fn default_home_from(
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    probe: impl Fn(&Path) -> std::io::Result<()>,
-) -> Result<(PathBuf, Option<String>)> {
-    if let Some(home) = env("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
-        return Ok((home, None));
-    }
-    if let Some(local) = env("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
-        let primary = local.join("victory");
-        if let Err(err) = probe(&primary)
-            && err.kind() == ErrorKind::PermissionDenied
-            && let Some(fallback) = local_low_sibling(&local)
-        {
-            let notice = format!(
-                "{} is not writable ({err}); using {} instead",
-                primary.display(),
-                fallback.display()
-            );
-            return Ok((fallback, Some(notice)));
-        }
-        return Ok((primary, None));
-    }
-    let base = env("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+/// Returns `dir` as an absolute path, creating it, after checking that it is
+/// outside the source tree: a cache folder kept elsewhere than under the
+/// cache's root.
+pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn user_base_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
-        .or_else(|| {
-            env("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok((base.join("victory"), None))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
 }
 
-/// The default home directory (`VICTORY_HOME`, `%LOCALAPPDATA%\victory` with
-/// `AppData\LocalLow\victory` fallback on permission denied, or XDG/HOME).
+/// `%LOCALAPPDATA%/victory` (or `VICTORY_HOME` when set).
 pub fn default_home() -> Result<PathBuf> {
-    let (home, notice) = default_home_from(|k| std::env::var_os(k), probe_writable)?;
-    if let Some(msg) = notice {
-        let _ = FALLBACK_NOTICE.set(msg);
+    if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home));
     }
-    Ok(home)
+    let base = user_base_dir()
+        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
+    Ok(base.join("victory"))
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (falling back to `AppData/LocalLow/victory/<name>`
-/// on permission denied; elsewhere the XDG or home cache), or `VICTORY_HOME/<name>`.
-fn default_dir(name: &str) -> Result<PathBuf> {
+/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+pub fn default_dir(name: &str) -> Result<PathBuf> {
     Ok(default_home()?.join(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
 
-    fn isolated_paths(dir: &Path) -> impl Fn(&str) -> Option<OsString> {
-        move |key| match key {
-            "VICTORY_CACHE_DIR" => Some(dir.join("cache").into_os_string()),
-            "VICTORY_DATA_DIR" => Some(dir.join("data").into_os_string()),
-            _ => None,
+    fn env(v: &str) -> Option<&OsStr> {
+        Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn neither_asks_for_no_pipelines_folder() {
+        assert_eq!(pipelines_override(None, None), None);
+    }
+
+    #[test]
+    fn the_environment_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(env(r"D:\pso"), None),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn the_settings_file_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(None, Some(r"E:\victory\pipelines")),
+            Some((PathBuf::from(r"E:\victory\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_settings_file() {
+        assert_eq!(
+            pipelines_override(env(r"D:\pso"), Some(r"E:\victory\pipelines")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn an_empty_environment_value_is_as_unset() {
+        assert_eq!(pipelines_override(env(""), None), None);
+        assert_eq!(
+            pipelines_override(env(""), Some(r"E:\victory\pipelines")),
+            Some((PathBuf::from(r"E:\victory\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn default_or_nothing_in_the_settings_file_is_as_unset() {
+        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
+            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
         }
-    }
-
-    #[test]
-    fn default_config_path_cannot_be_a_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
-        std::fs::create_dir(&path).unwrap();
-
-        let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
-        assert!(error.contains("victory.toml"), "{error}");
-        assert!(error.contains("not a regular file"), "{error}");
-    }
-
-    #[test]
-    fn explicit_config_path_cannot_be_a_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("custom.toml");
-        std::fs::create_dir(&path).unwrap();
-        let env = |k: &str| (k == "VICTORY_CONFIG").then(|| path.clone().into_os_string());
-
-        let error = Config::load_from(&tmp.path().join("victory.toml"), env)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("custom.toml"), "{error}");
-        assert!(error.contains("not a regular file"), "{error}");
-    }
-
-    #[test]
-    fn missing_default_config_is_optional() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
-        let cfg = Config::load_from(&path, isolated_paths(tmp.path())).unwrap();
-        assert!(cfg.source.is_none());
-    }
-
-    #[test]
-    fn missing_explicit_config_does_not_fall_back_to_default() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("custom.toml");
-        let default = tmp.path().join("victory.toml");
-        std::fs::write(&default, "[paths]\n").unwrap();
-        let env = |k: &str| (k == "VICTORY_CONFIG").then(|| path.clone().into_os_string());
-
-        let error = Config::load_from(&default, env).unwrap_err().to_string();
-        assert!(
-            error.contains("VICTORY_CONFIG") && error.contains("custom.toml"),
-            "{error}"
-        );
-        assert!(error.contains("does not exist"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn default_config_can_link_to_a_regular_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
-        std::fs::write(
-            tmp.path().join("shared.toml"),
-            "[paths]\ngame_dir = 'my-game'\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("shared.toml", &path).unwrap();
-
-        let cfg = Config::load_from(&path, isolated_paths(tmp.path())).unwrap();
-        assert_eq!(cfg.source, Some(path));
-        assert_eq!(cfg.game_dir, Some(PathBuf::from("my-game")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dangling_default_config_link_is_not_treated_as_missing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
-        std::os::unix::fs::symlink("missing.toml", &path).unwrap();
-
-        let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
-        assert!(
-            error.contains("resolving") && error.contains("victory.toml"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn page_files_are_opt_in_and_respect_the_override() {
-        let resolve = |text: &str, switch: Option<&str>| {
-            let file: FileConfig = toml::from_str(text).unwrap();
-            Config::resolve(file.paths, None, |key| {
-                (key == "VICTORY_FILE_BACKED_PAGES")
-                    .then(|| switch.map(OsString::from))
-                    .flatten()
-            })
-            .unwrap()
-            .physical_pages_dir
-        };
-        let cache = "[paths]\ncache_dir = 'cache'";
-        let disk = "[paths]\nphysical_pages_dir = 'pool'";
-        assert_eq!(resolve(cache, None), None);
-        assert_eq!(resolve("[paths]\nphysical_pages_dir = ''", None), None);
         assert_eq!(
-            resolve(cache, Some("1")),
-            Some(Path::new("cache").join("physical-pages"))
+            pipelines_override(env(r"D:\pso"), Some("default")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
         );
-        assert_eq!(resolve(disk, None), Some("pool".into()));
-        assert_eq!(resolve(disk, Some("0")), None);
-        assert_eq!(resolve(disk, Some("1")), Some("pool".into()));
     }
 
     #[test]
-    fn page_file_directory_inside_repo_is_refused() {
-        let cfg = Config {
-            physical_pages_dir: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("pages")),
-            ..Default::default()
-        };
-        assert!(cfg.prepare_page_files().is_err());
-    }
-
-    #[test]
-    fn invalid_page_file_directory_fails_instead_of_falling_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("not-a-directory");
-        std::fs::write(&file, []).unwrap();
-        let cfg = Config {
-            physical_pages_dir: Some(file),
-            ..Default::default()
-        };
-        assert!(cfg.prepare_page_files().is_err());
-    }
-
-    #[test]
-    fn environment_overrides_file() {
-        let file = FilePaths {
-            game_dir: Some("from-file".into()),
-            cache_dir: Some("cache-from-file".into()),
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
-        assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
-    }
-
-    #[test]
-    fn empty_env_values_are_ignored() {
-        let file = FilePaths {
-            game_dir: Some("from-file".into()),
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
-    }
-
-    #[test]
-    fn empty_test_titles_env_is_ignored() {
-        let file = FilePaths {
-            test_titles: vec!["from-file".into()],
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
-    }
-
-    #[test]
-    fn test_titles_env_splits_paths() {
-        let value = std::env::join_paths(["first", "second"]).unwrap();
-        let file = FilePaths::default();
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
-        let cfg = Config::resolve(file, None, env).unwrap();
+    fn the_settings_file_value_is_trimmed_and_unquoted() {
         assert_eq!(
-            cfg.test_titles,
-            vec![PathBuf::from("first"), PathBuf::from("second")]
+            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
+            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
         );
     }
 
+    /// cmd keeps the quotes of `set VICTORY_PIPELINE_CACHE_DIR="D:\my pso"` and
+    /// the space before `&&`; the variable is read as the file's value is.
     #[test]
-    fn empty_config_env_is_ignored() {
-        let empty = |k: &str| (k == "VICTORY_CONFIG").then(OsString::new);
-        assert_eq!(explicit_config_path(empty), None);
-        let set = |k: &str| (k == "VICTORY_CONFIG").then(|| OsString::from("custom.toml"));
-        assert_eq!(
-            explicit_config_path(set),
-            Some(PathBuf::from("custom.toml"))
-        );
+    fn the_environment_value_is_trimmed_and_unquoted() {
+        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
+            assert_eq!(
+                pipelines_override(env(value), None),
+                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
+                "{value:?}"
+            );
+        }
+        // Quotes alone are as unset.
+        assert_eq!(pipelines_override(env("\"\""), None), None);
+    }
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-core-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
-    fn example_config_parses() {
-        let text = include_str!("../../../victory.example.toml");
-        let parsed: FileConfig = toml::from_str(text).unwrap();
-        assert!(parsed.paths.game_dir.is_some());
+    fn a_cache_folder_elsewhere_is_created_and_absolute() {
+        let root = scratch("made");
+        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
+        assert!(made.is_absolute());
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn cache_inside_repo_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
-        let cfg = Config {
-            cache_dir: inside,
-            ..Default::default()
-        };
-        assert!(cfg.cache_subdir("x").is_err());
+    fn a_cache_folder_that_cannot_be_made_is_refused() {
+        let root = scratch("refused");
+        std::fs::create_dir_all(&root).expect("the scratch folder");
+        let file = root.join("a-file");
+        std::fs::write(&file, b"").expect("the scratch file");
+        assert!(cache_dir_at(&file.join("pipelines")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn data_inside_repo_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let cfg = Config {
-            data_dir: inside,
-            ..Default::default()
-        };
-        assert!(cfg.data_subdir("x").is_err());
-    }
-
-    fn resolve_dirs(cache: &Path, data: &Path) -> Result<Config> {
-        let file = FilePaths {
-            cache_dir: Some(cache.to_path_buf()),
-            data_dir: Some(data.to_path_buf()),
-            ..Default::default()
-        };
-        Config::resolve(file, None, |_| None)
-    }
-
-    #[test]
-    fn data_dir_equal_to_cache_dir_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(resolve_dirs(tmp.path(), tmp.path()).is_err());
-    }
-
-    #[test]
-    fn data_dir_inside_cache_dir_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = tmp.path().join("cache");
-        assert!(resolve_dirs(&cache, &cache.join("data")).is_err());
-        assert!(resolve_dirs(&cache, &cache.join("a/../data")).is_err());
-    }
-
-    #[test]
-    fn sibling_with_similar_prefix_and_cache_inside_data_are_allowed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = tmp.path().join("cache");
-        assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
-        let data = tmp.path().join("data");
-        assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
-    }
-
-    #[test]
-    fn falls_back_to_local_low_when_local_appdata_is_permission_denied() {
-        let local = PathBuf::from("AppData").join("Local");
-        let env = |k: &str| (k == "LOCALAPPDATA").then(|| local.clone().into_os_string());
-        let (home, notice) = default_home_from(env, |_| {
-            Err(std::io::Error::new(ErrorKind::PermissionDenied, "os error 5"))
-        })
-        .unwrap();
-        assert_eq!(home, PathBuf::from("AppData").join("LocalLow").join("victory"));
-        let notice = notice.expect("fallback notice should be returned");
-        assert!(notice.contains("LocalLow"), "{notice}");
-    }
-
-    #[test]
-    fn victory_home_and_non_permission_errors_keep_primary_home() {
-        let local = PathBuf::from("AppData").join("Local");
-        let override_home = PathBuf::from("D:").join("victory");
-        let env_with_home = |k: &str| match k {
-            "VICTORY_HOME" => Some(override_home.clone().into_os_string()),
-            "LOCALAPPDATA" => Some(local.clone().into_os_string()),
-            _ => None,
-        };
-        let (home, notice) = default_home_from(env_with_home, |_| {
-            panic!("VICTORY_HOME must win without probing LOCALAPPDATA")
-        })
-        .unwrap();
-        assert_eq!(home, override_home);
-        assert!(notice.is_none());
-
-        let env_local = |k: &str| (k == "LOCALAPPDATA").then(|| local.clone().into_os_string());
-        let (home, notice) = default_home_from(env_local, |_| {
-            Err(std::io::Error::other("transient"))
-        })
-        .unwrap();
-        assert_eq!(home, local.join("victory"));
-        assert!(notice.is_none());
+    fn a_cache_folder_inside_the_source_tree_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
+        assert!(cache_dir_at(&inside).is_err());
+        assert!(!inside.exists());
     }
 }

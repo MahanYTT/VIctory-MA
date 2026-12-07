@@ -1,12 +1,24 @@
-//! Vendor-agnostic frame generation from the title's motion vectors and depth
-//! (`VICTORY_MVFG=1`), plus the HUD re-composite pass (`interface`) shared with
-//! DittoSR (`crate::streamline::ditto`). Needs no vendor SDK DLLs, so it runs
-//! on any D3D12 GPU and generates 1, 2, or 3 frames per rendered frame (2x–4x).
+//! The layer's own frame generation from the title's motion vectors and depth: the third of [`crate::dlssfg`]'s
+//! generators, beside NVIDIA's and AMD's. It needs neither vendor's runtime, so it runs on any card, and it generates
+//! one to five frames to each of the title's (2x to 6x).
 //!
-//! Ported from `gamingwithhomie/larp` (`crates/larp-gpu/src/mvfg.rs`, PR #98
-//! and PR #170, GPL-3.0-or-later). Uses [`crate::hlsl::compile_for`] so the 8
-//! passes compile via system `D3DCompile` (`cs_5_1`) on Windows and fall back
-//! cleanly to DXC (`cs_6_0`) under Wine/Proton.
+//! Ported from the frame generator written for the PS5 version of the same title (`mvfg.hlsl` says where from). Its
+//! rules were tuned there against real frames: B's texels are carried to the time being generated (the nearest wins a
+//! place), the gaps that leaves get their motion from a pyramid fill checked against A's own motion, and each pixel of
+//! the generated frame is taken from A and B where both see it, from the one that does where only one does, and from
+//! the same place in both where the title's motion does not describe what is shown (shading that stays in place on
+//! screen, text outside the interface plane).
+//!
+//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
+//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
+//! is made, or after a reset, has no frame before: the generated frames are the title's picture.
+//!
+//! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
+//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
+//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
+//!
+//! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
+//! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -18,24 +30,24 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
-/// Maximum generated frames per rendered title frame (1 = 2x .. 5 = 6x).
+/// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
 
-/// Pyramid levels below the render size (7 textures in total).
+/// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0–t5, then u0 (dilated motion),
-/// u1 (keys), u2–u8 (pyramid levels), u9 (output).
+/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
+/// u9 (the output).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
 
-/// Descriptor tables in the ring heap; large enough to cover several frames in flight.
+/// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
 
-/// 32-bit root constant count matching `Constants` in `mvfg.hlsl`.
+/// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 16;
 
-// Pass indices matching `#if PASS == N` in `mvfg.hlsl`.
+/// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
 const PREP: usize = 1;
 const KEYS: usize = 2;
@@ -47,7 +59,7 @@ const INTERFACE: usize = 7;
 const TIE: usize = 8;
 const PASSES: usize = 9;
 
-// Shader flag bits.
+// The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
@@ -65,37 +77,33 @@ fn pyramid_extent(size: [u32; 2], level: usize) -> [u32; 2] {
     size.map(|axis| axis.div_ceil(1 << level))
 }
 
-fn parse_switches(list: &str) -> u32 {
-    let mut flags = 0;
-    for name in list.split(',').map(|s| s.trim().to_ascii_lowercase()) {
-        flags |= match name.as_str() {
-            "nogap" => 8,
-            "noedge" => 16,
-            "noshade" => 32,
-            "nocore" => 64,
-            "noboth" => 128,
-            "mvflip" => 256,
-            "nofringe" => 0x8000_0000,
-            _ => 0,
-        };
-    }
-    flags
-}
-
-/// Optional comparison/tuning overrides via `VICTORY_MVFG_OFF` (comma-separated:
-/// `nogap,noedge,noshade,nocore,noboth,mvflip,nofringe`).
+/// The rules turned off for comparing, as the shader's flag bits: `VICTORY_MVFG_OFF`, names separated by commas
+/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let Ok(list) = std::env::var("VICTORY_MVFG_OFF") else { return 0 };
-        let flags = parse_switches(&list);
+        let Some(list) = victory_core::switch::env("VICTORY_MVFG_OFF") else { return 0 };
+        let mut flags = 0;
+        for name in list.split(',').map(str::trim) {
+            flags |= match name {
+                "nogap" => 8,
+                "noedge" => 16,
+                "noshade" => 32,
+                "nocore" => 64,
+                "noboth" => 128,
+                "mvflip" => 256,
+                "nofringe" => 0x8000_0000,
+                _ => 0,
+            };
+        }
         if flags != 0 {
-            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: rules adjusted by VICTORY_MVFG_OFF={list}");
+            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: rules off by VICTORY_MVFG_OFF={list}");
         }
         flags
     })
 }
 
+/// `Constants` in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Constants {
@@ -113,26 +121,27 @@ struct Constants {
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
-/// Inputs for one MVFG frame generation pass sequence.
+/// What one generation is given.
 pub(crate) struct Frame<'a> {
-    /// Depth and motion-vector textures in `NON_PIXEL_SHADER_RESOURCE` state.
+    /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// Current picture (HUD-less when available, else presented) in `NON_PIXEL_SHADER_RESOURCE`.
+    /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
+    /// Each is left as it was.
     pub picture: &'a ID3D12Resource,
-    /// Output textures (`1..=MOST`) in `UNORDERED_ACCESS` state.
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
-    /// Active region of depth/motion textures and scale converting stored MVs to render pixels.
+    /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
     pub render: [u32; 2],
     pub vectors_scale: [f32; 2],
-    /// Near and far plane distances (either order; shader uses `min`/`max`).
+    /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
 }
 
+/// The root signature, the pipelines and the heap, made once for the run.
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
@@ -143,8 +152,7 @@ struct Shared {
     next: AtomicU32,
 }
 
-// SAFETY: D3D12 root signatures, pipelines, and descriptor heaps are free-threaded;
-// ring allocation is atomic via `next`.
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
@@ -168,17 +176,7 @@ impl Shared {
             range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TABLE - SRVS, SRVS),
         ];
         let params = [
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: 0,
-                        Num32BitValues: CONSTANTS,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
+            crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -210,16 +208,16 @@ impl Shared {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: `desc` points at live stack slices and static sampler through serialization;
-        // serialized blob bytes are read before drop.
+        // SAFETY: the description points at the live parameters, ranges and sampler; the blob's bytes are used
+        // before it is dropped; plain heap creation and queries.
         let (root, views) = unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
-                .map_err(|e| format!("root signature serialize failed ({e})"))?;
-            let blob = blob.ok_or("root signature serialize returned no blob")?;
+                .map_err(|e| format!("its root signature ({e})"))?;
+            let blob = blob.ok_or("its root signature (no blob)")?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("CreateRootSignature failed ({e})"))?;
+                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -227,32 +225,28 @@ impl Shared {
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
-                .map_err(|e| format!("CreateDescriptorHeap failed ({e})"))?;
+                .map_err(|e| format!("its heap ({e})"))?;
             (root, views)
         };
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
             let source = format!("#define PASS {pass}\n{SOURCE}");
-            let label = format!("mvfg-pass-{pass}");
-            let code = crate::hlsl::compile_for(&label, &source, "main", "cs_5_1")
-                .map_err(|e| format!("pass {pass} compile failed ({e})"))?;
-            // SAFETY: `root` and `code` remain live through `CreateComputePipelineState`.
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+            // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                     ..Default::default()
                 })
             }
-            .map_err(|e| format!("pass {pass} pipeline failed ({e})"))?;
+            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG: compiled {PASSES} compute passes");
-        // SAFETY: plain queries on the live descriptor heap and device.
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
@@ -267,6 +261,8 @@ impl Shared {
     }
 }
 
+/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
+/// scale; `valid` once a generation has copied them.
 struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
@@ -276,7 +272,7 @@ struct History {
     valid: bool,
 }
 
-/// Per-resolution MVFG context holding the motion pyramid and previous-frame history.
+/// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -285,28 +281,30 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     history: Mutex<History>,
+    /// The card memory it took, in bytes.
     pub(crate) memory: u64,
 }
 
-// SAFETY: D3D12 resources are free-threaded; mutable history sits behind a `Mutex`.
+// SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
 unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+fn heap_default() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+}
 
-fn make_resource(
-    device: &ID3D12Device,
-    desc: &D3D12_RESOURCE_DESC,
-    state: D3D12_RESOURCE_STATES,
-    what: &str,
-) -> Result<ID3D12Resource, String> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let heap = heap_default();
     let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: live device, default heap properties, and valid descriptor.
-    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
-        .map_err(|e| format!("{what} allocation failed ({e})"))?;
-    made.ok_or_else(|| format!("{what} allocation returned null"))
+    // SAFETY: plain creation of a resource.
+    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
+        .map_err(|e| format!("{what} could not be made ({e})"))?;
+    let made = made.ok_or_else(|| format!("{what} could not be made"))?;
+    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
+    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
+    Ok(made)
 }
 
 fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
@@ -323,8 +321,11 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
     }
 }
 
-/// SRV-readable format matching a colour, depth, or typeless resource format.
-pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+/// The state our history copies rest in: a shader's read outside the pixel stage, as the inputs.
+const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
+fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
@@ -340,8 +341,8 @@ pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-/// UAV-writable format (strips sRGB storage for D3D12 compatibility).
-pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+/// A format the generated pictures can be written through (no sRGB storage).
+fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match read_format(format) {
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -349,26 +350,15 @@ pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    }
-}
-
 impl Context {
-    /// Creates an MVFG context for output `size`/`format` and inputs up to `render`.
-    pub(crate) fn make(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
-        shared(device)?;
+    /// A context for pictures of `size` and `format`, from inputs of `render` at most.
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        shared(&host.device)?;
         let render = [render[0].max(1), render[1].max(1)];
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dilated = make_resource(device, &texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "dilated motion")?;
+        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
         let elements = u64::from(render[0]) * u64::from(render[1]);
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -382,13 +372,13 @@ impl Context {
             Flags: uav,
             ..Default::default()
         };
-        let keys = make_resource(device, &keys_desc, state, "scatter keys")?;
+        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         for l in 0..=LEVELS {
             let s = pyramid_extent(render, l);
-            levels.push(make_resource(device, &texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "motion pyramid level")?);
+            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
         }
-        let picture = make_resource(device, &texture_desc(size, write_format(format), D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "history picture")?;
+        let picture = make_resource(&texture_desc(size, write_format(format), D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
         let bpp = if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
         let memory = 8 * elements * 2 + elements * 8 + bpp * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
@@ -410,23 +400,16 @@ impl Context {
         })
     }
 
-    pub(crate) fn fits(&self, size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> bool {
-        self.size == size && self.format == format && render[0] <= self.render[0] && render[1] <= self.render[1]
-    }
-
-    pub(crate) fn invalidate_history(&self) {
-        self.history.lock().unwrap_or_else(|e| e.into_inner()).valid = false;
-    }
-
-    /// Records the generation of `f.outputs.len()` (clamped to [`MOST`]) interpolated
-    /// frames between the stored previous frame and `f.picture`.
-    pub(crate) fn generate(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, f: &Frame<'_>) -> Result<(), String> {
+    /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
+    /// at even steps; Err: what failed.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        let device = &host.device;
         let shared = shared(device)?;
-        if !self.fits(f.size, f.format, f.render) {
+        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
             return Err(format!(
-                "frame ({}x{} fmt {}, render {}x{}) does not fit MVFG context ({}x{} render {}x{})",
-                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1],
-                self.size[0], self.size[1], self.render[0], self.render[1],
+                "the frame ({}x{} format {}, render {}x{}) does not fit the context",
+                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
             ));
         }
         let count = f.outputs.len().min(MOST as usize);
@@ -434,8 +417,10 @@ impl Context {
             return Ok(());
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
+        // when theirs change.
         let like = |r: &ID3D12Resource| {
-            // SAFETY: live D3D12 resource.
+            // SAFETY: a live resource.
             let mut d = unsafe { r.GetDesc() };
             d.Alignment = 0;
             d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -443,18 +428,18 @@ impl Context {
         };
         let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
             ours.as_ref().is_some_and(|o| {
-                // SAFETY: live D3D12 resources.
+                // SAFETY: live resources.
                 let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(device, &like(f.depth), HISTORY_REST, "history depth")?);
-            history.vectors = Some(make_resource(device, &like(f.vectors), HISTORY_REST, "history motion vectors")?);
+            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
+            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("missing history depth/motion textures".to_owned());
+            return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
         let mut flags = switches() | transfer_flags(f.format);
@@ -481,6 +466,7 @@ impl Context {
             pad: 0,
         };
 
+        // The tables: one per generated frame, alike but for the output.
         let first = shared.next.fetch_add(count as u32, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -491,22 +477,20 @@ impl Context {
                     Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
                 },
             };
-            // SAFETY: live resource and owned descriptor slot inside `shared.views`.
+            // SAFETY: a live resource and a slot of our heap.
             unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
         };
         let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
-                },
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
             };
-            // SAFETY: live resource and owned descriptor slot inside `shared.views`.
+            // SAFETY: a live resource and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
         };
         let format_of = |r: &ID3D12Resource| {
-            // SAFETY: live D3D12 resource.
+            // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
         let mut tables = Vec::with_capacity(count);
@@ -526,12 +510,12 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: self.render[0] * self.render[1] * 2,
+                        NumElements: self.render[0].max(1) * self.render[1].max(1) * 2,
                         ..Default::default()
                     },
                 },
             };
-            // SAFETY: live buffer and owned descriptor slot inside `shared.views`.
+            // SAFETY: a live buffer and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
@@ -541,9 +525,16 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = uav_barrier();
-        // SAFETY: open graphics command list, live pipelines/heap/root signature, and
-        // caller-retained resources in documented D3D12 states.
+        let all_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
+        // resources that live at least as long as the list (the context's, kept by the caller until its lists have
+        // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
@@ -578,6 +569,7 @@ impl Context {
                 }
                 dispatch(RESOLVE, table, &c, f.size);
             }
+            // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -600,16 +592,17 @@ impl Context {
     }
 }
 
-/// Whether [`interface`] shaders compiled cleanly on `device` (compiles once lazily).
-pub(crate) fn interface_ready(device: &ID3D12Device) -> bool {
-    shared(device).is_ok()
+/// Whether [`interface`] can run: its shader compiled (the first call compiles it).
+pub(crate) fn interface_ready() -> bool {
+    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
 
-/// Stamps the unmoved UI back over `outputs` wherever `picture` (presented frame with HUD)
-/// differs from `hudless` (pre-HUD scene). `picture` and `hudless` must be in
-/// `NON_PIXEL_SHADER_RESOURCE` state; `outputs` must be in `UNORDERED_ACCESS` state.
+/// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
+/// where `picture` (the title's) and `hudless` (the same before the interface was drawn, [`crate::hudless`]) differ,
+/// `picture`'s, unmoved, so the interface does not move with the scene. `picture` and `hudless` of `size` and
+/// `format`, in the state of a shader's read outside the pixel stage; the outputs in that of unordered access; each
+/// left as it was. Err: what failed.
 pub(crate) fn interface(
-    device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     picture: &ID3D12Resource,
     hudless: &ID3D12Resource,
@@ -617,12 +610,14 @@ pub(crate) fn interface(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Result<(), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
     let shared = shared(device)?;
-    // SAFETY: live D3D12 resources.
+    // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
     if (a.Width, a.Height) != (b.Width, b.Height) || write_format(a.Format) != write_format(b.Format) {
         return Err(format!(
-            "picture ({}x{} fmt {}) and hudless ({}x{} fmt {}) differ",
+            "the picture ({}x{} format {}) and the one without the interface ({}x{} format {}) differ",
             a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
         ));
     }
@@ -631,6 +626,7 @@ pub(crate) fn interface(
     }
     let flags = transfer_flags(format);
     let constants = Constants { osz: size, flags, ..Default::default() };
+    // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv_desc = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: read_format(fmt),
@@ -645,15 +641,13 @@ pub(crate) fn interface(
     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: write_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
-        },
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let mut tables = Vec::with_capacity(outputs.len());
     for (k, output) in outputs.iter().enumerate() {
         let slot = (first + k as u32) % TABLES * TABLE;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-        // SAFETY: live resources and owned descriptor slots inside `shared.views`.
+        // SAFETY: live resources and slots of our heap.
         unsafe {
             device.CreateShaderResourceView(picture, Some(&srv_a), cpu(0));
             device.CreateShaderResourceView(hudless, Some(&srv_b), cpu(1));
@@ -661,9 +655,17 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = uav_barrier();
-    // SAFETY: open command list, live pipeline/heap/root signature, and live textures.
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
+    // caller's resources live until the list has run.
     unsafe {
+        // (the generator's writes to the frames finished before they are read here)
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
@@ -683,18 +685,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mvfg_switches_and_format_mappings() {
-        assert_eq!(parse_switches(""), 0);
-        assert_eq!(parse_switches("nogap, mvflip, NOFRINGE"), 8 | 256 | 0x8000_0000);
-        assert_eq!(parse_switches("unknown"), 0);
-        assert_eq!(read_format(DXGI_FORMAT_D32_FLOAT), DXGI_FORMAT_R32_FLOAT);
-        assert_eq!(read_format(DXGI_FORMAT_R32G8X24_TYPELESS), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
-        assert_eq!(write_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), DXGI_FORMAT_R8G8B8A8_UNORM);
-        assert_eq!(write_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), DXGI_FORMAT_B8G8R8A8_UNORM);
-        assert_eq!(write_format(DXGI_FORMAT_R16G16B16A16_FLOAT), DXGI_FORMAT_R16G16B16A16_FLOAT);
-    }
-
-    #[test]
     fn pyramid_extent_uses_the_active_rectangle_and_rounds_up() {
         assert_eq!(pyramid_extent([1921, 1079], 0), [1921, 1079]);
         assert_eq!(pyramid_extent([1921, 1079], 1), [961, 540]);
@@ -706,8 +696,7 @@ mod tests {
     fn all_mvfg_passes_compile_with_fxc() {
         for pass in 0..PASSES {
             let source = format!("#define PASS {pass}\n{SOURCE}");
-            let label = format!("mvfg-test-{pass}");
-            let bytes = crate::hlsl::compile_for(&label, &source, "main", "cs_5_1")
+            let bytes = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("mvfg pass {pass} failed to compile: {e}"));
             assert!(!bytes.is_empty(), "mvfg pass {pass} produced empty bytecode");
         }

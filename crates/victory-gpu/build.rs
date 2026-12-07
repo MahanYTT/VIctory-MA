@@ -1,334 +1,281 @@
-//! Fingerprints the shader translator, so that cached translations
-//! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything. Comments and blank lines are left
-//! out, and of `Cargo.lock` only the packages the translator is built from:
-//! an edit that changes neither used to translate every shader again. The
-//! form entries are kept in has its own number, `shader_cache::FORMAT`.
+//! Compiles D3D12 Memory Allocator (`d3d12ma/`), compiles replacement shaders
+//! when missing or outdated (`shaders/replace/` -> `target/shader-replace/`),
+//! and embeds all compiled replacement containers and sidecars directly into
+//! `victory-gpu` so standalone `victory.exe` works without external folders.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    println!("cargo:rerun-if-changed={}", dir.display());
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display())) {
-        let entry = entry.unwrap_or_else(|e| panic!("failed to read entry in {}: {e}", dir.display()));
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=d3d12ma");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", "1")
+            .include("d3d12ma")
+            .file("d3d12ma/impl.cpp")
+            .file("d3d12ma/shim.cpp")
+            .warnings(false)
+            .compile("victory_d3d12ma");
+    }
+
+    let out = replacements();
+    emit_embedded_shader_replace(&out);
+}
+
+/// A replacement's stage names and dxc's target profiles.
+const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+
+/// The target profile of a file named `<16 hex>.<stage>` (without its
+/// extension); `None` for any other name.
+fn profile(name: &str) -> Option<&'static str> {
+    let (hash, stage) = name.split_once('.')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The newest include under `dir`, by modification time.
+fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            files(&path, out);
-        } else {
-            out.push(path);
+            newest_include(&path, newest);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            *newest = (*newest).max(modified(&path));
         }
     }
 }
 
-/// Rust source without its comments, trailing spaces and blank lines.
-/// Strings, raw strings and char literals are kept as they are.
-fn code(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let mut depth = 0;
-            while i < b.len() {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(b' ');
-        } else if (c == b'r' || (c == b'c' && b.get(i + 1) == Some(&b'r')))
-            && !ident(b, i)
-            && {
-                let mut k = i + if c == b'c' { 2 } else { 1 };
-                while b.get(k) == Some(&b'#') {
-                    k += 1;
-                }
-                b.get(k) == Some(&b'"')
-            }
-        {
-            let start = i;
-            i += if c == b'c' { 2 } else { 1 };
-            let mut hashes = 0;
-            while b.get(i) == Some(&b'#') {
-                hashes += 1;
-                i += 1;
-            }
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'"'
-                    && b[i + 1..]
-                        .iter()
-                        .take(hashes)
-                        .filter(|&&h| h == b'#')
-                        .count()
-                        == hashes
-                {
-                    i += 1 + hashes;
-                    break;
-                }
-                i += 1;
-            }
-            out.extend_from_slice(&b[start..i.min(b.len())]);
-        } else if c == b'"' {
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-            out.extend_from_slice(&b[start..i.min(b.len())]);
-        } else if c == b'\'' {
-            // A char literal ('x', '\n', '\u{..}'), or a lifetime ('a).
-            let start = i;
-            let end = if b.get(i + 1) == Some(&b'\\') {
-                b.get(i + 3..)
-                    .and_then(|r| r.iter().position(|&x| x == b'\''))
-                    .map(|p| i + 4 + p)
-            } else {
-                let len = text[i + 1..].chars().next().map_or(1, char::len_utf8);
-                (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 2 + len)
-            };
-            i = end.unwrap_or(i + 1);
-            out.extend_from_slice(&b[start..i]);
-        } else {
-            out.push(c);
-            i += 1;
+fn dxc() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    #[cfg(windows)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("dxc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
         }
     }
-    let text = String::from_utf8_lossy(&out);
-    let mut kept = String::with_capacity(text.len());
-    for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    kept
+    "dxc".into()
 }
 
-/// `code` without its test modules (`#[cfg(test)] mod name { .. }`). A block whose
-/// end is not found is kept.
-fn untested(code: &str) -> String {
-    let lines: Vec<&str> = code.lines().collect();
-    let mut out = String::with_capacity(code.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let mut mod_idx = i + 1;
-        while test_cfg(lines[i].trim())
-            && lines.get(mod_idx).is_some_and(|l| l.trim_start().starts_with("#["))
+/// One file compiled; written beside the output and renamed, so a reader
+/// never sees half a file, and on failure the old output stays.
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    heap_size: Option<u32>,
+    opt_flag: &str,
+) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if let Some(size) = heap_size {
+        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
+        // 1.9, and the DXIL it emits is what every existing replacement uses.
+        command.arg(format!("-DVICTORY_VIEW_HEAP_SIZE={size}u"));
+    }
+    let run = command
+        .arg(from)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if !run.status.success() {
+        return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn parallel_jobs() -> usize {
+    for var in ["VICTORY_DXC_JOBS", "VICTORY_DXC_JOBS"] {
+        if let Ok(val) = std::env::var(var)
+            && let Ok(n) = val.trim().parse::<usize>()
         {
-            mod_idx += 1;
+            return n.clamp(1, 16);
         }
-        let open = test_cfg(lines[i].trim())
-            && lines
-                .get(mod_idx)
-                .is_some_and(|l| l.trim_start().starts_with("mod ") && l.ends_with('{'));
-        if open && let Some(end) = block_end(&lines[mod_idx..]) {
-            i = mod_idx + 1 + end;
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
+fn replacements() -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    for sub in ["heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let sub_path = out.join(sub);
+        if sub_path.exists() {
+            println!("cargo:rerun-if-changed={}", sub_path.display());
+        }
+    }
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
+    let Ok(entries) = std::fs::read_dir(&sources) else {
+        return out;
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.sort();
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut include = None;
+    newest_include(&shaders, &mut include);
+    let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    for path in &files {
+        let (Some(name), Some(kind)) =
+            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+        else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
-        out.push_str(lines[i]);
-        out.push('\n');
-        i += 1;
+        let Some(profile) = profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+            continue;
+        };
+        let from = modified(path);
+        if kind != "hlsl" {
+            let to = out.join(format!("{name}.{kind}"));
+            if modified(&to) < from
+                && let Err(e) = std::fs::copy(path, &to)
+            {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        ]
+        .into_iter()
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain((needs_nvidia_od && uses_layout).then(|| {
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+        }))
+        .collect();
+        for (dir, heap_size, opt_flag) in variants {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+        }
     }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
+        // serialized so peak compiler RAM never stacks across parallel workers (#249).
+        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+                failed.push(e);
+            }
+        }
+        if !parallel_jobs_list.is_empty() {
+            let workers = parallel_jobs().min(parallel_jobs_list.len());
+            let next = AtomicUsize::new(0);
+            let compile_failed = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+                                break;
+                            };
+                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                                compile_failed.lock().unwrap().push((index, e));
+                            }
+                        }
+                    });
+                }
+            });
+            let mut compile_failed = compile_failed.into_inner().unwrap();
+            compile_failed.sort_by_key(|(index, _)| *index);
+            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        }
+    }
+    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     out
 }
 
-/// The line of `lines` that closes the brace the first one opens.
-fn block_end(lines: &[&str]) -> Option<usize> {
-    let mut depth = 0i32;
-    for (n, line) in lines.iter().enumerate() {
-        let b = line.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            match b[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return (i + 1 == b.len()).then_some(n);
-                    }
+fn emit_embedded_shader_replace(out: &Path) {
+    let abs_out = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let mut code = String::from(
+        "pub(super) struct EmbeddedDir {\n\
+         \x20   pub sub: &'static str,\n\
+         \x20   pub files: &'static [(&'static str, &'static [u8])],\n\
+         }\n\n\
+         pub(super) static EMBEDDED_DIRS: &[EmbeddedDir] = &[\n",
+    );
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let dir = if sub.is_empty() { abs_out.clone() } else { abs_out.join(sub) };
+        let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_file() {
+                    return None;
                 }
-                // Strings and char literals may hold braces. One that runs
-                // over lines or is raw is not followed: give up.
-                b'"' => {
-                    if i > 0 && matches!(b[i - 1], b'r' | b'#') {
-                        return None;
-                    }
-                    i += 1;
-                    while i < b.len() && b[i] != b'"' {
-                        i += if b[i] == b'\\' { 2 } else { 1 };
-                    }
-                    if i >= b.len() {
-                        return None;
-                    }
+                let name = path.file_name()?.to_str()?.to_owned();
+                if name.ends_with(".part") {
+                    return None;
                 }
-                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-                b'\'' if b.get(i + 1) == Some(&b'\\') => {
-                    i += 2 + b.get(i + 3..)?.iter().position(|&x| x == b'\'')? + 1;
-                }
-                _ => {}
-            }
-            i += 1;
+                Some((name, path))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let _ = writeln!(code, "    EmbeddedDir {{");
+        let _ = writeln!(code, "        sub: {sub:?},");
+        let _ = writeln!(code, "        files: &[");
+        for (name, path) in entries {
+            let abs = path.to_string_lossy();
+            let _ = writeln!(code, "            ({name:?}, include_bytes!({abs:?})),");
         }
+        let _ = writeln!(code, "        ],");
+        let _ = writeln!(code, "    }},");
     }
-    None
-}
+    code.push_str("];\n");
 
-/// Whether a `#[cfg(..)]` line keeps what follows out of every build but
-/// tests (`test`, `all(test, windows)`; not `any(test, ..)` or `not(test)`).
-fn test_cfg(line: &str) -> bool {
-    line.starts_with("#[cfg(")
-        && line.contains("test")
-        && !line.contains("any(")
-        && !line.contains("not(")
-}
-
-/// Whether the `mod` line of the file at `path` (in its folder's `mod.rs`
-/// or `lib.rs`) is behind a `cfg` that needs `test`.
-fn tests_only(path: &Path) -> bool {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let dir = path.parent().unwrap_or(Path::new("."));
-    ["mod.rs", "lib.rs"].iter().any(|parent| {
-        let text = std::fs::read_to_string(dir.join(parent)).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        lines
-            .windows(2)
-            .any(|w| w[1] == format!("mod {stem};") && test_cfg(w[0]))
-    })
-}
-
-/// Whether the `r` at `i` ends an identifier (`bar"`) rather than
-/// starting a raw string (`r"`, `br"`).
-fn ident(b: &[u8], i: usize) -> bool {
-    let word = |j: usize| b[j].is_ascii_alphanumeric() || b[j] == b'_';
-    match i {
-        0 => false,
-        1 => b[0] != b'b' && word(0),
-        _ if b[i - 1] == b'b' => word(i - 2),
-        _ => word(i - 1),
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let dest = out_dir.join("embedded_shader_replace.rs");
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&dest, code).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
     }
-}
-
-/// The `Cargo.lock` entries of `root` and everything it depends on.
-fn locked(lock: &str, root: &str) -> String {
-    let mut packages: BTreeMap<String, String> = BTreeMap::new();
-    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for block in lock.split("[[package]]").skip(1) {
-        let block = block.split("\n[").next().unwrap_or(block).trim();
-        let Some(name) = block.lines().find_map(|l| l.strip_prefix("name = ")) else {
-            continue;
-        };
-        let name = name.trim_matches('"').to_string();
-        let mut list = Vec::new();
-        if let Some(rest) = block.split("dependencies = [").nth(1) {
-            for dep in rest.split(']').next().unwrap_or("").split(',') {
-                let dep = dep.trim().trim_matches('"');
-                if let Some(dep) = dep.split(' ').next().filter(|d| !d.is_empty()) {
-                    list.push(dep.to_string());
-                }
-            }
-        }
-        // A name locked twice (two versions) keeps both entries.
-        packages.entry(name.clone()).or_default().push_str(block);
-        deps.entry(name).or_default().extend(list);
-    }
-    let mut seen = BTreeSet::new();
-    let mut todo = vec![root.to_string()];
-    while let Some(name) = todo.pop() {
-        if seen.insert(name.clone()) {
-            todo.extend(deps.get(&name).into_iter().flatten().cloned());
-        }
-    }
-    seen.iter()
-        .filter_map(|n| packages.get(n))
-        .map(|b| format!("{b}\n"))
-        .collect()
-}
-
-fn main() {
-    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
-    let crates = here.parent().expect("CARGO_MANIFEST_DIR must have a parent directory");
-    let root = crates.parent().expect("crates directory must have a workspace root parent");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
-        crates.join("victory-shader/Cargo.toml"),
-        root.join("Cargo.lock"),
-        root.join("rust-toolchain.toml"),
-    ];
-    let source = crates.join("victory-shader/src");
-    files(&source, &mut all);
-    all.sort();
-    let mut hash = blake3::Hasher::new();
-    for path in &all {
-        println!("cargo:rerun-if-changed={}", path.display());
-        // Names and line endings as they are in every checkout.
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let text = String::from_utf8_lossy(
-            &std::fs::read(path)
-                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())),
-        )
-        .replace('\r', "");
-        let bytes = if name == "Cargo.lock" {
-            locked(&text, "victory-shader")
-        } else if name.ends_with("_tests.rs") && tests_only(path) {
-            continue;
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            untested(&code(&text))
-        } else {
-            text
-        };
-        hash.update(name.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(bytes.as_bytes());
-    }
-    println!("cargo:rerun-if-changed=build.rs");
-    // The build the F3 panel names: `VICTORY_BUILD_NAME` when set, else the
-    // release tag it was built at (v2026.11.28.03), with the commits since
-    // when it was built later (v2026.11.28.03-290), else the commit.
-    println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(&here)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    for path in ["HEAD", "logs/HEAD", "packed-refs", "refs/tags"] {
-        if let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", path]) {
-            println!("cargo:rerun-if-changed={p}");
-        }
-    }
-    let build = std::env::var("VICTORY_BUILD_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
-        match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
-            // tag-commits-gHASH
-            Some(d) => {
-                let mut parts = d.rsplitn(3, '-');
-                let (_, since, tag) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(&d));
-                if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
-            }
-            None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
-        }
-    });
-    println!("cargo:rustc-env=VICTORY_BUILD={build}");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }

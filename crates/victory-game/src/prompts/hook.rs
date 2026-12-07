@@ -134,10 +134,6 @@ struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
-    /// Monotonic handover generation counter and the latest generation seen per
-    /// tag, so a slow stale handover cannot overwrite a newer one.
-    next_generation: u64,
-    generations: Vec<(String, u64)>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
@@ -146,8 +142,6 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
     stored: Vec::new(),
-    next_generation: 0,
-    generations: Vec::new(),
 });
 
 fn kept() -> MutexGuard<'static, Kept> {
@@ -345,11 +339,6 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
-            if kept.drawn.len() >= MOST_DRAWN {
-                drop(kept);
-                warn_once(Warning::TooManyMovies);
-                return None;
-            }
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
@@ -378,35 +367,20 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     None
 }
 
-/// Records the start of a handover for `tag` under [`KEPT`]: bumps the
-/// monotonic generation for `tag` and drops any earlier stored entry for it
-/// before [`redrawn`] runs.
-fn begin_handover(tag: &str) -> u64 {
+/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
+/// and forgets what the store kept under its tag before.
+///
+/// # Safety
+///
+/// `memory` names bytes the title holds readable for this call.
+unsafe fn keep(memory: &InMemory) {
+    // SAFETY: forwarded from the caller.
+    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
     let mut kept = kept();
-    kept.next_generation = kept.next_generation.wrapping_add(1);
-    let generation = kept.next_generation;
-    kept.stored.retain(|stored| stored.tag != tag);
-    kept.generations.retain(|(t, _)| t != tag);
-    if kept.generations.len() >= MOST_STORED * 2 {
-        kept.generations.remove(0);
-    }
-    kept.generations.push((tag.to_owned(), generation));
-    generation
-}
-
-/// Stores `redrawn` for `memory` only if no newer handover for `memory.tag`
-/// started while `redrawn` was being computed.
-fn finish_handover(memory: &InMemory, generation: u64, redrawn: &'static [u8]) {
-    let mut kept = kept();
-    let current = kept
-        .generations
-        .iter()
-        .find(|(t, _)| t == memory.tag)
-        .map(|(_, g)| *g);
-    if current != Some(generation) {
-        return;
-    }
     kept.stored.retain(|stored| stored.tag != memory.tag);
+    let Some(redrawn) = redrawn else {
+        return;
+    };
     if kept.stored.len() >= MOST_STORED {
         kept.stored.remove(0);
     }
@@ -416,21 +390,6 @@ fn finish_handover(memory: &InMemory, generation: u64, redrawn: &'static [u8]) {
         len: memory.len,
         redrawn,
     });
-}
-
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
-/// and forgets what the store kept under its tag before.
-///
-/// # Safety
-///
-/// `memory` names bytes the title holds readable for this call.
-unsafe fn keep(memory: &InMemory) {
-    let generation = begin_handover(memory.tag);
-    // SAFETY: forwarded from the caller.
-    let Some(redrawn) = unsafe { copy_of(memory) }.and_then(redrawn) else {
-        return;
-    };
-    finish_handover(memory, generation, redrawn);
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
@@ -514,7 +473,7 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, begin_handover, finish_handover, movie_address, served,
+        UiString, UiText, address_text, movie_address,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -709,42 +668,5 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
-    }
-
-    #[test]
-    fn stale_handover_cannot_overwrite_newer_handover_for_same_tag() {
-        static OLD_REDRAWN: [u8; 8] = *b"OLD_COPY";
-        static NEW_REDRAWN: [u8; 8] = *b"NEW_COPY";
-        let old_mem = InMemory {
-            address: 0x1000,
-            len: 64,
-            tag: "race-tag",
-        };
-        let new_mem = InMemory {
-            address: 0x2000,
-            len: 64,
-            tag: "race-tag",
-        };
-
-        let gen1 = begin_handover(old_mem.tag);
-        let gen2 = begin_handover(new_mem.tag);
-        assert!(gen2 > gen1);
-
-        // Newer handover finishes first.
-        finish_handover(&new_mem, gen2, &NEW_REDRAWN);
-        assert_eq!(served(&new_mem), Some(&NEW_REDRAWN[..]));
-
-        // Stale handover finishes later and must not overwrite the newer one.
-        finish_handover(&old_mem, gen1, &OLD_REDRAWN);
-        assert_eq!(served(&old_mem), None);
-        assert_eq!(served(&new_mem), Some(&NEW_REDRAWN[..]));
-
-        // A subsequent non-icon handover clears the tag; even a delayed finish
-        // for `gen2` must not resurrect it.
-        let gen3 = begin_handover(new_mem.tag);
-        assert!(gen3 > gen2);
-        assert_eq!(served(&new_mem), None);
-        finish_handover(&new_mem, gen2, &NEW_REDRAWN);
-        assert_eq!(served(&new_mem), None);
     }
 }

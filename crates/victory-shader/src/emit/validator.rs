@@ -1,5 +1,5 @@
-//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for tests and the
-//! offline batch. Translated shaders do not need it: they carry the
+//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for the offline
+//! batch. Translated shaders do not need it: they carry the
 //! container hash we compute (`container::hash`).
 //!
 //! The DLL is found at `VICTORY_DXIL` if set, else the newest Windows SDK's
@@ -8,7 +8,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -69,13 +68,9 @@ unsafe extern "system" fn blob_qi(
     iid: *const [u8; 16],
     out: *mut *mut c_void,
 ) -> Hresult {
-    if out.is_null() {
-        return 0x8000_4003_u32 as i32; // E_POINTER
-    }
-    // SAFETY: `out` is checked non-null above, and `iid` is checked non-null
-    // before dereferencing; the validator passes valid pointers.
+    // SAFETY: the validator passes valid pointers.
     unsafe {
-        if !iid.is_null() && (*iid == IUNKNOWN || *iid == IDXC_BLOB) {
+        if *iid == IUNKNOWN || *iid == IDXC_BLOB {
             *out = this.cast();
             0
         } else {
@@ -115,7 +110,6 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 
 pub struct Validator {
     object: Object,
-    module: HMODULE,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -147,28 +141,22 @@ impl Validator {
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: plain Win32 calls with a NUL-terminated name; `module` is
-        // freed on any error path before returning.
+        // SAFETY: plain Win32 calls with a NUL-terminated name.
         unsafe {
             let module = LoadLibraryW(name.as_ptr());
             if module.is_null() {
-                let display = String::from_utf16_lossy(&name[..name.len().saturating_sub(1)]);
-                return Err(format!("cannot load {display}"));
+                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
             }
-            let Some(create) = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast()) else {
-                FreeLibrary(module);
-                return Err("dxil.dll lacks DxcCreateInstance".into());
-            };
+            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
+                .ok_or("dxil.dll lacks DxcCreateInstance")?;
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
             if hr < 0 || object.is_null() {
-                FreeLibrary(module);
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
             Ok(Validator {
                 object: object.cast(),
-                module,
             })
         }
     }
@@ -194,17 +182,12 @@ impl Validator {
             ) -> Hresult = method(self.object, 3);
             let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
             if hr < 0 || result.is_null() {
-                release(result);
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            let got = get_status(result, &mut status);
-            if got < 0 {
-                release(result);
-                return Err(format!("GetStatus failed: {got:#x}"));
-            }
+            get_status(result, &mut status);
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -213,12 +196,7 @@ impl Validator {
                 if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
                     let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
                     let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let (at, n) = (ptr(errors), len(errors));
-                    let bytes: &[u8] = if at.is_null() {
-                        &[]
-                    } else {
-                        std::slice::from_raw_parts(at, n)
-                    };
+                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
                     text = String::from_utf8_lossy(bytes)
                         .trim_end_matches('\0')
                         .trim()
@@ -237,11 +215,7 @@ impl Validator {
 
 impl Drop for Validator {
     fn drop(&mut self) {
-        // SAFETY: we own one reference to the COM object and one DLL handle
-        // from LoadLibraryW; release the object before unloading its DLL.
-        unsafe {
-            release(self.object);
-            FreeLibrary(self.module);
-        }
+        // SAFETY: we own one reference.
+        unsafe { release(self.object) };
     }
 }

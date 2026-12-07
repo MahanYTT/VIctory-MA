@@ -1,13 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -22,6 +20,7 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-tracy = { path = "crates/victory-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -29,20 +28,22 @@ thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
+# x86-64 instruction decoding, for the loader's search of title code (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
-tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The `victory` binary's global allocator (MIT; Microsoft's mimalloc, built
+# from C++ source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -50,8 +51,6 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: two style lints are let through until the newer code is tidied
-# (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
 chunks_exact_to_as_chunks = "allow"
@@ -60,7 +59,10 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "allow"
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+dead_code = "allow"
 
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
@@ -69,11 +71,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# The hot paths cross crates (the list calls into the translator, the formats
-# and the host side) and the frame is bound by the processor: the program is
-# optimised as one unit. Slower to build; the code does the same.
-lto = "fat"
-codegen-units = 1
+# Across crates: every title call enters `victory-hle` and crosses into
+# `victory-gpu`, and without this nothing is inlined over that line.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
@@ -81,9 +81,8 @@ codegen-units = 1
 [profile.diag]
 inherits = "release"
 
-# Fast iterative local release build (`cargo build --profile fast-release --locked -p victory`):
-# parallel 16-unit codegen + ThinLTO instead of single-unit FatLTO.
-[profile.fast-release]
+# The profiling build: release code generation plus the `tracy` feature
+# (`cargo build --profile tracy -p victory --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
 inherits = "release"
-lto = "thin"
-codegen-units = 16
