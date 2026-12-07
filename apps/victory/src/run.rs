@@ -767,6 +767,7 @@ pub fn run(
         None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the

@@ -10,7 +10,7 @@
 //!
 //! A thread of low priority makes them while the title shows its logos and keeps some in
 //! store afterwards (`VICTORY_BUFFERS_AHEAD=<n>`: that many at first, at most 1024 kept
-//! afterwards; default 16384 on >= 24 GiB RAM or 512 under 24 GiB; `0`: none, every buffer is made when it is asked for, as before).
+//! afterwards; default 4096 on >= 24 GiB RAM or 512 under 24 GiB; `0`: none, every buffer is made when it is asked for, as before).
 //! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
 
@@ -54,7 +54,7 @@ fn first() -> usize {
         crate::residency::scaled_default(
             std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
             512,
-            16384,
+            4096,
         )
         .min(16384) as usize
     })

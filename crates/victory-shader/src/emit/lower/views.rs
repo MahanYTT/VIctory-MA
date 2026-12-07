@@ -934,7 +934,7 @@ impl Lower<'_> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            if !*d16 && let Some((integer, signed)) = self.integer_view(src)? {
+            if !*d16 && crate::emit::int_image_load() && let Some((integer, signed)) = self.integer_view(src)? {
                 // Metadata is per descriptor slot, so a float view remains
                 // a float view even when its consumer inspects the raw bits.
                 let [on_integer, on_unsigned, on_signed, on_float, join] =
@@ -1521,7 +1521,7 @@ impl Lower<'_> {
                 args.resize(3 + 4, iu);
                 (140, "rawBufferStore.i32")
             };
-            args.push(self.s.m.i8(if typed { 0xF } else { (1u8 << count) - 1 }));
+            args.push(self.s.m.i8(if scalar_uint { 1 } else if typed { 0xF } else { (1u8 << count) - 1 }));
             if !typed {
                 args.push(self.s.m.i32(4));
             }
@@ -1573,7 +1573,7 @@ impl Lower<'_> {
                 &[h, index, iu],
             );
             if uav && self.s.coherent_views {
-                self.written_too(c, h);
+                self.written_too(c, h, !scalar_uint);
             }
             r
         } else {

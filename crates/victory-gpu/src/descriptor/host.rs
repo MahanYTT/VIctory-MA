@@ -3081,8 +3081,9 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         // Plain image loads can inspect the same integer component-kind
         // metadata. Leave stride zero so textures stay out of buffer sweeps.
         let format = match view {
+            View::Shader(r, None) => crate::resource::texture_view_defaults(*r as crate::object::This).map_or(0, |(_, f)| f),
             View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => d[0],
-            View::Placed(_, _, d) => d[0],
+            View::Placed(_, resource, d) => if d[0] != 0 { d[0] } else { resource[8] },
             _ => 0,
         };
         return (None, integer_view_kind(format));
@@ -5141,9 +5142,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        if self.buffers.contains(index) || index >= self.count {
-            self.write_stride(index, 0);
-        }
+        self.write_stride(index, 0);
         self.keep(index, kept);
     }
 
@@ -5934,9 +5933,7 @@ impl HostHeap {
         } else {
             self.null_released_slot(index);
             self.put(index);
-            if self.buffers.contains(index) || index >= self.count {
-                self.write_stride(index, 0);
-            }
+            self.write_stride(index, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);

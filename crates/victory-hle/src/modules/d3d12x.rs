@@ -232,6 +232,9 @@ pub fn shader_cache_unstored() -> u64 {
     }
 }
 
+/// Compiled replacement shaders loaded beside the binary or via `VICTORY_SHADER_REPLACE`.
+pub use victory_gpu::shader_replace;
+
 /// Keeps the host's translations of the title's shaders in `dir` (see above).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]

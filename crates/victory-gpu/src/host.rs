@@ -18272,6 +18272,7 @@ impl Meter {
             crate::procmem::line();
             crate::cardledger::summary_line();
             crate::hwrt::report_line(frames);
+            crate::shader_replace::report_line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;

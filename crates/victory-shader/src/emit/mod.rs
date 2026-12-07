@@ -200,32 +200,49 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
-/// A translator switch that is on by default on Windows and off under Wine (`vkd3d-proton`):
-/// `1` turns it on, `0` off, unset keeps `!on_wine()`.
-fn windows_switch(name: &str) -> bool {
+/// Parses an explicit `1`/`0` boolean override from an environment variable.
+fn env_bool_override(name: &str) -> Option<bool> {
     match std::env::var(name).ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => !on_wine(),
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
     }
+}
+
+/// Resolves an AMD-targeted translator switch given an optional env override,
+/// whether the host GPU is AMD, whether the process runs under Wine, and
+/// whether Wine disables the default.
+fn amd_switch_default(override_val: Option<bool>, is_amd: bool, wine: bool, disable_under_wine: bool) -> bool {
+    override_val.unwrap_or(is_amd && (!disable_under_wine || !wine))
 }
 
 /// `VICTORY_LOOP_EXIT`: folds single-predecessor unconditional loop latches into the
 /// predecessor's exit branch so the loop keeps one exit instead of returning from
 /// `abort_block` at the latch (cuts AMD VGPR pressure and register spills; ported from
-/// `cool_fox` `6becc5fc2` via GL0KK). On by default on Windows, off under Wine.
+/// `cool_fox` `6becc5fc2` via GL0KK). On by default on native Windows AMD GPUs, off on
+/// NVIDIA and under Wine (`vkd3d-proton`); `1`/`0` overrides.
 pub fn loop_exit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("VICTORY_LOOP_EXIT"))
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch_default(
+        *OVERRIDE.get_or_init(|| env_bool_override("VICTORY_LOOP_EXIT")),
+        lower::host_is_amd(),
+        on_wine(),
+        true,
+    )
 }
 
 /// `VICTORY_JOIN_EDGES`: drops empty forward-edge blocks before emitting DXIL so loops
 /// whose exits meet share one exit block as DXC produces (avoids per-lane flag joins in
-/// AMD's compiler; ported from `cool_fox` `1e316adbe` via GL0KK). On by default on Windows,
-/// off under Wine.
+/// AMD's compiler; ported from `cool_fox` `1e316adbe` via GL0KK). On by default on native
+/// Windows AMD GPUs, off on NVIDIA and under Wine (`vkd3d-proton`); `1`/`0` overrides.
 pub fn join_edges() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("VICTORY_JOIN_EDGES"))
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch_default(
+        *OVERRIDE.get_or_init(|| env_bool_override("VICTORY_JOIN_EDGES")),
+        lower::host_is_amd(),
+        on_wine(),
+        true,
+    )
 }
 
 /// `VICTORY_DEFER_DISCARDS=1` (opt-in): moves active pixel-shader `discard` calls from
@@ -240,11 +257,29 @@ pub fn defer_pixel_discards() -> bool {
     })
 }
 
-/// `VICTORY_COHERENT_VIEWS=0` disables marking compute-shader UAVs globally coherent across
-/// `s_barrier` (default ON: prevents AMD RDNA WGP dual-CU cache staleness).
+/// `VICTORY_INT_IMAGE_LOAD=1` (opt-in): dispatches non-`d16` `image_load`/`image_load_mip`
+/// through `SLOT_STRIDES`/`SLOT_TABLE_STRIDES` to choose `textureLoad.i32` for integer views.
+/// Off by default to avoid extra dynamic branching and heap buffer sweeps on texture-only shaders.
+pub fn int_image_load() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_INT_IMAGE_LOAD").is_ok_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+        })
+    })
+}
+
+/// `VICTORY_COHERENT_VIEWS`: marks compute-shader UAVs globally coherent across `s_barrier`
+/// (prevents AMD RDNA WGP dual-CU cache staleness). On by default on AMD GPUs, off on NVIDIA
+/// (where `GLOBALLYCOHERENT` bypasses SM L1 cache); `1`/`0` overrides.
 pub fn coherent_views_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_COHERENT_VIEWS").is_ok_and(|v| v.trim() == "0"))
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch_default(
+        *OVERRIDE.get_or_init(|| env_bool_override("VICTORY_COHERENT_VIEWS")),
+        lower::host_is_amd(),
+        false,
+        false,
+    )
 }
 
 /// Linear highlight knee for the measured small-particle material, off by default.
@@ -2415,6 +2450,20 @@ mod tests {
         part[12..16].copy_from_slice(&40u32.to_le_bytes());
         part.extend(b"POSITION");
         assert!(super::signature(&part).is_err());
+    }
+
+    #[test]
+    fn amd_compiler_switches_default_on_for_amd_and_off_for_nvidia() {
+        // Unset env: AMD native -> ON, AMD Wine -> OFF when disable_under_wine, NVIDIA -> OFF.
+        assert!(super::amd_switch_default(None, true, false, true));
+        assert!(!super::amd_switch_default(None, true, true, true));
+        assert!(super::amd_switch_default(None, true, true, false));
+        assert!(!super::amd_switch_default(None, false, false, true));
+        assert!(!super::amd_switch_default(None, false, false, false));
+
+        // Explicit env overrides always win regardless of GPU vendor or Wine.
+        assert!(super::amd_switch_default(Some(true), false, true, true));
+        assert!(!super::amd_switch_default(Some(false), true, false, false));
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc

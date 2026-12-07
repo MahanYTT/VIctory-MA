@@ -170,7 +170,7 @@ const KEYED: [&str; 55] = [
 ];
 
 /// Translation-affecting switches keyed outside [`KEYED`] in [`build`] / `host_settings`.
-const KEYED_ELSEWHERE: [&str; 18] = [
+const KEYED_ELSEWHERE: [&str; 19] = [
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_GROUP_SYNC",
     "VICTORY_EARLY_DEPTH",
@@ -189,10 +189,11 @@ const KEYED_ELSEWHERE: [&str; 18] = [
     "VICTORY_HW_RT",
     // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
     "VICTORY_HW_RT_LIFT",
-    // Keyed via `host_settings()[4]` (Step 1 AMD/Windows translator flags + `VICTORY_DEFER_DISCARDS`).
+    // Keyed via `host_settings()[4]` (Step 1 AMD/Windows translator flags + `VICTORY_DEFER_DISCARDS` + `VICTORY_INT_IMAGE_LOAD`).
     "VICTORY_COHERENT_VIEWS",
     "VICTORY_DEFER_DISCARDS",
     "VICTORY_HEAP_FIRST_LANE",
+    "VICTORY_INT_IMAGE_LOAD",
     "VICTORY_JOIN_EDGES",
     "VICTORY_LOOP_EXIT",
 ];

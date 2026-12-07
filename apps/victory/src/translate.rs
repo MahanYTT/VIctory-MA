@@ -19,6 +19,7 @@ use victory_shader::{
 use victory_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
+use victory_hle::modules::d3d12x::shader_replace;
 
 mod stamps;
 
@@ -74,6 +75,8 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Programs whose code was replaced via `shader_replace`.
+    replaced: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -135,6 +138,7 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.replaced += other.replaced;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -291,6 +295,7 @@ pub fn run(
     }
     let paths = crate::default_paths(paths)?;
     check_roots(&paths)?;
+    shader_replace::open().map_err(anyhow::Error::msg)?;
     // `VICTORY_HOST_WAVE=32` (or legacy `VICTORY_HOST_MAX_WAVE=32`): translate as for a host
     // whose waves have at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
@@ -416,6 +421,13 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    let [_, without, refused, untranslated] = shader_replace::counts();
+    if t.replaced > 0 || refused > 0 || untranslated > 0 {
+        println!(
+            "replaced     {} programs ({without} without translation); {refused} refused, {untranslated} untranslated",
+            t.replaced
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -842,7 +854,7 @@ fn translate(
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // (with the loop limit `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program, as a run has it)
-    emit::with_program_loop_limit(&bytes, || translate_programs(&container, &bytes, programs, &example, t, checks));
+    emit::with_program_loop_limit(&bytes, || translate_programs(&container, &bytes, &hash, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -858,6 +870,7 @@ fn translate(
 fn translate_programs(
     container: &Container,
     bytes: &[u8],
+    hash: &str,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -865,6 +878,7 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
+        let mut emitted = false;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
                 t.translated += 1;
@@ -927,7 +941,8 @@ fn translate_programs(
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
-                        Ok(shader) => {
+                        Ok(mut shader) => {
+                            emitted = true;
                             census_line(&label(), &p, &program, &shader);
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
                             if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
@@ -944,6 +959,14 @@ fn translate_programs(
                                 );
                             }
                             *counter(t, p.stage, 1) += 1;
+                            if let Some(file) = shader_replace::stage_name(shader.stage)
+                                .and_then(|stage| shader_replace::apply(hash, stage, &mut shader))
+                            {
+                                t.replaced += 1;
+                                if t.list {
+                                    t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                                }
+                            }
                             check(shader, bytes, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
@@ -960,6 +983,26 @@ fn translate_programs(
                     e => e.to_string(),
                 };
                 t.fail(reason, || format!("{} {:?}", example(), p.stage));
+            }
+        }
+        if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
+            let replaced = shader_replace::without_translation(hash, stage, &p).and_then(|mut shader| {
+                shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            });
+            match replaced {
+                Some((shader, file)) => {
+                    t.replaced += 1;
+                    let label = || format!("{} {:?}", example(), p.stage);
+                    if t.list {
+                        t.lines.push(format!(
+                            "{}  replaced without a translation by {}",
+                            label(),
+                            file.display()
+                        ));
+                    }
+                    check(shader, bytes, t, checks, label);
+                }
+                None => shader_replace::untranslated(hash, stage),
             }
         }
     }

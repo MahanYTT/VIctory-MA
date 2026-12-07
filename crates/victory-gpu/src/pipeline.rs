@@ -209,10 +209,24 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
+                let mut without = false;
+                if !self.masked
+                    && let Err(e) = &done
+                    && let Some(t) = untranslated_replacement(&self.container, &self.hash, self.stage)
+                {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader does not translate; attempting replacement with .interface"
+                    );
+                    done = Ok(t);
+                    without = true;
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.dxil`), by the hash crash reports name it with (before replacement).
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
@@ -222,7 +236,30 @@ impl Shader {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
+                if !self.masked {
+                    match &mut done {
+                        Ok(t) => {
+                            let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                            if applied.is_some()
+                                && t.host.stage == victory_shader::HwStage::Ms
+                                && victory_shader::emit::mesh_link_enabled()
+                            {
+                                match victory_shader::emit::mesh_requires_link(&t.host.dxil) {
+                                    Ok(needs) => t.mesh_requires_link = needs,
+                                    Err(e) => {
+                                        done = Err(format!("mesh replacement link check failed: {e}"));
+                                    }
+                                }
+                            }
+                            if without && applied.is_none() {
+                                done = Err("shader does not translate, and its replacement was refused".to_owned());
+                            }
+                        }
+                        Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                    }
+                }
                 if let Ok(t) = &done {
+                    crate::hwrt::note_program(&self.container, &t.host.ray_queries);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -290,25 +327,11 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
-    // The translation depends on it (a view index past a capped heap).
-    crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let mut host = if masked {
-        crate::shader_cache::host_shader_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    #[cfg(windows)]
-    if !masked {
-        let hash = blake3::hash(container).to_hex();
-        crate::shader_replace::apply(&hash[..16], &mut host);
-    }
+fn translated_from(
+    host: victory_shader::emit::HostShader,
+    programs: Vec<victory_shader::NativeProgram>,
+) -> Result<Translated, String> {
+    use victory_shader::HwStage;
     let (stores, stores_by_address, writes) = if programs.is_empty() {
         (true, true, true)
     } else {
@@ -332,8 +355,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    crate::hwrt::note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
+        && !host.dxil.is_empty()
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
@@ -347,6 +370,39 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         writes,
         picks: Default::default(),
     })
+}
+
+/// Builds a replacement's [`Translated`] wrapper for a program that does not
+/// translate when `<hash>.<stage>.interface` is present beside its `.dxil`.
+#[cfg(windows)]
+fn untranslated_replacement(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
+    use victory_shader::{Container, FourCC, HwStage};
+    let c = Container::parse(container).ok()?;
+    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let programs = victory_shader::native_programs(part.data).ok()?;
+    let native = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    translated_from(host, programs).ok()
+}
+
+#[cfg(windows)]
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
+    use victory_shader::{Container, FourCC};
+    // The translation depends on it (a view index past a capped heap).
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
+    translated_from(host, programs)
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

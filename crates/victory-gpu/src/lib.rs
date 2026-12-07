@@ -24,8 +24,7 @@ mod ahead;
 mod antilag;
 #[cfg(windows)]
 mod byteviews;
-#[cfg(windows)]
-mod shader_replace;
+pub mod shader_replace;
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]

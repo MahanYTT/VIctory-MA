@@ -1016,13 +1016,16 @@ pub(crate) fn windows_build() -> Option<u32> {
 /// Whether this runs under Wine (Proton included): its ntdll exports `wine_get_version`.
 #[cfg(windows)]
 pub(crate) fn on_wine() -> bool {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    // SAFETY: ntdll is always loaded; the names are NUL-terminated literals.
-    unsafe {
-        GetModuleHandleW(windows::core::w!("ntdll.dll"))
-            .ok()
-            .is_some_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
-    }
+    static ON_WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON_WINE.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: ntdll is always loaded; the names are NUL-terminated literals.
+        unsafe {
+            GetModuleHandleW(windows::core::w!("ntdll.dll"))
+                .ok()
+                .is_some_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+        }
+    })
 }
 
 /// The formats of 32 bits a texel that a host texture shaders write in one

@@ -1185,7 +1185,8 @@ pub fn host_settings() -> [u32; 5] {
         | (u32::from(super::loop_exit()) << 2)
         | (u32::from(super::join_edges()) << 3)
         | (u32::from(super::coherent_views_enabled()) << 4)
-        | (u32::from(super::defer_pixel_discards()) << 5);
+        | (u32::from(super::defer_pixel_discards()) << 5)
+        | (u32::from(super::int_image_load()) << 6);
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -3101,7 +3102,12 @@ impl<'a> Lower<'a> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
         for &(reg, v) in &self.x.p.inputs {
             let val = match reg {
-                Reg::S(n) if (EXEC..=EXEC + 1).contains(&n) && matches!(self.x.native.io, StageIo::Cs(_)) => {
+                Reg::S(n)
+                    if (EXEC..=EXEC + 1).contains(&n)
+                        && matches!(self.x.native.io, StageIo::Cs(_))
+                        && !self.local
+                        && !crate::spill::is_spilled(self.x.native) =>
+                {
                     Val::I32(self.entry_exec_word(n - EXEC))
                 }
                 Reg::S(_) if self.params.contains_key(&v) => continue, // loaded on first use
@@ -3760,13 +3766,19 @@ impl<'a> Lower<'a> {
     /// Out-of-bounds store to typed UAV handle `h` so downstream drivers (`amdxc64` / RADV)
     /// do not classify a read-only heap handle as NonWritable and cache stale CU lines
     /// across `s_barrier` (`Shader::coherent_views`).
-    fn written_too(&mut self, c: usize, h: V) {
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
         let iu = self.s.m.undef(self.s.t.i32);
         let past = self.s.m.i32(u32::MAX);
-        let zero = self.s.m.f32(0);
-        let mask = self.s.m.i8(0xF);
         let void = self.s.t.void;
-        self.s.op(c, "bufferStore.f32", Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
+        if float {
+            let zero = self.s.m.f32(0);
+            let mask = self.s.m.i8(0xF);
+            self.s.op(c, "bufferStore.f32", Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
+        } else {
+            let zero = self.s.m.i32(0);
+            let mask = self.s.m.i8(1);
+            self.s.op(c, "bufferStore.i32", Attr::NoUnwind, void, 69, &[h, past, iu, zero, iu, iu, iu, mask]);
+        }
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -9266,6 +9278,7 @@ impl<'a> Lower<'a> {
             && matches!(self.x.native.io, StageIo::Cs(_))
             && (!self.x.native.wave64 || host_max_wave() != 32)
             && !LOCAL_WAVES.get()
+            && !FOLDED.get()
             && !SPLIT_DESCRIPTORS.get()
         {
             for block in needs {
