@@ -459,20 +459,37 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
+    #[cfg(windows)]
+    victory_hle::ffx::set_auto_fetch(crate::sdks::spawn_background_get_fsr);
     let mut ready = false;
     let (amd, ditto) = (victory_hle::ffx::Library::Amd, victory_hle::ffx::Library::Ditto);
+    let dlss_prepared = dlss::prepare();
+    crate::agility::sync_after_device();
+    #[cfg(windows)]
+    if !crate::agility::on_wine()
+        && !victory_hle::ffx::amd_runtime_present()
+        && (dlss_prepared.is_err() || dlss::fsr_asked() || victory_hle::dlssfg::fsr_asked())
+    {
+        println!("dlss           FSR: fetching AMD FidelityFX SDK v2.4.0 into %LOCALAPPDATA%\\victory\\amd-fidelityfx...");
+        tracing::info!("upscaler: fetching AMD FidelityFX SDK v2.4.0 into %LOCALAPPDATA%\\victory\\amd-fidelityfx");
+        if let Err(e) = crate::sdks::get_fsr() {
+            tracing::warn!(error = %e, "upscaler: automatic AMD FidelityFX SDK fetch failed");
+        }
+    }
     for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::DLSS, "DLSS", dlss_prepared),
         (dlss::FSR, "FSR", victory_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", victory_hle::fsr::prepare(ditto)),
     ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
+                tracing::info!(upscaler = name, "{line}");
                 ready = true;
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
+                tracing::info!(upscaler = name, reason = %why, "upscaler: runtime not available");
                 dlss::missing(upscaler, &why);
             }
         }
@@ -495,6 +512,7 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
         // ready, AMD's where its runtime loads (`victory_hle::ffx::prepare`).
         for line in victory_hle::dlssfg::prepare() {
             println!("dlss           {line}");
+            tracing::info!("{line}");
         }
     }
     Ok(())

@@ -10,12 +10,14 @@ fn main() {
     let build = std::env::var("VICTORY_BUILD_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "v2026.12.07-ma.6".to_owned());
+        .unwrap_or_else(|| "v2026.12.07-ma.7".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bins=/INCLUDE:_tls_used");
+        println!("cargo:rustc-link-arg-bins=/INCLUDE:victory_agility_tls_callback");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `VICTORY_HOST_NAME` / `VICTORY_HOST_NAME` (`src/host_name.rs`).

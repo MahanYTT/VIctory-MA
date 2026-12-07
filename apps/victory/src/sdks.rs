@@ -59,11 +59,29 @@ pub fn get_fsr() -> Result<()> {
 }
 
 #[cfg(windows)]
+pub fn spawn_background_get_fsr() {
+    let _ = std::thread::Builder::new()
+        .name("victory-fetch-fsr".to_owned())
+        .spawn(|| {
+            tracing::info!("FSR: fetching AMD FidelityFX SDK v2.4.0 into %LOCALAPPDATA%\\victory\\amd-fidelityfx in the background...");
+            match get_fsr() {
+                Ok(()) => tracing::info!("FSR: AMD FidelityFX SDK v2.4.0 fetched and ready"),
+                Err(e) => tracing::warn!(error = %e, "FSR: background AMD FidelityFX SDK fetch failed"),
+            }
+        });
+}
+
+#[cfg(windows)]
+pub fn get_d3d12_to(to: &Path) -> Result<()> {
+    run_embedded_ps1("get-d3d12.ps1", FETCH_D3D12, to)
+}
+
+#[cfg(windows)]
 pub fn get_d3d12() -> Result<()> {
     let exe = std::env::current_exe().context("locating current executable")?;
     let exe_dir = exe.parent().context("executable has no parent folder")?;
     let to = exe_dir.join("D3D12");
-    run_embedded_ps1("get-d3d12.ps1", FETCH_D3D12, &to)?;
+    get_d3d12_to(&to)?;
     // When invoked from the launcher's RuntimeVault (`.vault\bin\dxhost64.exe`)
     // with CWD set to the game directory, mirror `D3D12\D3D12Core.dll` into CWD
     // too so standalone launches and vault checks both see it immediately.
@@ -73,7 +91,7 @@ pub fn get_d3d12() -> Result<()> {
     {
         let cwd_d3d12 = cwd.join("D3D12");
         if std::fs::create_dir_all(&cwd_d3d12).is_ok() {
-            for file in ["D3D12Core.dll", "microsoft-d3d12-license.txt"] {
+            for file in ["D3D12Core.dll", "d3d12SDKLayers.dll", "microsoft-d3d12-license.txt"] {
                 let src = to.join(file);
                 if src.is_file() {
                     let _ = std::fs::copy(&src, cwd_d3d12.join(file));

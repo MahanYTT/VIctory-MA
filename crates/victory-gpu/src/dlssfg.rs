@@ -186,8 +186,9 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
-/// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+/// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x; an
+/// earlier `Generator::Fsr` miss is re-probed once `amd-fidelityfx\` lands.)
+static OFFERED: [Mutex<Option<Result<u32, String>>>; 4] = [const { Mutex::new(None) }; 4];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -204,9 +205,21 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+fn raw_offered(generator: Generator) -> Option<Result<u32, String>> {
+    let mut slot = OFFERED[generator.index()].lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(slot.as_ref(), Some(Err(_)))
+        && generator == Generator::Fsr
+        && crate::ffx::amd_runtime_present()
+    {
+        let refreshed = available_fsr();
+        *slot = Some(refreshed);
+    }
+    slot.clone()
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    GAVE_UP[generator.index()].get().is_none() && matches!(raw_offered(generator), Some(Ok(_)))
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -215,7 +228,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
+    let raw = raw_offered(generator).unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
     Ok(match generator {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
         _ => raw,
@@ -264,13 +277,19 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=4)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    let mapped = match which {
+        Some(n @ (1..=4)) => n,
+        _ => 0,
+    };
+    ASKED_GENERATOR.store(mapped, Relaxed);
+    if mapped == 2 {
+        crate::ffx::request_auto_fetch_if_missing();
+    }
+}
+
+/// Whether the settings or environment explicitly asked for AMD FSR frame generation.
+pub fn fsr_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 2
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -388,12 +407,17 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
     for generator in Generator::ALL {
-        let _ = OFFERED[generator.index()].get_or_init(|| match generator {
-            Generator::Dlss => available_dlss(),
-            Generator::Fsr => available_fsr(),
-            Generator::Mvfg => available_mvfg(),
-            Generator::Ditto => available_ditto(),
-        });
+        {
+            let mut slot = OFFERED[generator.index()].lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(match generator {
+                    Generator::Dlss => available_dlss(),
+                    Generator::Fsr => available_fsr(),
+                    Generator::Mvfg => available_mvfg(),
+                    Generator::Ditto => available_ditto(),
+                });
+            }
+        }
         let found = offered_by(generator);
         let name = generator.name();
         lines.push(match found {

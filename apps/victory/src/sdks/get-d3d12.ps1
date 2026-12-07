@@ -20,6 +20,18 @@ $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version
 
 $target = Join-Path $dir 'D3D12Core.dll'
 if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $core) {
+    if ($env:LOCALAPPDATA) {
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'victory\D3D12'
+        if ($cacheDir -ne $dir) {
+            New-Item -ItemType Directory -Force $cacheDir | Out-Null
+            foreach ($f in @('D3D12Core.dll', 'd3d12SDKLayers.dll', 'microsoft-d3d12-license.txt')) {
+                $srcFile = Join-Path $dir $f
+                if (Test-Path $srcFile) {
+                    Copy-Item $srcFile (Join-Path $cacheDir $f) -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
     Write-Host "Microsoft's Direct3D 12 runtime $Version is already in $dir"
     exit 0
 }
@@ -68,7 +80,12 @@ try {
         $cacheDir = Join-Path $env:LOCALAPPDATA 'victory\D3D12'
         if ($cacheDir -ne $dir) {
             New-Item -ItemType Directory -Force $cacheDir | Out-Null
-            Copy-Item $target (Join-Path $cacheDir 'D3D12Core.dll') -Force -ErrorAction SilentlyContinue
+            foreach ($f in @('D3D12Core.dll', 'd3d12SDKLayers.dll', 'microsoft-d3d12-license.txt')) {
+                $srcFile = Join-Path $dir $f
+                if (Test-Path $srcFile) {
+                    Copy-Item $srcFile (Join-Path $cacheDir $f) -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     }
 } finally {

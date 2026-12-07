@@ -119,7 +119,7 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
 
 fn without_auto_exposure() -> bool {
     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
-        parse_without_auto_exposure(std::env::var("VICTORY_FSR_AUTO_EXPOSURE").ok().as_deref())
+        parse_without_auto_exposure(victory_core::switch::env("VICTORY_FSR_AUTO_EXPOSURE").as_deref())
     })
 }
 
@@ -133,30 +133,49 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
 
 fn pre_exposure_override() -> Option<f32> {
     *PRE_EXPOSURE
-        .get_or_init(|| parse_pre_exposure(std::env::var("VICTORY_FSR_PRE_EXPOSURE").ok().as_deref()))
+        .get_or_init(|| parse_pre_exposure(victory_core::switch::env("VICTORY_FSR_PRE_EXPOSURE").as_deref()))
 }
 
-/// Each runtime's answer ([`ffx::Library`]), at the first ask.
-static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
+/// Each runtime's answer ([`ffx::Library`]); an earlier failure is re-probed
+/// once the runtime's DLL appears on disk.
+static PREPARED: [Mutex<Option<Result<String, String>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Makes a runtime ready ([`crate::ffx::prepare`]) and checks that it
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
 /// it is not used.
 pub fn prepare(library: ffx::Library) -> Result<String, String> {
-    PREPARED[library as usize]
-        .get_or_init(|| {
-            let line = ffx::prepare(library)?;
-            if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
-                return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
-            }
-            Ok(line)
-        })
-        .clone()
+    let mut slot = PREPARED[library as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Ok(line)) = slot.as_ref() {
+        return Ok(line.clone());
+    }
+    if let Some(Err(prev)) = slot.as_ref()
+        && library == ffx::Library::Amd
+        && !ffx::amd_runtime_present()
+    {
+        return Err(prev.clone());
+    }
+    let res = (|| {
+        let line = ffx::prepare(library)?;
+        if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
+            return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
+        }
+        Ok(line)
+    })();
+    *slot = Some(res.clone());
+    res
 }
 
 /// The runtime can answer: [`prepare`] found it and an upscaler.
 pub fn ready(library: ffx::Library) -> bool {
-    PREPARED[library as usize].get().is_some_and(Result::is_ok)
+    let guard = PREPARED[library as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(Result::is_ok) {
+        return true;
+    }
+    drop(guard);
+    if library == ffx::Library::Amd && ffx::amd_runtime_present() {
+        return prepare(library).is_ok();
+    }
+    false
 }
 
 /// The version the last context made runs, as the runtime names it.

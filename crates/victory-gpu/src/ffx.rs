@@ -349,11 +349,53 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 /// Loads a runtime once the host device is made: AMD's from
 /// `VICTORY_FSR_PATH`, DittoSR's from `VICTORY_DITTOSR_PATH` (else `dittosr\`
 /// beside `victory.exe`). Ok: the line to print, with the versions offered on
-/// this device; Err: why it is not there. Calling again returns the first
-/// answer.
+/// this device; Err: why it is not there. A successful load is kept for the
+/// run; an earlier miss is re-checked once the DLL appears on disk.
 pub fn prepare(library: Library) -> Result<String, String> {
-    static ANSWER: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
-    ANSWER[library.index()].get_or_init(|| load(library)).clone()
+    use std::sync::Mutex;
+    static ANSWER: [Mutex<Option<Result<String, String>>>; 2] = [const { Mutex::new(None) }; 2];
+    let mut slot = ANSWER[library.index()].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Ok(line)) = slot.as_ref() {
+        return Ok(line.clone());
+    }
+    if let Some(Err(prev)) = slot.as_ref()
+        && !library_file_exists(library)
+    {
+        return Err(prev.clone());
+    }
+    let res = load(library);
+    *slot = Some(res.clone());
+    res
+}
+
+static AUTO_FETCH_AMD: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a one-shot background fetcher for the AMD FidelityFX SDK so
+/// picking FSR live in `F10` on a machine without `amd-fidelityfx\` yet
+/// fetches and activates FSR automatically without restarting.
+pub fn set_auto_fetch(fetch: fn()) {
+    let _ = AUTO_FETCH_AMD.set(fetch);
+}
+
+/// Triggers the registered background fetcher once if AMD's FidelityFX loader
+/// is not yet on disk.
+pub fn request_auto_fetch_if_missing() {
+    static FETCHED: std::sync::Once = std::sync::Once::new();
+    if amd_runtime_present() {
+        return;
+    }
+    if let Some(&fetch) = AUTO_FETCH_AMD.get() {
+        FETCHED.call_once(fetch);
+    }
+}
+
+/// Whether the runtime's loader DLL is currently present on disk.
+pub fn amd_runtime_present() -> bool {
+    library_file_exists(Library::Amd)
+}
+
+fn library_file_exists(library: Library) -> bool {
+    library_path(library).is_ok_and(|p| std::path::Path::new(&p).is_file())
 }
 
 /// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `victory.exe`.
@@ -374,23 +416,22 @@ fn amd_sdk_candidates_with_home(
     exe_dir: &std::path::Path,
     home: Option<&std::path::Path>,
 ) -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![
-        exe_dir.join(r"amd-sdk\FidelityFX\bin"),
-        exe_dir.join("amd-sdk"),
-        exe_dir.join("fsr"),
-        exe_dir.join("fidelityfx"),
-    ];
+    let push_for = |dirs: &mut Vec<std::path::PathBuf>, base: &std::path::Path| {
+        dirs.push(base.join("amd-fidelityfx"));
+        dirs.push(base.join(r"amd-fidelityfx\bin"));
+        dirs.push(base.join(r"amd-sdk\FidelityFX\bin"));
+        dirs.push(base.join("amd-sdk"));
+        dirs.push(base.join("fsr"));
+        dirs.push(base.join("fidelityfx"));
+    };
+    let mut dirs = Vec::with_capacity(20);
+    push_for(&mut dirs, exe_dir);
     if let Some(parent) = exe_dir.parent() {
-        dirs.push(parent.join(r"amd-sdk\FidelityFX\bin"));
-        dirs.push(parent.join("amd-sdk"));
-        dirs.push(parent.join("fsr"));
-        dirs.push(parent.join("fidelityfx"));
+        push_for(&mut dirs, parent);
     }
     if let Some(home) = home {
-        dirs.push(home.join(r"amd-sdk\FidelityFX\bin"));
-        dirs.push(home.join("fidelityfx"));
-        dirs.push(home.join("fsr"));
-        dirs.push(home.join("amd-sdk"));
+        push_for(&mut dirs, home);
+        dirs.push(home.join(r".vault\amd-fidelityfx"));
     }
     dirs
 }
@@ -409,7 +450,12 @@ fn library_path(library: Library) -> Result<String, String> {
             if let Some(folder) = env_folder("VICTORY_FSR_PATH", "VICTORY_FSR_PATH")
                 .or_else(|| env_folder("VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_DIR"))
             {
-                return Ok(format!(r"{}\{}", folder.trim_end_matches(['\\', '/']), DLL));
+                let trimmed = folder.trim();
+                let as_path = std::path::Path::new(trimmed);
+                if as_path.is_file() {
+                    return Ok(as_path.display().to_string());
+                }
+                return Ok(format!(r"{}\{}", trimmed.trim_end_matches(['\\', '/']), DLL));
             }
             let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
             let exe_dir = exe.parent().ok_or("the executable has no folder")?;
@@ -420,7 +466,7 @@ fn library_path(library: Library) -> Result<String, String> {
             {
                 return Ok(found.display().to_string());
             }
-            Err("VICTORY_FSR_PATH unset (and no amd-sdk\\, fsr\\, or fidelityfx\\ folder beside victory.exe or in %LOCALAPPDATA%\\victory)".to_owned())
+            Err("VICTORY_FSR_PATH unset (and no amd-fidelityfx\\, amd-sdk\\, fsr\\, or fidelityfx\\ folder beside victory.exe or in %LOCALAPPDATA%\\victory)".to_owned())
         }
         Library::Ditto => {
             const DLL: &str = "amd_fidelityfx_dx12.dll";
@@ -446,20 +492,30 @@ fn library_path(library: Library) -> Result<String, String> {
 
 #[cfg(test)]
 #[test]
-fn amd_sdk_probe_order_checks_amd_sdk_fsr_fidelityfx_and_parent() {
+fn amd_sdk_probe_order_checks_amd_fidelityfx_amd_sdk_fsr_fidelityfx_and_home() {
     let exe_dir = std::path::Path::new(r"C:\Game\bin");
+    let home = std::path::Path::new(r"C:\Users\Player\AppData\Local\victory");
     assert_eq!(
         amd_sdk_candidates(exe_dir),
         vec![
+            exe_dir.join("amd-fidelityfx"),
+            exe_dir.join(r"amd-fidelityfx\bin"),
             exe_dir.join(r"amd-sdk\FidelityFX\bin"),
             exe_dir.join("amd-sdk"),
             exe_dir.join("fsr"),
             exe_dir.join("fidelityfx"),
+            std::path::PathBuf::from(r"C:\Game\amd-fidelityfx"),
+            std::path::PathBuf::from(r"C:\Game\amd-fidelityfx\bin"),
             std::path::PathBuf::from(r"C:\Game\amd-sdk\FidelityFX\bin"),
             std::path::PathBuf::from(r"C:\Game\amd-sdk"),
             std::path::PathBuf::from(r"C:\Game\fsr"),
             std::path::PathBuf::from(r"C:\Game\fidelityfx"),
         ]
+    );
+    let with_home = amd_sdk_candidates_with_home(exe_dir, Some(home));
+    assert!(
+        with_home.contains(&home.join("amd-fidelityfx")),
+        "must discover `victory get-fsr` destination %LOCALAPPDATA%\\victory\\amd-fidelityfx"
     );
 }
 

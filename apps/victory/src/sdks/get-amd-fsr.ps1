@@ -14,11 +14,13 @@ $ProgressPreference = 'SilentlyContinue'
 $bin = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'amd-sdk\FidelityFX\bin' }
 $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$Tag/Kits/FidelityFX"
 # What the game loads, and the SHA-256 of the copies tested (FidelityFX SDK v2.4.0).
+# Effect libraries are fetched and verified BEFORE `amd_fidelityfx_loader_dx12.dll`
+# so the loader DLL only lands on disk once all effect DLLs are ready to load.
 $files = [ordered]@{
-    'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
     # AMD's PC upscaler (VICTORY_PC_FSR): FSR 4 where the card has it, else FSR 3.1.
     'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
+    'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
 }
 
 function Get-File([string]$Url, [string]$To) {

@@ -174,6 +174,14 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    if which == FSR {
+        crate::ffx::request_auto_fetch_if_missing();
+    }
+}
+
+/// Whether the settings or environment explicitly asked for AMD FSR upscaling.
+pub fn fsr_asked() -> bool {
+    ASKED_UPSCALER.load(Relaxed) == FSR
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for

@@ -299,6 +299,9 @@ fn run_title(
     title_args: Vec<String>,
 ) -> Result<()> {
     let exe = std::path::absolute(&exe).unwrap_or(exe);
+    if execute {
+        agility::ensure_for_play();
+    }
     // First thing on the execute path, before anything that can load a
     // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
     // pulls in a `winmm.dll` proxy beside `victory.exe` as its own
