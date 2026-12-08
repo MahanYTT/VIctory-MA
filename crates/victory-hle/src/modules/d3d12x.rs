@@ -22,12 +22,32 @@ extern "system" fn create_device(
     device::create(adapter, parameters, iid, out)
 }
 
+fn format_host_gpu_failure(what: &str, shader_heap: Option<Option<u32>>) -> String {
+    let mut msg = format!("VIctory-MA: host GPU failure: {what}");
+    let is_device_removal = what.contains("0x887A0005")
+        || what.contains("0x887A0006")
+        || what.contains("0x887a0005")
+        || what.contains("0x887a0006")
+        || what.contains("device removed");
+    if is_device_removal
+        && let Some(heap_mb) = shader_heap
+        && heap_mb.is_none_or(|mb| mb < 1024)
+    {
+        let cur = heap_mb.unwrap_or(512);
+        msg.push_str(&format!(
+            "\n  hint: NVIDIA shader heap is at {cur} MiB (driver default 512 MiB overflows around 80k+ pipelines and causes 0x887A0005 / 0x887A0006 device removals); run `victory.exe nv-profile --mb 2048` in an Administrator PowerShell/Terminal (or choose 2048 MiB in F10 / F1) and restart."
+        ));
+    }
+    msg
+}
+
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
-    victory_loader::log_crash(&format!("VIctory-MA: host GPU failure: {what}"));
+    let report = format_host_gpu_failure(what, crate::settings::shader_heap());
+    victory_loader::log_crash(&report);
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -102,3 +122,34 @@ pub(crate) fn module() -> HleModule {
 pub use victory_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::format_host_gpu_failure;
+
+    #[test]
+    fn device_removal_with_default_nvidia_shader_heap_appends_nvprofile_hint() {
+        let out = format_host_gpu_failure(
+            "host GPU device removed after 1 submissions sent ahead of 34 lists (0x887A0005)",
+            Some(None),
+        );
+        assert!(out.starts_with("VIctory-MA: host GPU failure:"));
+        assert!(out.contains("NVIDIA shader heap is at 512 MiB"));
+        assert!(out.contains("victory.exe nv-profile --mb 2048"));
+    }
+
+    #[test]
+    fn device_removal_with_2048_shader_heap_or_non_nvidia_omits_nvprofile_hint() {
+        let configured = format_host_gpu_failure(
+            "host GPU device removed (0x887A0005)",
+            Some(Some(2048)),
+        );
+        assert!(!configured.contains("nv-profile"));
+
+        let non_nvidia = format_host_gpu_failure(
+            "host GPU device removed (0x887A0005)",
+            None,
+        );
+        assert!(!non_nvidia.contains("nv-profile"));
+    }
+}

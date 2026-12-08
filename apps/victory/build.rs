@@ -10,7 +10,7 @@ fn main() {
     let build = std::env::var("VICTORY_BUILD_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "v2026.12.08-ma.1".to_owned());
+        .unwrap_or_else(|| "v2026.12.08-ma.2".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

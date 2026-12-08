@@ -41,6 +41,10 @@ pub fn run(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    if hash.starts_with(RETAIL_BUILD_HASH_PREFIX) {
+        let skip_file_check = std::env::var("VICTORY_SKIP_FILE_CHECK").ok();
+        check_required_package_files(title_dir, execute, skip_file_check.as_deref())?;
+    }
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -1108,5 +1112,198 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+/// First 16 hex digits of the BLAKE3 hash of the retail 1.0.2.1 executable.
+const RETAIL_BUILD_HASH_PREFIX: &str = "b99f876b74d4a77f";
+
+/// Expected byte length of `data\ttdb\graphics\ttdb_graphics.ttpf` in the retail package.
+const TTDB_GRAPHICS_EXPECTED_BYTES: u64 = 34_411_776;
+
+fn format_grouped_bytes(bytes: u64) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Verifies required retail game package files before loading or compiling shaders.
+pub(crate) fn check_required_package_files(
+    title_dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> anyhow::Result<()> {
+    check_required_package_files_with_size(
+        title_dir,
+        TTDB_GRAPHICS_EXPECTED_BYTES,
+        execute,
+        skip,
+    )
+}
+
+fn check_required_package_files_with_size(
+    title_dir: &Path,
+    expected_bytes: u64,
+    execute: bool,
+    skip: Option<&str>,
+) -> anyhow::Result<()> {
+    let ttdb_graphics = title_dir
+        .join("data")
+        .join("ttdb")
+        .join("graphics")
+        .join("ttdb_graphics.ttpf");
+    let expected_display = format_grouped_bytes(expected_bytes);
+    let actual_bytes = std::fs::metadata(&ttdb_graphics)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if actual_bytes == 0 {
+        let message = format!(
+            "{} is missing (expected {expected_display} bytes): incomplete game folder (without data\\ttdb\\graphics\\ttdb_graphics.ttpf, the game crashes right after the title screen at +0x3e42541). Restore that file from your complete game package",
+            ttdb_graphics.display()
+        );
+        tracing::error!("{message}");
+        if execute && skip.map(str::trim) != Some("1") {
+            anyhow::bail!("{message} (set VICTORY_SKIP_FILE_CHECK=1 to start anyway)");
+        }
+        return Ok(());
+    }
+    if actual_bytes != expected_bytes {
+        tracing::warn!(
+            "{} has unexpected size: {} bytes (expected {expected_display} bytes)",
+            ttdb_graphics.display(),
+            format_grouped_bytes(actual_bytes)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod package_file_check_tests {
+    use super::{
+        TTDB_GRAPHICS_EXPECTED_BYTES, check_required_package_files,
+        check_required_package_files_with_size, format_grouped_bytes,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempTitleDir(PathBuf);
+
+    impl TempTitleDir {
+        fn new(tag: &str) -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "victory-package-check-{}-{tag}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temporary title directory");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn ttdb_graphics_path(&self) -> PathBuf {
+            self.0
+                .join("data")
+                .join("ttdb")
+                .join("graphics")
+                .join("ttdb_graphics.ttpf")
+        }
+    }
+
+    impl Drop for TempTitleDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn missing_ttdb_graphics_bails_when_executing_without_skip() {
+        let dir = TempTitleDir::new("missing-bail");
+        let err = check_required_package_files(dir.path(), true, None)
+            .expect_err("missing ttdb_graphics.ttpf must abort execution");
+        let msg = format!("{err:#}");
+        let expected_path = dir.ttdb_graphics_path();
+        assert!(
+            msg.contains(&format!(
+                "{} is missing (expected 34,411,776 bytes): incomplete game folder (without data\\ttdb\\graphics\\ttdb_graphics.ttpf, the game crashes right after the title screen at +0x3e42541). Restore that file from your complete game package",
+                expected_path.display()
+            )),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.ends_with("(set VICTORY_SKIP_FILE_CHECK=1 to start anyway)"),
+            "missing skip hint in error: {msg}"
+        );
+
+        assert!(check_required_package_files(dir.path(), true, Some("0")).is_err());
+        assert!(check_required_package_files(dir.path(), true, Some("")).is_err());
+    }
+
+    #[test]
+    fn zero_byte_ttdb_graphics_bails_when_executing_without_skip() {
+        let dir = TempTitleDir::new("zero-byte");
+        let ttdb = dir.ttdb_graphics_path();
+        std::fs::create_dir_all(ttdb.parent().expect("graphics parent")).expect("create dirs");
+        std::fs::write(&ttdb, b"").expect("write empty ttdb_graphics.ttpf");
+
+        let err = check_required_package_files(dir.path(), true, None)
+            .expect_err("0-byte ttdb_graphics.ttpf must be treated as missing");
+        assert!(format!("{err:#}").contains("+0x3e42541"));
+    }
+
+    #[test]
+    fn missing_ttdb_graphics_succeeds_when_not_executing_or_skipped() {
+        let dir = TempTitleDir::new("skip-or-dry-run");
+        check_required_package_files(dir.path(), false, None)
+            .expect("dry-run without --execute must not bail");
+        check_required_package_files(dir.path(), true, Some("1"))
+            .expect("VICTORY_SKIP_FILE_CHECK=1 must allow startup");
+        check_required_package_files(dir.path(), true, Some(" 1 \r\n"))
+            .expect("trimmed VICTORY_SKIP_FILE_CHECK=1 must allow startup");
+    }
+
+    #[test]
+    fn nonzero_other_size_warns_and_succeeds() {
+        let dir = TempTitleDir::new("other-size");
+        let ttdb = dir.ttdb_graphics_path();
+        std::fs::create_dir_all(ttdb.parent().expect("graphics parent")).expect("create dirs");
+        std::fs::write(&ttdb, [0xAB; 128]).expect("write non-zero mismatched file");
+
+        check_required_package_files(dir.path(), true, None)
+            .expect("non-zero mismatched size must only warn and not block startup");
+    }
+
+    #[test]
+    fn exact_expected_size_succeeds() {
+        let dir = TempTitleDir::new("exact-size");
+        let ttdb = dir.ttdb_graphics_path();
+        std::fs::create_dir_all(ttdb.parent().expect("graphics parent")).expect("create dirs");
+
+        std::fs::write(&ttdb, [0xCD; 64]).expect("write 64-byte test package");
+        check_required_package_files_with_size(dir.path(), 64, true, None)
+            .expect("exact parameterized size must succeed");
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ttdb)
+            .expect("open ttdb_graphics.ttpf for set_len");
+        file.set_len(TTDB_GRAPHICS_EXPECTED_BYTES)
+            .expect("set_len to retail byte count");
+        drop(file);
+        check_required_package_files(dir.path(), true, None)
+            .expect("exact 34,411,776-byte file must succeed");
+        assert_eq!(format_grouped_bytes(TTDB_GRAPHICS_EXPECTED_BYTES), "34,411,776");
     }
 }

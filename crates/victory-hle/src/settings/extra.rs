@@ -532,8 +532,23 @@ static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 pub fn shader_heap_is(read: Option<Option<u32>>) {
     if let Some(line) = heap_line(read) {
         println!("nvidia         {line}");
+        match read {
+            Some(Some(mb)) if mb >= 1024 => tracing::info!(shader_heap_mb = mb, "nvidia {line}"),
+            Some(other) => tracing::warn!(
+                shader_heap_mb = other.unwrap_or(512),
+                recommended_mb = 2048,
+                "nvidia {line} (below 1024 MiB can overflow around 80k+ pipelines and trigger 0x887A0005 device removals; run `victory.exe nv-profile --mb 2048` as Administrator or set 2048 MiB in F10 / F1)"
+            ),
+            None => {}
+        }
     }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// Returns the startup-recorded NVIDIA shader heap size (`None` if non-NVIDIA,
+/// `Some(None)` for driver default 512 MiB, `Some(Some(mb))` when configured).
+pub fn shader_heap() -> Option<Option<u32>> {
+    heap()
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,

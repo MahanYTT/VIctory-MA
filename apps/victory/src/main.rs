@@ -311,6 +311,11 @@ fn run_title(
     let host = execute.then(host_name::apply);
     #[cfg(windows)]
     let heap = nvprofile::query_heap_mb(&own);
+    #[cfg(windows)]
+    if execute && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
+        let names = nvprofile::exe_names(Some(&own), &[]);
+        let _ = nvprofile::try_auto_install_if_elevated(2048, &names);
+    }
     #[cfg(not(windows))]
     let heap = None;
     victory_hle::settings::shader_heap_is(heap);

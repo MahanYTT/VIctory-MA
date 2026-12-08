@@ -1603,7 +1603,9 @@ mod tests {
         assert_eq!(files.len(), 86);
         assert_eq!(files.values().filter(|f| f.wide.is_some()).count(), 86);
         assert_eq!(files.values().filter(|f| !f.views.is_empty()).count(), 64);
-        assert_eq!(files.values().filter(|f| f.interface.is_some()).count(), 5);
+        assert_eq!(files.values().filter(|f| f.interface.is_some()).count(), 7);
+        assert!(files.get(&("6871d6e4b3ac9a10".to_owned(), "compute")).and_then(|f| f.interface.as_ref()).is_some());
+        assert!(files.get(&("926c46bab3b86bd6".to_owned(), "compute")).and_then(|f| f.interface.as_ref()).is_some());
         assert!(
             files
                 .get(&("191ecaed66eea3b1".to_owned(), "compute"))

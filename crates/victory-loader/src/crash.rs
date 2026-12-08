@@ -578,11 +578,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
+    let (location, image_offset) = match module_name_and_offset(at) {
+        Some((name, offset)) => {
+            let retail_offset = retail_image_offset_from_module(&name, offset);
+            (format!("{name}+{offset:#x}"), retail_offset)
+        }
+        None => (format!("{at:#x}"), None),
+    };
     line(format!(
-        "VIctory-MA: {what} {:#010x} at {}{detail}",
+        "VIctory-MA: {what} {:#010x} at {location}{detail}",
         code as u32,
-        locate(at)
     ));
+    if let Some(hint) = known_crash_hint(code as u32, image_offset) {
+        line(format!("  {hint}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -846,12 +855,38 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     }
 }
 
+/// Suffix of the prepared module file name for the retail 1.0.2.1 executable.
+const RETAIL_IMAGE_SUFFIX: &str = "-image-b99f876b74d4a77f.dll";
+
+fn retail_image_offset_from_module(name: &str, offset: usize) -> Option<usize> {
+    name.get(name.len().checked_sub(RETAIL_IMAGE_SUFFIX.len())?..)
+        .filter(|tail| tail.eq_ignore_ascii_case(RETAIL_IMAGE_SUFFIX))
+        .map(|_| offset)
+}
+
+/// Human-readable diagnosis for known crash offsets in the retail 1.0.2.1 executable.
+pub(crate) fn known_crash_hint(code: u32, image_offset: Option<usize>) -> Option<&'static str> {
+    match (code, image_offset) {
+        (0x8000_0003, Some(0x3e4_2541)) => Some(
+            "hint: +0x3e42541 means data\\ttdb\\graphics\\ttdb_graphics.ttpf (34,411,776 bytes) is missing or incomplete in your game folder",
+        ),
+        (0x8000_0003, Some(0x247_af2d)) => {
+            Some("hint: +0x247af2d is a UI resolution pool assertion at System Init")
+        }
+        _ => None,
+    }
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
 fn module_of(address: usize) -> Option<String> {
+    module_name_and_offset(address).map(|(name, offset)| format!("{name}+{offset:#x}"))
+}
+
+fn module_name_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -869,7 +904,7 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), address - module as usize))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1072,5 +1107,55 @@ mod clwb_loop_tests {
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
         assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
         assert_eq!(ctx.0.Rax, 0);
+    }
+}
+
+#[cfg(test)]
+mod crash_hint_tests {
+    use super::{known_crash_hint, retail_image_offset_from_module};
+
+    #[test]
+    fn known_crash_hint_explains_missing_ttdb_graphics_offset() {
+        assert_eq!(
+            known_crash_hint(0x8000_0003, Some(0x3e4_2541)),
+            Some(
+                "hint: +0x3e42541 means data\\ttdb\\graphics\\ttdb_graphics.ttpf (34,411,776 bytes) is missing or incomplete in your game folder"
+            )
+        );
+    }
+
+    #[test]
+    fn known_crash_hint_explains_ui_resolution_pool_offset() {
+        assert_eq!(
+            known_crash_hint(0x8000_0003, Some(0x247_af2d)),
+            Some("hint: +0x247af2d is a UI resolution pool assertion at System Init")
+        );
+    }
+
+    #[test]
+    fn known_crash_hint_returns_none_for_unknown_offsets_and_codes() {
+        assert_eq!(known_crash_hint(0x8000_0003, None), None);
+        assert_eq!(known_crash_hint(0x8000_0003, Some(0)), None);
+        assert_eq!(known_crash_hint(0x8000_0003, Some(0x123_4567)), None);
+        assert_eq!(known_crash_hint(0xC000_0005, Some(0x3e4_2541)), None);
+        assert_eq!(known_crash_hint(0xC000_0005, Some(0x247_af2d)), None);
+    }
+
+    #[test]
+    fn retail_image_offset_matches_retail_title_module_only() {
+        assert_eq!(
+            retail_image_offset_from_module("victory-image-b99f876b74d4a77f.dll", 0x3e4_2541),
+            Some(0x3e4_2541)
+        );
+        assert_eq!(
+            retail_image_offset_from_module("VICTORY-IMAGE-B99F876B74D4A77F.DLL", 0x247_af2d),
+            Some(0x247_af2d)
+        );
+        assert_eq!(
+            retail_image_offset_from_module("victory-image-0123456789abcdef.dll", 0x3e4_2541),
+            None
+        );
+        assert_eq!(retail_image_offset_from_module("ntdll.dll", 0x3e4_2541), None);
+        assert_eq!(retail_image_offset_from_module("", 0x3e4_2541), None);
     }
 }

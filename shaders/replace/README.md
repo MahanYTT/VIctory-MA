@@ -207,6 +207,13 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+- Forced opaque: the 25 closest-hit / bounce / distant-shadow programs listed in
+  `apps/victory/tests/opaque_ray_queries.rs` trace every non-culled ray with `RAY_FLAG_FORCE_OPAQUE` in the
+  query's template flags and through `force_opaque(flags)` for `TraceRayInline`, which clears
+  `RAY_FLAG_FORCE_NON_OPAQUE` so the combined flags stay valid (the two existing `RAY_FLAG_CULL_NON_OPAQUE`
+  contact queries with empty `Proceed()` bodies keep `0x84`, as DXR forbids combining `FORCE_OPAQUE` with
+  `CULL_NON_OPAQUE`). Their non-opaque candidate walks hung NVIDIA GPUs (`0x887A0005` / `0x887A0006`);
+  opaque, the hardware walk gives back no triangle candidate and the candidate loop does not run.
 
 ### The hit triangle's positions
 

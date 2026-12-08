@@ -252,7 +252,6 @@ impl Drop for TeeWriter {
 
 pub fn init() {
     let filter = std::env::var("VICTORY_LOG")
-        .or_else(|_| std::env::var("VICTORY_LOG"))
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(normalize_filter(&v)).ok())

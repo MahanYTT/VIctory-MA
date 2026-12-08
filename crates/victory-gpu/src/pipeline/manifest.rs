@@ -612,7 +612,7 @@ mod tests {
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"Victory_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victory_Pipeline_Blobs"]);
     }
 
     #[test]

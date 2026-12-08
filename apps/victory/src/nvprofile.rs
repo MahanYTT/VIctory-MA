@@ -368,6 +368,125 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+/// Checks whether the current process token is already elevated (Administrator)
+/// without triggering any UAC prompt.
+fn is_elevated() -> bool {
+    type RawHandle = isize;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: i32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> RawHandle;
+        fn CloseHandle(handle: RawHandle) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: RawHandle, desired_access: u32, token: *mut RawHandle) -> i32;
+        fn GetTokenInformation(
+            token: RawHandle,
+            info_class: i32,
+            info: *mut c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+
+    let mut token: RawHandle = 0;
+    // SAFETY: queries our own process token with read-only `TOKEN_QUERY`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token == 0
+    {
+        return false;
+    }
+    let mut elevation = TokenElevation {
+        token_is_elevated: 0,
+    };
+    let mut returned: u32 = 0;
+    // SAFETY: `elevation` has exact `size_of::<TokenElevation>()` capacity; token is closed below.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&raw mut elevation).cast(),
+            size_of::<TokenElevation>() as u32,
+            &raw mut returned,
+        )
+    };
+    // SAFETY: `OpenProcessToken` succeeded above.
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && elevation.token_is_elevated != 0
+}
+
+/// Opportunistically configures NVIDIA's shader heap (`0x001ABC0F`) to `mb` MiB
+/// for future launches when the current process is already running as Administrator
+/// and the active profile is still below 1024 MiB (`VICTORY_NO_AUTO_NVPROFILE=1` disables this).
+pub fn try_auto_install_if_elevated(mb: u32, exes: &[String]) -> Option<u32> {
+    if !SIZES_MB.contains(&mb) {
+        return None;
+    }
+    if std::env::var("VICTORY_NO_AUTO_NVPROFILE").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    if !is_elevated() {
+        return None;
+    }
+    let bytes = bytes_of(mb);
+    let drs = Drs::open().ok()?;
+    let mut ours: Option<Handle> = None;
+    let mut changed = false;
+    for exe in exes {
+        match drs.profile_of(exe).ok()? {
+            Some((handle, name)) => {
+                let current_mb = drs.heap(handle).ok()?.map(|b| b >> 20);
+                if current_mb.is_none_or(|cur| cur < 1024) {
+                    drs.set_heap(handle, bytes).ok()?;
+                    tracing::info!(
+                        exe = %exe,
+                        profile = %name,
+                        shader_heap_mb = mb,
+                        "nvidia shader heap: updated existing profile for next launch"
+                    );
+                    changed = true;
+                }
+            }
+            None => {
+                let target = match ours {
+                    Some(h) => h,
+                    None => {
+                        let h = match drs.find_profile(PROFILE).ok()? {
+                            Some(existing) => existing,
+                            None => drs.create_profile(PROFILE).ok()?,
+                        };
+                        drs.set_heap(h, bytes).ok()?;
+                        ours = Some(h);
+                        h
+                    }
+                };
+                drs.add_app(target, exe).ok()?;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    drs.save().ok()?;
+    tracing::info!(
+        shader_heap_mb = mb,
+        exes = ?exes,
+        "nvidia shader heap: automatically configured to {mb} MiB via elevated session (takes effect on next launch)"
+    );
+    Some(mb)
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
