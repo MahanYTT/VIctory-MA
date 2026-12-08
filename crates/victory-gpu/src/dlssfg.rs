@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -187,8 +187,15 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x; an
-/// earlier `Generator::Fsr` miss is re-probed once `amd-fidelityfx\` lands.)
+/// earlier `Generator::Fsr` or `Generator::Dlss` miss is re-probed once the
+/// runtime DLL lands on disk.)
 static OFFERED: [Mutex<Option<Result<u32, String>>>; 4] = [const { Mutex::new(None) }; 4];
+
+/// True once `available_dlss()` has already probed with a non-empty
+/// `nvngx_dlssg.dll` on disk, avoiding repeated NGX re-probes on GPUs/systems
+/// where FG is genuinely unsupported while still allowing a live re-probe when
+/// auto-fetch downloads `nvngx_dlssg.dll` mid-run.
+static DLSS_PROBED_WITH_FG_MODEL: AtomicBool = AtomicBool::new(false);
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -205,6 +212,16 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Invalidates and re-probes cached DLSS frame-generation capabilities after a
+/// live toggle of the built-in Ada MFG Unlocker (`crate::mfg::set_enabled`).
+pub(crate) fn invalidate_dlss_offered() {
+    let mut slot = OFFERED[Generator::Dlss.index()].lock().unwrap_or_else(|e| e.into_inner());
+    DLSS_PROBED_WITH_FG_MODEL.store(false, Release);
+    if slot.is_some() {
+        *slot = Some(available_dlss());
+    }
+}
+
 fn raw_offered(generator: Generator) -> Option<Result<u32, String>> {
     let mut slot = OFFERED[generator.index()].lock().unwrap_or_else(|e| e.into_inner());
     if matches!(slot.as_ref(), Some(Err(_)))
@@ -212,6 +229,16 @@ fn raw_offered(generator: Generator) -> Option<Result<u32, String>> {
         && crate::ffx::amd_runtime_present()
     {
         let refreshed = available_fsr();
+        *slot = Some(refreshed);
+    } else if matches!(slot.as_ref(), Some(Err(_)))
+        && generator == Generator::Dlss
+        && !DLSS_PROBED_WITH_FG_MODEL.load(Acquire)
+        && crate::dlss::nvidia_models_present().1
+    {
+        if crate::dlss::ngx().is_none() {
+            let _ = crate::dlss::prepare();
+        }
+        let refreshed = available_dlss();
         *slot = Some(refreshed);
     }
     slot.clone()
@@ -236,14 +263,14 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate (or when Streamline DLSS-G is live), else FSR where it can.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+        _ if !crate::slfg::live() && !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
@@ -279,9 +306,21 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     let mapped = which.filter(|n| (1..=4).contains(n)).unwrap_or(0);
     ASKED_GENERATOR.store(mapped, Relaxed);
-    if mapped == 2 {
+    if mapped == 1 {
+        crate::dlss::request_auto_fetch_if_missing();
+    } else if mapped == 2 {
         crate::ffx::request_auto_fetch_if_missing();
     }
+}
+
+/// Whether the settings or environment explicitly asked for NVIDIA DLSS frame generation.
+pub fn dlss_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 1
+}
+
+/// Whether NVIDIA DLSS is the currently chosen frame generator (explicitly or as default).
+pub fn dlss_chosen() -> bool {
+    chosen() == Generator::Dlss
 }
 
 /// Whether the settings or environment explicitly asked for AMD FSR frame generation.
@@ -296,7 +335,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
-    if let Some(said) = crate::slfg::status() {
+    if (crate::slfg::live() || chosen() == Generator::Dlss)
+        && let Some(said) = crate::slfg::status()
+    {
         return said;
     }
     let (generator, most) = match offered() {
@@ -322,6 +363,12 @@ pub fn status() -> String {
     if asked > most {
         said.push(' ');
         said.push_str(&victory_core::i18n::format("status.fg_most", &[&(most + 1)]));
+    }
+    if generator == Generator::Dlss
+        && let Some(hint) = crate::slfg::ada_mfg_hint(asked, most, crate::mfg::arch(), crate::mfg::enabled())
+    {
+        said.push(' ');
+        said.push_str(hint);
     }
     if generator == Generator::Dlss
         && let Some(note) = crate::mfg::status_note()
@@ -451,10 +498,69 @@ pub fn prepare() -> Vec<String> {
     lines
 }
 
+/// Diagnostic message when `FrameGeneration.Available != Some(1)`.
+fn dlss_fg_unavailable_message(
+    available: Option<i32>,
+    init_result: Option<i32>,
+    hags_disabled: bool,
+    on_wine: bool,
+    fg_model_present: bool,
+    external_mfg_loaded: bool,
+    folders: &[std::path::PathBuf],
+) -> String {
+    if hags_disabled {
+        return format!(
+            "Windows Hardware-Accelerated GPU Scheduling (HAGS) is turned off \
+             (HwSchMode registry value); enable it in Windows Settings -> System -> Display -> Graphics \
+             and restart Windows (FrameGeneration.Available {available:?}, FeatureInitResult {})",
+            init_result_text(init_result),
+        );
+    }
+    if !on_wine
+        && fg_model_present
+        && matches!(init_result.map(|v| v as u32), Some(0xBAD0_0001 | 0xBAD0_0002))
+    {
+        let proxy_note = if external_mfg_loaded {
+            " and check the loaded external winmm.dll proxy (external proxies require the Streamline FG backend)"
+        } else {
+            " (and any external winmm.dll proxy if loaded)"
+        };
+        return format!(
+            "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult {}); \
+             nvngx_dlssg.dll is present — check Windows Hardware-Accelerated GPU Scheduling (HAGS) in \
+             Windows Settings -> System -> Display -> Graphics{proxy_note}",
+            init_result_text(init_result),
+        );
+    }
+    let searched = if folders.is_empty() {
+        models_place(false).to_owned()
+    } else {
+        folders
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult \
+         {}; the model nvngx_dlssg.dll is looked for in {searched})",
+        init_result_text(init_result),
+    )
+}
+
 /// The most frames NGX's feature generates to one of the title's, or why
 /// it is not there.
 fn available_dlss() -> Result<u32, String> {
-    let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
+    let fg_model_present = crate::dlss::nvidia_models_present().1;
+    let ngx = match crate::dlss::ngx() {
+        Some(ngx) => ngx,
+        None => {
+            if fg_model_present {
+                DLSS_PROBED_WITH_FG_MODEL.store(true, Release);
+            }
+            return Err("NGX is not ready (DLSS's line says why)".to_owned());
+        }
+    };
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
@@ -462,6 +568,9 @@ fn available_dlss() -> Result<u32, String> {
     let mut caps = std::ptr::null_mut();
     // SAFETY: the core's export; it writes the map's pointer.
     let result = unsafe { (ngx.capability)(&mut caps) };
+    if fg_model_present {
+        DLSS_PROBED_WITH_FG_MODEL.store(true, Release);
+    }
     if !succeeded(result) || caps.is_null() {
         return Err(format!(
             "NGX gave no capability parameters ({})",
@@ -479,15 +588,19 @@ fn available_dlss() -> Result<u32, String> {
     if old_driver.is_some_and(|v| v != 0) {
         return Err(format!("frame generation needs a newer driver (at least {:?}.{:?})", driver.0, driver.1));
     }
+    let folders = crate::dlss::model_folders();
     if available != Some(1) {
-        return Err(format!(
-            "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult \
-             {}; the model nvngx_dlssg.dll is looked for in {})",
-            init_result_text(init_result),
-            models_place(crate::dlss::model_folder().is_some())
+        return Err(dlss_fg_unavailable_message(
+            available,
+            init_result,
+            crate::tdr::hags_disabled(),
+            crate::host::on_wine(),
+            fg_model_present,
+            crate::mfg::external_loaded(),
+            &folders,
         ));
     }
-    if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
+    if let Some(note) = count_note(most, !folders.is_empty(), dlssg_version) {
         tracing::info!("{note}");
     }
     crate::mfg::try_unlock_loaded_providers();
@@ -496,7 +609,7 @@ fn available_dlss() -> Result<u32, String> {
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
 /// `folder_named` is whether `VICTORY_DLSS_PATH` names a model folder
-/// (`crate::dlss::model_folder`); without one NGX has the program's own.
+/// (`crate::dlss::model_folders`); without one NGX has the program's own.
 fn models_place(folder_named: bool) -> &'static str {
     let named = folder_named;
     if named {
@@ -589,8 +702,9 @@ fn dlssg_version() -> String {
         file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
     };
     let in_folder = || {
-        let folder = crate::dlss::model_folder()?;
-        file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
+        crate::dlss::model_folders()
+            .into_iter()
+            .find_map(|folder| file_version(&std::fs::read(folder.join(FILE)).ok()?))
     };
     let loaded = loaded();
     let in_folder = if loaded.is_none() { in_folder() } else { None };
@@ -922,7 +1036,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0 && dlss_chosen()) {
         return;
     }
     let _zone = victory_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1058,8 +1172,13 @@ struct View {
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
-    /// names.
+    /// names (including infinite far planes via the inverted-depth limit).
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::from_params(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn from_params(camera: &Camera, planes: [f32; 2], inputs_fov: f32, depth_inverted: bool) -> Option<View> {
+        const FAR_LIMIT: f64 = 1e30;
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1073,18 +1192,43 @@ impl View {
         if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
             return None;
         }
+        if camera.near.is_nan()
+            || camera.far.is_nan()
+            || planes[0].is_nan()
+            || planes[1].is_nan()
+            || !inputs_fov.is_finite()
+        {
+            return None;
+        }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let infinite_far = !far.is_finite() || far >= FAR_LIMIT;
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if !(near.is_finite()
+            && near > 0.0
+            && near < FAR_LIMIT
+            && (infinite_far || far > near)
+            && fov.is_finite()
+            && fov > 0.01
+            && fov < 3.1
+            && aspect.is_finite()
+            && aspect > 0.1
+            && aspect < 10.0)
+        {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let most_infinite = !most.is_finite() || most >= FAR_LIMIT;
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        let far_matches = if infinite_far || most_infinite {
+            infinite_far && most_infinite
+        } else {
+            close(far, most)
+        };
+        if !(close(near, least) && far_matches && close(fov, f64::from(inputs_fov))) {
             return None;
         }
         let to_world = [
@@ -1102,15 +1246,37 @@ impl View {
         ];
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
+        // For infinite far planes (`!far.is_finite() || far >= 1e30`), take
+        // the analytical far -> +infinity limit so `to_clip` and `from_clip`
+        // remain exact inverses with finite entries.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
+        let (a, b) = match (infinite_far, depth_inverted) {
+            (false, true) => (near / (far - near), near * far / (far - near)),
+            (false, false) => (far / (near - far), near * far / (near - far)),
+            (true, true) => (0.0, near),
+            (true, false) => (-1.0, -near),
         };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite())
+            || !single(&to_clip)
+                .iter()
+                .chain(&single(&from_clip))
+                .flatten()
+                .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        Some(View {
+            to_world,
+            from_world,
+            to_clip,
+            from_clip,
+            near: near as f32,
+            far: far.min(FAR_LIMIT) as f32,
+            fov: fov as f32,
+            aspect: aspect as f32,
+        })
     }
 
     /// This camera's clip space to `other`'s.
@@ -1685,6 +1851,13 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// Render-pixel jitter passed directly to `DLSSG.JitterOffsetX`/`Y` (matching
+/// `dlss.rs` and `ForStreamline::constants`; NGX expects pixel-space offsets in
+/// `[-0.5, 0.5]`, not clip-space).
+fn dlssg_jitter_offset(jitter: [f32; 2]) -> [f32; 2] {
+    jitter
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -1695,7 +1868,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
+    let jitter = dlssg_jitter_offset(inputs.jitter);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
@@ -1718,10 +1891,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
+    // Render-pixel jitter, matching `dlss.rs` and `ForStreamline::constants`.
+    map.set_f32(c"DLSSG.JitterOffsetX", jitter[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", jitter[1]);
     map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
     map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
@@ -2426,7 +2598,7 @@ pub(crate) fn present(
                         || {
                             to_try(
                                 generator,
-                                crate::dlss::model_folder().is_some(),
+                                !crate::dlss::model_folders().is_empty(),
                                 dlssg_version,
                             )
                         },
@@ -2963,5 +3135,137 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod view_and_diagnostics_tests {
+    use super::{
+        Camera, View, ask_generator, dlss_asked, dlss_chosen, dlss_fg_unavailable_message,
+        dlssg_jitter_offset, mul,
+    };
+    use std::path::PathBuf;
+
+    fn identity_camera(near: f32, far: f32, fov_degrees: f32, aspect: f32) -> Camera {
+        Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [10.0, 20.0, 30.0, 1.0],
+            ],
+            near,
+            far,
+            fov_degrees,
+            aspect,
+        }
+    }
+
+    #[test]
+    fn view_of_supports_finite_and_infinite_far_planes_with_exact_inverse() {
+        let near = 0.25f32;
+        let fov_deg = 60.0f32;
+        let fov_rad = fov_deg.to_radians();
+        for far in [1000.0f32, 1e30f32, f32::MAX, f32::INFINITY] {
+            for inverted in [true, false] {
+                let camera = identity_camera(near, far, fov_deg, 16.0 / 9.0);
+                let planes = if inverted { [far, near] } else { [near, far] };
+                let view = View::from_params(&camera, planes, fov_rad, inverted)
+                    .expect("finite and infinite far planes must yield a valid View");
+                assert!(view.far.is_finite(), "far={far} inverted={inverted}");
+                assert!(view.to_clip.iter().chain(&view.from_clip).flatten().all(|v| v.is_finite()));
+
+                // Check depth mapping down the negative Z axis: z_ndc = -a - b / z.
+                let a = view.to_clip[2][2];
+                let b = view.to_clip[3][2];
+                let depth_at = |dist: f64| -a + b / dist;
+                let expected_near = if inverted { 1.0 } else { 0.0 };
+                assert!((depth_at(f64::from(near)) - expected_near).abs() < 1e-6);
+                let far_sample = if far.is_finite() && far < 1e30 { f64::from(far) } else { 1e12 };
+                assert!((depth_at(far_sample) - (1.0 - expected_near)).abs() < 1e-5);
+
+                // `to_clip * from_clip` must equal the identity matrix.
+                let round_trip = mul(&view.to_clip, &view.from_clip);
+                for (i, row) in round_trip.iter().enumerate() {
+                    for (j, &val) in row.iter().enumerate() {
+                        assert!(
+                            (val - f64::from(i == j)).abs() < 1e-6,
+                            "far={far} inverted={inverted} [{i}][{j}]={val}"
+                        );
+                    }
+                }
+            }
+        }
+        // Reject mismatched finite vs infinite far planes and NaNs.
+        let finite_cam = identity_camera(0.25, 500.0, fov_deg, 16.0 / 9.0);
+        assert!(View::from_params(&finite_cam, [f32::INFINITY, 0.25], fov_rad, true).is_none());
+        let nan_cam = identity_camera(0.25, f32::NAN, fov_deg, 16.0 / 9.0);
+        assert!(View::from_params(&nan_cam, [f32::INFINITY, 0.25], fov_rad, true).is_none());
+    }
+
+    #[test]
+    fn dlssg_jitter_offset_keeps_render_pixel_space() {
+        let jitter = [0.25f32, -0.375f32];
+        assert_eq!(dlssg_jitter_offset(jitter), jitter);
+    }
+
+    #[test]
+    fn dlss_fg_unavailable_message_diagnoses_hags_proxies_and_searched_folders() {
+        let folders = vec![PathBuf::from(r"C:\Game\nvidia-sdk\Streamline\bin\x64")];
+
+        let hags = dlss_fg_unavailable_message(
+            Some(0),
+            Some(0xBAD0_0001_u32 as i32),
+            true,
+            false,
+            true,
+            false,
+            &folders,
+        );
+        assert!(hags.contains("Hardware-Accelerated GPU Scheduling (HAGS)"), "{hags}");
+        assert!(hags.contains("HwSchMode"), "{hags}");
+        assert!(hags.contains("Windows Settings -> System -> Display -> Graphics"), "{hags}");
+        assert!(hags.contains("restart Windows"), "{hags}");
+
+        let suspected_hags = dlss_fg_unavailable_message(
+            Some(0),
+            Some(0xBAD0_0002_u32 as i32),
+            false,
+            false,
+            true,
+            true,
+            &folders,
+        );
+        assert!(suspected_hags.contains("HAGS"), "{suspected_hags}");
+        assert!(suspected_hags.contains("winmm.dll"), "{suspected_hags}");
+
+        let missing = dlss_fg_unavailable_message(
+            Some(0),
+            Some(0xBAD0_000B_u32 as i32),
+            false,
+            false,
+            false,
+            false,
+            &folders,
+        );
+        assert!(missing.contains(r"C:\Game\nvidia-sdk\Streamline\bin\x64"), "{missing}");
+    }
+
+    #[test]
+    fn dlss_asked_and_dlss_chosen_track_generator_selection() {
+        ask_generator(Some(1));
+        assert!(dlss_asked());
+        assert!(dlss_chosen());
+
+        ask_generator(Some(2));
+        assert!(!dlss_asked());
+        assert!(!dlss_chosen());
+
+        ask_generator(Some(3));
+        assert!(!dlss_asked());
+        assert!(!dlss_chosen());
+
+        ask_generator(None);
+        assert!(!dlss_asked());
     }
 }

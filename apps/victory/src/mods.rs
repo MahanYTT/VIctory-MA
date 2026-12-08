@@ -56,6 +56,81 @@ fn mfg_asked() -> bool {
     victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || victory_hle::mfg::enabled()
 }
 
+/// Pushes `path` into `list` if no existing entry matches it case-insensitively.
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if !list
+        .iter()
+        .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key)
+    {
+        list.push(path);
+    }
+}
+
+/// Non-system `winmm.dll` proxy detected before [`load_mfg`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WinmmBeside {
+    /// Already mapped into the process (e.g., pulled in by `nvapi64.dll`).
+    AlreadyLoaded(PathBuf),
+    /// Present on disk beside `victory.exe`, not yet mapped into the process.
+    OnDisk(PathBuf),
+}
+
+#[cfg(windows)]
+fn is_under_system_dir(path: &str, system_dir_lower: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == system_dir_lower || lower.starts_with(&format!("{system_dir_lower}\\"))
+}
+
+/// Checks whether a non-system `winmm.dll` proxy is already loaded in the
+/// process or sits beside `victory.exe`. Must run before [`load_mfg`] makes
+/// its built-in vs external unlocker decision.
+#[cfg(windows)]
+fn detect_winmm_proxy() -> Option<WinmmBeside> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    if let Some(already) = WINMM_PROXY.get() {
+        return Some(WinmmBeside::AlreadyLoaded(already.clone()));
+    }
+
+    let mut system = [0u16; 260];
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
+    if n == 0 || (n as usize) >= system.len() {
+        return None;
+    }
+    let system_dir = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
+
+    let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+    // SAFETY: NUL-terminated UTF-16 module name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if !module.is_null() {
+        let mut path = [0u16; 520];
+        // SAFETY: our own buffer and its length for a live module handle.
+        let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+        let loaded = String::from_utf16_lossy(&path[..len as usize]);
+        if !loaded.is_empty() && !is_under_system_dir(&loaded, &system_dir) {
+            let pb = PathBuf::from(&loaded);
+            let _ = WINMM_PROXY.set(pb.clone());
+            return Some(WinmmBeside::AlreadyLoaded(pb));
+        }
+        return None;
+    }
+
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
+        .filter(|p| p.is_file())?;
+    let beside_str = beside.to_string_lossy();
+    (!is_under_system_dir(&beside_str, &system_dir)).then_some(WinmmBeside::OnDisk(beside))
+}
+
+#[cfg(not(windows))]
+fn detect_winmm_proxy() -> Option<WinmmBeside> {
+    None
+}
+
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `VICTORY_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `victory.exe`.
@@ -70,32 +145,28 @@ fn mfg_candidates() -> Vec<PathBuf> {
     let mut bin_winmm = None;
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
-            dirs.push(bin_dir.join("mfg"));
+            push_unique_path(&mut dirs, bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
-                dirs.push(root.join("mfg"));
+                push_unique_path(&mut dirs, root.join("mfg"));
             }
             bin_winmm = Some(bin_dir.join("winmm.dll"));
         }
     }
     if let Ok(home) = victory_core::config::default_home() {
-        dirs.push(home.join("mfg"));
-        dirs.push(home.join("mfg-unlocker"));
+        push_unique_path(&mut dirs, home.join("mfg"));
+        push_unique_path(&mut dirs, home.join("mfg-unlocker"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("victory").join("mfg"));
-        dirs.push(local.join("victory").join("mfg-unlocker"));
-        dirs.push(local.join("victory").join("mfg"));
-        dirs.push(local.join("victory").join("mfg-unlocker"));
-        dirs.push(local.join("victory").join("mfg"));
-        // VIctory-MA's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
-        dirs.push(local.join("victory").join("mfg-unlocker"));
+        push_unique_path(&mut dirs, local.join("victory").join("mfg"));
+        push_unique_path(&mut dirs, local.join("victory").join("mfg-unlocker"));
     }
-    let mut candidates: Vec<PathBuf> = dirs
-        .into_iter()
-        .flat_map(|dir| [dir.join("winmm.dll"), dir.join("MFGUnlocker.dll")])
-        .collect();
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        push_unique_path(&mut candidates, dir.join("winmm.dll"));
+        push_unique_path(&mut candidates, dir.join("MFGUnlocker.dll"));
+    }
     if let Some(beside) = bin_winmm {
-        candidates.push(beside);
+        push_unique_path(&mut candidates, beside);
     }
     candidates
 }
@@ -180,8 +251,24 @@ fn fg_warning(missing: Missing, streamline: Option<&victory_hle::slfg::MissingFi
     lines.join("\n  ")
 }
 
-fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: victory_hle::mfg::Arch) -> bool {
-    !has_dll && !explicit_dll && arch != victory_hle::mfg::Arch::AmpereTuring
+/// On RTX 40 (`Ada`) and RTX 50 (`Blackwell`), prefer the built-in native MFG
+/// unlocker unless `VICTORY_MFG_UNLOCKER_DLL` is explicitly set or a non-system
+/// `winmm.dll` proxy sits beside `victory.exe` — never letting an installed
+/// `%LOCALAPPDATA%\victory\mfg-unlocker\MFGUnlocker.dll` hijack RTX 40/50.
+fn should_use_builtin_unlocker(
+    has_folder_dll: bool,
+    beside_winmm_proxy: bool,
+    explicit_dll: bool,
+    arch: victory_hle::mfg::Arch,
+) -> bool {
+    if explicit_dll || beside_winmm_proxy {
+        return false;
+    }
+    match arch {
+        victory_hle::mfg::Arch::Ada | victory_hle::mfg::Arch::Blackwell => true,
+        victory_hle::mfg::Arch::AmpereTuring => false,
+        victory_hle::mfg::Arch::Other => !has_folder_dll,
+    }
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
@@ -192,17 +279,30 @@ pub fn load_mfg() {
         return;
     }
     let explicit_dll = victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let beside_proxy = (!explicit_dll).then(detect_winmm_proxy).flatten();
     let searched = mfg_candidates();
-    let dll = searched.iter().find(|p| p.is_file()).cloned();
-    let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
+    let folder_dll = searched.iter().find(|p| p.is_file()).cloned();
     let arch = victory_hle::mfg::arch();
-    if should_use_builtin_unlocker(dll.is_some() || beside_proxy.is_some(), explicit_dll, arch) {
+    if should_use_builtin_unlocker(folder_dll.is_some(), beside_proxy.is_some(), explicit_dll, arch) {
         tracing::info!(
             ?arch,
             "VICTORY_MFG_UNLOCKER=1: built-in native MFG unlocker active (no external mfg\\winmm.dll needed on RTX 40/50)"
         );
         return;
     }
+    // On Ada/Blackwell without VICTORY_MFG_UNLOCKER_DLL, only a non-system
+    // `winmm.dll` proxy beside `victory.exe` opts into external loading — never
+    // `%LOCALAPPDATA%\victory\mfg-unlocker\MFGUnlocker.dll`.
+    let dll = if !explicit_dll
+        && matches!(arch, victory_hle::mfg::Arch::Ada | victory_hle::mfg::Arch::Blackwell)
+    {
+        match &beside_proxy {
+            Some(WinmmBeside::AlreadyLoaded(p) | WinmmBeside::OnDisk(p)) => Some(p.clone()),
+            None => folder_dll,
+        }
+    } else {
+        folder_dll
+    };
     let backend_named = victory_core::switch::env_os("VICTORY_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = victory_hle::slfg::find_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
@@ -210,15 +310,7 @@ pub fn load_mfg() {
     if let Some(missing) = choice.warn {
         tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
     }
-    let already_loaded_beside = beside_proxy.as_ref().is_some_and(|proxy| {
-        dll.as_ref().is_none_or(|d| {
-            d.to_string_lossy()
-                .eq_ignore_ascii_case(&proxy.to_string_lossy())
-        })
-    });
-    if already_loaded_beside
-        && let Some(proxy) = beside_proxy
-    {
+    if let Some(WinmmBeside::AlreadyLoaded(proxy)) = beside_proxy {
         victory_hle::mfg::set_external_loaded(true);
         if choice.streamline
             && let Ok(dir) = &streamline
@@ -375,21 +467,20 @@ pub fn load_mods() {
     }
     let mut dirs = Vec::new();
     if let Ok(home) = victory_core::config::default_home() {
-        dirs.push(home.join("mods"));
+        push_unique_path(&mut dirs, home.join("mods"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             if bin_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
                 && let Some(root) = bin_dir.parent()
             {
-                dirs.push(root.join("mods"));
+                push_unique_path(&mut dirs, root.join("mods"));
             }
-            dirs.push(bin_dir.join("mods"));
+            push_unique_path(&mut dirs, bin_dir.join("mods"));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("victory").join("mods"));
-        dirs.push(local.join("victory").join("mods"));
+        push_unique_path(&mut dirs, local.join("victory").join("mods"));
     }
 
     let folders: Vec<Vec<PathBuf>> = dirs
@@ -496,7 +587,7 @@ fn load_winmm(host_name: Option<&str>) {
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
     let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let is_system = is_under_system_dir(&path, &system);
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -771,22 +862,36 @@ mod fg_choice_tests {
     }
 
     #[test]
-    fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
+    fn builtin_short_circuit_respects_explicit_dll_beside_proxy_and_ampere_turing() {
         use victory_hle::mfg::Arch;
-        assert!(should_use_builtin_unlocker(false, false, Arch::Ada));
-        assert!(should_use_builtin_unlocker(false, false, Arch::Blackwell));
-        assert!(!should_use_builtin_unlocker(false, false, Arch::AmpereTuring));
-        assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
-        assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
-        assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+        // Ada/Blackwell use the built-in unlocker even when an external folder DLL
+        // (e.g. `%LOCALAPPDATA%\victory\mfg-unlocker\MFGUnlocker.dll`) is installed.
+        assert!(should_use_builtin_unlocker(false, false, false, Arch::Ada));
+        assert!(should_use_builtin_unlocker(true, false, false, Arch::Ada));
+        assert!(should_use_builtin_unlocker(false, false, false, Arch::Blackwell));
+        assert!(should_use_builtin_unlocker(true, false, false, Arch::Blackwell));
+        // Explicit VICTORY_MFG_UNLOCKER_DLL or a non-system winmm.dll beside victory.exe
+        // opts out of the built-in unlocker on Ada/Blackwell.
+        assert!(!should_use_builtin_unlocker(false, false, true, Arch::Ada));
+        assert!(!should_use_builtin_unlocker(false, true, false, Arch::Ada));
+        assert!(!should_use_builtin_unlocker(false, false, true, Arch::Blackwell));
+        assert!(!should_use_builtin_unlocker(false, true, false, Arch::Blackwell));
+        // Ampere/Turing always require the external unlocker path.
+        assert!(!should_use_builtin_unlocker(false, false, false, Arch::AmpereTuring));
+        assert!(!should_use_builtin_unlocker(true, false, false, Arch::AmpereTuring));
     }
 
     #[test]
-    fn mfg_candidates_falls_back_to_winmm_beside_exe() {
+    fn mfg_candidates_are_deduplicated_and_fall_back_to_winmm_beside_exe() {
         if victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
             return;
         }
         let cands = mfg_candidates();
+        let mut seen = HashSet::new();
+        for p in &cands {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            assert!(seen.insert(key), "duplicate mfg candidate: {}", p.display());
+        }
         if let Ok(exe) = std::env::current_exe()
             && let Some(bin_dir) = exe.parent()
         {

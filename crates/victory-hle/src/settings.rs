@@ -452,7 +452,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap, shader_heap_is};
+pub use extra::{set_by_cli, set_by_menu, shader_heap, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -636,6 +636,39 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Computes an option's locked environment override (`None` when the variable
+/// came from `menu_style.ini` or launcher CLI flags so the F10 row stays unlocked).
+fn initial_env(def: &Setting) -> Option<(String, f64)> {
+    if def.env.is_some_and(extra::is_set_by_menu) {
+        None
+    } else {
+        env(def)
+    }
+}
+
+/// Applies startup overrides populated by launcher CLI flags (unconditionally
+/// overriding stale `settings.ini` values, including `"default"` resetting to
+/// `None`) or by `menu_style.ini` (only when `settings.ini` left the option unset).
+fn apply_env_override(def: &Setting, wanted: &mut Pick, env_override: &Option<(String, f64)>) {
+    if env_override.is_some() {
+        return;
+    }
+    let Some(var) = def.env else { return };
+    if extra::is_set_by_cli(var) {
+        if let Some(text) = victory_core::switch::env(var)
+            && let Some(pick) = parse(def, text.trim())
+        {
+            *wanted = pick;
+        }
+    } else if wanted.is_none()
+        && extra::is_set_by_menu(var)
+        && let Some((env_text, _)) = env(def)
+        && let Some(pick) = parse(def, &env_text)
+    {
+        *wanted = pick;
+    }
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -681,11 +714,7 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: if def.env.is_some_and(extra::is_set_by_menu) {
-                None
-            } else {
-                env(def)
-            },
+            env: initial_env(def),
         })
         .collect();
     for line in file.strays() {
@@ -729,13 +758,7 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        if o.wanted.is_none()
-            && o.def.env.is_some_and(extra::is_set_by_menu)
-            && let Some((env_text, _)) = env(o.def)
-            && let Some(pick) = parse(o.def, &env_text)
-        {
-            o.wanted = pick;
-        }
+        apply_env_override(o.def, &mut o.wanted, &o.env);
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -1424,6 +1447,76 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn set_by_cli_overrides_stale_settings_ini_and_stays_unlocked() {
+        const CLI_GEN_VAR: &str = "VICTORY_TEST_CLI_FRAME_GENERATOR";
+        const CLI_FG_VAR: &str = "VICTORY_TEST_CLI_FRAME_GENERATION";
+        const CLI_UP_VAR: &str = "VICTORY_TEST_CLI_UPSCALER";
+        const MENU_UP_VAR: &str = "VICTORY_TEST_MENU_UPSCALER";
+
+        let def_for = |key: &str, var: &'static str| {
+            let base = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+            Setting { env: Some(var), ..*base }
+        };
+        let gen_def = def_for("frame_generator", CLI_GEN_VAR);
+        let fg_def = def_for("frame_generation", CLI_FG_VAR);
+        let up_def = def_for("upscaler", CLI_UP_VAR);
+        let menu_up_def = def_for("upscaler", MENU_UP_VAR);
+
+        super::set_by_cli(CLI_GEN_VAR);
+        super::set_by_cli(CLI_FG_VAR);
+        super::set_by_cli(CLI_UP_VAR);
+        super::set_by_menu(MENU_UP_VAR);
+
+        // 1. CLI `"default"` resets stale `frame_generator = fsr` to `None`, unlocked.
+        // SAFETY: only this test reads or writes these test-scoped variables.
+        unsafe {
+            std::env::set_var(CLI_GEN_VAR, "default");
+            std::env::set_var(CLI_FG_VAR, "3x");
+            std::env::set_var(CLI_UP_VAR, "dlss");
+            std::env::set_var(MENU_UP_VAR, "dlss");
+        }
+
+        let gen_env = super::initial_env(&gen_def);
+        assert_eq!(gen_env, None, "CLI flag must keep F10 row unlocked");
+        let mut gen_wanted = parse(&gen_def, "fsr").expect("stale fsr");
+        assert!(gen_wanted.is_some());
+        super::apply_env_override(&gen_def, &mut gen_wanted, &gen_env);
+        assert_eq!(gen_wanted, None, "CLI default must reset stale settings.ini value");
+
+        // 2. CLI `"3x"` overrides stale `frame_generation = off`, unlocked.
+        let fg_env = super::initial_env(&fg_def);
+        assert_eq!(fg_env, None, "CLI flag must keep F10 row unlocked");
+        let mut fg_wanted = parse(&fg_def, "off").expect("stale off");
+        super::apply_env_override(&fg_def, &mut fg_wanted, &fg_env);
+        assert_eq!(fg_wanted, parse(&fg_def, "3x").unwrap());
+
+        // 3. CLI `"dlss"` overrides stale `upscaler = fsr`, unlocked.
+        let up_env = super::initial_env(&up_def);
+        assert_eq!(up_env, None, "CLI flag must keep F10 row unlocked");
+        let mut up_wanted = parse(&up_def, "fsr").expect("stale fsr");
+        super::apply_env_override(&up_def, &mut up_wanted, &up_env);
+        assert_eq!(up_wanted, parse(&up_def, "dlss").unwrap());
+
+        // 4. `set_by_menu` preserves an explicit `settings.ini` value, and fills only `None`.
+        let menu_env = super::initial_env(&menu_up_def);
+        assert_eq!(menu_env, None);
+        let mut menu_set = parse(&menu_up_def, "fsr").expect("settings.ini fsr");
+        super::apply_env_override(&menu_up_def, &mut menu_set, &menu_env);
+        assert_eq!(menu_set, parse(&menu_up_def, "fsr").unwrap());
+        let mut menu_unset: Pick = None;
+        super::apply_env_override(&menu_up_def, &mut menu_unset, &menu_env);
+        assert_eq!(menu_unset, parse(&menu_up_def, "dlss").unwrap());
+
+        // SAFETY: cleanup of test-scoped variables.
+        unsafe {
+            std::env::remove_var(CLI_GEN_VAR);
+            std::env::remove_var(CLI_FG_VAR);
+            std::env::remove_var(CLI_UP_VAR);
+            std::env::remove_var(MENU_UP_VAR);
+        }
     }
 
     #[test]

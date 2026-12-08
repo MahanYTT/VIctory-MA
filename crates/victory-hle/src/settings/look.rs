@@ -1213,6 +1213,7 @@ fn view(s: &State) -> View {
                     | "wheel_invert"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "mfg_unlocker" && super::extra::mfg_unlocker_live())
             {
                 Vec::new()
             } else {

@@ -435,6 +435,16 @@ fn bvh_builder(image: &victory_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
+fn fg_env_requests_multi(val: Option<&str>) -> bool {
+    let Some(v) = val.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        v.as_str(),
+        "1" | "2" | "2x" | "3" | "3x" | "4" | "4x" | "5" | "5x" | "6" | "6x"
+    )
+}
+
 /// Unless `VICTORY_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`victory_gpu::dlss`, `victory_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
@@ -446,6 +456,14 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = victory_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        if fg_env_requests_multi(victory_core::switch::env("VICTORY_FRAME_GENERATION").as_deref()) {
+            let msg = "dlss: VICTORY_UPSCALER=off disables DLSS/FSR upscaling hooks, so Frame Generation \
+                       (VICTORY_FRAME_GENERATION) cannot run because depth and motion vectors come from \
+                       the upscaler dispatch. Use native-resolution upscaling instead \
+                       (VICTORY_UPSCALER=default or dlss with VICTORY_UPSCALER_SCALE=native).";
+            tracing::warn!("{msg}");
+            eprintln!("{msg}");
+        }
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
@@ -475,7 +493,12 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     #[cfg(windows)]
-    victory_hle::ffx::set_auto_fetch(crate::sdks::spawn_background_get_fsr);
+    if !crate::agility::on_wine()
+        && !std::env::var_os("VICTORY_NO_AUTO_FETCH").is_some_and(|v| v == "1")
+    {
+        victory_hle::dlss::set_auto_fetch(crate::sdks::spawn_background_get_dlss);
+        victory_hle::ffx::set_auto_fetch(crate::sdks::spawn_background_get_fsr);
+    }
     let mut ready = false;
     let (amd, ditto) = (victory_hle::ffx::Library::Amd, victory_hle::ffx::Library::Ditto);
     let dlss_prepared = dlss::prepare();
@@ -1283,6 +1306,17 @@ mod package_file_check_tests {
 
         check_required_package_files(dir.path(), true, None)
             .expect("non-zero mismatched size must only warn and not block startup");
+    }
+
+    #[test]
+    fn fg_env_requests_multi_distinguishes_off_from_multipliers() {
+        use super::fg_env_requests_multi;
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" OFF "), Some("default")] {
+            assert!(!fg_env_requests_multi(off), "{off:?}");
+        }
+        for on in ["1", "2", "2x", " 3X ", "4", "4x", "5x", "6", "6x"] {
+            assert!(fg_env_requests_multi(Some(on)), "{on:?}");
+        }
     }
 
     #[test]

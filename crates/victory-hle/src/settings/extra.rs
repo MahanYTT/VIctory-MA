@@ -264,6 +264,14 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
+/// Whether the built-in Ada/Blackwell MFG Unlocker can toggle live without a restart.
+pub(super) fn mfg_unlocker_live() -> bool {
+    matches!(
+        victory_gpu::mfg::arch(),
+        victory_gpu::mfg::Arch::Ada | victory_gpu::mfg::Arch::Blackwell
+    ) && !victory_gpu::mfg::external_loaded()
+}
+
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
@@ -278,6 +286,9 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
+    if o.key == "mfg_unlocker" && kept.is_none() && mfg_unlocker_live() {
+        return usize::from(victory_gpu::mfg::enabled());
+    }
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
@@ -291,17 +302,7 @@ fn default_of(o: &Start) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => {
-            let set_by_menu = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rest) = var.strip_prefix("VICTORY_") {
-                let victory = format!("VICTORY_{rest}");
-                let has_env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-                let from_menu = set_by_menu.iter().any(|&m| m == victory);
-                has_env(&victory) && !from_menu
-            } else {
-                std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !set_by_menu.contains(&var)
-            }
-        }
+        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !is_set_by_menu(var),
         None => false,
     }
 }
@@ -309,21 +310,29 @@ pub(super) fn fixed(i: usize) -> bool {
 /// The variables `victory run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-/// Notes that `var` was set from the menu's file or launcher CLI at the start.
+/// The variables `victory play` set from legacy launcher CLI flags (override stale
+/// `settings.ini` entries while leaving F10 menu rows unlocked).
+static SET_BY_CLI: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes that `var` was set from the menu's file at the start.
 pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+}
+
+/// Notes that `var` was set from launcher CLI flags at the start.
+pub fn set_by_cli(var: &'static str) {
+    SET_BY_CLI.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+}
+
+/// Whether `var` was populated at startup from launcher CLI flags.
+pub(super) fn is_set_by_cli(var: &str) -> bool {
+    SET_BY_CLI.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
 }
 
 /// Whether `var` was populated at startup from `menu_style.ini` or launcher CLI flags
 /// rather than an external user-exported environment override.
 pub(super) fn is_set_by_menu(var: &str) -> bool {
-    let set_by_menu = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rest) = var.strip_prefix("VICTORY_") {
-        let victory = format!("VICTORY_{rest}");
-        set_by_menu.iter().any(|&m| m == victory)
-    } else {
-        set_by_menu.contains(&var)
-    }
+    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var) || is_set_by_cli(var)
 }
 
 /// A start option set to its value `to` and kept.
@@ -380,6 +389,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "mfg_unlocker" && mfg_unlocker_live() {
+        victory_gpu::mfg::set_enabled(value == "1");
+        println!("settings       menu: mfg_unlocker -> {} (live)", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
@@ -504,6 +518,9 @@ pub(super) fn restart() -> bool {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cmd.env_remove(var);
+    }
+    for var in SET_BY_CLI.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
     match cmd.spawn() {

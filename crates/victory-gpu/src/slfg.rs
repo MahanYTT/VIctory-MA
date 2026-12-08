@@ -203,48 +203,47 @@ pub(crate) fn buffers() -> u32 {
     })
 }
 
-fn streamline_dir_env() -> Option<std::ffi::OsString> {
-    std::env::var_os("VICTORY_STREAMLINE_DIR")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()))
+fn streamline_dir_env_dirs() -> Option<Vec<PathBuf>> {
+    let dirs = crate::dlss::env_dir_candidates("VICTORY_STREAMLINE_DIR");
+    (!dirs.is_empty()).then_some(dirs)
 }
 
-/// The folder Streamline is loaded from: `VICTORY_STREAMLINE_DIR` /
-/// `VICTORY_STREAMLINE_DIR`, else the first of the usual places that holds the
-/// interposer.
+fn is_non_empty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// The folder Streamline is loaded from: `VICTORY_STREAMLINE_DIR` (trimmed,
+/// unquoted, `.dll` converted to parent, and expanded with `Streamline\bin\x64`
+/// for SDK roots), else the first of the usual places that holds the interposer.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(v) = streamline_dir_env() {
-        return Some(PathBuf::from(v));
+    if let Some(dirs) = streamline_dir_env_dirs() {
+        return dirs
+            .iter()
+            .find(|d| is_non_empty_file(&d.join(INTERPOSER)))
+            .cloned()
+            .or_else(|| dirs.into_iter().next());
     }
-    usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
+    usual_dirs()
+        .into_iter()
+        .find(|d| is_non_empty_file(&d.join(INTERPOSER)))
 }
 
 /// The usual places of Streamline's folder, in the order they are tried.
 fn usual_dirs() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        candidates.push(exe_dir.join(r"nvidia-sdk\Streamline\bin\x64"));
-        candidates.push(exe_dir.join("nvidia-sdk"));
-        candidates.push(exe_dir.join("streamline"));
-        candidates.push(exe_dir.join("dlss"));
-        if let Some(parent) = exe_dir.parent() {
-            candidates.push(parent.join(r"nvidia-sdk\Streamline\bin\x64"));
-            candidates.push(parent.join("nvidia-sdk"));
-        }
+    let roots = crate::dlss::candidate_roots();
+    let dlss_env = std::env::var("VICTORY_DLSS_PATH")
+        .ok()
+        .as_deref()
+        .and_then(crate::dlss::normalize_env_dir);
+    usual_dirs_from(&roots, dlss_env.as_deref())
+}
+
+fn usual_dirs_from(roots: &[PathBuf], dlss_env: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = crate::dlss::nvidia_candidates_from(&[], roots);
+    if let Some(dlss) = dlss_env {
+        dirs.extend(crate::dlss::expand_env_dir(dlss.to_path_buf()));
     }
-    if let Ok(home) = victory_core::config::default_home() {
-        candidates.push(home.join(r"nvidia-sdk\Streamline\bin\x64"));
-        candidates.push(home.join("streamline"));
-        candidates.push(home.join("dlss"));
-        candidates.push(home.join("nvidia-sdk"));
-    }
-    if let Some(dlss) = std::env::var_os("VICTORY_DLSS_PATH")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("VICTORY_DLSS_PATH").filter(|v| !v.is_empty()))
-    {
-        candidates.push(PathBuf::from(dlss));
-    }
-    candidates
+    crate::dlss::dedup_paths(dirs)
 }
 
 /// What Streamline loads from its folder for frame generation, besides the
@@ -263,14 +262,14 @@ pub struct MissingFile {
 /// generation are in it, else the first file missing. Nothing is loaded or
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
-    let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match streamline_dir_env() {
-            Some(v) => vec![PathBuf::from(v)],
+    let Some(dir) = dir().filter(|d| is_non_empty_file(&d.join(INTERPOSER))) else {
+        let searched = match streamline_dir_env_dirs() {
+            Some(dirs) => dirs,
             None => usual_dirs(),
         };
         return Err(MissingFile { file: INTERPOSER, searched });
     };
-    match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
+    match PLUGINS.iter().find(|file| !is_non_empty_file(&dir.join(file))) {
         Some(&file) => Err(MissingFile { file, searched: vec![dir] }),
         None => Ok(dir),
     }
@@ -315,8 +314,8 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let dlss_dirs = crate::dlss::model_folders();
+    let search_dirs = plugin_search_paths(&dir, &dlss_dirs);
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("VICTORY_STREAMLINE_LOG")
@@ -359,8 +358,10 @@ fn load_and_init() -> Result<(), String> {
     if let Some(luid) = luid {
         let _ = CHECKED_ON.set(luid);
     }
-    let supported = |feature: u32, name: &str| -> bool {
-        let Some(luid) = luid else { return false };
+    let supported = |feature: u32, name: &str| -> Result<(), String> {
+        let Some(luid) = luid else {
+            return Err(format!("{name}: no DXGI adapter found"));
+        };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
             device_luid: std::ptr::from_ref(&luid).cast(),
@@ -372,10 +373,16 @@ fn load_and_init() -> Result<(), String> {
         let needs = requirements(sl, feature);
         if code == abi::RESULT_OK {
             tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
-            true
+            Ok(())
         } else {
-            tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
-            false
+            let reason = feature_unsupported_reason(name, code, &needs);
+            tracing::warn!(
+                requirements = needs,
+                code,
+                result = abi::result_name(code),
+                "Streamline: {reason}"
+            );
+            Err(reason)
         }
     };
     let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
@@ -383,15 +390,37 @@ fn load_and_init() -> Result<(), String> {
     tracing::info!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
-        framegen,
-        reflex,
+        framegen = framegen.is_ok(),
+        reflex = reflex.is_ok(),
         "Streamline loaded (manual hooking, no downloads)"
     );
-    if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+    if let Err(why) = framegen {
+        return Err(why);
+    }
+    if let Err(why) = reflex {
+        return Err(why);
     }
     SUPPORTED.store(true, Release);
     Ok(())
+}
+
+fn feature_unsupported_reason(feature_name: &str, code: i32, needs: &str) -> String {
+    match code {
+        abi::RESULT_OS_DISABLED_HWS => format!(
+            "{feature_name} requires Windows Hardware-Accelerated GPU Scheduling (HAGS): \
+             enable it in Windows Settings -> System -> Display -> Graphics -> Default graphics settings and restart Windows"
+        ),
+        abi::RESULT_DRIVER_OUT_OF_DATE => format!(
+            "{feature_name} requires a newer NVIDIA graphics driver ({needs})"
+        ),
+        abi::RESULT_OS_OUT_OF_DATE => format!(
+            "{feature_name} requires a newer Windows version ({needs})"
+        ),
+        _ => format!(
+            "{feature_name} is not supported on this adapter: {} ({code}; {needs})",
+            abi::result_name(code)
+        ),
+    }
 }
 
 fn requirements(sl: &Sl, feature: u32) -> String {
@@ -489,18 +518,18 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
 /// folder always comes first (so Streamline loads its plugins from there),
-/// followed by the DLSS model folder (`VICTORY_DLSS_PATH` / `<exe>\dlss`) when
-/// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
-/// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
-/// omitting the DLSS folder causes victory's subsequent NGX DLSS Super Resolution
-/// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
-/// is duplicated into `<exe>\streamline` (issue #1080).
-fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
+/// followed by all distinct DLSS model folders (`crate::dlss::model_folders`).
+/// Streamline's `sl.common` forwards all `paths_to_plugins` entries to
+/// `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
+/// omitting a DLSS folder causes subsequent NGX DLSS Super Resolution init to
+/// fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll` is
+/// duplicated into `<exe>\streamline` (issue #1080).
+fn plugin_search_paths(streamline_dir: &Path, dlss_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
-    let mut dirs = vec![primary.clone()];
-    if let Some(dlss) = dlss_dir {
-        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
-        if !same_path(&primary, &secondary) {
+    let mut dirs = vec![primary];
+    for dlss in dlss_dirs {
+        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.clone());
+        if !dirs.iter().any(|existing| same_path(existing, &secondary)) {
             dirs.push(secondary);
         }
     }
@@ -884,7 +913,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = if crate::dlssfg::dlss_chosen() {
+        crate::dlssfg::asked_count()
+    } else {
+        0
+    };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
@@ -960,6 +993,25 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
 }
 
+/// Whether an `slDLSSGGetState` return code produced usable state fields.
+/// `RESULT_WARN_OUT_OF_VRAM` (39) still populates `DlssgState` and must not
+/// clamp 8 GB / 12 GB cards down to 2x or drop telemetry under VRAM pressure.
+fn dlssg_state_usable(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
+/// Refreshes Streamline's cached generated-frame cap after a live toggle of the
+/// built-in Ada MFG Unlocker.
+pub(crate) fn refresh_mfg_limit() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut()
+        && s.native_most != 0
+    {
+        s.stepped_down = false;
+        s.most = crate::mfg::effective_max_generated(s.native_most).clamp(1, 5);
+    }
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -974,7 +1026,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if dlssg_state_usable(code) {
+            s.num_frames_to_generate_max.clamp(1, 5)
+        } else {
+            1
+        };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1074,7 +1130,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_state_usable(code) {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -1114,6 +1170,18 @@ pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
 }
 
+/// Hint shown when an RTX 40 (Ada) user asks for >2x DLSS Frame Generation
+/// while capped at 2x without the built-in MFG Unlocker enabled.
+pub(crate) fn ada_mfg_hint(
+    asked: u32,
+    most: u32,
+    arch: crate::mfg::Arch,
+    mfg_enabled: bool,
+) -> Option<&'static str> {
+    (asked > most && most == 1 && arch == crate::mfg::Arch::Ada && !mfg_enabled)
+        .then_some("Enable MFG Unlocker in the Frames menu to unlock 3x-6x on RTX 40 GPUs.")
+}
+
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
@@ -1125,12 +1193,24 @@ pub(crate) fn status() -> Option<String> {
     if !live() {
         return Some("Streamline: not in (see the log).".to_owned());
     }
-    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+    let dlss_chosen = crate::dlssfg::dlss_chosen();
+    let asked = crate::dlssfg::asked_count();
+    let (mut said, most) = {
+        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let most = state.as_ref().map_or(0, |s| s.most);
+        let line = match state.as_ref() {
+            Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+            _ if !dlss_chosen => "DLSS-G through Streamline: off (another generator is selected).".to_owned(),
+            _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        };
+        (line, most)
     };
-    drop(state);
+    if dlss_chosen
+        && let Some(hint) = ada_mfg_hint(asked, most, crate::mfg::arch(), crate::mfg::enabled())
+    {
+        said.push(' ');
+        said.push_str(hint);
+    }
     if let Some(note) = crate::mfg::status_note() {
         said.push(' ');
         said.push_str(&note);
@@ -1176,20 +1256,69 @@ mod tests {
     }
 
     #[test]
-    fn plugin_search_paths_includes_distinct_dlss_folder_second() {
+    fn plugin_search_paths_includes_all_distinct_dlss_folders_after_streamline() {
         let sl = Path::new(r"C:\VIctory\bin\streamline");
-        let dlss = Path::new(r"C:\VIctory\bin\dlss");
-        let paths = plugin_search_paths(sl, Some(dlss));
-        assert_eq!(paths.len(), 2);
+        let dlss_a = PathBuf::from(r"C:\VIctory\bin\dlss");
+        let dlss_b = PathBuf::from(r"D:\SDK\nvidia-sdk\Streamline\bin\x64");
+        let paths = plugin_search_paths(sl, &[dlss_a.clone(), dlss_b.clone()]);
+        assert_eq!(paths.len(), 3);
         assert!(same_path(&paths[0], sl));
-        assert!(same_path(&paths[1], dlss));
+        assert!(same_path(&paths[1], &dlss_a));
+        assert!(same_path(&paths[2], &dlss_b));
     }
 
     #[test]
-    fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
+    fn plugin_search_paths_deduplicates_same_folder_and_omits_empty() {
         let sl = Path::new(r"C:\VIctory\bin\streamline");
-        let sl_variant = Path::new(r"c:/victory/bin/streamline/");
-        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
-        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+        let sl_variant = PathBuf::from(r"c:/victory/bin/streamline/");
+        assert_eq!(plugin_search_paths(sl, &[sl_variant]).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[]).len(), 1);
+    }
+
+    #[test]
+    fn feature_unsupported_reason_explains_hags_and_driver_updates() {
+        let hags = feature_unsupported_reason("DLSS Frame Generation", abi::RESULT_OS_DISABLED_HWS, "OS 10.0");
+        assert!(hags.contains("Hardware-Accelerated GPU Scheduling (HAGS)"), "{hags}");
+        assert!(hags.contains("Windows Settings -> System -> Display -> Graphics"), "{hags}");
+
+        let driver = feature_unsupported_reason(
+            "DLSS Frame Generation",
+            abi::RESULT_DRIVER_OUT_OF_DATE,
+            "driver 531.0.0 (needs 551.0.0)",
+        );
+        assert!(driver.contains("newer NVIDIA graphics driver"), "{driver}");
+        assert!(driver.contains("551.0.0"), "{driver}");
+
+        let other = feature_unsupported_reason("Reflex", abi::RESULT_ADAPTER_NOT_SUPPORTED, "driver 560.0.0");
+        assert!(other.contains("adapter not supported"), "{other}");
+    }
+
+    #[test]
+    fn dlssg_state_usable_accepts_ok_and_out_of_vram_warning() {
+        assert!(dlssg_state_usable(abi::RESULT_OK));
+        assert!(dlssg_state_usable(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_state_usable(abi::RESULT_FEATURE_NOT_SUPPORTED));
+        assert!(!dlssg_state_usable(-1));
+    }
+
+    #[test]
+    fn ada_mfg_hint_only_fires_when_ada_is_capped_at_2x_without_unlocker() {
+        use crate::mfg::Arch;
+        let hint = ada_mfg_hint(2, 1, Arch::Ada, false).expect("hint on Ada 3x cap");
+        assert!(hint.contains("MFG Unlocker") && hint.contains("Frames") && hint.contains("RTX 40"), "{hint}");
+        assert_eq!(ada_mfg_hint(1, 1, Arch::Ada, false), None);
+        assert_eq!(ada_mfg_hint(2, 1, Arch::Ada, true), None);
+        assert_eq!(ada_mfg_hint(2, 3, Arch::Ada, false), None);
+        assert_eq!(ada_mfg_hint(2, 1, Arch::Blackwell, false), None);
+    }
+
+    #[test]
+    fn usual_dirs_from_expands_sdk_roots_and_deduplicates() {
+        let roots = vec![PathBuf::from(r"C:\App\.vault\bin"), PathBuf::from(r"D:\Game")];
+        let dirs = usual_dirs_from(&roots, Some(Path::new(r"E:\CustomSdk")));
+        assert!(dirs.contains(&PathBuf::from(r"D:\Game\nvidia-sdk\Streamline\bin\x64")));
+        assert!(dirs.contains(&PathBuf::from(r"D:\Game")));
+        assert!(dirs.contains(&PathBuf::from(r"E:\CustomSdk")));
+        assert!(dirs.contains(&PathBuf::from(r"E:\CustomSdk\Streamline\bin\x64")));
     }
 }

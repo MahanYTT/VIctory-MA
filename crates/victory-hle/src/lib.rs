@@ -55,6 +55,7 @@ pub use victory_gpu::ffx;
 pub use victory_gpu::fsr;
 pub use victory_gpu::sharpen;
 pub use victory_gpu::slfg;
+pub use victory_gpu::tdr;
 pub use victory_gpu::console;
 pub use victory_gpu::copyback;
 pub use victory_gpu::descriptor::translate_as_host;

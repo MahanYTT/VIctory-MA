@@ -14,6 +14,7 @@
 //!   the patch, holds the safe maximum at `1` (`2x`) so NGX does not freeze, and exposes a status
 //!   note for the UI.
 
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// NVIDIA GPU architecture class used for MFG unlocker policy.
@@ -63,6 +64,9 @@ const GATE_DISP32_MIN: i32 = 0x10;
 const GATE_DISP32_MAX: i32 = 0x400;
 
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
+static ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+static PATCH_LOCK: Mutex<()> = Mutex::new(());
+static SET_ENABLED_LOCK: Mutex<()> = Mutex::new(());
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
 static GATE_PATCHED: AtomicBool = AtomicBool::new(false);
 static GATE_MISSING: AtomicBool = AtomicBool::new(false);
@@ -73,9 +77,40 @@ pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
-/// Whether `VICTORY_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`).
+pub(crate) fn parse_env_enabled(primary: Option<&str>, rtx40_alias: Option<&str>) -> bool {
+    parse_enabled(primary) || parse_enabled(rtx40_alias)
+}
+
+fn enabled_cell() -> &'static AtomicBool {
+    ENABLED.get_or_init(|| {
+        let on = parse_env_enabled(
+            std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref(),
+            std::env::var("VICTORY_FORCE_MFG_RTX40").ok().as_deref(),
+        );
+        AtomicBool::new(on)
+    })
+}
+
+/// Whether the built-in MFG Unlocker is enabled (initialised from
+/// `VICTORY_MFG_UNLOCKER` or `VICTORY_FORCE_MFG_RTX40`, toggleable live via
+/// [`set_enabled`]).
 pub fn enabled() -> bool {
-    parse_enabled(std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref())
+    enabled_cell().load(Ordering::Acquire)
+}
+
+/// Enables or disables the built-in Ada MFG Unlocker live.
+///
+/// When enabled, immediately scans and patches any already-loaded
+/// `nvngx_dlssg*.dll` / OTA `.bin` provider and invalidates cached DLSS
+/// frame-generation limits so 3x–6x unlocks on RTX 40 GPUs without restarting.
+pub fn set_enabled(on: bool) {
+    let _serial = SET_ENABLED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    enabled_cell().store(on, Ordering::Release);
+    if on {
+        try_unlock_loaded_providers();
+    }
+    crate::dlssfg::invalidate_dlss_offered();
+    crate::slfg::refresh_mfg_limit();
 }
 
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.
@@ -651,6 +686,11 @@ pub fn try_unlock_loaded_providers() {
         return;
     }
 
+    let _patch = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !enabled() || external_loaded() || arch() != Arch::Ada {
+        return;
+    }
+
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle requiring no close.
     let process = unsafe { GetCurrentProcess() };
     let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 512];
@@ -1155,5 +1195,24 @@ mod tests {
         );
         assert!(status_note_with(Arch::Blackwell, true, false, false, false, false, 5).is_some());
         assert!(status_note_with(Arch::AmpereTuring, false, true, false, false, false, 5).is_some());
+    }
+
+    #[test]
+    fn env_alias_and_live_set_enabled_toggle_state() {
+        assert!(!parse_env_enabled(None, None));
+        assert!(!parse_env_enabled(Some("0"), Some("false")));
+        assert!(parse_env_enabled(Some("1"), None));
+        assert!(parse_env_enabled(None, Some("1")));
+        assert!(parse_env_enabled(Some("0"), Some("true")));
+        assert!(parse_env_enabled(Some("off"), Some("ON")));
+
+        let original = enabled();
+        set_enabled(false);
+        assert!(!enabled());
+        set_enabled(true);
+        assert!(enabled());
+        set_enabled(false);
+        assert!(!enabled());
+        set_enabled(original);
     }
 }

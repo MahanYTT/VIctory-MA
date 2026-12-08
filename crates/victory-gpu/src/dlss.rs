@@ -46,7 +46,8 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -132,7 +133,18 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => {
+            if super_sampling_ready() {
+                true
+            } else if crate::host::host().is_some()
+                && !PROBED_WITH_SR_MODEL.load(Acquire)
+                && nvidia_models_present().0
+            {
+                prepare().is_ok()
+            } else {
+                false
+            }
+        }
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -174,14 +186,43 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
-    if which == FSR {
+    if which == DLSS {
+        request_auto_fetch_if_missing();
+    } else if which == FSR {
         crate::ffx::request_auto_fetch_if_missing();
     }
+}
+
+/// Whether the settings or environment explicitly asked for NVIDIA DLSS upscaling.
+pub fn dlss_asked() -> bool {
+    ASKED_UPSCALER.load(Relaxed) == DLSS
 }
 
 /// Whether the settings or environment explicitly asked for AMD FSR upscaling.
 pub fn fsr_asked() -> bool {
     ASKED_UPSCALER.load(Relaxed) == FSR
+}
+
+static AUTO_FETCH_NVIDIA: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a one-shot background fetcher for NVIDIA DLSS / Streamline DLLs so
+/// picking DLSS upscaling or DLSS frame generation live on a machine without
+/// the model DLLs yet fetches and activates them without restarting.
+pub fn set_auto_fetch(fetch: fn()) {
+    let _ = AUTO_FETCH_NVIDIA.set(fetch);
+}
+
+/// Triggers the registered background fetcher once if either `nvngx_dlss.dll`
+/// or `nvngx_dlssg.dll` is not yet present on disk.
+pub fn request_auto_fetch_if_missing() {
+    static FETCHED: std::sync::Once = std::sync::Once::new();
+    let (has_sr, has_fg) = nvidia_models_present();
+    if has_sr && has_fg {
+        return;
+    }
+    if let Some(&fetch) = AUTO_FETCH_NVIDIA.get() {
+        FETCHED.call_once(fetch);
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -267,9 +308,12 @@ pub(crate) fn current_scale() -> f32 {
     f32::from_bits(raw as u32)
 }
 
-/// Active NGX DLSS preset letter when initialized.
+/// Active NGX DLSS preset letter when DLSS Super Resolution is ready.
 pub(crate) fn current_preset_label() -> Option<String> {
-    NGX.get().map(|n| preset_name(n.preset))
+    if !super_sampling_ready() {
+        return None;
+    }
+    ngx().map(|n| preset_name(n.preset))
 }
 
 /// What the title's upscaler is answered with: at its first question what is asked,
@@ -604,6 +648,7 @@ pub(crate) type CreateFeature =
 pub(crate) type EvaluateFeature =
     unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
+type Shutdown1 = unsafe extern "C" fn(device: *mut c_void) -> u32;
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
@@ -761,11 +806,21 @@ unsafe impl Send for Ngx {}
 // SAFETY: as above; calls into NGX go under [`LOCK`].
 unsafe impl Sync for Ngx {}
 
-static NGX: OnceLock<Ngx> = OnceLock::new();
+static NGX: Mutex<Option<&'static Ngx>> = Mutex::new(None);
+static SUPER_SAMPLING_READY: AtomicBool = AtomicBool::new(false);
+static PREPARED_LINE: Mutex<Option<String>> = Mutex::new(None);
+static PROBED_WITH_SR_MODEL: AtomicBool = AtomicBool::new(false);
 
-/// NGX, once [`prepare`] made it ready.
+/// NGX core, once [`prepare`] initialised it (for Super Resolution, Frame
+/// Generation, or both).
 pub(crate) fn ngx() -> Option<&'static Ngx> {
-    NGX.get()
+    *NGX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether DLSS Super Resolution itself is ready (distinct from NGX Core
+/// being initialised only for DLSS Frame Generation).
+pub(crate) fn super_sampling_ready() -> bool {
+    SUPER_SAMPLING_READY.load(Acquire) && ngx().is_some()
 }
 
 /// NGX's calls are not thread-safe: every one goes under this.
@@ -848,87 +903,275 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// Candidate folders for NVIDIA SDK / DLSS libraries relative to `exe_dir`
-/// and `home` (`%LOCALAPPDATA%\victory`).
-fn sdk_model_candidates_with_home(
-    exe_dir: &std::path::Path,
-    home: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![
-        exe_dir.join(r"nvidia-sdk\Streamline\bin\x64"),
-        exe_dir.join("nvidia-sdk"),
-        exe_dir.join("dlss"),
-        exe_dir.join("streamline"),
-    ];
-    if let Some(parent) = exe_dir.parent() {
-        dirs.push(parent.join(r"nvidia-sdk\Streamline\bin\x64"));
-        dirs.push(parent.join("nvidia-sdk"));
+fn optional_export(module: usize, name: &std::ffi::CStr) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    // SAFETY: a loaded module and a terminated name.
+    unsafe { GetProcAddress(module as _, name.as_ptr().cast()) }.map(|f| f as usize)
+}
+
+static TITLE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Records the title executable's directory (e.g. beside `game_scarlett_master.exe`)
+/// so SDK discovery searches there as well as beside the host executable and
+/// `current_dir()` (needed when running from a vault subfolder like `.vault\bin\`).
+pub fn set_title_dir(dir: PathBuf) {
+    let mut slot = TITLE_DIR.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = (!dir.as_os_str().is_empty()).then_some(dir);
+}
+
+/// The recorded title executable directory, if set via [`set_title_dir`].
+pub fn title_dir() -> Option<PathBuf> {
+    TITLE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Normalises a path for deduplication (case-insensitive on Windows, forward
+/// slashes normalised to backslashes, trailing slashes stripped).
+pub(crate) fn norm_path_key(path: &Path) -> String {
+    let normalized = path.to_string_lossy().trim().replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Deduplicates candidate paths in order, case-insensitively on Windows.
+pub(crate) fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(norm_path_key(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Normalises an environment-variable directory value (`VICTORY_DLSS_PATH`,
+/// `VICTORY_STREAMLINE_DIR`, etc.): trims whitespace and surrounding quotes,
+/// and converts a `.dll` file path (or existing file) to its parent folder.
+pub(crate) fn normalize_env_dir(raw: &str) -> Option<PathBuf> {
+    let mut s = raw.trim();
+    loop {
+        let next = s
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
+            .map(str::trim);
+        match next {
+            Some(inner) => s = inner,
+            None => break,
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(s);
+    let is_dll = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+    if is_dll || path.is_file() {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    } else {
+        Some(path)
+    }
+}
+
+fn ends_with_streamline_x64(path: &Path) -> bool {
+    let mut comps = path.components().rev();
+    let c0 = comps.next().and_then(|c| c.as_os_str().to_str());
+    let c1 = comps.next().and_then(|c| c.as_os_str().to_str());
+    let c2 = comps.next().and_then(|c| c.as_os_str().to_str());
+    c0.is_some_and(|s| s.eq_ignore_ascii_case("x64"))
+        && c1.is_some_and(|s| s.eq_ignore_ascii_case("bin"))
+        && c2.is_some_and(|s| s.eq_ignore_ascii_case("streamline"))
+}
+
+/// Expands a normalised env directory so an NVIDIA SDK root also probes
+/// `<dir>\Streamline\bin\x64`.
+pub(crate) fn expand_env_dir(dir: PathBuf) -> Vec<PathBuf> {
+    if ends_with_streamline_x64(&dir) {
+        vec![dir]
+    } else {
+        let nested = dir.join(r"Streamline\bin\x64");
+        vec![dir, nested]
+    }
+}
+
+/// Reads and normalises an environment-variable SDK folder, returning its
+/// expanded search candidates (empty if unset or blank).
+pub(crate) fn env_dir_candidates(var: &str) -> Vec<PathBuf> {
+    std::env::var(var)
+        .ok()
+        .as_deref()
+        .and_then(normalize_env_dir)
+        .map(expand_env_dir)
+        .unwrap_or_default()
+}
+
+/// Shared base roots searched for vendor SDKs across `dlss`, `slfg`, and `ffx`:
+/// `exe_dir`, `exe_dir.parent()`, `exe_dir.parent().parent()`, `cwd`,
+/// `title_dir`, `home`, and `home\.vault`, case-insensitively deduplicated.
+pub(crate) fn candidate_roots_from(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    title_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(exe_dir) = exe_dir {
+        roots.push(exe_dir.to_path_buf());
+        if let Some(parent) = exe_dir.parent() {
+            roots.push(parent.to_path_buf());
+            if let Some(grandparent) = parent.parent() {
+                roots.push(grandparent.to_path_buf());
+            }
+        }
+    }
+    if let Some(cwd) = cwd {
+        roots.push(cwd.to_path_buf());
+    }
+    if let Some(title) = title_dir {
+        roots.push(title.to_path_buf());
     }
     if let Some(home) = home {
-        dirs.push(home.join(r"nvidia-sdk\Streamline\bin\x64"));
-        dirs.push(home.join("dlss"));
-        dirs.push(home.join("streamline"));
-        dirs.push(home.join("nvidia-sdk"));
+        roots.push(home.to_path_buf());
+        roots.push(home.join(".vault"));
     }
-    dirs
+    dedup_paths(roots)
 }
 
-#[cfg(test)]
-fn sdk_model_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    sdk_model_candidates_with_home(exe_dir, None)
-}
-
-/// The model folder (`VICTORY_DLSS_PATH` / `VICTORY_DLSS_PATH`), or the first
-/// existing SDK folder (`nvidia-sdk\Streamline\bin\x64`, `nvidia-sdk`, `dlss`,
-/// `streamline`, or under `%LOCALAPPDATA%\victory`). Prefers folders holding
-/// `nvngx_dlss.dll` or `nvngx_dlssg.dll` so an outer `nvidia-sdk` directory
-/// never shadows `nvidia-sdk\Streamline\bin\x64`.
-pub(crate) fn model_folder() -> Option<String> {
-    folder_of(
-        std::env::var("VICTORY_DLSS_PATH")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("VICTORY_DLSS_PATH").ok()),
+/// Base roots for the running process.
+pub(crate) fn candidate_roots() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let title = title_dir();
+    let home = victory_core::config::default_home().ok();
+    candidate_roots_from(
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        title.as_deref(),
+        home.as_deref(),
     )
-    .or_else(|| {
-        let exe = std::env::current_exe().ok()?;
-        let exe_dir = exe.parent()?;
-        let home = victory_core::config::default_home().ok();
-        let candidates = sdk_model_candidates_with_home(exe_dir, home.as_deref());
-        candidates
-            .iter()
-            .find(|d| d.join("nvngx_dlss.dll").is_file() || d.join("nvngx_dlssg.dll").is_file())
-            .or_else(|| candidates.iter().find(|d| d.is_dir()))
-            .map(|d| d.display().to_string())
-    })
 }
 
-/// The folder a variable of the value `value` names: none where it is not
-/// set, empty or blank.
-fn folder_of(value: Option<String>) -> Option<String> {
-    value.filter(|folder| !folder.trim().is_empty())
-}
-
-#[cfg(test)]
-#[test]
-fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
-    for value in [None, Some(""), Some("  "), Some("\t")] {
-        assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
+/// Candidate folders for NVIDIA SDK / DLSS / Streamline libraries across
+/// explicit env paths and `roots`, case-insensitively deduplicated.
+pub(crate) fn nvidia_candidates_from(env_dirs: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(env_dirs.len() * 2 + roots.len() * 5);
+    for dir in env_dirs {
+        dirs.extend(expand_env_dir(dir.clone()));
     }
-    let named = Some(r"C:\VIctory\bin\nvidia-sdk".to_owned());
-    assert_eq!(folder_of(named.clone()), named);
-    let exe_dir = std::path::Path::new(r"C:\Game\bin");
-    assert_eq!(
-        sdk_model_candidates(exe_dir),
-        vec![
-            exe_dir.join(r"nvidia-sdk\Streamline\bin\x64"),
-            exe_dir.join("nvidia-sdk"),
-            exe_dir.join("dlss"),
-            exe_dir.join("streamline"),
-            std::path::PathBuf::from(r"C:\Game\nvidia-sdk\Streamline\bin\x64"),
-            std::path::PathBuf::from(r"C:\Game\nvidia-sdk"),
-        ]
-    );
+    for base in roots {
+        dirs.push(base.join(r"nvidia-sdk\Streamline\bin\x64"));
+        dirs.push(base.join("nvidia-sdk"));
+        dirs.push(base.join("dlss"));
+        dirs.push(base.join("streamline"));
+        dirs.push(base.clone());
+    }
+    dedup_paths(dirs)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Filters `candidates` to directories containing a non-empty `nvngx_dlss.dll`
+/// or `nvngx_dlssg.dll`, ordered with directories holding BOTH DLLs first, then
+/// directories holding either DLL (never falling back to empty directories).
+fn select_model_folders(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut both = Vec::new();
+    let mut single = Vec::new();
+    for dir in dedup_paths(candidates) {
+        let has_sr = is_non_empty_file(&dir.join("nvngx_dlss.dll"));
+        let has_fg = is_non_empty_file(&dir.join("nvngx_dlssg.dll"));
+        if has_sr && has_fg {
+            both.push(dir);
+        } else if has_sr || has_fg {
+            single.push(dir);
+        }
+    }
+    both.extend(single);
+    both
+}
+
+/// All candidate directories containing a non-empty `nvngx_dlss.dll` or
+/// `nvngx_dlssg.dll`, ordered with directories holding both DLLs first, then
+/// directories holding either DLL.
+pub fn model_folders() -> Vec<PathBuf> {
+    let mut env_dirs = Vec::new();
+    if let Some(d) = std::env::var("VICTORY_DLSS_PATH")
+        .ok()
+        .as_deref()
+        .and_then(normalize_env_dir)
+    {
+        env_dirs.push(d);
+    }
+    if let Some(d) = std::env::var("VICTORY_STREAMLINE_DIR")
+        .ok()
+        .as_deref()
+        .and_then(normalize_env_dir)
+    {
+        env_dirs.push(d);
+    }
+    let roots = candidate_roots();
+    select_model_folders(nvidia_candidates_from(&env_dirs, &roots))
+}
+
+fn models_present_in(dirs: &[PathBuf]) -> (bool, bool) {
+    let mut has_sr = false;
+    let mut has_fg = false;
+    for dir in dirs {
+        if !has_sr && is_non_empty_file(&dir.join("nvngx_dlss.dll")) {
+            has_sr = true;
+        }
+        if !has_fg && is_non_empty_file(&dir.join("nvngx_dlssg.dll")) {
+            has_fg = true;
+        }
+        if has_sr && has_fg {
+            break;
+        }
+    }
+    (has_sr, has_fg)
+}
+
+/// Whether non-empty `(nvngx_dlss.dll, nvngx_dlssg.dll)` are present on disk
+/// in `exe_dir` or any discovered model folder.
+pub fn nvidia_models_present() -> (bool, bool) {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        dirs.push(exe_dir.to_path_buf());
+    }
+    dirs.extend(model_folders());
+    models_present_in(&dirs)
+}
+
+fn format_folders(folders: &[PathBuf], empty: &str) -> String {
+    if folders.is_empty() {
+        empty.to_owned()
+    } else {
+        folders
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 /// NGX's own log lines (`VICTORY_DLSS_LOG=1`).
@@ -1009,23 +1252,142 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
-/// Makes NGX ready on the host device, before the title runs: loads the
-/// core, initialises it with a project identifier, asks whether DLSS is
-/// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NgxProbeOutcome {
+    SuperSamplingReady,
+    FrameGenOnly,
+    ShutdownCore,
+}
+
+fn classify_ngx_probe(
+    sr_available: Option<i32>,
+    sr_needs_driver: Option<i32>,
+    fg_available: Option<i32>,
+) -> NgxProbeOutcome {
+    let sr_ok = sr_available == Some(1) && !sr_needs_driver.is_some_and(|v| v != 0);
+    if sr_ok {
+        NgxProbeOutcome::SuperSamplingReady
+    } else if fg_available == Some(1) {
+        NgxProbeOutcome::FrameGenOnly
+    } else {
+        NgxProbeOutcome::ShutdownCore
+    }
+}
+
+/// Returns `folders` plus the default auto-fetch NVIDIA SDK destination so NGX
+/// Core initialized early (e.g. `FrameGenOnly`) can still discover DLLs once a
+/// live background auto-fetch completes later in the run.
+fn ngx_init_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut all = folders;
+    if let Ok(home) = victory_core::config::default_home() {
+        all.push(home.join(r"nvidia-sdk\Streamline\bin\x64"));
+    }
+    for var in ["VICTORY_DLSS_PATH", "VICTORY_STREAMLINE_DIR"] {
+        all.extend(env_dir_candidates(var));
+    }
+    dedup_paths(all)
+}
+
+/// Makes NGX ready on the host device: loads the core, initialises it with a
+/// project identifier, checks both DLSS Super Resolution and DLSS Frame
+/// Generation capabilities, and probes the parameter maps' layout.
+///
+/// If Super Resolution is unavailable while Frame Generation is available, NGX
+/// Core is still stored for [`crate::dlssfg`] (with Super Resolution marked not
+/// ready) while returning `Err` for the DLSS upscaler status line. If neither
+/// feature is available, `NVSDK_NGX_D3D12_Shutdown1` is called so a later live
+/// auto-fetch can re-run `prepare()` cleanly.
 pub fn prepare() -> Result<String, String> {
     let _zone = victory_tracy::zone!("upscaler: prepare");
+    let _held = lock();
+    if super_sampling_ready() {
+        return Ok(PREPARED_LINE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "NGX core already initialised".to_owned()));
+    }
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    let (module, core) = load_core()?;
-    let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
-    let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
-    let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
-    let destroy = export(module, c"NVSDK_NGX_D3D12_DestroyParameters")?;
-    let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
-    let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
-    let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    let folders = model_folders();
+    let has_sr_model = nvidia_models_present().0;
+    let sr_err = |sr_available: Option<i32>, sr_old_driver: Option<i32>, sr_init_result: Option<i32>| -> String {
+        if sr_old_driver.is_some_and(|v| v != 0) {
+            "DLSS needs a newer driver".to_owned()
+        } else {
+            format!(
+                "DLSS is not available (SuperSampling.Available {sr_available:?}, FeatureInitResult {}; \
+                 model folders {})",
+                init_result_text(sr_init_result),
+                format_folders(&folders, "none: VICTORY_DLSS_PATH unset")
+            )
+        }
+    };
+    if has_sr_model && PROBED_WITH_SR_MODEL.load(Acquire) {
+        return Err(sr_err(Some(0), None, None));
+    }
+
+    // If NGX Core was already kept alive for Frame Generation, re-check Super
+    // Resolution capability without double-initialising NGX.
+    if let Some(existing) = ngx() {
+        let mut caps = std::ptr::null_mut();
+        // SAFETY: the core's export; it writes the capability map pointer.
+        let result = unsafe { (existing.capability)(&mut caps) };
+        if has_sr_model {
+            PROBED_WITH_SR_MODEL.store(true, Release);
+        }
+        if !succeeded(result) || caps.is_null() {
+            return Err(format!(
+                "NGX gave no capability parameters ({})",
+                result_text(result)
+            ));
+        }
+        let map = Map { params: caps, layout: existing.layout };
+        let sr_available = map.get_i32(c"SuperSampling.Available");
+        let sr_old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
+        let sr_init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+        // SAFETY: a map from `get_capability`, which the caller destroys.
+        unsafe { (existing.destroy)(caps) };
+        if sr_available == Some(1) && !sr_old_driver.is_some_and(|v| v != 0) {
+            SUPER_SAMPLING_READY.store(true, Release);
+            let line = format!(
+                "NGX core re-probed, model folders {}, preset {}, parameter maps with {}{}",
+                format_folders(&folders, "none (the program's own)"),
+                preset_name(existing.preset),
+                existing.layout.name,
+                if existing.negate_jitter { ", jitter negated (VICTORY_DLSS_JITTER=negate)" } else { "" }
+            );
+            *PREPARED_LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+            return Ok(line);
+        }
+        return Err(sr_err(sr_available, sr_old_driver, sr_init_result));
+    }
+
+    let (module, core) = match load_core() {
+        Ok(loaded) => loaded,
+        Err(why) => {
+            if has_sr_model {
+                PROBED_WITH_SR_MODEL.store(true, Release);
+            }
+            return Err(why);
+        }
+    };
+    let get_export = |name| {
+        export(module, name).inspect_err(|_| {
+            if has_sr_model {
+                PROBED_WITH_SR_MODEL.store(true, Release);
+            }
+        })
+    };
+    let init = get_export(c"NVSDK_NGX_D3D12_Init_ProjectID")?;
+    let get_capability = get_export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
+    let allocate = get_export(c"NVSDK_NGX_D3D12_AllocateParameters")?;
+    let destroy = get_export(c"NVSDK_NGX_D3D12_DestroyParameters")?;
+    let create = get_export(c"NVSDK_NGX_D3D12_CreateFeature")?;
+    let evaluate = get_export(c"NVSDK_NGX_D3D12_EvaluateFeature")?;
+    let release = get_export(c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    let shutdown1 = optional_export(module, c"NVSDK_NGX_D3D12_Shutdown1");
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
-    let (init, get_capability, allocate, destroy, create, evaluate, release): (
+    let (init, get_capability, allocate, destroy, create, evaluate, release, shutdown1): (
         InitProjectId,
         GetParams,
         GetParams,
@@ -1033,6 +1395,7 @@ pub fn prepare() -> Result<String, String> {
         CreateFeature,
         EvaluateFeature,
         ReleaseFeature,
+        Option<Shutdown1>,
     ) = unsafe {
         (
             std::mem::transmute::<usize, InitProjectId>(init),
@@ -1042,17 +1405,20 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, CreateFeature>(create),
             std::mem::transmute::<usize, EvaluateFeature>(evaluate),
             std::mem::transmute::<usize, ReleaseFeature>(release),
+            shutdown1.map(|f| std::mem::transmute::<usize, Shutdown1>(f)),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `victory.exe`).
-    let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    // All discovered model folders (plus the prospective auto-fetch SDK folder),
+    // searched after the program's own. Kept for the run: NGX may look in the
+    // folders after init returns.
+    let init_folders = ngx_init_folders(folders.clone());
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        init_folders
+            .iter()
+            .map(|p| Box::leak(wide_path(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
-    let log = std::env::var_os("VICTORY_DLSS_LOG")
-        .or_else(|| std::env::var_os("VICTORY_DLSS_LOG"))
-        .is_some_and(|v| v == "1");
+    let log = std::env::var_os("VICTORY_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1079,63 +1445,105 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
+        if has_sr_model {
+            PROBED_WITH_SR_MODEL.store(true, Release);
+        }
         return Err(format!(
             "NGX init refused ({}; core {core})",
             result_text(result)
         ));
     }
-    let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
+    let shutdown_core = || {
+        // Streamline manages NGX on `host.device` when `slfg::ready()` is true;
+        // never tear down NGX behind Streamline's back.
+        if !crate::slfg::ready()
+            && let Some(shutdown) = shutdown1
+        {
+            // SAFETY: `host.device` is the live device passed to `Init_ProjectID` above.
+            let res = unsafe { shutdown(host.device.as_raw()) };
+            tracing::debug!(
+                result = %result_text(res),
+                "NGX: NVSDK_NGX_D3D12_Shutdown1 called after unavailable probe"
+            );
+        }
+    };
+    let Some(layout) = probe(allocate, destroy) else {
+        shutdown_core();
+        if has_sr_model {
+            PROBED_WITH_SR_MODEL.store(true, Release);
+        }
+        return Err("NGX's parameter maps have neither known layout".to_owned());
+    };
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
     if !succeeded(result) || caps.is_null() {
+        shutdown_core();
+        if has_sr_model {
+            PROBED_WITH_SR_MODEL.store(true, Release);
+        }
         return Err(format!(
             "NGX gave no capability parameters ({})",
             result_text(result)
         ));
     }
     let map = Map { params: caps, layout };
-    let available = map.get_i32(c"SuperSampling.Available");
-    let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
-    let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let sr_available = map.get_i32(c"SuperSampling.Available");
+    let sr_old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
+    let sr_init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let fg_available = map.get_i32(c"FrameGeneration.Available");
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
-    if old_driver.is_some_and(|v| v != 0) {
-        return Err("DLSS needs a newer driver".to_owned());
+    if has_sr_model {
+        PROBED_WITH_SR_MODEL.store(true, Release);
     }
-    if available != Some(1) {
-        return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
-             model folder {})",
-            init_result_text(init_result),
-            model.as_deref().unwrap_or("none: VICTORY_DLSS_PATH unset")
-        ));
-    }
+
     let preset = preset();
-    let negate_jitter = parse_negate_jitter(
-        std::env::var("VICTORY_DLSS_JITTER")
-            .or_else(|_| std::env::var("VICTORY_DLSS_JITTER"))
-            .ok()
-            .as_deref(),
-    );
-    let _ = NGX.set(Ngx {
-        capability: get_capability,
-        allocate,
-        destroy,
-        create,
-        evaluate,
-        release,
-        layout,
-        preset,
-        negate_jitter,
-    });
-    Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
-        model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
-        layout.name,
-        if negate_jitter { ", jitter negated (VICTORY_DLSS_JITTER=negate)" } else { "" }
-    ))
+    let negate_jitter = parse_negate_jitter(std::env::var("VICTORY_DLSS_JITTER").ok().as_deref());
+    let make_ngx = || -> &'static Ngx {
+        Box::leak(Box::new(Ngx {
+            capability: get_capability,
+            allocate,
+            destroy,
+            create,
+            evaluate,
+            release,
+            layout,
+            preset,
+            negate_jitter,
+        }))
+    };
+
+    match classify_ngx_probe(sr_available, sr_old_driver, fg_available) {
+        NgxProbeOutcome::SuperSamplingReady => {
+            *NGX.lock().unwrap_or_else(|e| e.into_inner()) = Some(make_ngx());
+            SUPER_SAMPLING_READY.store(true, Release);
+            let line = format!(
+                "NGX core {core}, model folders {}, preset {}, parameter maps with {}{}",
+                format_folders(&folders, "none (the program's own)"),
+                preset_name(preset),
+                layout.name,
+                if negate_jitter { ", jitter negated (VICTORY_DLSS_JITTER=negate)" } else { "" }
+            );
+            *PREPARED_LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+            Ok(line)
+        }
+        NgxProbeOutcome::FrameGenOnly => {
+            *NGX.lock().unwrap_or_else(|e| e.into_inner()) = Some(make_ngx());
+            SUPER_SAMPLING_READY.store(false, Release);
+            tracing::info!(
+                core = %core,
+                model_folders = %format_folders(&folders, "none"),
+                "NGX core kept initialised for DLSS Frame Generation (SuperSampling unavailable)"
+            );
+            Err(sr_err(sr_available, sr_old_driver, sr_init_result))
+        }
+        NgxProbeOutcome::ShutdownCore => {
+            shutdown_core();
+            SUPER_SAMPLING_READY.store(false, Release);
+            Err(sr_err(sr_available, sr_old_driver, sr_init_result))
+        }
+    }
 }
 
 /// `VICTORY_DLSS_JITTER=negate`, as [`victory_core::switch::word`] reads it.
@@ -1197,7 +1605,7 @@ impl History {
 
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
+        let Some(ngx) = ngx() else { return };
         let _held = lock();
         // SAFETY: a handle and a map from the core, used by nothing that is
         // still to run (every list that evaluated it held a share).
@@ -1675,7 +2083,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ctx.fsr.is_none() && super_sampling_ready() && ngx().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1730,7 +2138,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = super_sampling_ready().then(ngx).flatten() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1890,10 +2298,153 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{
+        History, NgxProbeOutcome, Path, PathBuf, candidate_roots_from, classify_ngx_probe,
+        expand_env_dir, models_present_in, normalize_env_dir, nvidia_candidates_from,
+        parse_negate_jitter, parse_preset, select_model_folders, set_title_dir, title_dir,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "victory-dlss-test-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn normalize_env_dir_strips_quotes_whitespace_and_dll_filename() {
+        for blank in ["", "   ", "\t", "\"\"", "''", "\"   \"", "nvngx_dlss.dll"] {
+            assert_eq!(normalize_env_dir(blank), None, "{blank:?}");
+        }
+        assert_eq!(
+            normalize_env_dir(r#"  "C:\Game\nvidia-sdk"  "#),
+            Some(PathBuf::from(r"C:\Game\nvidia-sdk"))
+        );
+        assert_eq!(
+            normalize_env_dir(r"'C:\Game\dlss'"),
+            Some(PathBuf::from(r"C:\Game\dlss"))
+        );
+        assert_eq!(
+            normalize_env_dir(r#" "C:\Game\nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll" "#),
+            Some(PathBuf::from(r"C:\Game\nvidia-sdk\Streamline\bin\x64"))
+        );
+        assert_eq!(
+            normalize_env_dir(r"C:\Game\streamline\SL.INTERPOSER.DLL"),
+            Some(PathBuf::from(r"C:\Game\streamline"))
+        );
+    }
+
+    #[test]
+    fn expand_env_dir_appends_streamline_x64_for_sdk_roots_only() {
+        let root = PathBuf::from(r"C:\Game\nvidia-sdk");
+        assert_eq!(
+            expand_env_dir(root.clone()),
+            vec![root.clone(), root.join(r"Streamline\bin\x64")]
+        );
+        let leaf = PathBuf::from(r"C:\Game\nvidia-sdk\Streamline\bin\x64");
+        assert_eq!(expand_env_dir(leaf.clone()), vec![leaf]);
+    }
+
+    #[test]
+    fn candidate_roots_and_nvidia_candidates_cover_vault_title_and_dedup() {
+        let exe_dir = Path::new(r"C:\App\.vault\bin");
+        let cwd = Path::new(r"c:/app/"); // duplicate of grandparent in different case/slashes
+        let title = Path::new(r"D:\XboxGame");
+        let home = Path::new(r"C:\Users\Player\AppData\Local\victory");
+        let roots = candidate_roots_from(Some(exe_dir), Some(cwd), Some(title), Some(home));
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\App\.vault\bin"),
+                PathBuf::from(r"C:\App\.vault"),
+                PathBuf::from(r"C:\App"),
+                PathBuf::from(r"D:\XboxGame"),
+                PathBuf::from(r"C:\Users\Player\AppData\Local\victory"),
+                PathBuf::from(r"C:\Users\Player\AppData\Local\victory\.vault"),
+            ]
+        );
+        let candidates = nvidia_candidates_from(&[], &roots);
+        assert!(candidates.contains(&PathBuf::from(r"D:\XboxGame\nvidia-sdk\Streamline\bin\x64")));
+        assert!(candidates.contains(&PathBuf::from(r"D:\XboxGame\nvidia-sdk")));
+        assert!(candidates.contains(&PathBuf::from(r"D:\XboxGame\dlss")));
+        assert!(candidates.contains(&PathBuf::from(r"D:\XboxGame\streamline")));
+        assert!(candidates.contains(&PathBuf::from(r"D:\XboxGame")));
+        assert!(candidates.contains(&PathBuf::from(r"C:\Users\Player\AppData\Local\victory\.vault\nvidia-sdk\Streamline\bin\x64")));
+    }
+
+    #[test]
+    fn select_model_folders_orders_both_first_and_rejects_empty_dirs_and_zero_byte_dlls() {
+        let root = unique_temp_dir("order");
+        let empty_dir = root.join("empty");
+        let zero_dir = root.join("zero");
+        let sr_only = root.join("sr_only");
+        let fg_only = root.join("fg_only");
+        let both_dir = root.join("both");
+        for d in [&empty_dir, &zero_dir, &sr_only, &fg_only, &both_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Zero-byte stub DLLs must be ignored.
+        std::fs::write(zero_dir.join("nvngx_dlss.dll"), b"").unwrap();
+        std::fs::write(zero_dir.join("nvngx_dlssg.dll"), b"").unwrap();
+        // Single-DLL folders.
+        std::fs::write(sr_only.join("nvngx_dlss.dll"), b"MZsr").unwrap();
+        std::fs::write(fg_only.join("nvngx_dlssg.dll"), b"MZfg").unwrap();
+        // Folder with both non-empty DLLs listed LAST in input candidates.
+        std::fs::write(both_dir.join("nvngx_dlss.dll"), b"MZsr").unwrap();
+        std::fs::write(both_dir.join("nvngx_dlssg.dll"), b"MZfg").unwrap();
+
+        let dup_both = PathBuf::from(both_dir.to_string_lossy().to_uppercase());
+        let selected = select_model_folders(vec![
+            empty_dir.clone(),
+            zero_dir.clone(),
+            sr_only.clone(),
+            fg_only.clone(),
+            both_dir.clone(),
+            dup_both,
+        ]);
+        assert_eq!(selected, vec![both_dir.clone(), sr_only.clone(), fg_only.clone()]);
+
+        assert_eq!(models_present_in(&[empty_dir, zero_dir]), (false, false));
+        assert_eq!(models_present_in(std::slice::from_ref(&sr_only)), (true, false));
+        assert_eq!(models_present_in(std::slice::from_ref(&fg_only)), (false, true));
+        assert_eq!(models_present_in(&[sr_only, fg_only]), (true, true));
+        assert_eq!(models_present_in(&[both_dir]), (true, true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ngx_probe_classification_decouples_super_sampling_from_frame_generation() {
+        assert_eq!(classify_ngx_probe(Some(1), Some(0), Some(1)), NgxProbeOutcome::SuperSamplingReady);
+        assert_eq!(classify_ngx_probe(Some(1), None, None), NgxProbeOutcome::SuperSamplingReady);
+        assert_eq!(classify_ngx_probe(Some(0), Some(0), Some(1)), NgxProbeOutcome::FrameGenOnly);
+        assert_eq!(classify_ngx_probe(None, None, Some(1)), NgxProbeOutcome::FrameGenOnly);
+        assert_eq!(classify_ngx_probe(Some(1), Some(1), Some(1)), NgxProbeOutcome::FrameGenOnly);
+        assert_eq!(classify_ngx_probe(Some(0), Some(0), Some(0)), NgxProbeOutcome::ShutdownCore);
+        assert_eq!(classify_ngx_probe(Some(1), Some(1), Some(0)), NgxProbeOutcome::ShutdownCore);
+        assert_eq!(classify_ngx_probe(None, None, None), NgxProbeOutcome::ShutdownCore);
+    }
+
+    #[test]
+    fn title_dir_round_trips_and_clears_on_empty() {
+        let prev = title_dir();
+        set_title_dir(PathBuf::from(r"D:\Titles\Game"));
+        assert_eq!(title_dir(), Some(PathBuf::from(r"D:\Titles\Game")));
+        set_title_dir(PathBuf::new());
+        assert_eq!(title_dir(), None);
+        if let Some(p) = prev {
+            set_title_dir(p);
+        }
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
@@ -1974,7 +2525,7 @@ mod tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
+    if !super_sampling_ready() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

@@ -322,6 +322,10 @@ fn run_title(
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
     let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+    #[cfg(windows)]
+    if execute {
+        sdks::ensure_dlss_for_play(&exe);
+    }
     if let Some(host) = host {
         advisor::check(heap);
         mods::load_all(host);

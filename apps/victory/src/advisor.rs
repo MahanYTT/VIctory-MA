@@ -4,8 +4,10 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Whether Windows Hardware-Accelerated GPU Scheduling (HAGS) is explicitly
+//!    disabled on an RTX 40/50 GPU, which blocks NVIDIA DLSS Frame Generation.
 //!
-//! Set `VICTORY_NO_ADVISOR=1` (or `VICTORY_NO_ADVISOR=1`) to silence.
+//! Set `VICTORY_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
 pub fn check(heap: Option<Option<u32>>) {
@@ -27,6 +29,19 @@ pub fn check(heap: Option<Option<u32>>) {
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", victory_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+    }
+
+    // 3. Windows Hardware-Accelerated GPU Scheduling (HAGS) check on RTX 40/50
+    if matches!(
+        victory_hle::mfg::arch(),
+        victory_hle::mfg::Arch::Ada | victory_hle::mfg::Arch::Blackwell
+    ) && victory_hle::tdr::hags_disabled()
+    {
+        let msg = "Advisor: Windows Hardware-Accelerated GPU Scheduling (HAGS) is OFF. \
+                   NVIDIA DLSS Frame Generation requires HAGS enabled in Windows Settings -> \
+                   System -> Display -> Graphics -> Default graphics settings (reboot required).";
+        tracing::warn!(hw_sch = ?victory_hle::tdr::hw_sch_mode(), "{msg}");
+        eprintln!("{msg}");
     }
 }
 

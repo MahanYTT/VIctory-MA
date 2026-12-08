@@ -1,11 +1,16 @@
-//! Windows' timeout detection and recovery (TDR) for the host GPU, read once
-//! when the host device is made (#1054).
+//! Windows' timeout detection and recovery (TDR) and Hardware-Accelerated GPU
+//! Scheduling (HAGS, `HwSchMode`) for the host GPU, read from the graphics
+//! drivers registry key when the host device is made (#1054).
 //!
 //! With `TdrLevel` 0 a GPU that stops answering is never reset: a slow or
 //! hung world frame freezes the whole desktop, and the runtime never sees a
 //! device removal it could report. With 1 the timeout is a blue screen. Both
 //! are set by hand (often to keep slow frames from being reset), so the log
 //! names them; raising `TdrDelay` is what gives slow frames room.
+//!
+//! DLSS Frame Generation requires Windows Hardware-Accelerated GPU Scheduling
+//! (`HwSchMode == 2`, or absent on clean Windows 11 installs where it is on by
+//! default); explicit values `0` or `1` disable it.
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
@@ -79,6 +84,28 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Windows Hardware-Accelerated GPU Scheduling (`HwSchMode`) under [`KEY`]:
+/// `None` when absent (Windows 11 default: enabled), `Some(0 | 1)` when off,
+/// `Some(2)` when enabled.
+pub fn hw_sch_mode() -> Option<u32> {
+    dword("HwSchMode")
+}
+
+/// Classifies whether an `HwSchMode` registry value explicitly turns Windows
+/// Hardware-Accelerated GPU Scheduling (HAGS) off.
+///
+/// Absent (`None`) returns `false` to avoid false positives on clean Windows 11
+/// installs where `HwSchMode` is not written and HAGS is enabled by default.
+pub(crate) fn hags_disabled_for(mode: Option<u32>) -> bool {
+    matches!(mode, Some(0 | 1))
+}
+
+/// Whether Windows Hardware-Accelerated GPU Scheduling (HAGS) is explicitly
+/// disabled in the registry (`HwSchMode` is `0` or `1`).
+pub fn hags_disabled() -> bool {
+    hags_disabled_for(hw_sch_mode())
+}
+
 fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
 }
@@ -87,11 +114,13 @@ fn shown(value: Option<u32>) -> String {
 /// it with a blue screen.
 pub(crate) fn log() {
     let tdr = Tdr::read();
+    let hw_sch = hw_sch_mode();
     tracing::info!(
         level = %shown(tdr.level),
         delay = %shown(tdr.delay),
         ddi_delay = %shown(tdr.ddi_delay),
-        "GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay)"
+        hw_sch = %shown(hw_sch),
+        "GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay, HwSchMode)"
     );
     if let Some(warning) = tdr.warning() {
         tracing::warn!("{warning}");
@@ -141,5 +170,20 @@ mod tests {
     fn shown_names_the_default() {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
+    }
+
+    #[test]
+    fn hags_status_classification_only_flags_explicit_off_modes() {
+        // Absent key (clean Windows 11 default) must not false-positive.
+        assert!(!hags_disabled_for(None));
+        // Mode 0 (unspecified/off) and 1 (explicitly off) disable HAGS.
+        assert!(hags_disabled_for(Some(0)));
+        assert!(hags_disabled_for(Some(1)));
+        // Mode 2 (enabled) and any higher value do not disable HAGS.
+        assert!(!hags_disabled_for(Some(2)));
+        assert!(!hags_disabled_for(Some(3)));
+        // Smoke check live registry read does not panic.
+        let _ = hw_sch_mode();
+        let _ = hags_disabled();
     }
 }

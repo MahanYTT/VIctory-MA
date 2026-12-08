@@ -412,75 +412,85 @@ fn env_folder(primary: &str, fallback: &str) -> Option<String> {
         .or_else(|| std::env::var(fallback).ok().filter(|p| !p.trim().is_empty()))
 }
 
-fn amd_sdk_candidates_with_home(
-    exe_dir: &std::path::Path,
-    home: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
-    let push_for = |dirs: &mut Vec<std::path::PathBuf>, base: &std::path::Path| {
+fn amd_sdk_candidates_for_roots(roots: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::with_capacity(roots.len() * 7);
+    for base in roots {
         dirs.push(base.join("amd-fidelityfx"));
         dirs.push(base.join(r"amd-fidelityfx\bin"));
         dirs.push(base.join(r"amd-sdk\FidelityFX\bin"));
         dirs.push(base.join("amd-sdk"));
         dirs.push(base.join("fsr"));
         dirs.push(base.join("fidelityfx"));
-    };
-    let mut dirs = Vec::with_capacity(20);
-    push_for(&mut dirs, exe_dir);
-    if let Some(parent) = exe_dir.parent() {
-        push_for(&mut dirs, parent);
+        dirs.push(base.clone());
     }
-    if let Some(home) = home {
-        push_for(&mut dirs, home);
-        dirs.push(home.join(r".vault\amd-fidelityfx"));
-    }
-    dirs
+    crate::dlss::dedup_paths(dirs)
 }
 
-#[cfg(test)]
-fn amd_sdk_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    amd_sdk_candidates_with_home(exe_dir, None)
+fn env_dll_or_dir(raw: &str, dll: &str) -> Option<String> {
+    let mut s = raw.trim();
+    loop {
+        let next = s
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
+            .map(str::trim);
+        match next {
+            Some(inner) => s = inner,
+            None => break,
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let as_path = std::path::Path::new(s);
+    let is_dll = as_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+    if is_dll || as_path.is_file() {
+        Some(as_path.display().to_string())
+    } else {
+        Some(format!(r"{}\{}", s.trim_end_matches(['\\', '/']), dll))
+    }
 }
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let home = victory_core::config::default_home().ok();
+    let roots = crate::dlss::candidate_roots();
     match library {
         Library::Amd => {
             const DLL: &str = "amd_fidelityfx_loader_dx12.dll";
-            if let Some(folder) = env_folder("VICTORY_FSR_PATH", "VICTORY_FSR_PATH")
-                .or_else(|| env_folder("VICTORY_FIDELITYFX_DIR", "VICTORY_FIDELITYFX_DIR"))
+            if let Some(folder) = env_folder("VICTORY_FSR_PATH", "VICTORY_FIDELITYFX_DIR")
+                && let Some(resolved) = env_dll_or_dir(&folder, DLL)
             {
-                let trimmed = folder.trim();
-                let as_path = std::path::Path::new(trimmed);
-                if as_path.is_file() {
-                    return Ok(as_path.display().to_string());
-                }
-                return Ok(format!(r"{}\{}", trimmed.trim_end_matches(['\\', '/']), DLL));
+                return Ok(resolved);
             }
-            let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-            let exe_dir = exe.parent().ok_or("the executable has no folder")?;
-            if let Some(found) = amd_sdk_candidates_with_home(exe_dir, home.as_deref())
+            if let Some(found) = amd_sdk_candidates_for_roots(&roots)
                 .into_iter()
                 .map(|d| d.join(DLL))
-                .find(|p| p.is_file())
+                .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
             {
                 return Ok(found.display().to_string());
             }
-            Err("VICTORY_FSR_PATH unset (and no amd-fidelityfx\\, amd-sdk\\, fsr\\, or fidelityfx\\ folder beside victory.exe or in %LOCALAPPDATA%\\victory)".to_owned())
+            Err("VICTORY_FSR_PATH unset (and no amd-fidelityfx\\, amd-sdk\\, fsr\\, or fidelityfx\\ folder beside victory.exe, the title, or in %LOCALAPPDATA%\\victory)".to_owned())
         }
         Library::Ditto => {
             const DLL: &str = "amd_fidelityfx_dx12.dll";
-            if let Some(folder) = env_folder("VICTORY_DITTOSR_PATH", "VICTORY_DITTOSR_PATH") {
-                return Ok(format!(r"{}\{}", folder.trim_end_matches(['\\', '/']), DLL));
+            if let Some(folder) = env_folder("VICTORY_DITTOSR_PATH", "VICTORY_DITTOSR_PATH")
+                && let Some(resolved) = env_dll_or_dir(&folder, DLL)
+            {
+                return Ok(resolved);
             }
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(exe_dir) = exe.parent()
-                && let Some(found) = [exe_dir.join("dittosr")]
-                    .into_iter()
-                    .chain(home.as_deref().map(|h| h.join("dittosr")))
-                    .chain(amd_sdk_candidates_with_home(exe_dir, home.as_deref()))
-                    .map(|d| d.join(DLL))
-                    .find(|p| p.is_file())
+            let ditto_dirs = crate::dlss::dedup_paths(
+                roots
+                    .iter()
+                    .map(|r| r.join("dittosr"))
+                    .chain(amd_sdk_candidates_for_roots(&roots)),
+            );
+            if let Some(found) = ditto_dirs
+                .into_iter()
+                .map(|d| d.join(DLL))
+                .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
             {
                 return Ok(found.display().to_string());
             }
@@ -493,29 +503,39 @@ fn library_path(library: Library) -> Result<String, String> {
 #[cfg(test)]
 #[test]
 fn amd_sdk_probe_order_checks_amd_fidelityfx_amd_sdk_fsr_fidelityfx_and_home() {
-    let exe_dir = std::path::Path::new(r"C:\Game\bin");
+    let exe_dir = std::path::Path::new(r"C:\App\.vault\bin");
+    let cwd = std::path::Path::new(r"c:/app");
+    let title = std::path::Path::new(r"D:\XboxGame");
     let home = std::path::Path::new(r"C:\Users\Player\AppData\Local\victory");
+    let roots = crate::dlss::candidate_roots_from(Some(exe_dir), Some(cwd), Some(title), Some(home));
+    let candidates = amd_sdk_candidates_for_roots(&roots);
     assert_eq!(
-        amd_sdk_candidates(exe_dir),
-        vec![
+        &candidates[..7],
+        &[
             exe_dir.join("amd-fidelityfx"),
             exe_dir.join(r"amd-fidelityfx\bin"),
             exe_dir.join(r"amd-sdk\FidelityFX\bin"),
             exe_dir.join("amd-sdk"),
             exe_dir.join("fsr"),
             exe_dir.join("fidelityfx"),
-            std::path::PathBuf::from(r"C:\Game\amd-fidelityfx"),
-            std::path::PathBuf::from(r"C:\Game\amd-fidelityfx\bin"),
-            std::path::PathBuf::from(r"C:\Game\amd-sdk\FidelityFX\bin"),
-            std::path::PathBuf::from(r"C:\Game\amd-sdk"),
-            std::path::PathBuf::from(r"C:\Game\fsr"),
-            std::path::PathBuf::from(r"C:\Game\fidelityfx"),
+            exe_dir.to_path_buf(),
         ]
     );
-    let with_home = amd_sdk_candidates_with_home(exe_dir, Some(home));
     assert!(
-        with_home.contains(&home.join("amd-fidelityfx")),
+        candidates.contains(&std::path::PathBuf::from(r"C:\App\amd-fidelityfx")),
+        "must probe grandparent of .vault\\bin"
+    );
+    assert!(
+        candidates.contains(&title.join("amd-fidelityfx")),
+        "must probe title_dir"
+    );
+    assert!(
+        candidates.contains(&home.join("amd-fidelityfx")),
         "must discover `victory get-fsr` destination %LOCALAPPDATA%\\victory\\amd-fidelityfx"
+    );
+    assert!(
+        candidates.contains(&home.join(r".vault\amd-fidelityfx")),
+        "must probe %LOCALAPPDATA%\\victory\\.vault"
     );
 }
 
