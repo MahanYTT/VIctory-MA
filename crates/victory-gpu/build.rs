@@ -13,6 +13,12 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
+    let build = std::env::var("VICTORY_BUILD_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "v2026.12.08-ma.1".to_owned());
+    println!("cargo:rustc-env=VICTORY_BUILD={build}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         cc::Build::new()
             .cpp(true)

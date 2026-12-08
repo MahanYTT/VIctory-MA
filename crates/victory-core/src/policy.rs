@@ -91,18 +91,21 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                 }
                 return Ok(normalize(&out));
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    existing = parent;
+            Err(source) => {
+                let mut components = existing.components();
+                match components.next_back() {
+                    Some(c @ (Component::Normal(_) | Component::ParentDir | Component::CurDir)) => {
+                        rest.push(c.as_os_str().to_os_string());
+                        existing = components.as_path();
+                    }
+                    _ => {
+                        return Err(PolicyError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
                 }
-                _ => {
-                    return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            },
+            }
         }
     }
 }
@@ -159,5 +162,31 @@ mod tests {
         let res = ensure_outside_repo(&dir.join("does").join("not").join("exist"));
         let _ = std::fs::remove_dir_all(&dir);
         res.expect("unrelated directory outside repo is accepted");
+    }
+
+    #[test]
+    fn resolves_parent_dir_in_nonexistent_outside_path() {
+        let path = std::env::temp_dir()
+            .join("victory-policy-nonexistent-a")
+            .join("victory-policy-nonexistent-b")
+            .join("..")
+            .join("cache");
+        assert!(
+            ensure_outside_repo(&path).is_ok(),
+            "expected non-existing outside path with `..` to be allowed: {path:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_parent_dir_resolving_inside_repo() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("victory-policy-nonexistent-a")
+            .join("victory-policy-nonexistent-b")
+            .join("..")
+            .join("inside");
+        assert!(
+            matches!(ensure_outside_repo(&path), Err(PolicyError::InsideRepo { .. })),
+            "expected non-existing path resolving inside repo to return InsideRepo: {path:?}"
+        );
     }
 }

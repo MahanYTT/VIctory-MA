@@ -34,9 +34,8 @@ impl Config {
     pub fn load() -> Result<Self> {
         let env_path = |primary: &str, fallback: &str| {
             std::env::var_os(primary)
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var_os(fallback).filter(|v| !v.is_empty()))
-                .map(PathBuf::from)
+                .and_then(|v| env_path_value(&v))
+                .or_else(|| std::env::var_os(fallback).and_then(|v| env_path_value(&v)))
         };
         let toml = load_victory_toml();
         let env_cache = env_path("VICTORY_CACHE_DIR", "VICTORY_CACHE_DIR").or(toml.cache_dir);
@@ -253,6 +252,14 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// An environment value as a path: surrounding spaces and quotes go, as cmd
+/// keeps them (`set VICTORY_CACHE_DIR="D:\my cache"`); a value that is no
+/// Unicode is taken as it is. Empty after that, as unset.
+fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -363,6 +370,23 @@ mod tests {
         }
         // Quotes alone are as unset.
         assert_eq!(pipelines_override(env("\"\""), None), None);
+    }
+
+    /// A plain, unquoted value passes through byte-identical.
+    #[test]
+    fn a_plain_environment_value_is_taken_as_it_is() {
+        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
+    }
+
+    /// cmd keeps the quotes of `set VICTORY_CACHE_DIR="D:\my pso"`; the value is
+    /// read as `pipelines_override` reads it, and quotes alone are as unset.
+    #[test]
+    fn an_environment_path_value_is_trimmed_and_unquoted() {
+        assert_eq!(
+            env_path_value(OsStr::new("\"D:\\my pso\"")),
+            Some(PathBuf::from(r"D:\my pso"))
+        );
+        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
     }
 
     /// A folder of this test's own under the system's temporary folder.
