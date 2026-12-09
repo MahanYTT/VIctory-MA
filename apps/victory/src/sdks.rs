@@ -17,9 +17,15 @@ const FETCH_D3D12: &str = include_str!("sdks/get-d3d12.ps1");
 const FETCH_MFG: &str = include_str!("sdks/get-mfg-unlocker.ps1");
 
 #[cfg(windows)]
+fn auto_fetch_disabled() -> bool {
+    crate::agility::on_wine()
+        || std::env::var_os("VICTORY_NO_AUTO_FETCH").is_some_and(|v| v == "1")
+}
+
+#[cfg(windows)]
 fn run_embedded_ps1(name: &str, script: &str, to: &Path) -> Result<()> {
-    if crate::agility::on_wine() {
-        bail!("PowerShell SDK fetch is skipped on Wine/Proton");
+    if auto_fetch_disabled() {
+        bail!("PowerShell SDK fetch is skipped (Wine/Proton or VICTORY_NO_AUTO_FETCH=1)");
     }
     let temp_dir = std::env::temp_dir().join(format!("victory-sdk-{}", std::process::id()));
     std::fs::create_dir_all(&temp_dir)

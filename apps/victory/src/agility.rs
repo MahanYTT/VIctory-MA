@@ -439,7 +439,10 @@ pub fn choose() {
 pub fn ensure_for_play() {
     #[cfg(windows)]
     {
-        if on_wine() {
+        if on_wine() || std::env::var_os("VICTORY_NO_AUTO_FETCH").is_some_and(|v| v == "1") {
+            if !d3d12_already_loaded() {
+                choose();
+            }
             return;
         }
         let off = victory_core::switch::env("VICTORY_AGILITY")

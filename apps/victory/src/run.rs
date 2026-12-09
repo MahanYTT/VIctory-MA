@@ -505,6 +505,7 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
     crate::agility::sync_after_device();
     #[cfg(windows)]
     if !crate::agility::on_wine()
+        && !std::env::var_os("VICTORY_NO_AUTO_FETCH").is_some_and(|v| v == "1")
         && !victory_hle::ffx::amd_runtime_present()
         && (dlss_prepared.is_err() || dlss::fsr_asked() || victory_hle::dlssfg::fsr_asked())
     {
