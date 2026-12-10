@@ -268,7 +268,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Six hex digits and nothing else: so each pair below is cut between
+    // characters, and `from_str_radix` is given no sign to take.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -511,7 +513,7 @@ const IMAGE_MAX: usize = 0xb06c200;
 /// The light bar colour the title's own effects asked for last (target 4 of
 /// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
 /// puts the default back), as the PS5 build shows it (police lights and the
-/// like). From lobomfz/VIctory-xmem#273 (`pad_effects.rs`). `None`: the pad's
+/// like) (`pad_effects.rs`, #273). `None`: the pad's
 /// own colour, or `VICTORY_DS_LIGHTBAR`'s.
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
@@ -731,7 +733,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
         note_target(ty, target);
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
-        // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
+        // already), 2 L2, 3 R2, 4 the light bar (#273).
         if target == 4 {
             let colour = match ty {
                 1 => Some([values[0], values[1], values[2]]),
@@ -2608,6 +2610,25 @@ mod tests {
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    /// Six bytes that are not six hex digits are no colour: a character of
+    /// more than one byte is not cut in two, and no sign is read as a digit.
+    #[test]
+    fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
+        for other in [
+            "€€",
+            "#a\u{e9}bcd",
+            "\u{200b}fff",
+            "+1+2+3",
+            "#+f+f+f",
+            "12345",
+            "1234567",
+            "#",
+        ] {
+            assert_eq!(parse_lightbar_color(other), None, "{other:?}");
+        }
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

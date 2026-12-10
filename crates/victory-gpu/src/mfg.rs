@@ -113,6 +113,42 @@ pub fn set_enabled(on: bool) {
     crate::slfg::refresh_mfg_limit();
 }
 
+pub(crate) fn parse_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Whether `VICTORY_MFG_UNLOCKER` says off in so many words (`0`, `false`, `off`, `no`). Unset is
+/// not that: an MFG Unlocker the user put in victory's own folder is then used without being asked
+/// for (`victory run` identifies the file by its version resource); this is how to keep it out.
+pub fn explicitly_off() -> bool {
+    parse_off(std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref())
+}
+
+/// What `victory run` found of OptiScaler beside `victory.exe`, in a sentence for the menu's status.
+static OPTISCALER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records that OptiScaler is beside `victory.exe`, with a sentence on what it does with frame
+/// generation (the first call stands). DLSS-G's own account of the frames it shows is not
+/// OptiScaler's, so `crate::slfg` no longer reads "no generated frame shown" as a refusal.
+pub fn set_optiscaler(note: String) {
+    let _ = OPTISCALER.set(note);
+}
+
+/// The sentence given to [`set_optiscaler`], if OptiScaler was found.
+pub fn optiscaler() -> Option<&'static str> {
+    OPTISCALER.get().map(String::as_str)
+}
+
+/// The unlocker's note and OptiScaler's, as one.
+pub(crate) fn join_notes(unlocker: Option<String>, optiscaler: Option<&str>) -> Option<String> {
+    match (unlocker, optiscaler) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    }
+}
+
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.
 pub fn set_external_loaded(loaded: bool) {
     EXTERNAL_LOADED.store(loaded, Ordering::Release);
@@ -673,6 +709,59 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         && file_name_lower.ends_with(".bin")
 }
 
+pub(crate) fn first_dlssg_dll_in(dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    dirs.iter()
+        .map(|d| d.join("nvngx_dlssg.dll"))
+        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// Pins `nvngx_dlssg.dll` from Streamline's plugin/model search directories and
+/// patches the Ada `ngx_mfg_gate` *before* `slSetD3DDevice` runs.
+///
+/// Inside `slSetD3DDevice`, Streamline's `sl.dlss_g.dll` loads `nvngx_dlssg.dll`
+/// via `_nvngx.dll` and immediately queries `DLSSG.MultiFrameCountMax`, caching
+/// the resulting limit for the session. Without pre-pinning and patching
+/// `nvngx_dlssg.dll` ahead of `slSetD3DDevice`, Streamline queries an unpatched
+/// image and latches `numFramesToGenerateMax = 1` (`2x`) on RTX 40 (`Ada`) GPUs
+/// even when the gate is patched moments later.
+pub fn preload_and_unlock_for_streamline(dirs: &[std::path::PathBuf]) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    if !enabled() || external_loaded() || arch() != Arch::Ada {
+        return;
+    }
+
+    static PINNED_DLSSG: AtomicUsize = AtomicUsize::new(0);
+    if PINNED_DLSSG.load(Ordering::Acquire) == 0
+        && let Some(dll) = first_dlssg_dll_in(dirs)
+    {
+        let full = std::path::absolute(&dll).unwrap_or(dll);
+        let wide: Vec<u16> = full.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated full path; search is restricted to the DLL's folder and System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if !module.is_null() {
+            let _ = PINNED_DLSSG.compare_exchange(
+                0,
+                module as usize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    try_unlock_loaded_providers();
+}
+
 /// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
 /// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
 /// when an external unlocker DLL is loaded).
@@ -883,6 +972,10 @@ pub(crate) fn status_note_with(
 
 /// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
+    join_notes(unlocker_note(), optiscaler())
+}
+
+fn unlocker_note() -> Option<String> {
     status_note_with(
         arch(),
         enabled(),
@@ -1164,6 +1257,26 @@ mod tests {
         assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, false, true, 5), 5);
         assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false, false, 5), 1);
         assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false, false, 5), 5);
+    }
+
+    #[test]
+    fn off_in_so_many_words_is_not_unset() {
+        for v in ["0", "false", "OFF", " no\r"] {
+            assert!(parse_off(Some(v)), "{v:?}");
+            assert!(!parse_enabled(Some(v)), "{v:?}");
+        }
+        for v in ["", "1", "on", "auto"] {
+            assert!(!parse_off(Some(v)), "{v:?}");
+        }
+        assert!(!parse_off(None));
+    }
+
+    #[test]
+    fn optiscaler_note_joins_the_unlocker_note() {
+        assert_eq!(join_notes(None, None), None);
+        assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
+        assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
+        assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
     }
 
     #[test]

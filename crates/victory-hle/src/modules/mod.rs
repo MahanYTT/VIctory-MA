@@ -79,7 +79,6 @@ pub(crate) fn trainer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         trainer_said(std::env::var_os("VICTORY_TRAINER").as_deref())
-            || trainer_said(std::env::var_os("DARNER_TRAINER").as_deref())
     })
 }
 

@@ -50,10 +50,38 @@ pub fn mfg_loaded() -> bool {
 }
 
 /// Whether MFG Unlocker is asked for: `VICTORY_MFG_UNLOCKER=1`/`true`/`on` (the
-/// environment's, or the settings menu's start option) or
-/// `VICTORY_MFG_UNLOCKER_DLL`.
+/// environment's, or the settings menu's start option),
+/// `VICTORY_MFG_UNLOCKER_DLL`, or the unlocker itself in victory's folder
+/// ([`mfg_installed`]).
 fn mfg_asked() -> bool {
-    victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || victory_hle::mfg::enabled()
+    victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
+        || victory_hle::mfg::enabled()
+        || mfg_installed().is_some()
+}
+
+
+/// MFG Unlocker in victory's own folder (`bin\mfg`, `mfg`, or as `winmm.dll`
+/// beside `victory.exe`), known by its version resource
+/// (`fgtools::identify`), when nobody asked for it or against it. It is
+/// then used as if `VICTORY_MFG_UNLOCKER=1` were set: a `winmm.dll` beside
+/// `victory.exe` is loaded in any case ([`load_winmm`]), and an unlocker
+/// loaded without the Streamline backend refuses DLSS frame generation
+/// (`0xBAD00001`) and holds the menu at 2x. `VICTORY_MFG_UNLOCKER=0` (or
+/// `false`, `off`, `no`) keeps this out.
+fn mfg_installed() -> Option<PathBuf> {
+    let found = crate::fgtools::found().unlocker.clone();
+    installed_unlocker(
+        found,
+        victory_hle::mfg::explicitly_off(),
+        victory_hle::mfg::enabled() || std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()),
+    )
+}
+
+/// [`mfg_installed`]'s rule: the unlocker `found` in victory's folder, unless
+/// the user said off (`off`), or asked for an unlocker themselves (`asked`:
+/// the search of [`mfg_candidates`] is theirs then, as before).
+fn installed_unlocker(found: Option<PathBuf>, off: bool, asked: bool) -> Option<PathBuf> {
+    found.filter(|_| !off && !asked)
 }
 
 /// Pushes `path` into `list` if no existing entry matches it case-insensitively.
@@ -280,10 +308,20 @@ pub fn load_mfg() {
     }
     let explicit_dll = victory_core::switch::env_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
     let beside_proxy = (!explicit_dll).then(detect_winmm_proxy).flatten();
-    let searched = mfg_candidates();
+    let installed = mfg_installed();
+    if let Some(dll) = &installed {
+        tracing::info!(
+            path = %dll.display(),
+            "MFG Unlocker found in victory's folder: used as with VICTORY_MFG_UNLOCKER=1 (VICTORY_MFG_UNLOCKER=0 keeps it out)"
+        );
+    }
+    // Found without being asked for: that file alone, not another install's.
+    let searched = installed.clone().map_or_else(mfg_candidates, |dll| vec![dll]);
     let folder_dll = searched.iter().find(|p| p.is_file()).cloned();
     let arch = victory_hle::mfg::arch();
-    if should_use_builtin_unlocker(folder_dll.is_some(), beside_proxy.is_some(), explicit_dll, arch) {
+    if installed.is_none()
+        && should_use_builtin_unlocker(folder_dll.is_some(), beside_proxy.is_some(), explicit_dll, arch)
+    {
         tracing::info!(
             ?arch,
             "VICTORY_MFG_UNLOCKER=1: built-in native MFG unlocker active (no external mfg\\winmm.dll needed on RTX 40/50)"
@@ -357,6 +395,46 @@ pub fn load_mfg() {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
+    }
+}
+
+/// OptiScaler beside `victory.exe`, and an unlocker on a card it does not start
+/// on by itself: what `fgtools::plan` says is logged, the Streamline backend
+/// picked where OptiScaler answers for DLSS-G, and the menu's frame
+/// generation status given OptiScaler's sentence. Call after [`load_mfg`]
+/// and before the host device is made. Without OptiScaler and without an
+/// external unlocker nothing is done.
+fn note_fg_tools() {
+    let found = crate::fgtools::found();
+    let unlocker = victory_hle::mfg::external_loaded();
+    if found.optiscaler.is_none() && !unlocker {
+        return;
+    }
+    if let Some((dll, ini)) = &found.optiscaler {
+        tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside victory.exe (not part of victory; docs/frame-generation.md)");
+    }
+    let backend = std::env::var("VICTORY_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
+    let streamline = victory_hle::slfg::find_runtime();
+    let plan = crate::fgtools::plan(
+        found.optiscaler.as_ref().map(|(_, ini)| ini.as_ref()),
+        crate::fgtools::Run {
+            unlocker,
+            arch: victory_hle::mfg::arch(),
+            backend: backend.as_deref(),
+            streamline: streamline.as_ref().map(|_| ()),
+        },
+    );
+    for (level, line) in &plan.lines {
+        match level {
+            crate::fgtools::Level::Info => tracing::info!("{line}"),
+            crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+        }
+    }
+    if plan.streamline {
+        victory_hle::slfg::prefer();
+    }
+    if let Some(note) = plan.note {
+        victory_hle::mfg::set_optiscaler(note);
     }
 }
 
@@ -526,6 +604,7 @@ pub fn load_mods() {
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    note_fg_tools();
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
@@ -598,7 +677,7 @@ fn load_winmm(host_name: Option<&str>) {
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F10 / F1 -> Start -> MFG Unlocker (or VICTORY_MFG_UNLOCKER=1) and place Streamline DLLs in %LOCALAPPDATA%\\victory\\streamline\\"
+            "if this winmm.dll is MFG Unlocker, enable F10 / F1 -> Frames -> MFG Unlocker, under Compatibility mods (or VICTORY_MFG_UNLOCKER=1) and place Streamline DLLs in %LOCALAPPDATA%\\victory\\streamline\\"
         );
     }
     if is_system && beside.is_some() {
@@ -859,6 +938,18 @@ mod fg_choice_tests {
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"), "{text}");
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
+    }
+
+    /// The pack's `winmm.dll` dropped into `bin` with the menu's MFG
+    /// Unlocker option off: loaded by `load_winmm` all the same, and then
+    /// frame generation stood at 2x on the NGX path.
+    #[test]
+    fn an_unlocker_in_victorys_folder_is_used_unless_said_off_or_asked_for_otherwise() {
+        let dll = || Some(PathBuf::from("winmm.dll"));
+        assert_eq!(installed_unlocker(dll(), false, false), dll());
+        assert_eq!(installed_unlocker(dll(), true, false), None, "VICTORY_MFG_UNLOCKER=0");
+        assert_eq!(installed_unlocker(dll(), false, true), None, "asked for: the usual search");
+        assert_eq!(installed_unlocker(None, false, false), None, "a stock folder");
     }
 
     #[test]

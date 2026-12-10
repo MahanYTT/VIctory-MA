@@ -10,14 +10,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "../../apps/victory/build_support/dxc_path.rs"]
+mod dxc_path;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
+    println!("cargo:rerun-if-changed=d3d12ma/impl.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD");
     let build = std::env::var("VICTORY_BUILD_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "v2026.12.09-ma.1".to_owned());
+        .or_else(|| std::env::var("VICTORY_BUILD").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "v2026.12.10-ma.1".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         cc::Build::new()
@@ -65,11 +74,13 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
 }
 
 fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
+    if let Some(named) = &named
+        && !dxc_path::is_bare(named)
+    {
         return named.into();
     }
-    #[cfg(windows)]
-    {
+    if cfg!(windows) && named.is_none() {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
             .into_iter()
@@ -83,7 +94,12 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
-    "dxc".into()
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "dxc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
 /// One file compiled; written beside the output and renamed, so a reader

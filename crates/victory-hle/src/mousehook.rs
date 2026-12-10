@@ -4,7 +4,7 @@
 //! camera control (`gameinput::mouse`).
 //!
 //! Ported from VIctory-MA (`crates/victory-hle/src/mousehook.rs`, GPL-3.0,
-//! TrustNo1, git.gtahub.st/trustno1/VIctory-MA): the look hook and the radial
+//! GPL-3.0): the look hook and the radial
 //! wheel check.
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the

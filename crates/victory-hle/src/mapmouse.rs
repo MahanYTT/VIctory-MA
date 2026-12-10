@@ -3,7 +3,7 @@
 //! `VICTORY_CONTROLS=pad`; `VICTORY_MAP_MOUSE=0` turns this part off).
 //!
 //! Ported from VIctory-MA (`crates/victory-hle/src/mousehook.rs` and
-//! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/VIctory-MA,
+//! `modules/gameinput.rs`, GPL-3.0,
 //! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
 //! state.
 //!

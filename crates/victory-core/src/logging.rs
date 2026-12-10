@@ -251,11 +251,10 @@ impl Drop for TeeWriter {
 }
 
 pub fn init() {
-    let filter = std::env::var("VICTORY_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(normalize_filter(&v)).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let filter = filter(
+        std::env::var("VICTORY_LOG").ok(),
+        std::env::var("RUST_LOG").ok(),
+    );
     let make = TeeMakeWriter {
         file: open_log_file(),
     };
@@ -266,9 +265,58 @@ pub fn init() {
         .try_init();
 }
 
+/// The filter `VICTORY_LOG`'s value asks for, else `RUST_LOG`'s, else
+/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
+/// VICTORY_LOG=info && ...` stores `"info "`, which the filter would read as a
+/// target named `info `), and an empty value is as unset (the filter reads
+/// it as no level at all, not even errors).
+fn filter(victory: Option<String>, rust: Option<String>) -> EnvFilter {
+    [victory, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| normalize_filter(v.trim()))
+        .find(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(victory: Option<&str>, rust: Option<&str>) -> String {
+        filter(victory.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None), DEFAULT);
+        assert_eq!(read(Some("  "), None), DEFAULT);
+        assert_eq!(read(Some(""), Some("warn")), "warn");
+        let off = filter(Some(String::new()), None).max_level_hint();
+        assert_ne!(
+            off,
+            Some(LevelFilter::OFF),
+            "an empty VICTORY_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None), "info");
+        assert_eq!(
+            read(Some("victory_loader=trace,info "), None),
+            "victory_loader=trace,info"
+        );
+        assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn victory_log_wins_over_rust_log() {
+        assert_eq!(read(Some("warn"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("trace")), "trace");
+        assert_eq!(read(None, None), DEFAULT);
+    }
 
     #[test]
     fn rewrites_victory_targets_to_victory_and_normalizes_filters() {

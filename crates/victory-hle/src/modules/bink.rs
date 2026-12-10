@@ -23,7 +23,7 @@
 //!
 //! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
 //! code written anew for VIctory's loader), as carried in
-//! CuteBooty/victory-8gb and lobomfz/VIctory-xmem (0a4aadf, 25b1a09);
+//! upstream commits 0a4aadf and 25b1a09;
 //! the `VICTORY_` switches renamed `VICTORY_` for this tree.
 
 use std::collections::HashMap;

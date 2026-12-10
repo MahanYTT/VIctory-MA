@@ -3,7 +3,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 
 use anyhow::{Context, Result};
 
@@ -40,9 +39,6 @@ impl Config {
         let toml = load_victory_toml();
         let env_cache = env_path("VICTORY_CACHE_DIR", "VICTORY_CACHE_DIR").or(toml.cache_dir);
         let env_data = env_path("VICTORY_DATA_DIR", "VICTORY_DATA_DIR").or(toml.data_dir);
-        if env_cache.is_none() || env_data.is_none() {
-            migrate_legacy_once();
-        }
         let cache_dir = env_cache.map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_data.map_or_else(|| default_dir("data"), Ok)?;
         let game_dir = env_path("VICTORY_GAME_DIR", "VICTORY_GAME_DIR").or(toml.game_dir);
@@ -135,86 +131,6 @@ fn parse_toml_string(rhs: &str) -> Option<String> {
     None
 }
 
-fn migrate_legacy_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let Some(base) = user_base_dir() else {
-            return;
-        };
-        let legacy = base.join("victory");
-        let victory = base.join("victory");
-        migrate_legacy_roots(&legacy, &victory);
-    });
-}
-
-/// Seamless migration from `%LOCALAPPDATA%\victory` to `%LOCALAPPDATA%\victory`:
-/// copies missing files under `data` (such as `data\7952987A\{saves,storage,settings.ini,menu_style.ini}`)
-/// and moves or copies missing cache entries under `cache\{pipelines,shaders,dstorage,images}`.
-fn migrate_legacy_roots(legacy_root: &Path, victory_root: &Path) {
-    if !legacy_root.is_dir() {
-        return;
-    }
-    let legacy_data = legacy_root.join("data");
-    if legacy_data.is_dir() {
-        let victory_data = victory_root.join("data");
-        copy_missing_tree(&legacy_data, &victory_data);
-    }
-    let legacy_cache = legacy_root.join("cache");
-    if legacy_cache.is_dir() {
-        let victory_cache = victory_root.join("cache");
-        for sub in ["pipelines", "shaders", "dstorage", "images"] {
-            let src = legacy_cache.join(sub);
-            if src.exists() {
-                migrate_cache_tree(&src, &victory_cache.join(sub));
-            }
-        }
-    }
-}
-
-fn copy_missing_tree(src: &Path, dst: &Path) {
-    if src.is_dir() {
-        let _ = std::fs::create_dir_all(dst);
-        let Ok(entries) = std::fs::read_dir(src) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let src_path = entry.path();
-            let dst_path = dst.join(entry.file_name());
-            if src_path.is_dir() {
-                copy_missing_tree(&src_path, &dst_path);
-            } else if src_path.is_file() && !dst_path.exists() {
-                let _ = std::fs::copy(&src_path, &dst_path);
-            }
-        }
-    } else if src.is_file() && !dst.exists() {
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::copy(src, dst);
-    }
-}
-
-fn migrate_cache_tree(src: &Path, dst: &Path) {
-    if !dst.exists() {
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::rename(src, dst).is_ok() {
-            return;
-        }
-        copy_missing_tree(src, dst);
-        return;
-    }
-    if src.is_dir() && dst.is_dir() {
-        let Ok(entries) = std::fs::read_dir(src) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            migrate_cache_tree(&entry.path(), &dst.join(entry.file_name()));
-        }
-    }
-}
-
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
@@ -252,6 +168,12 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// Reads environment variable `key` as a path ([`env_path_value`]): surrounding
+/// spaces and quotes trimmed, empty treated as unset.
+pub fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).and_then(|v| env_path_value(&v))
+}
+
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
 /// keeps them (`set VICTORY_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
@@ -270,17 +192,33 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
+/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
+/// absolute is as unset (the XDG base directory rule), so the folders are
+/// never made relative to whatever folder victory was started in.
+fn default_base(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local)
+        .or_else(|| absolute(xdg))
+        .or_else(|| absolute(home).map(|h| h.join(".cache")))
+}
+
 fn user_base_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    default_base(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// `%LOCALAPPDATA%/victory` (or `VICTORY_HOME` when set).
 pub fn default_home() -> Result<PathBuf> {
-    if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home));
+    if let Some(home) = std::env::var_os("VICTORY_HOME").and_then(|v| env_path_value(&v)) {
+        return Ok(home);
     }
     let base = user_base_dir()
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;

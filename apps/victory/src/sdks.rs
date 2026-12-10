@@ -1,6 +1,6 @@
 //! SDK downloaders (`get-dlss`, `get-fsr`, `get-d3d12`, `get-mfg`), shader
 //! cache maintenance (`clear-shaders`), `preload`, and legacy launcher CLI
-//! flag translation for seamless compatibility with `MA Studios Launcher`.
+//! flag translation for `victory play`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -351,7 +351,7 @@ pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Maps legacy `MA Studios Launcher` `play` CLI flags (`--res`, `--dlss`,
+/// Maps `victory play` CLI flags (`--res`, `--dlss`,
 /// `--upscaler`, `--fg-type`, `--framegen`, `--fps`) to `VICTORY_*` process
 /// environment variables when not already set in the environment.
 #[derive(Default, Debug, Clone)]

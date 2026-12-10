@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fgtools;
+mod header;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -17,14 +19,16 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod recommend;
 mod run;
 mod sdks;
 mod shader;
+mod startup_report;
 mod subrender;
 mod translate;
 mod ziplogs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -172,7 +176,7 @@ enum Command {
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
         console: Option<Console>,
-        /// Shorthand for `--console series-s` (MA Studios Launcher compatibility).
+        /// Shorthand for `--console series-s`.
         #[arg(long)]
         series_s: bool,
         /// Output resolution shorthand (`1440`, `4k`, `1080to1440`, `3440x1440`, `5120x1440`, `720`).
@@ -239,8 +243,24 @@ enum Command {
     /// Show the paths the environment gives (`VICTORY_GAME_DIR`,
     /// `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`) and check them.
     Config,
+    /// Show the settings that work best on this PC (card, memory, processor,
+    /// display) beside what is set now, each with its reason. Changes nothing
+    /// unless `--apply` is given.
+    Recommend {
+        /// The title's executable or folder (default: `VICTORY_GAME_DIR`).
+        exe: Option<PathBuf>,
+        /// Write the recommended lines to `settings.ini` and the menu's file.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Report startup timings from the latest play.log without starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking in the usual logs folders.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -254,7 +274,7 @@ enum Command {
         /// Show current NVIDIA shader heap profile status.
         #[arg(long, conflicts_with_all = ["mb", "remove"])]
         status: bool,
-        /// Extra executable names to include alongside `victory.exe`.
+        /// Extra executables to check by name or full path; --mb installs by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -297,28 +317,49 @@ fn run_title(
     card_budget: Option<u64>,
     title_args: Vec<String>,
 ) -> Result<()> {
+    header::print(&run_options(
+        unimplemented,
+        strict,
+        execute,
+        console,
+        stream_budget,
+        card_budget,
+        title_args.len(),
+    ));
     let exe = std::path::absolute(&exe).unwrap_or(exe);
     if execute {
         agility::ensure_for_play();
     }
-    // Save the real profile name, then apply the mod alias before querying
+    // Save the real executable path, then apply the mod alias before querying
     // the driver. Loading `nvapi64.dll` can pull in a `winmm.dll` proxy beside
     // `victory.exe` as its own dependency. A proxy or mod reads the process'
     // name once, in its `DllMain`, so `VICTORY_HOST_NAME` (see `host_name::apply`)
     // has to be in place by then, or a patch gated on that name stays off.
     #[cfg(windows)]
-    let own = nvprofile::own_name();
+    let own_name = nvprofile::own_name();
+    #[cfg(windows)]
+    let own = nvprofile::own_path();
+    #[cfg(windows)]
+    let own_exe = own
+        .as_ref()
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    #[cfg(not(windows))]
+    let own_exe: Option<PathBuf> = None;
     let host = execute.then(host_name::apply);
     #[cfg(windows)]
-    let heap = nvprofile::query_heap_mb(&own);
+    let mut read = nvprofile::startup_heap(own);
     #[cfg(windows)]
-    if execute && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
-        let names = nvprofile::exe_names(Some(&own), &[]);
-        let _ = nvprofile::try_auto_install_if_elevated(2048, &names);
+    if execute && read.is_some_and(|(h, same_profile)| same_profile && h.is_none_or(|mb| mb < 1024)) {
+        let names = nvprofile::exe_names(Some(&own_name), &[]);
+        if let Some(installed_mb) = nvprofile::try_auto_install_if_elevated(2048, &names) {
+            read = Some((Some(installed_mb), true));
+        }
     }
     #[cfg(not(windows))]
-    let heap = None;
-    victory_hle::settings::shader_heap_is(heap);
+    let read: Option<(Option<u32>, bool)> = None;
+    victory_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
     let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
@@ -327,7 +368,10 @@ fn run_title(
         sdks::ensure_dlss_for_play(&exe);
     }
     if let Some(host) = host {
-        advisor::check(heap);
+        advisor::check(
+            read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+            own_exe.as_deref(),
+        );
         mods::load_all(host);
     }
     run::run(
@@ -373,14 +417,25 @@ fn locate_game_exe(
     )
 }
 
+fn default_downloads_game_exe() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Downloads")
+        .join("GTA6.Xbox.v1.0.2.1-CYBERLEEK")
+        .join("game_scarlett_master.exe")
+}
+
 fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let fallback = default_downloads_game_exe();
     let found = if explicit.is_some() {
         locate_game_exe(
             explicit,
             std::path::Path::new("game_scarlett_master.exe"),
             None,
             None,
-            std::path::Path::new(r"C:\Users\Mahan\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"),
+            &fallback,
         )?
     } else {
         let own_dir_exe = std::env::current_exe()
@@ -392,7 +447,7 @@ fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
             std::path::Path::new("game_scarlett_master.exe"),
             own_dir_exe.as_deref(),
             config_game_dir.as_deref(),
-            std::path::Path::new(r"C:\Users\Mahan\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"),
+            &fallback,
         )?
     };
     Ok(std::path::absolute(&found).unwrap_or(found))
@@ -512,8 +567,16 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         ),
+        Some(Command::Recommend { exe, apply }) => {
+            #[cfg(windows)]
+            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            #[cfg(not(windows))]
+            let heap = None;
+            recommend::run(exe.as_deref(), apply, heap)
+        }
         Some(Command::Config) => show_config(),
         Some(Command::ZipLogs) => ziplogs::run(),
+        Some(Command::StartupReport { log }) => startup_report::run(log),
         #[cfg(windows)]
         Some(Command::NvProfile {
             mb,
@@ -521,13 +584,13 @@ fn main() -> Result<()> {
             status: _,
             exes,
         }) => {
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
                 nvprofile::install(mb, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }
@@ -535,7 +598,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -677,6 +740,74 @@ mod tests {
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
     }
+
+    #[test]
+    fn config_resolves_title_specific_save_and_storage_paths() {
+        let data_dir = std::path::PathBuf::from("data");
+        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
+        let (title_id, profile, saves, storage) =
+            title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
+        assert_eq!(title_id, 0x7952_987A);
+        assert_eq!(profile, data_dir.join("7952987A"));
+        assert_eq!(saves, profile.join("saves"));
+        assert_eq!(storage, profile.join("storage"));
+    }
+
+    #[test]
+    fn config_does_not_guess_save_paths_without_a_title_id() {
+        assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+}
+
+/// `victory run`'s options in words, for the log's `launch` line: the ones
+/// given, without the title's path or its arguments' text.
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
 }
 
 fn describe_game_dir(path: Option<&std::path::Path>) -> String {
@@ -688,6 +819,22 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     }
 }
 
+fn title_profile_paths(
+    data_dir: &Path,
+    manifest: &str,
+) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
+    let title_id = victory_hle::runtime::Title::from_manifest(manifest).id;
+    (title_id != 0).then(|| {
+        let profile = data_dir.join(format!("{title_id:08X}"));
+        (
+            title_id,
+            profile.clone(),
+            profile.join("saves"),
+            profile.join("storage"),
+        )
+    })
+}
+
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
     let game = describe_game_dir(cfg.game_dir.as_deref());
@@ -697,6 +844,21 @@ fn show_config() -> Result<()> {
     println!("VICTORY_GAME_DIR  : {game}");
     println!("VICTORY_CACHE_DIR : {}", cfg.cache_dir.display());
     println!("VICTORY_DATA_DIR  : {}", cfg.data_dir.display());
+    let title_paths = cfg
+        .game_dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
+    if let Some((title_id, profile, saves, storage)) = title_paths {
+        println!("title_id    : {title_id:08X}");
+        println!("profile_dir : {}", profile.display());
+        println!("saves_dir   : {}", saves.display());
+        println!("storage_dir : {}", storage.display());
+    } else {
+        println!(
+            "save_paths  : (unresolved; VICTORY_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
+        );
+    }
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = victory_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");

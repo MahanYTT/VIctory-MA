@@ -1,7 +1,7 @@
 //! The PS5 build's trigger effects as the title builds them, and the
 //! DualSense's 11 bytes for each. The kinds and their values (bytes from the
 //! object's +0x10) are the PS5 handler's; the encodings are the pad's own.
-//! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
+//! PlayStation 5 DualSense trigger curves (`pad_effects.rs`, `dualsense.rs`, #273).
 
 /// PS5-style adaptive trigger effect intensity (`VICTORY_DS_TRIGGER_STRENGTH` and
 /// live F10 setting): scales resistance and vibration amplitude while keeping

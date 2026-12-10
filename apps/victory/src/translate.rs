@@ -182,6 +182,11 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(victory_core::switch::env("VICTORY_HOST_MAX_WAVE").as_deref()) {
         victory_shader::emit::set_host_max_wave(n);
     }
+    let nvidia = std::env::var("VICTORY_HOST_NVIDIA").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    victory_shader::emit::set_host_nvidia(nvidia);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

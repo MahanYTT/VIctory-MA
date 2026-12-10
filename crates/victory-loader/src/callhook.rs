@@ -1,5 +1,5 @@
-//! Ported from VIctory-MA (crates/victory-loader/src/callhook.rs, GPL-3.0, TrustNo1,
-//! git.gtahub.st/trustno1/VIctory-MA, release v2026.12.04.01) for the native mouse camera
+//! Inline call-site detour helpers (`crates/victory-loader/src/callhook.rs`, GPL-3.0)
+//! for the native mouse camera
 //! (`victory_hle::mousehook`). Unchanged but for this note.
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk

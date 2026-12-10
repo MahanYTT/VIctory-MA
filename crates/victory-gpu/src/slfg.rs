@@ -160,6 +160,9 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 static WHY_NOT: OnceLock<String> = OnceLock::new();
 /// The card Streamline's support was checked on ([`default_adapter`]).
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
+/// Plugin and NGX search folders passed to `slInit`, kept so [`device_made`] can
+/// pre-pin and patch `nvngx_dlssg.dll` on Ada before `slSetD3DDevice` queries it.
+static SEARCH_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 struct Proxies {
     _device: ID3D12Device,
@@ -316,6 +319,7 @@ fn load_and_init() -> Result<(), String> {
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let dlss_dirs = crate::dlss::model_folders();
     let search_dirs = plugin_search_paths(&dir, &dlss_dirs);
+    let _ = SEARCH_DIRS.set(search_dirs.clone());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("VICTORY_STREAMLINE_LOG")
@@ -720,8 +724,19 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         return None;
     }
     let sl = SL.get()?;
+    // Ensure `mfg::arch()` knows the D3D12 device's exact adapter LUID and pre-pin +
+    // patch `nvngx_dlssg.dll` on RTX 40 (`Ada`) BEFORE `slSetD3DDevice` runs:
+    // `sl.dlss_g.dll` queries `DLSSG.MultiFrameCountMax` inside `slSetD3DDevice` and
+    // latches `numFramesToGenerateMax = 1` (`2x`) if the gate is patched later.
+    crate::mfg::set_device_adapter(made);
+    if let Some(dirs) = SEARCH_DIRS.get() {
+        crate::mfg::preload_and_unlock_for_streamline(dirs);
+    } else {
+        crate::mfg::try_unlock_loaded_providers();
+    }
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    crate::mfg::try_unlock_loaded_providers();
     if code != 0 {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
         return None;
@@ -902,6 +917,41 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Presents in a row with frame generation on at which DLSS-G said it showed
+/// no generated frame ([`quiet_step`]).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+
+/// So many presents in a row with frame generation on and no generated frame
+/// shown: the generator did not start (about ten seconds of play; DLSS-G
+/// shows generated frames from its first presents on).
+const QUIET_PRESENTS: u32 = 600;
+
+/// The count of presents in a row without a generated frame after one more
+/// at which `shown` frames were shown for the title's one, and whether this
+/// present is the one at which it is said ([`QUIET_PRESENTS`], once until a
+/// generated frame is shown again).
+fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
+    if shown > 1 {
+        return (0, false);
+    }
+    let quiet = quiet.saturating_add(1);
+    (quiet, quiet == QUIET_PRESENTS)
+}
+
+/// Frame generation is on through Streamline, yet no generated frame has
+/// been shown for [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G
+/// accepted the options and generates nothing. That is what MFG Unlocker
+/// does on RTX 20/30 when its own start fails ("DLSS frame generation could
+/// not start on this GPU", #4478): Streamline says supported, the options
+/// are taken, and every present shows the title's frame alone. Never said
+/// with OptiScaler beside `victory.exe`: the frames are then its generator's,
+/// and DLSS-G's count of them is not its account.
+fn refused(quiet: u32, optiscaler: bool) -> bool {
+    quiet >= QUIET_PRESENTS && !optiscaler
+}
+
+/// What to do about [`refused`], for the log and the menu's status.
+const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or set the frame generator to FSR and remove the unlocker: docs/frame-generation.md";
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -963,6 +1013,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -996,6 +1047,28 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
 /// Whether an `slDLSSGGetState` return code produced usable state fields.
 /// `RESULT_WARN_OUT_OF_VRAM` (39) still populates `DlssgState` and must not
 /// clamp 8 GB / 12 GB cards down to 2x or drop telemetry under VRAM pressure.
+/// Descending fallback generated-frame counts tried when `slDLSSGSetOptions`
+/// rejects `requested` (`> 1`): prioritizes `native_most` when strictly between
+/// `1` and `requested`, then steps down through remaining counts (`..1`) so an
+/// unlocked Ada card capped at `4x` (`3`) by `sl.dlss_g.dll` lands on `4x`/`3x`
+/// instead of dropping straight to `2x` (`1`).
+fn stepdown_candidates(requested: u32, native_most: u32) -> Vec<u32> {
+    if requested <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(requested as usize - 1);
+    let native = native_most.clamp(1, 5);
+    if native > 1 && native < requested {
+        out.push(native);
+    }
+    for cand in (1..requested).rev() {
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 fn dlssg_state_usable(code: i32) -> bool {
     code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
@@ -1077,19 +1150,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
         }
         return;
     }
     if on && generated > 1 {
-        let mut fallbacks = Vec::with_capacity(2);
-        let native = state.native_most.clamp(1, 5);
-        if generated > native {
-            fallbacks.push(native);
-        }
-        let last = fallbacks.last().copied().unwrap_or(generated);
-        if last > 1 {
-            fallbacks.push(1);
-        }
+        let fallbacks = stepdown_candidates(generated, state.native_most);
         for fallback in fallbacks {
             let code = try_set(true, fallback);
             tracing::warn!(
@@ -1134,6 +1200,15 @@ pub(crate) fn after_present() {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    QUIET.store(quiet, Relaxed);
+    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+        tracing::warn!(
+            presents = quiet,
+            external_unlocker = crate::mfg::external_loaded(),
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+        );
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1161,6 +1236,7 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
+        QUIET.store(0, Relaxed);
     }
 }
 
@@ -1199,6 +1275,10 @@ pub(crate) fn status() -> Option<String> {
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let most = state.as_ref().map_or(0, |s| s.most);
         let line = match state.as_ref() {
+            Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
+                "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+                s.generated + 1
+            ),
             Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
             _ if !dlss_chosen => "DLSS-G through Streamline: off (another generator is selected).".to_owned(),
             _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
@@ -1255,6 +1335,29 @@ mod tests {
         }
     }
 
+    /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
+    /// took the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_said_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut said = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            said += u32::from(say);
+        }
+        assert_eq!(said, 1, "said once");
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // DLSS-G says 0 before its first present: counted like 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame shown starts the count anew, and it is said again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
+
     #[test]
     fn plugin_search_paths_includes_all_distinct_dlss_folders_after_streamline() {
         let sl = Path::new(r"C:\VIctory\bin\streamline");
@@ -1291,6 +1394,15 @@ mod tests {
 
         let other = feature_unsupported_reason("Reflex", abi::RESULT_ADAPTER_NOT_SUPPORTED, "driver 560.0.0");
         assert!(other.contains("adapter not supported"), "{other}");
+    }
+
+    #[test]
+    fn stepdown_candidates_prioritizes_native_most_and_preserves_intermediate_multipliers() {
+        assert_eq!(stepdown_candidates(1, 1), Vec::<u32>::new());
+        assert_eq!(stepdown_candidates(2, 1), vec![1]);
+        assert_eq!(stepdown_candidates(5, 3), vec![3, 4, 2, 1]);
+        assert_eq!(stepdown_candidates(5, 1), vec![4, 3, 2, 1]);
+        assert_eq!(stepdown_candidates(3, 5), vec![2, 1]);
     }
 
     #[test]

@@ -16,12 +16,6 @@ fn has_root_marker(dir: &Path) -> bool {
     dir.join(ROOT_MARKER).is_file() || dir.join(LEGACY_ROOT_MARKER).is_file()
 }
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
-    // crates/victory-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -38,22 +32,17 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every VIctory-MA source tree.
 ///
-/// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] (or legacy `.victory-root`) file (catches
-///    other clones/copies of the repository).
+/// `path` does not have to exist yet. It is refused when one of its
+/// ancestors contains the [`ROOT_MARKER`] file: the tree this binary was
+/// built from, or any other clone or copy of the repository.
+///
+/// The tree is found by its marker at run time and not by
+/// the manifest directory cargo gives at build time: that would put the build machine's
+/// absolute source path in every binary, and such a path can name the
+/// account of whoever built it. (A tree counted only when its marker was
+/// there, so the marker alone refuses the same paths.)
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
-
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && has_root_marker(&root)
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
 
     for ancestor in resolved.ancestors() {
         if has_root_marker(ancestor) {
@@ -138,11 +127,39 @@ mod tests {
 
     #[test]
     fn rejects_paths_inside_this_repo() {
-        let inside = compiled_workspace_root().join("cache").join("textures");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let inside = root.join("cache").join("textures");
         assert!(matches!(
             ensure_outside_repo(&inside),
             Err(PolicyError::InsideRepo { .. })
         ));
+    }
+
+    /// The tree this crate is built from is refused by its marker, as it
+    /// was when its path was compiled in.
+    #[test]
+    fn rejects_the_tree_it_is_built_from() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        assert!(root.join(ROOT_MARKER).is_file(), "the source tree has its marker");
+        for inside in [root.join("target").join("cache"), root.join("crates").join("victory-core").join("out")] {
+            match ensure_outside_repo(&inside) {
+                Err(PolicyError::InsideRepo { root: found, .. }) => {
+                    assert_eq!(found, std::fs::canonicalize(&root).expect("the source tree"));
+                }
+                other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// No absolute source path is compiled into the library: only tests
+    /// may name `CARGO_MANIFEST_DIR`.
+    #[test]
+    fn no_source_path_is_compiled_in_outside_tests() {
+        let needle = concat!("env!(\"CARGO_", "MANIFEST_DIR\")");
+        for (name, text) in [("policy.rs", include_str!("policy.rs")), ("config.rs", include_str!("config.rs"))] {
+            let code = text.split("#[cfg(test)]").next().expect("the part before the tests");
+            assert!(!code.contains(needle), "{name} compiles the source path in");
+        }
     }
 
     #[test]
