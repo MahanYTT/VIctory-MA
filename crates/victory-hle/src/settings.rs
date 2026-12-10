@@ -305,12 +305,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let t = text.trim();
+            if s.key == "frame_rate"
+                && (t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("uncapped"))
+            {
+                Some(1000.0)
+            } else {
+                t.parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`victory_gpu::dlss::wanted`).
@@ -366,6 +373,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Nits, any number of the variable's range (`victory_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -405,6 +413,9 @@ fn env_values(s: &Setting) -> String {
     };
     match s.target {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
+        Target::Field { .. } if s.key == "frame_rate" => {
+            "a whole number from 1 to 1000, or unlimited".to_owned()
+        }
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 3", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
@@ -425,8 +436,19 @@ fn env_values(s: &Setting) -> String {
         | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number from 200 to 10000", names()),
+        Target::CrowdDensity | Target::TrafficDensity => format!("{}, or a number from 0 to 1.5", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
+}
+
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
@@ -476,6 +498,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -532,6 +556,8 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => victory_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => victory_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -1157,6 +1183,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1211,6 +1239,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1618,6 +1648,9 @@ mod tests {
         // `VICTORY_FRAME_RATE` is a field too, and no switch.
         const VAR: &str = "VICTORY_TEST_CAMERA_FRAME_RATE";
         assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
+        assert_eq!(from_env("frame_rate", VAR, "120"), Some(120.0));
+        assert_eq!(from_env("frame_rate", VAR, "unlimited"), Some(1000.0));
+        assert_eq!(from_env("frame_rate", VAR, "uncapped"), Some(1000.0));
         assert_eq!(from_env("frame_rate", VAR, "off"), None);
         assert_eq!(from_env("frame_rate", VAR, "0"), None);
     }

@@ -3244,12 +3244,20 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`victory_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `VICTORY_HOST_FLOAT` only acts there too.
+        // `VICTORY_HOST_FLOAT` only acts there too. `VICTORY_NVIDIA_USER_ZERO=0`
+        // disables `USER_ZERO` as an escape hatch for older NVIDIA drivers.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
-        victory_shader::emit::set_host_nvidia(nvidia);
+        let user_zero_off = victory_core::switch::env("VICTORY_NVIDIA_USER_ZERO")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if nvidia && user_zero_off {
+            tracing::warn!(
+                "NVIDIA USER_ZERO workaround disabled via VICTORY_NVIDIA_USER_ZERO=0 (mesh-shader black-object fix off)"
+            );
+        }
+        victory_shader::emit::set_host_nvidia(nvidia && !user_zero_off);
         if nvidia && victory_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = victory_shader::emit::host_float_bits(),
@@ -17623,6 +17631,16 @@ impl Host {
             }
         }
         let p = presenter.as_mut()?;
+        // If the window handle was destroyed externally (screensaver, session change,
+        // or external close), exit cleanly instead of running as a headless zombie.
+        if !p.hwnd.0.is_null() {
+            // SAFETY: Win32 IsWindow accepts any HWND value safely.
+            let alive = unsafe { IsWindow(Some(p.hwnd)).as_bool() };
+            if !alive {
+                tracing::error!(hwnd = ?p.hwnd, "present: game window handle is no longer valid; exiting");
+                std::process::exit(1);
+            }
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);

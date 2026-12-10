@@ -5,7 +5,7 @@
 //! for the build is `victory_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -16,6 +16,11 @@ use victory_hle::heapfeed::{self, Event};
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
+
+thread_local! {
+    /// Reused on the update thread: the card-owned frame-heap ranges at each flip.
+    static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
+}
 
 /// The functions as they were, one per hook, by the indices below.
 static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
@@ -225,6 +230,7 @@ extern "system" fn flipping() -> u64 {
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
 /// check's report.
+#[cfg(feature = "diagnostics")]
 const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 0, buffer 0", "frame heap 0, buffer 1", "frame heap 0, buffer 2"],
     ["frame heap 1, buffer 0", "frame heap 1, buffer 1", "frame heap 1, buffer 2"],
@@ -233,6 +239,14 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 4, buffer 0", "frame heap 4, buffer 1", "frame heap 4, buffer 2"],
     ["frame heap 5, buffer 0", "frame heap 5, buffer 1", "frame heap 5, buffer 2"],
 ];
+
+/// Adds one live card-owned frame-heap range to the reusable scratch list.
+#[inline]
+fn push_card_range(cards: &mut Vec<(usize, usize)>, buffer: usize, size: usize) {
+    if buffer != 0 && size != 0 {
+        cards.push((buffer, buffer + size));
+    }
+}
 
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
@@ -254,44 +268,47 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
             heapfeed::written(start, end - start, Event::Flip);
         }
     }
-    let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
-    for &heap in &f.cards {
-        // SAFETY: by the contract, a u32 per heap each and the heap's
-        // buffer slots.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for slot in 0..count {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    cards.push((buffer, buffer + size));
+    CARD_RANGES.with(|scratch| {
+        let mut cards = scratch.borrow_mut();
+        cards.clear();
+        for &heap in &f.cards {
+            // SAFETY: by the contract, a u32 per heap each and the heap's
+            // buffer slots.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for slot in 0..count {
+                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    push_card_range(&mut cards, buffer, size);
                 }
             }
         }
-    }
-    heapfeed::cards_own(&cards);
-    // The heap's parts by name, for the check's report: every buffer of
-    // frame heaps 1 to 5 and the gpupool region.
-    let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
-    for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
-        // SAFETY: by the contract, as above.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for (slot, &name) in names.iter().enumerate().take(count) {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+        heapfeed::cards_own(&cards);
+    });
+    // The heap's parts by name are consumed only by the diagnostic heap check.
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
+        for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
+            // SAFETY: by the contract, as above.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for (slot, &name) in names.iter().enumerate().take(count) {
+                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    if buffer != 0 && size != 0 {
+                        parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+                    }
                 }
             }
         }
+        // SAFETY: by the contract: the gpupool region's address and size.
+        let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+        if pool != 0 && bytes != 0 {
+            parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
+        }
+        heapfeed::regions(&parts);
     }
-    // SAFETY: by the contract: the gpupool region's address and size.
-    let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
-    if pool != 0 && bytes != 0 {
-        parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
-    }
-    heapfeed::regions(&parts);
     let tp = &t.transient;
     // SAFETY: by the contract.
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };

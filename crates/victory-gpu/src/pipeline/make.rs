@@ -159,9 +159,8 @@ impl Pending {
         if let Some(why) = skip_reason {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            notify_done();
             return;
         }
         let host = || match &self.base {
@@ -256,9 +255,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         };
         // A worker or the progress thread can pause retention while the driver builds.
@@ -273,15 +270,15 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
+            // Full fence before reading `DONE_WAITERS` in `notify_done` so a
+            // waiter that increments `DONE_WAITERS` before checking `self.made`
+            // never misses a wakeup.
+            std::sync::atomic::fence(Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -644,6 +641,72 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
+/// [`notify_done`] skips locking [`DONE`] when zero threads are waiting.
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiter;
+impl DoneWaiter {
+    fn enter() -> Self {
+        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for DoneWaiter {
+    fn drop(&mut self) {
+        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done() {
+    if DONE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
+/// During bulk startup/loading pipeline compilation, throttle extra workers
+/// (`worker >= 2`) whenever Windows commit headroom drops below 4 GiB until it
+/// recovers above 6 GiB, preventing commit exhaustion on high-core PCs.
+fn wait_for_commit_headroom(worker: usize) {
+    const LOW_BYTES: u64 = 4 << 30;
+    const RESUME_BYTES: u64 = 6 << 30;
+    const SAMPLE_STRIDE: u64 = 16;
+
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    if worker < 2 {
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        return;
+    }
+    let Some(mut avail) = SystemCommit::sample().map(|c| c.headroom()) else {
+        return;
+    };
+    if !already && avail >= LOW_BYTES {
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_mb = avail >> 20,
+            "host pipeline workers: low Windows commit headroom; throttling bulk compile to 2 workers until memory drains"
+        );
+    }
+    while avail < RESUME_BYTES {
+        std::thread::sleep(Duration::from_millis(100));
+        match SystemCommit::sample().map(|c| c.headroom()) {
+            Some(next) => avail = next,
+            None => break,
+        }
+    }
+    THROTTLED.store(false, Ordering::Relaxed);
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -912,7 +975,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
-    } else {
+    } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         #[cfg(windows)]
         if super::crashed::guard_active() {
@@ -923,6 +986,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
+        let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -1296,7 +1360,11 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
     let started = Instant::now();
+    let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     loop {
         boost_maker(p);
@@ -2195,6 +2263,9 @@ fn spawn_worker(i: usize, steady: usize) -> bool {
             raised = set_own_priority(lock, mark, raised, want, |normal| {
                 set_own_thread_priority(normal);
             });
+            if holding_input() {
+                wait_for_commit_headroom(i);
+            }
             let began = Instant::now();
             BUSY.fetch_add(1, Ordering::Relaxed);
             {
@@ -2219,11 +2290,8 @@ fn spawn_worker(i: usize, steady: usize) -> bool {
                             mark.store(BOOST_NONE, Ordering::SeqCst);
                         }
                         let _ = p_recover.made.set(None);
-                        {
-                            let (lock, done) = &DONE;
-                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            done.notify_all();
-                        }
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        notify_done();
                         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         WORKERS.fetch_sub(1, Ordering::Relaxed);

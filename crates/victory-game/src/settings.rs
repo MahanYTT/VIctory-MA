@@ -80,6 +80,10 @@ pub enum Target {
     /// The title's stuck weather put right (`victory_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// Live ambient & scenario pedestrian crowd density multiplier (`victory_hle::population`).
+    CrowdDensity,
+    /// Live road & parked vehicle traffic density multiplier (`victory_hle::population`).
+    TrafficDensity,
     /// Display language for the layer's menu, overlay and advisor
     /// (`victory_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -115,6 +119,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -137,6 +142,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -241,6 +248,19 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 impl Setting {
     /// Text of a value this setting's field can carry in the title's own
@@ -386,7 +406,14 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("120", 120.0),
+            c("unlimited", 1000.0),
+        ],
         when: When::Now,
         env: Some("VICTORY_FRAME_RATE"),
     },
@@ -637,6 +664,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("VICTORY_WEATHER_FIX"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to reduce CPU AI and draw load. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("VICTORY_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to reduce CPU simulation and draw load. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("VICTORY_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "scaling_mode",

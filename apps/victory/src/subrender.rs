@@ -626,11 +626,20 @@ fn asked(most: usize) -> Option<usize> {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+            }
             None
+        }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            (most > BUILT).then_some(most)
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
+            (most > BUILT).then_some(most)
         }
     }
 }

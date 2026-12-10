@@ -1114,7 +1114,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let focused = process_focused();
+    let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
+    if !focused {
+        WAS_FOCUSED.store(false, Relaxed);
+    }
+    let rearm = on && state.on && focus_regained;
+    if on == state.on && generated == state.generated && !rearm {
         return;
     }
     if on {
@@ -1131,9 +1137,22 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    if rearm {
+        let _ = try_set(false, generated);
+        QUIET.store(0, Relaxed);
+    }
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    if rearm {
+        tracing::info!(
+            times = generated + 1,
+            code,
+            result = abi::result_name(code),
+            "Streamline: window focus regained; re-armed DLSS Frame Generation"
+        );
+    } else {
+        tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    }
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
@@ -1182,6 +1201,21 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+/// Whether the foreground window belongs to this process (used so Alt-Tab
+/// occlusion never triggers false quiet-present warnings and regaining focus
+/// re-arms DLSS-G cleanly).
+fn process_focused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window and its owning process id.
+    unsafe {
+        let fg = GetForegroundWindow();
+        fg.0.is_null() || (GetWindowThreadProcessId(fg, Some(&mut pid)) != 0 && pid == std::process::id())
+    }
+}
+
+static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
@@ -1199,15 +1233,20 @@ pub(crate) fn after_present() {
     if !dlssg_state_usable(code) {
         return;
     }
+    let focused = process_focused();
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
-    QUIET.store(quiet, Relaxed);
-    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
-        tracing::warn!(
-            presents = quiet,
-            external_unlocker = crate::mfg::external_loaded(),
-            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
-        );
+    if focused {
+        let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+        QUIET.store(quiet, Relaxed);
+        if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+            tracing::warn!(
+                presents = quiet,
+                external_unlocker = crate::mfg::external_loaded(),
+                "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+            );
+        }
+    } else {
+        QUIET.store(0, Relaxed);
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);

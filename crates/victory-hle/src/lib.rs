@@ -33,6 +33,7 @@ pub mod firstperson;
 pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod population;
 pub mod screenfx;
 pub mod modules;
 pub mod inputnames;

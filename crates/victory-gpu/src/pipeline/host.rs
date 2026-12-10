@@ -893,6 +893,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    note_pipeline_oom(&e);
                     host.log_messages();
                     return None;
                 }
@@ -950,6 +951,7 @@ impl HostPipeline {
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                    note_pipeline_oom(&e);
                     host.log_messages();
                     return None;
                 }
@@ -1067,6 +1069,7 @@ impl HostPipeline {
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                note_pipeline_oom(&e);
                 host.log_messages();
                 return None;
             }
@@ -1364,6 +1367,20 @@ fn mesh_pipeline(
 /// The bytes of a stage's shader code, borrowed from its translation (none
 /// for an absent stage): what [`HostPipeline::new`]'s `code` points the
 /// description at.
+/// Logs one actionable hint the first time pipeline creation fails with
+/// `E_OUTOFMEMORY` (`0x8007000E`), which NVIDIA's D3D12 driver also returns
+/// when `nvgpucomp64.dll` hits an internal compiler error or shader-heap limit.
+fn note_pipeline_oom(error: &windows::core::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if error.code().0 == E_OUTOFMEMORY && !WARNED.swap(true, Relaxed) {
+        tracing::warn!(
+            "host pipeline: driver returned 0x8007000E (E_OUTOFMEMORY); update GPU drivers, check Windows pagefile headroom, and on NVIDIA verify `victory.exe nv-profile --status` (try `--mb 1024`, `VICTORY_PIPELINE_WORKERS=2`, or `VICTORY_NVIDIA_USER_ZERO=0` on older drivers)"
+        );
+    }
+}
+
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
