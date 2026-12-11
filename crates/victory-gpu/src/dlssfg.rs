@@ -2384,8 +2384,9 @@ fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
     let _zone = victory_tracy::zone!("frame generation: swap chain Present");
     // SAFETY: caller holds `SWAP_PRESENT`, serializing `Present` against
     // back-buffer access and swap-chain resize/recreate.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
-    PRESENTED.fetch_add(1, Relaxed);
+    if crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) }) {
+        PRESENTED.fetch_add(1, Relaxed);
+    }
 }
 
 /// The title's next frame is here: of what still waits, the generated

@@ -266,18 +266,77 @@ pub fn init() {
 }
 
 /// The filter `VICTORY_LOG`'s value asks for, else `RUST_LOG`'s, else
-/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
-/// VICTORY_LOG=info && ...` stores `"info "`, which the filter would read as a
-/// target named `info `), and an empty value is as unset (the filter reads
-/// it as no level at all, not even errors).
+/// [`DEFAULT`]. Surrounding whitespace and whitespace after commas or around
+/// `=` go, empty chunks drop, and a value of only commas and spaces is as unset.
 fn filter(victory: Option<String>, rust: Option<String>) -> EnvFilter {
-    [victory, rust]
+    let Some((source, v)) = [("VICTORY_LOG", victory), ("RUST_LOG", rust)]
         .into_iter()
-        .flatten()
-        .map(|v| normalize_filter(v.trim()))
-        .find(|v| !v.is_empty())
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+        .filter_map(|(source, value)| normalize_filter_value(&value?).map(|v| (source, normalize_filter(&v))))
+        .next()
+    else {
+        return EnvFilter::new(DEFAULT);
+    };
+    let parsed = if v.split(',').any(is_invalid_bare_numeric_level) {
+        Err("invalid bare numeric level".to_owned())
+    } else {
+        EnvFilter::try_new(&v).map_err(|error| error.to_string())
+    };
+    match parsed {
+        Ok(filter) => filter,
+        Err(error) => {
+            let shown = truncated_filter_value(&v);
+            let _ = writeln!(
+                std::io::stderr(),
+                "victory: {source} value {shown:?} could not be parsed ({error}); using the default filter"
+            );
+            EnvFilter::new(DEFAULT)
+        }
+    }
+}
+
+fn normalize_filter_value(value: &str) -> Option<String> {
+    let chunks: Vec<String> = value
+        .split(',')
+        .map(|chunk| {
+            let chunk = chunk.trim();
+            if chunk.contains('[') {
+                chunk.to_owned()
+            } else if let Some(eq) = chunk.find('=') {
+                let (target, level) = chunk.split_at(eq);
+                format!("{}={}", target.trim_end(), level[1..].trim_start())
+            } else {
+                chunk.to_owned()
+            }
+        })
+        .filter(|chunk| !chunk.is_empty())
+        .collect();
+    (!chunks.is_empty()).then(|| chunks.join(","))
+}
+
+fn is_invalid_bare_numeric_level(chunk: &str) -> bool {
+    let digits = chunk.strip_prefix('-').unwrap_or(chunk);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if chunk.starts_with('-') {
+        return true;
+    }
+    let digits = digits.trim_start_matches('0');
+    match digits.as_bytes() {
+        [] => false,
+        [digit] => *digit > b'5',
+        _ => true,
+    }
+}
+
+fn truncated_filter_value(value: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    if value.chars().count() <= MAX_CHARS {
+        value.to_owned()
+    } else {
+        let truncated: String = value.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    }
 }
 
 #[cfg(test)]
@@ -367,5 +426,14 @@ mod tests {
         let recorded = std::fs::read_to_string(&log_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(recorded, "victory_pipeline: ok\n");
+    }
+
+    #[test]
+    fn spaces_after_commas_and_around_equals_do_not_break_filters() {
+        assert_eq!(read(Some("info, victory=debug"), None), "victory=debug,info");
+        assert_eq!(read(Some("victory = trace ,info"), None), "victory=trace,info");
+        assert_eq!(read(Some(" , "), None), DEFAULT);
+        assert_eq!(read(Some("6"), None), DEFAULT);
+        assert_eq!(read(Some("5"), None), "trace");
     }
 }

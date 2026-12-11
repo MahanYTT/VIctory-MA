@@ -17,25 +17,52 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Non-system `winmm.dll` proxy loaded beside `victory.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
+/// `(mod_name, HMODULE)` for each mod loaded by [`load_mods`], used by
+/// [`notify_game_ready`] to invoke optional `VictoryModOnGameReady` callbacks.
+static LOADED_MODS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn load_library_handle(path: &Path) -> Result<usize, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW, LoadLibraryW,
+    };
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let wide: Vec<u16> = full.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 absolute path; search flags allow companion DLLs beside the mod.
+    let mut handle = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    };
+    if handle.is_null() {
+        // SAFETY: fallback plain LoadLibraryW for mods relying on process CWD/PATH search order.
+        handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    }
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
-        Ok(())
+        Ok(handle as usize)
     }
+}
+
+#[cfg(windows)]
+fn load_library(path: &Path) -> Result<(), u32> {
+    load_library_handle(path).map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn load_library_handle(_path: &Path) -> Result<usize, u32> {
+    Err(0)
 }
 
 #[cfg(not(windows))]
@@ -115,7 +142,7 @@ fn is_under_system_dir(path: &str, system_dir_lower: &str) -> bool {
 /// its built-in vs external unlocker decision.
 #[cfg(windows)]
 fn detect_winmm_proxy() -> Option<WinmmBeside> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if let Some(already) = WINMM_PROXY.get() {
@@ -135,9 +162,7 @@ fn detect_winmm_proxy() -> Option<WinmmBeside> {
     let module = unsafe { GetModuleHandleW(name.as_ptr()) };
     if !module.is_null() {
         let mut path = [0u16; 520];
-        // SAFETY: our own buffer and its length for a live module handle.
-        let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-        let loaded = String::from_utf16_lossy(&path[..len as usize]);
+        let loaded = module_file_name_string(module, &mut path);
         if !loaded.is_empty() && !is_under_system_dir(&loaded, &system_dir) {
             let pb = PathBuf::from(&loaded);
             let _ = WINMM_PROXY.set(pb.clone());
@@ -538,12 +563,19 @@ fn load_folders(
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `%LOCALAPPDATA%\victory\mods`, `<exe-dir>\mods`, and `<root>\mods` ([`load_folders`]).
-pub fn load_mods() {
+/// Loads `.dll` and `.asi` mods from `VICTORY_MODS_DIR`, `<game-dir>\mods`,
+/// `%LOCALAPPDATA%\victory\mods`, `<exe-dir>\mods`, and `<root>\mods` ([`load_folders`]).
+pub fn load_mods(game_dir: Option<&Path>) {
     if victory_core::switch::env("VICTORY_NO_MODS").is_some_and(|v| v.trim() == "1") {
         return;
     }
     let mut dirs = Vec::new();
+    if let Some(custom) = victory_core::config::env_path("VICTORY_MODS_DIR") {
+        push_unique_path(&mut dirs, custom);
+    }
+    if let Some(game) = game_dir {
+        push_unique_path(&mut dirs, game.join("mods"));
+    }
     if let Ok(home) = victory_core::config::default_home() {
         push_unique_path(&mut dirs, home.join("mods"));
     }
@@ -573,40 +605,100 @@ pub fn load_mods() {
         })
         .collect();
 
-    load_folders(folders, load_library, |event| match event {
-        ModEvent::Loaded(dll) => {
-            let name = file_stem(&dll);
-            tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-            eprintln!("Mod {name} loaded ({}).", dll.display());
+    load_folders(
+        folders,
+        |path| {
+            let handle = load_library_handle(path)?;
+            LOADED_MODS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((file_stem(path), handle));
+            Ok(())
+        },
+        |event| match event {
+            ModEvent::Loaded(dll) => {
+                let name = file_stem(&dll);
+                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+                eprintln!("Mod {name} loaded ({}).", dll.display());
+            }
+            ModEvent::Failed(dll, code) => {
+                let name = file_stem(&dll);
+                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
+                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            }
+            ModEvent::LeftToHost { asi, host } => {
+                let name = file_stem(&asi);
+                let host_file = host.file_name().unwrap_or_default().to_string_lossy();
+                tracing::info!(
+                    mod_name = %name,
+                    path = %asi.display(),
+                    host = %host.display(),
+                    "mod left to its plugin host"
+                );
+                eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+            }
+        },
+    );
+}
+
+/// Notifies loaded mods that expose an optional `VictoryModOnGameReady` C ABI export
+/// once the title image is mapped and VIctory-MA's hooks are in place, right before
+/// the title's main thread starts.
+pub fn notify_game_ready(image_base: usize, image_size: usize, blake3_hex: &str) {
+    #[cfg(windows)]
+    {
+        use std::ffi::{CString, c_char};
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+        let mods = LOADED_MODS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if mods.is_empty() {
+            return;
         }
-        ModEvent::Failed(dll, code) => {
-            let name = file_stem(&dll);
-            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+        let Ok(c_hash) = CString::new(blake3_hex) else { return };
+        type OnGameReady = unsafe extern "C" fn(usize, usize, *const c_char);
+        type ModInputCapture = extern "C" fn() -> u32;
+        for (name, handle) in mods {
+            // SAFETY: `handle` is a live HMODULE loaded into this process by `load_mods`.
+            let cap_proc =
+                unsafe { GetProcAddress(handle as *mut _, c"VictoryModInputCapture".as_ptr().cast()) };
+            if let Some(f) = cap_proc {
+                // SAFETY: optional export adheres to `extern "C" fn() -> u32`.
+                let cb: ModInputCapture = unsafe { std::mem::transmute(f) };
+                victory_hle::modules::gameinput::register_mod_input_capture(cb);
+            }
+            // SAFETY: `handle` is a live HMODULE loaded into this process by `load_mods`.
+            let proc = unsafe { GetProcAddress(handle as *mut _, c"VictoryModOnGameReady".as_ptr().cast()) };
+            if let Some(f) = proc {
+                tracing::info!(
+                    mod_name = %name,
+                    image_base = format_args!("{image_base:#x}"),
+                    image_size = format_args!("{image_size:#x}"),
+                    "mod: calling VictoryModOnGameReady"
+                );
+                // SAFETY: optional export adheres to `extern "C" fn(usize, usize, *const c_char)`.
+                let cb: OnGameReady = unsafe { std::mem::transmute(f) };
+                unsafe { cb(image_base, image_size, c_hash.as_ptr()) };
+            }
         }
-        ModEvent::LeftToHost { asi, host } => {
-            let name = file_stem(&asi);
-            let host_file = host.file_name().unwrap_or_default().to_string_lossy();
-            tracing::info!(
-                mod_name = %name,
-                path = %asi.display(),
-                host = %host.display(),
-                "mod left to its plugin host"
-            );
-            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
-        }
-    });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (image_base, image_size, blake3_hex);
+    }
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `victory.exe`, else Windows'
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
-pub fn load_all(host: crate::host_name::Guard) {
+pub fn load_all(host: crate::host_name::Guard, game_dir: Option<&Path>) {
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());
-    load_mods();
+    load_mods(game_dir);
     drop(host);
 }
 
@@ -616,7 +708,7 @@ pub fn load_all(host: crate::host_name::Guard) {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if victory_hle::mfg::external_loaded() {
@@ -625,9 +717,7 @@ fn load_winmm(host_name: Option<&str>) {
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
             let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
@@ -659,9 +749,7 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
     let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_file_name_string(module, &mut path);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
@@ -688,6 +776,42 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The longest path Windows supports, in UTF-16 units: the cap for buffer growth.
+const MAX_PATH_UNITS: usize = 32_768;
+
+/// The full path of `module` as a `String`, growing the buffer past 520 units when needed.
+#[cfg(windows)]
+fn module_file_name_string(module: windows_sys::Win32::Foundation::HMODULE, buf: &mut [u16]) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    module_path_growing(buf, |b| {
+        // SAFETY: our own buffer and its length.
+        unsafe { GetModuleFileNameW(module, b.as_mut_ptr(), b.len() as u32) as usize }
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize) -> String {
+    let n = get(buf);
+    if n < buf.len() {
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    let truncated = String::from_utf16_lossy(buf).trim_end_matches('\0').to_owned();
+    let mut cap = buf.len();
+    while cap < MAX_PATH_UNITS {
+        cap = (cap.max(1) * 2).min(MAX_PATH_UNITS);
+        let mut big = vec![0u16; cap];
+        let n = get(&mut big);
+        if n == 0 {
+            break;
+        }
+        if n < cap {
+            return String::from_utf16_lossy(&big[..n]);
+        }
+    }
+    truncated
+}
 
 #[cfg(test)]
 mod load_folders_tests {
@@ -988,5 +1112,25 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+
+    #[test]
+    fn module_path_grows_past_truncation_and_drops_trailing_nul() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = super::module_path_growing(&mut buf, |b| {
+            sizes.push(b.len());
+            let len = 3000;
+            let n = len.min(b.len());
+            b[..n].fill(u16::from(b'a'));
+            if len + 1 > b.len() {
+                b[b.len() - 1] = 0;
+                b.len()
+            } else {
+                len
+            }
+        });
+        assert_eq!(path.len(), 3000);
+        assert_eq!(sizes, [520, 1040, 2080, 4160]);
     }
 }

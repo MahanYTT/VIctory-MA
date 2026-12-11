@@ -563,21 +563,43 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
-/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
-/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on
-/// 6C/12T CPUs, while always preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`)
-/// so the title's real-time audio mixer never crackles.
-pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
-    } else {
-        match title_priority_max() {
-            Some(max_p) if priority > max_p => max_p,
-            _ => priority,
-        }
+/// Whether the title's `IDLE` and `LOWEST` thread priorities are raised to
+/// `BELOW_NORMAL` (`VICTORY_TITLE_PRIORITIES=0` passes asks unchanged).
+fn raise_idle_priorities() -> bool {
+    static RAISE: OnceLock<bool> = OnceLock::new();
+    *RAISE.get_or_init(|| !std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"))
+}
+
+fn title_priority(asked: i32, raise: bool, max: Option<i32>) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    const TIME_CRITICAL: i32 = 15;
+    let given = match asked {
+        IDLE..=LOWEST if raise => BELOW_NORMAL,
+        other => other,
     };
-    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+    match max {
+        Some(max) if given < TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
+/// Raises `IDLE`/`LOWEST` requests to `BELOW_NORMAL` (`VICTORY_TITLE_PRIORITIES=0`
+/// off) so streaming threads are not starved, and caps non-realtime title
+/// `SetThreadPriority` requests to [`title_priority_max`] while preserving
+/// `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so real-time audio never crackles.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static ASKED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let given = title_priority(priority, raise_idle_priorities(), title_priority_max());
+    {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.contains(&priority) {
+            asked.push(priority);
+            tracing::info!(asked = priority, given, "title thread priority (logged once per value)");
+        }
+    }
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, given)
 }
 
 /// Keeps Windows wake boosts active when the title tries to disable them
@@ -616,8 +638,21 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode, title_priority};
     use std::ffi::OsStr;
+
+    #[test]
+    fn title_priorities_raise_idle_and_lowest_and_cap_preserving_time_critical() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let given: Vec<i32> = asks.into_iter().map(|p| title_priority(p, true, None)).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        let unchanged: Vec<i32> = asks.into_iter().map(|p| title_priority(p, false, None)).collect();
+        assert_eq!(unchanged, [-15, -2, -1, 0, 1, 2, 15]);
+        let capped_1: Vec<i32> = asks.into_iter().map(|p| title_priority(p, true, Some(1))).collect();
+        assert_eq!(capped_1, [-1, -1, -1, 0, 1, 1, 15]);
+        let capped_0: Vec<i32> = asks.into_iter().map(|p| title_priority(p, true, Some(0))).collect();
+        assert_eq!(capped_0, [-1, -1, -1, 0, 0, 0, 15]);
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

@@ -139,6 +139,12 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The presents counted so far.
+#[cfg(test)]
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// Per-second GPU/submission counters published by `host`'s frame meter.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SecondStats {

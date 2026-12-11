@@ -259,6 +259,16 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+/// One of the title's sizes as a number, from its text (`2560x1440`) or
+/// shorthand (`1440p`); `None` if it is neither.
+fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
+    let key = output_size_alias(text);
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(key))
+        .map(|c| c.value)
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -287,12 +297,34 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    env_with(s, var, &|name| victory_core::switch::env(name))
+}
+
+fn env_with(
+    s: &Setting,
+    var: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["VICTORY_NATIVE_OUTPUT", "VICTORY_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(victory_core::switch::env)?
+        for name in ["VICTORY_NATIVE_OUTPUT", "VICTORY_NATIVE_SIZE", var] {
+            let Some(raw) = lookup(name) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(value) = output_size_value(s, trimmed) {
+                return Some((trimmed.to_owned(), value));
+            }
+            tracing::warn!(
+                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
+        }
+        return None;
     } else {
-        victory_core::switch::env(var)?
+        lookup(var)?
     };
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
@@ -352,10 +384,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        Target::OutputSize { .. } => output_size_value(s, text.trim()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -1458,7 +1487,7 @@ mod tests {
     use victory_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        Opt, Pick, State, applying, env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say,
         menu, parse, put, state,
     };
 
@@ -1947,5 +1976,44 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+
+    fn resolution_from_env(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let s = Setting { env: Some("VICTORY_RESOLUTION"), ..*def };
+        env_with(&s, "VICTORY_RESOLUTION", &|name| {
+            lookup.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.map(str::to_owned))
+        })
+    }
+
+    #[test]
+    fn output_size_env_keeps_its_precedence_and_falls_past_an_invalid_value() {
+        assert_eq!(
+            resolution_from_env(&[
+                ("VICTORY_NATIVE_OUTPUT", Some("1280x720")),
+                ("VICTORY_NATIVE_SIZE", Some("2560x1440")),
+                ("VICTORY_RESOLUTION", Some("1080p")),
+            ])
+            .as_ref()
+            .map(|(t, _)| t.as_str()),
+            Some("1280x720")
+        );
+        for blank in ["", "   ", "216p"] {
+            let got = resolution_from_env(&[
+                ("VICTORY_NATIVE_OUTPUT", Some(blank)),
+                ("VICTORY_RESOLUTION", Some("1080p")),
+            ]);
+            assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+            assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+        }
+        let got = resolution_from_env(&[
+            ("VICTORY_NATIVE_OUTPUT", Some(" 2560x1440 ")),
+            ("VICTORY_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("2560x1440"));
+        assert_eq!(resolution_from_env(&[("VICTORY_NATIVE_OUTPUT", Some("junk"))]), None);
     }
 }

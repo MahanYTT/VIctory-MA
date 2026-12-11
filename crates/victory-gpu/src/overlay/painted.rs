@@ -293,7 +293,11 @@ impl Recorder {
             |[_, _, w]| f64::from(w),
         );
         let streamline_live = crate::slfg::live();
-        let streamline_n = if streamline_live { crate::slfg::shown_per_frame() } else { 0 };
+        let streamline_n = if streamline_live {
+            crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame())
+        } else {
+            0
+        };
         let generator = crate::dlssfg::running();
         let gen_each = if generator.is_some() { crate::dlssfg::generated_each() } else { 0 };
         let fg_mult = if streamline_live && streamline_n > 1 {

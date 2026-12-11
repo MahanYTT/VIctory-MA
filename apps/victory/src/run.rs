@@ -369,6 +369,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Notify native .asi/.dll mods that opt into the post-mapping callback
+    // now that the title image is mapped and VIctory-MA hooks are installed.
+    crate::mods::notify_game_ready(image.base(), image.info().size_of_image as usize, &hash);
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

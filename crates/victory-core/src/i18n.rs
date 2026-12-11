@@ -90,6 +90,56 @@ pub fn set_language(tag: Option<&str>) {
     SELECTED.store(idx, Ordering::Release);
 }
 
+/// Parses NUL-separated UTF-16 language tags, stopping at the first empty tag.
+fn parse_ui_languages(names: &[u16]) -> Vec<String> {
+    names
+        .split(|&unit| unit == 0)
+        .take_while(|tag| !tag.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+/// Runs the two-call `GetUserPreferredUILanguages` sequence through `query`, retrying when the
+/// data call fails with `ERROR_INSUFFICIENT_BUFFER` instead of silently falling back to English.
+fn ui_languages_with_retry(
+    mut query: impl FnMut(usize) -> Result<Vec<u16>, i32>,
+) -> Result<Vec<String>, i32> {
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const MAX_ATTEMPTS: usize = 4;
+
+    let mut size = query(0)?.len().max(1);
+    for attempt in 0..MAX_ATTEMPTS {
+        match query(size) {
+            Ok(names) => return Ok(parse_ui_languages(&names)),
+            Err(ERROR_INSUFFICIENT_BUFFER) if attempt + 1 < MAX_ATTEMPTS => {
+                let required = query(0)?.len();
+                size = required.max(size.saturating_mul(2));
+            }
+            Err(code) => return Err(code),
+        }
+    }
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ui_languages_call(
+    capacity: usize,
+    api: impl FnOnce(Option<&mut [u16]>, &mut u32) -> bool,
+    last_error: impl FnOnce() -> i32,
+) -> Result<Vec<u16>, i32> {
+    let mut size = capacity as u32;
+    let mut scratch = vec![0u16; capacity];
+    let ok = api(if capacity == 0 { None } else { Some(&mut scratch) }, &mut size);
+    if !ok {
+        return Err(last_error());
+    }
+    if capacity == 0 {
+        Ok(vec![0u16; size as usize])
+    } else {
+        Ok(scratch)
+    }
+}
+
 #[cfg(windows)]
 fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
@@ -98,21 +148,26 @@ fn system_languages() -> Vec<String> {
     }
 
     const MUI_LANGUAGE_NAME: u32 = 8;
-    let (mut count, mut size) = (0, 0);
-    // SAFETY: a null buffer queries the required count of UTF-16 units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut size) } == 0 {
-        return Vec::new();
-    }
-    let mut names = vec![0; size as usize];
-    // SAFETY: the UTF-16 output buffer contains size units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size) } == 0 {
-        return Vec::new();
-    }
-    names
-        .split(|&unit| unit == 0)
-        .take_while(|tag| !tag.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
+    let result = ui_languages_with_retry(|capacity| {
+        ui_languages_call(
+            capacity,
+            |names, size| {
+                let mut count = 0u32;
+                // SAFETY: `names` is either None (null, with `*size == 0`, a size query) or a
+                // buffer of exactly `*size` UTF-16 units, as the API requires.
+                unsafe {
+                    GetUserPreferredUILanguages(
+                        MUI_LANGUAGE_NAME,
+                        &mut count,
+                        names.map_or(std::ptr::null_mut(), |n| n.as_mut_ptr()),
+                        size,
+                    ) != 0
+                }
+            },
+            || std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        )
+    });
+    result.unwrap_or_default()
 }
 
 #[cfg(not(windows))]
@@ -322,5 +377,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn encode_tags(tags: &[&str], capacity: usize) -> Vec<u16> {
+        let mut units = Vec::new();
+        for tag in tags {
+            units.extend(tag.encode_utf16());
+            units.push(0);
+        }
+        units.resize(capacity, 0);
+        units
+    }
+
+    #[test]
+    fn ui_language_query_retries_on_insufficient_buffer() {
+        let mut calls = 0;
+        let result = ui_languages_with_retry(|capacity| {
+            calls += 1;
+            match capacity {
+                0 => Ok(encode_tags(&["en-US", "de-DE"], 12)),
+                12 => Err(122),
+                24 => Ok(encode_tags(&["en-US", "de-DE"], 24)),
+                other => panic!("unexpected buffer capacity {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(result, ["en-US", "de-DE"]);
+    }
+
+    #[test]
+    fn ui_languages_call_passes_capacity_as_in_out_size() {
+        let r = ui_languages_call(
+            12,
+            |buf, size| {
+                assert_eq!(buf.map(|b| b.len()), Some(12));
+                assert_eq!(*size, 12);
+                true
+            },
+            || panic!("no error expected"),
+        );
+        assert_eq!(r.unwrap().len(), 12);
+        let r = ui_languages_call(4, |_, _| false, || 122);
+        assert_eq!(r, Err(122));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_languages_reports_at_least_one_language() {
+        assert!(!system_languages().is_empty());
     }
 }

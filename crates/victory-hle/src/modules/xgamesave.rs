@@ -777,10 +777,29 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
         .collect()
+}
+
+/// Reads one blob file. The API's size field is a `u32`, so a blob past
+/// `u32::MAX` is refused from its metadata, before anything is allocated.
+fn read_blob(dir: &Path, file: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
+    let mut file = std::fs::File::open(file).map_err(|e| io_error(dir, &e))?;
+    let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
+    if reportable_size(len).is_none() {
+        tracing::warn!(
+            dir = %dir.display(),
+            blob = name,
+            len,
+            "game save: blob too large to read"
+        );
+        return Err(NO_ACCESS);
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| io_error(dir, &e))?;
+    Ok(data)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -788,7 +807,7 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
     let mut out = vec![0u8; blobs.len() * BLOB];
     for (i, (name, data)) in blobs.iter().enumerate() {
         let name_at = base + out.len();
@@ -796,12 +815,13 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.push(0);
         let data_at = base + out.len();
         out.extend_from_slice(data);
+        let size = reportable_size(data.len() as u64).ok_or(NO_ACCESS)?;
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -989,6 +1009,10 @@ extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
 }
 
+fn reportable_size(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
 extern "system" fn enumerate_blobs(
     _: This,
     container: *const Container,
@@ -1006,10 +1030,19 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Some(size) = reportable_size(size) else {
+            tracing::warn!(
+                container = &c.name,
+                blob = &name,
+                size,
+                "game save: blob too large to report, skipped"
+            );
+            continue;
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1035,7 +1068,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
@@ -1054,7 +1090,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1361,4 +1397,27 @@ mod crash_tests {
         assert!(old_gone);
         assert_eq!(kept, b"old b");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_blob_is_refused_before_allocating() {
+    assert_eq!(reportable_size(4_294_967_297), None);
+    assert_eq!(reportable_size(u32::MAX as u64), Some(u32::MAX));
+    let out = layout(&[("a".to_string(), vec![7; 5])], 0).unwrap();
+    assert_eq!(&out[8..12], &5u32.to_le_bytes());
+
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("victory-bigblob-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("0");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(u64::from(u32::MAX) + 2).unwrap();
+    drop(f);
+    let small = dir.join("1");
+    std::fs::write(&small, b"abc").unwrap();
+
+    assert_eq!(read_blob(&dir, &big, "big"), Err(NO_ACCESS));
+    assert_eq!(read_blob(&dir, &small, "small"), Ok(b"abc".to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
 }

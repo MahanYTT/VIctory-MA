@@ -627,6 +627,7 @@ pub(super) fn restart() -> bool {
     }
     match cmd.spawn() {
         Ok(_) => {
+            tracing::info!("settings menu: restarting");
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
@@ -693,39 +694,114 @@ pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
+#[cfg(windows)]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct ShellExecuteInfoW {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: *mut std::ffi::c_void,
+    lpVerb: *const u16,
+    lpFile: *const u16,
+    lpParameters: *const u16,
+    lpDirectory: *const u16,
+    nShow: i32,
+    hInstApp: *mut std::ffi::c_void,
+    lpIDList: *mut std::ffi::c_void,
+    lpClass: *const u16,
+    hkeyClass: *mut std::ffi::c_void,
+    dwHotKey: u32,
+    hIconOrMonitor: *mut std::ffi::c_void,
+    hProcess: *mut std::ffi::c_void,
 }
 
-/// Runs `victory nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for victory.exe and the title's executable. True if it was started.
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+}
+
+/// Runs `victory nv-profile --mb <mb> --allow-existing-profile` as Administrator
+/// (Windows asks first) for `victory.exe` (both basename and full path) and the
+/// title's executable, waits for the elevated helper to finish saving the NVIDIA
+/// profile, and verifies exit code `0`. True only when the driver profile change
+/// actually succeeded.
+#[cfg(windows)]
 pub(super) fn set_heap(mb: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
     let Ok(exe) = std::env::current_exe() else { return false };
-    let mut params = format!("nv-profile --mb {mb}");
+    let mut params = format!("nv-profile --mb {mb} --allow-existing-profile");
     // `victory run <title exe> ...`: the title's executable by its name.
-    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
+    if let Some(title) = std::env::args()
+        .nth(2)
+        .as_deref()
+        .and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
         && title.to_ascii_lowercase().ends_with(".exe")
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
     let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    let mut info = ShellExecuteInfoW {
+        cbSize: size_of::<ShellExecuteInfoW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: std::ptr::null(),
+        nShow: 0, // SW_HIDE
+        hInstApp: std::ptr::null_mut(),
+        lpIDList: std::ptr::null_mut(),
+        lpClass: std::ptr::null(),
+        hkeyClass: std::ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: std::ptr::null_mut(),
+        hProcess: std::ptr::null_mut(),
+    };
+    // SAFETY: `info` has exact `cbSize`; all string pointers stay valid across `ShellExecuteExW`.
+    if unsafe { ShellExecuteExW(&raw mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(mb, %err, "settings menu: shader heap elevation cancelled or failed");
+        println!("settings       menu: shader heap {mb} MiB not set ({err})");
+        return false;
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
+    let mut succeeded = true;
+    let mut exit_code: u32 = 1;
+    if !info.hProcess.is_null() {
+        // SAFETY: `hProcess` is a live process handle owned by `SEE_MASK_NOCLOSEPROCESS`.
+        let wait = unsafe { WaitForSingleObject(info.hProcess, 15_000) };
+        if wait != WAIT_OBJECT_0 {
+            succeeded = false;
+            tracing::warn!(mb, wait, "settings menu: timed out waiting for nv-profile helper");
+        } else if unsafe { GetExitCodeProcess(info.hProcess, &raw mut exit_code) } == 0 || exit_code != 0 {
+            succeeded = false;
+            tracing::warn!(mb, exit_code, "settings menu: nv-profile helper failed to update NVIDIA profile");
+        }
+        // SAFETY: `hProcess` is non-null and closed once here.
+        unsafe { CloseHandle(info.hProcess) };
+    } else {
+        // `ShellExecuteExW` rarely omits `hProcess` when running via shell DDE;
+        // without a handle we cannot confirm `nv-profile` succeeded, so fail closed.
+        succeeded = false;
+        tracing::warn!(mb, "settings menu: ShellExecuteExW returned no helper process handle");
+    }
+    if succeeded {
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+        tracing::info!(mb, "settings menu: NVIDIA shader heap profile saved (applies on restart)");
+        println!("settings       menu: shader heap {mb} MiB saved as Administrator");
+    } else {
+        println!("settings       menu: shader heap {mb} MiB failed (run `victory.exe nv-profile --mb {mb} --allow-existing-profile` as Administrator)");
+    }
+    succeeded
+}
+
+#[cfg(not(windows))]
+pub(super) fn set_heap(_mb: u32) -> bool {
+    false
 }
 
 #[cfg(test)]

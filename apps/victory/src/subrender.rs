@@ -625,7 +625,11 @@ fn asked(most: usize) -> Option<usize> {
     let Some(text) = victory_core::switch::env("VICTORY_SUBRENDER_WORKERS") else {
         return (most > BUILT).then_some(most);
     };
-    match text.trim().parse::<usize>() {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return (most > BUILT).then_some(most);
+    }
+    match trimmed.parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
                 tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");

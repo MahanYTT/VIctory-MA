@@ -47,8 +47,8 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, stall and crash diagnostics, and this switch
-/// itself.
+/// runtime knobs, scripted input (a path that a test harness gives each
+/// run), logging, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_PRELOAD",
     "VICTORY_KEEP_GRAPHICS_PIPELINES",
@@ -64,6 +64,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_CARD_TIMES",
     "VICTORY_TRACY_FINE",
     "VICTORY_TRACY_WAIT",
+    "VICTORY_INPUT_SCRIPT",
     "VICTORY_WARM_MANIFEST",
     "VICTORY_WARM_BAD",
     "VICTORY_COMPILER_GUARD",
@@ -71,6 +72,22 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_STACKS",
     "VICTORY_STACKS_AT_KILL",
     "VICTORY_TITLE_WATCHDOG",
+    // The CPU convolution reverb's bypass (`victory_hle` `dsp`) and the title's
+    // recording-thread count (`apps/victory` `subrender`): neither reaches a
+    // pipeline's description, so live A/B of either keeps the manifest.
+    "VICTORY_DSP_REVERB",
+    "VICTORY_SUBRENDER_WORKERS",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of the first four
+    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // all of them are read in `victory_hle`'s input module (`gameinput`) or in
+    // the host's window - none reaches a pipeline's description or a
+    // translation's settings.
+    "VICTORY_CONTROLS",
+    "VICTORY_PROMPTS",
+    "VICTORY_MOUSE_CAMERA",
+    "VICTORY_KEYBOARD_DRIVING",
+    "VICTORY_VEHICLE_AUTO_CENTER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORY_PRELOAD_", "VICTORY_LOG_"];
@@ -672,7 +689,8 @@ mod tests {
             "VICTORY_PRELOAD", "VICTORY_PRELOAD_FLUSH_S", "VICTORY_KEEP_GRAPHICS_PIPELINES", "VICTORY_KEEP_DRAWN_PIPELINES",
             "VICTORY_KEEP_WORLD_LOAD", "VICTORY_QUAD_PREWARM", "VICTORY_QUAD_VARIANT_WAIT", "VICTORY_PIPELINE_BLOBS_MEMORY_MB",
             "VICTORY_PIPELINE_WAIT_MS", "VICTORY_PIPELINE_HOLD_PRIORITY", "VICTORY_WORKER_STACK_MB", "VICTORY_LOG",
-            "VICTORY_LOG_FILE", "VICTORY_CARD_TIMES", "VICTORY_WARM_MANIFEST", "victory_log", "PATH", "VICTORYX",
+            "VICTORY_LOG_FILE", "VICTORY_CARD_TIMES", "VICTORY_INPUT_SCRIPT", "VICTORY_WARM_MANIFEST", "VICTORY_DSP_REVERB",
+            "VICTORY_SUBRENDER_WORKERS", "victory_log", "PATH", "VICTORYX",
             "VICTORY_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORY_PRELOADX", "Victory_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -681,16 +699,75 @@ mod tests {
     }
 
     #[test]
-    fn changing_tracy_settings_reuses_the_warm_manifest() {
+    fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("VICTORY_TRACY_FINE", "1"), ("VICTORY_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("VICTORY_TRACY_FINE", "1"),
+            ("VICTORY_TRACY_WAIT", "10"),
+            ("VICTORY_DSP_REVERB", "0"),
+            ("VICTORY_SUBRENDER_WORKERS", "6"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The launchers' input mapping and button prompts (and the mouse and
+    /// driving knobs they also set) are read only by `victory_hle`'s input
+    /// module and the host's window, so switching launcher keeps the warm
+    /// manifest rather than throwing it away to describe pipelines again.
+    #[test]
+    fn input_mapping_and_prompts_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("VICTORY_CONTROLS", "mnk"),
+            ("VICTORY_CONTROLS", "pad"),
+            ("VICTORY_PROMPTS", "keys"),
+            ("VICTORY_PROMPTS", "xbox"),
+            ("VICTORY_PROMPTS", "playstation"),
+            ("VICTORY_MOUSE_CAMERA", "direct"),
+            ("VICTORY_KEYBOARD_DRIVING", "1"),
+            ("VICTORY_VEHICLE_AUTO_CENTER", "0"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("VICTORY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// A test harness gives each run its own script file; the path is no input
+    /// of a blob's name, so a run with another path still reads the manifest.
+    /// Only that name is left out: a longer one still changes the identity.
+    #[test]
+    fn changing_the_input_script_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["VICTORY_INPUT_SCRIPT", "Victory_Input_Script"] {
+            for path in ["C:/runs/a/input.route", "C:/runs/b/input.route", ""] {
+                let mut scripted = base.clone();
+                scripted.env.extend(blob_env([(OsString::from(key), OsString::from(path))].into_iter()));
+                let entries = decode(&bytes, &scripted.identity())
+                    .unwrap_or_else(|| panic!("{key}={path:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
+        }
+        let mut longer = base.clone();
+        longer
+            .env
+            .extend(blob_env([(OsString::from("VICTORY_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
+        assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
     }
 
     /// The stall, stack-dump and watchdog switches only change what a run

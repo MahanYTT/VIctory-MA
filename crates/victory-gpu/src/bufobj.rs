@@ -807,6 +807,17 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     stale
 }
 
+/// The allocator freed `[start, start + len)` in the write-combined heap:
+/// any object still registered there (whose `gbuf_release_parts` was not seen)
+/// is removed so subsequent allocations at that address start clean.
+pub(crate) fn freed_over(start: usize, len: usize) -> Vec<Arc<Object>> {
+    let gone = OBJECTS.allocated_over(start, len);
+    if !gone.is_empty() {
+        add(RELEASED, gone.len() as u64);
+    }
+    gone
+}
+
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 #[inline]

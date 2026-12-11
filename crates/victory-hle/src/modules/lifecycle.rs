@@ -315,10 +315,11 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // Both direct `WM_CLOSE` and system close commands can arrive for any hooked
+    // window. Only a close addressed to the title's presentation window ends the title.
+    let close_target = is_close_request(message, wparam) && victory_gpu::is_title_window(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -348,6 +349,7 @@ extern "system" fn window_proc(
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
+            victory_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
@@ -372,6 +374,37 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
+}
+
+fn is_close_request(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod close_target_tests {
+    use super::*;
+
+    #[test]
+    fn direct_and_system_close_requests_are_recognized_and_target_filtered() {
+        assert!(is_close_request(wm::WM_CLOSE, 0));
+        assert!(is_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close_request(wm::WM_NCDESTROY, wm::SC_CLOSE as usize));
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true), Some("window closed"));
+        assert_eq!(close_request(wm::WM_CLOSE, 0, true), Some("window closed (WM_CLOSE)"));
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), None);
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+    }
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`

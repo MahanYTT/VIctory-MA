@@ -187,10 +187,33 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    publish(path, bytes)
+}
+
+/// `<file-name>.<pid>.tmp` next to `path`.
+fn staging_path(path: &Path, pid: u32) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+}
+
+/// Stages `bytes` in [`staging_path`] and renames it over `path`, removing the
+/// staging file on failure and accepting an in-use destination that already
+/// holds the exact bytes.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = staging_path(path, std::process::id());
+    let written = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        });
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// Compare the cached image without allocating another executable-sized buffer.

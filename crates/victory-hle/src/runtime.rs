@@ -105,13 +105,28 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+                .unwrap_or(&digits);
+            u32::from_str_radix(digits, 16).ok()
+        });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: `SizeMB * 1 MiB` wraps in u64 once SizeMB >= 2^44.
+            // Clamp overflowing manifests to the largest MiB-aligned value below u64::MAX.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_mul(1_u64 << 20)
+                .unwrap_or(!((1_u64 << 20) - 1)),
         }
     }
 
@@ -197,32 +212,143 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Gives the process the console's millisecond timers, opts out of EcoQoS
+/// execution-speed throttling (`VICTORY_EFFICIENCY_MODE=1` keeps system control),
+/// and raises the process above normal priority (`VICTORY_PROCESS_PRIORITY=normal|0`
+/// keeps as started). Process-wide, for the whole run.
+#[cfg(windows)]
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    let efficiency = std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+    if let Err(error) = set_console_power_throttling(efficiency) {
+        tracing::warn!(%error, "ProcessPowerThrottling opt-out failed");
+    }
+    // SAFETY: plain process timer setting.
+    unsafe { timeBeginPeriod(1) };
+    ahead_of_other_programs(std::env::var_os("VICTORY_PROCESS_PRIORITY").as_deref());
+}
+
+#[cfg(not(windows))]
+pub fn use_console_timers() {}
+
+#[cfg(windows)]
+fn execution_speed_opt_out(efficiency: bool) -> bool {
+    !efficiency
+}
+
+#[cfg(windows)]
+fn runs_above_normal(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "normal" || v == "0")
+}
+
+#[cfg(windows)]
+fn set_console_power_throttling(efficiency: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
+
+    let execution = if execution_speed_opt_out(efficiency) { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
+    let set = |mask| {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain settings for this process; `keep` outlives the call.
+        let ok = unsafe {
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32)
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+    match set(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution) {
+        // Windows 10 rejects the timer-resolution bit used on Windows 11.
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            if efficiency { Ok(()) } else { set(execution) }
+        }
+        result => result,
+    }
+}
+
+/// The title's streaming thread runs below normal priority and does all of the
+/// title's loading: other programs at normal priority can starve it. The
+/// process runs above normal unless `VICTORY_PROCESS_PRIORITY=normal` or `0`.
+#[cfg(windows)]
+fn ahead_of_other_programs(value: Option<&std::ffi::OsStr>) {
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    if !runs_above_normal(value) {
+        return;
+    }
+    // SAFETY: a plain process setting.
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_manifest_storage_mb_sane_values_unchanged() {
+        let manifest = "<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>";
+        let title = Title::from_manifest(manifest);
+        assert_eq!(title.storage_bytes, 2048 * (1_u64 << 20));
+
+        let empty = "<Game></Game>";
+        assert_eq!(Title::from_manifest(empty).storage_bytes, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        const MAX_ALIGNED: u64 = 18_446_744_073_708_503_040; // 0xfffffffffff00000
+
+        let at_limit =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044415</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(at_limit).storage_bytes, MAX_ALIGNED);
+
+        let first_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044416</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(first_overflow).storage_bytes, MAX_ALIGNED);
+
+        let above_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044417</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(above_overflow).storage_bytes, MAX_ALIGNED);
+
+        let max_u64 =
+            "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(max_u64).storage_bytes, MAX_ALIGNED);
+    }
+
+    #[test]
+    fn from_manifest_parses_prefixed_and_spaced_title_id() {
+        let prefixed = "<Game><TitleId>0x00001234</TitleId></Game>";
+        assert_eq!(Title::from_manifest(prefixed).id, 0x1234);
+        let upper = "<Game><TitleId>0XABCDEF01</TitleId></Game>";
+        assert_eq!(Title::from_manifest(upper).id, 0xABCDEF01);
+        let spaced = "<Game><TitleId> 0x0000 1234 </TitleId></Game>";
+        assert_eq!(Title::from_manifest(spaced).id, 0x1234);
+        let plain = "<Game><TitleId>7952987A</TitleId></Game>";
+        assert_eq!(Title::from_manifest(plain).id, 0x7952_987A);
+        let invalid = "<Game><TitleId>0xZZZZ</TitleId></Game>";
+        assert_eq!(Title::from_manifest(invalid).id, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_process_is_raised_unless_normal_is_asked_for() {
+        use std::ffi::OsStr;
+        assert!(runs_above_normal(None));
+        assert!(runs_above_normal(Some(OsStr::new("1"))));
+        assert!(!runs_above_normal(Some(OsStr::new("normal"))));
+        assert!(!runs_above_normal(Some(OsStr::new("0"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn efficiency_mode_keeps_the_throttling_opt_out_off() {
+        assert!(execution_speed_opt_out(false));
+        assert!(!execution_speed_opt_out(true));
     }
 }

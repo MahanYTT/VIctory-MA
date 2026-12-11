@@ -165,13 +165,18 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
     res
 }
 
+/// Whether `library` was already prepared and found an upscaler, without
+/// probing or initializing the host device if it has not been made yet.
+pub(crate) fn prepared_ready(library: ffx::Library) -> bool {
+    let guard = PREPARED[library as usize].lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(Result::is_ok)
+}
+
 /// The runtime can answer: [`prepare`] found it and an upscaler.
 pub fn ready(library: ffx::Library) -> bool {
-    let guard = PREPARED[library as usize].lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(Result::is_ok) {
+    if prepared_ready(library) {
         return true;
     }
-    drop(guard);
     if library == ffx::Library::Amd && ffx::amd_runtime_present() {
         return prepare(library).is_ok();
     }

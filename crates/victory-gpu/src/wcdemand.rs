@@ -96,6 +96,9 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         return;
     }
     let len = len.max(1);
+    if crate::regions::touches_taken(at, len) {
+        crate::wcheap::heap_freed(at, len);
+    }
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
     live.insert(at, len);
@@ -116,19 +119,24 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
 }
 
 /// The allocator object `allocator` is about to free the allocation at
-/// `at`: the pages no live neighbour shares are given back.
+/// `at`: any taken buffer, buffer object, or final range over its span is
+/// released before the pages no live neighbour shares are given back.
 pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some(len) = live.remove(&at) else {
-        return;
+    let (len, from, to) = {
+        let mut live = live();
+        let Some(len) = live.remove(&at) else {
+            return;
+        };
+        let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+        let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+        let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
+        let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
+        (len, from, to)
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
-    let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
+    crate::wcheap::heap_freed(at, len);
     // What the commit counted and this does not give back stays counted
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.

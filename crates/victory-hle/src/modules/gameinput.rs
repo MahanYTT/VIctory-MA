@@ -144,6 +144,25 @@ pub fn shutdown() {
     }
 }
 
+static MOD_INPUT_CAPTURE_FNS: Mutex<Vec<extern "C" fn() -> u32>> = Mutex::new(Vec::new());
+
+/// Registers an `.asi` mod's optional `VictoryModInputCapture` callback (`0` = closed,
+/// `1` = overlay menu open, `2` = overlay text input active).
+pub fn register_mod_input_capture(cb: extern "C" fn() -> u32) {
+    MOD_INPUT_CAPTURE_FNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(cb);
+}
+
+/// Highest active input-capture level reported by any loaded `.asi` mod (`0`, `1`, or `2`).
+pub fn mod_input_capture() -> u32 {
+    let cbs = MOD_INPUT_CAPTURE_FNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cbs.iter().map(|cb| cb()).max().unwrap_or(0)
+}
+
 #[cfg(windows)]
 fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -405,6 +424,7 @@ impl Packets {
         ACTIVITY.observe(slot, pad, now());
         if pad.pressed() {
             note_input(LastInput::Pad);
+            mouse::note_pad_activity();
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
@@ -1091,9 +1111,37 @@ impl Hub {
         let keys = perf_key(keys);
         let keys = screenshot_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || victory_gpu::pipeline::holding_input();
+        // the settings overlay, an `.asi` mod text prompt, or pipeline prewarm owns input.
+        let mod_cap = mod_input_capture();
+        let blocked =
+            menu_input(&pads, &keys) || mod_cap >= 2 || victory_gpu::pipeline::holding_input();
+        let mut pads = pads;
         let mut keys = keys;
+        if mod_cap == 1 && !blocked {
+            const MOD_MENU_PAD_HOLD: u32 = UP
+                | DOWN
+                | LEFT
+                | RIGHT
+                | A
+                | B
+                | X
+                | Y
+                | VIEW
+                | MENU
+                | LEFT_SHOULDER
+                | RIGHT_SHOULDER;
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !MOD_MENU_PAD_HOLD;
+                pad.left_trigger = 0.0;
+                pad.right_trigger = 0.0;
+            }
+            keys.retain(|k| {
+                !matches!(
+                    k.virtual_key,
+                    0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2D | 0x73 | 0x76 | 0x7A | 0xBF
+                )
+            });
+        }
         keys.retain(|k| k.virtual_key != 0x70 && k.virtual_key != 0x79);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
@@ -1148,6 +1196,8 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else if !keys.is_empty() {
+            mouse::note_kbm_activity();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -1969,6 +2019,7 @@ mod host {
                 ACTIVITY.observe(slot, &ps_pad, now());
                 if ps_pad.pressed() {
                     note_input(LastInput::PlayStationPad);
+                    mouse::note_pad_activity();
                 }
                 return Some(ps_pad);
             }

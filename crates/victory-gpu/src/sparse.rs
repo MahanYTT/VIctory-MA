@@ -219,10 +219,17 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("VICTORY_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    fn wine_no_sparse(value: Option<&str>, on_wine: bool) -> bool {
+        match value {
+            Some(v) => v.trim() != "0",
+            None => on_wine,
+        }
+    }
+    let no_sparse = wine_no_sparse(
+        std::env::var("VICTORY_WINE_NO_SPARSE").ok().as_deref(),
+        crate::host::on_wine(),
+    );
+    let rt_whole = victory_core::switch::on("VICTORY_RT_WHOLE");
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -233,7 +240,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && victory_core::switch::on("VICTORY_RT_WHOLE") {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole {
         tracing::info!(
             tier,
             "VICTORY_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \

@@ -1285,6 +1285,21 @@ pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
 }
 
+/// Frames shown for each of the title's as asked of DLSS-G (1: it is off): what
+/// the overlay falls back to where DLSS-G's `shown` count stays 1 on some cards
+/// and drivers while frame generation is active.
+pub fn asked_per_frame() -> u32 {
+    if !live() {
+        return 1;
+    }
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|s| s.on)
+        .map_or(1, |s| s.generated + 1)
+}
+
 /// Hint shown when an RTX 40 (Ada) user asks for >2x DLSS Frame Generation
 /// while capped at 2x without the built-in MFG Unlocker enabled.
 pub(crate) fn ada_mfg_hint(

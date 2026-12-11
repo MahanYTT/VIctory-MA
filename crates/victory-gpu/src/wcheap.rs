@@ -970,6 +970,49 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
 }
 
+/// The write-combined heap's allocator is about to free `[at, at + len)`
+/// (`crate::wcdemand::freeing` / defensive cleanup before reuse): release any
+/// taken buffer, readback entry, buffer object, or final range whose own
+/// `gbuf_release_parts` hook did not run (for example during frame-reset pass
+/// teardown), so subsequent allocations at those addresses never collide with
+/// stale GPU-owned regions.
+pub(crate) fn heap_freed(at: usize, len: usize) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return;
+    };
+    let mut released_any = false;
+    if crate::regions::touches_taken(at, len) {
+        for start in crate::regions::taken_meeting(at, len) {
+            crate::copyback::readbacks::released(start);
+            if crate::regions::untake(start) {
+                released_any = true;
+                crate::shadow::let_go_taken(start as u64);
+                #[cfg(feature = "diagnostics")]
+                counts::add(counts::TAKEN_RELEASED, 1);
+            }
+            if registry_on() {
+                registry().remove(&start);
+            }
+        }
+    }
+    for object in crate::bufobj::freed_over(at, len) {
+        released_any = true;
+        crate::shadow::let_go_object(&object);
+    }
+    #[cfg(feature = "diagnostics")]
+    forget_ended(at, end);
+    if crate::finals::touches(at, end) {
+        crate::finals::end(at, end, Ended::BufferReleased);
+        released_any = true;
+    }
+    if released_any {
+        crate::descriptor::stage::changed(at as u64, end as u64);
+    }
+}
+
 /// At the return of a creation that allocated `resource`'s memory (mem_flags
 /// bit 2: `gbuf_create_resource` sets it only when it allocates),
 /// in either heap: the take this
@@ -1766,5 +1809,25 @@ mod tests {
         let _ = crate::bufobj::released(BASE);
         let _ = crate::bufobj::released(BASE2);
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    #[test]
+    fn heap_freed_releases_taken_buffers_and_final_ranges_without_gbuf_release_parts() {
+        const BASE: usize = 0x7000_4000_0000;
+        const LEN: usize = 0x1_0000;
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+
+        let taken = BASE + 0x1000;
+        let taken_len = 0x4000;
+        assert!(crate::regions::take(taken, taken_len));
+        assert!(crate::regions::touches_taken(BASE + 0x1010, 0x8000));
+
+        let final_start = BASE + 0x8000;
+        crate::finals::make(Class::WcHeap, final_start, final_start + 0x1000, final_start, "test");
+        assert!(crate::finals::touches(final_start, final_start + 0x1000));
+
+        heap_freed(taken, 0xC000);
+        assert!(!crate::regions::touches_taken(BASE, LEN));
+        assert!(!crate::finals::touches(final_start, final_start + 0x1000));
     }
 }

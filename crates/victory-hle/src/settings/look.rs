@@ -420,7 +420,7 @@ fn step_or_activate_item(s: &mut State, item: Item, act: u32, armed_restart: boo
                     return;
                 };
                 let import = mouse::ControlsImport {
-                    binds: vec![(meta.key, clean.clone())],
+                    binds: vec![(meta.key, Some(clean.clone()))],
                     ..Default::default()
                 };
                 if let Ok(path) = mouse::import_controls(&import) {
@@ -2942,8 +2942,54 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    // The input store initializes once per process. Run the named test again
+    // with its own controls file and known environment defaults.
+    pub(in crate::settings) fn with_controls(
+        ini: &[u8],
+        check: impl FnOnce(&mut State, &std::path::Path),
+    ) {
+        const CHILD: &str = "VICTORY_TEST_F10_CONTROLS_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| std::env::temp_dir().join(format!("victory-{name}-{pid}"));
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            std::fs::write(&path, ini).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("VICTORY_CONTROLS_INI", &path)
+                .env("VICTORY_MOUSE_SENS", "0.75")
+                .env("VICTORY_MOUSE_INVERT_Y", "1")
+                .env("VICTORY_WHEEL_SCROLL_INVERT", "1")
+                .env("VICTORY_VEHICLE_AUTO_CENTER", "0")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = scratch(parent).join("controls.ini");
+        assert_eq!(mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        check(&mut s, &path);
+    }
 
     #[test]
     fn untested_tabs() {

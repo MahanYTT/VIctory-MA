@@ -135,8 +135,9 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             v.hash(&mut h);
         }
         Op::Cmp(p, a, b) => {
+            let (p, a, b) = canonical_cmp(*p, *a, *b);
             h.add(2);
-            h.add(u64::from(*p));
+            h.add(u64::from(p));
             a.hash(&mut h);
             b.hash(&mut h);
         }
@@ -195,7 +196,9 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
             x1 == x2 && y1 == y2
         }
         (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
-        (Op::Cmp(p1, x1, y1), Op::Cmp(p2, x2, y2)) => p1 == p2 && x1 == x2 && y1 == y2,
+        (Op::Cmp(p1, x1, y1), Op::Cmp(p2, x2, y2)) => {
+            canonical_cmp(*p1, *x1, *y1) == canonical_cmp(*p2, *x2, *y2)
+        }
         (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         (Op::Extract(x1, n1), Op::Extract(x2, n2)) => x1 == x2 && n1 == n2,
         (Op::Call(f1, args1), Op::Call(f2, args2)) => f1 == f2 && args1 == args2,
@@ -332,6 +335,38 @@ struct Tree {
     preds: Vec<Vec<usize>>,
 }
 
+/// Canonical `(pred, a, b)` for comparison equivalence: symmetric predicates
+/// order operands `a <= b`, and greater-than predicates flip to less-than by
+/// swapping `(a, b)`. Preserves IEEE-754 NaN semantics for every float
+/// predicate (ordered stays ordered, unordered stays unordered).
+fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
+    match p {
+        pred::EQ
+        | pred::NE
+        | pred::OEQ
+        | pred::UEQ
+        | pred::ONE
+        | pred::UNE
+        | pred::ORD
+        | pred::UNO => {
+            if b < a {
+                (p, b, a)
+            } else {
+                (p, a, b)
+            }
+        }
+        pred::IUGT => (pred::IULT, b, a),
+        pred::IUGE => (pred::IULE, b, a),
+        pred::SGT => (pred::SLT, b, a),
+        pred::SGE => (pred::SLE, b, a),
+        pred::OGT => (pred::OLT, b, a),
+        pred::OGE => (pred::OLE, b, a),
+        pred::UGT => (pred::ULT, b, a),
+        pred::UGE => (pred::ULE, b, a),
+        _ => (p, a, b),
+    }
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -346,7 +381,11 @@ fn opposite(p: u8) -> u8 {
         pred::SGT => pred::SLE,
         pred::SLE => pred::SGT,
         pred::SGE => pred::SLT,
-        _ => pred::SGE,
+        pred::SLT => pred::SGE,
+        _ => {
+            debug_assert!(false, "unexpected icmp predicate {p}");
+            pred::SGE
+        }
     }
 }
 
@@ -609,7 +648,8 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, depth: u32) {
+    fn learn(&self, repl: &[Option<V>], v: V, holds: bool, facts: &mut Facts, depth: u32) {
+        let v = resolve(repl, v);
         let V::Inst(i) = v else { return };
         if facts.bits[i as usize] != 0 {
             return;
@@ -623,27 +663,34 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, depth - 1);
-                self.learn(b, true, facts, depth - 1);
+                self.learn(repl, a, true, facts, depth - 1);
+                self.learn(repl, b, true, facts, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, depth - 1);
-                self.learn(b, false, facts, depth - 1);
+                self.learn(repl, a, false, facts, depth - 1);
+                self.learn(repl, b, false, facts, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
                     (None, Some((1, k))) => (a, k),
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, depth - 1);
+                self.learn(repl, x, holds != (k != 0), facts, depth - 1);
             }
-            // The opposite comparison of the same operands.
+            // The comparison itself and its opposite, both canonicalised so
+            // flipped operands (`b > a` vs `a < b`) hit the same entry.
             Op::Cmp(p, a, b) => {
-                let key = (opposite(p), a, b);
-                if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
-                    e.insert(!holds);
-                    facts.compares_undo.push(key);
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
+                for (key, val) in [
+                    (canonical_cmp(p, a, b), holds),
+                    (canonical_cmp(opposite(p), a, b), !holds),
+                ] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
+                        e.insert(val);
+                        facts.compares_undo.push(key);
+                    }
                 }
             }
             _ => {}
@@ -1137,7 +1184,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, 8);
+                self.learn(&repl, c, b == t, &mut facts, 8);
             }
             let has_bits = !facts.bits_undo.is_empty();
             let known_bit = |facts_bits: &[u8], v: V| match v {
@@ -1193,7 +1240,7 @@ impl Module {
                 });
                 if !facts.compares.is_empty()
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.compares.get(&(p, x, y))
+                    && let Some(&holds) = facts.compares.get(&canonical_cmp(p, x, y))
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
@@ -2205,7 +2252,10 @@ mod tests {
                 RefKey::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => RefKey::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => RefKey::Cmp(*p, *a, *b),
+            Op::Cmp(p, a, b) => {
+                let (p, a, b) = canonical_cmp(*p, *a, *b);
+                RefKey::Cmp(p, a, b)
+            }
             Op::Select(c, t, f) => RefKey::Select(*c, *t, *f),
             Op::Extract(a, n) => RefKey::Extract(*a, *n),
             Op::Call(f, args) => RefKey::Call(*f, args.clone()),
@@ -2239,7 +2289,15 @@ mod tests {
             }
             for k in 0..16u32 {
                 insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
-                insts.push(Inst { ty: i1t, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]) });
+                let a = vals[(k % 6) as usize];
+                let b = vals[((k + 1) % 6) as usize];
+                let (pred, x, y) = match k % 4 {
+                    0 => (pred::EQ, b, a),
+                    1 => (pred::IUGT, b, a),
+                    2 => (pred::OGT, b, a),
+                    _ => (pred::IULT, a, b),
+                };
+                insts.push(Inst { ty: i1t, op: Op::Cmp(pred, x, y) });
                 insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
                 insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
                 insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
@@ -2635,6 +2693,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    struct Diamond {
+        k: Kit,
+        x: V,
+        y: V,
+        then: usize,
+        other: usize,
+    }
+
+    fn diamond() -> Diamond {
+        let mut k = kit();
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let c = k.m.cmp(k.b, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+        k.m.terminate(join, Term::Ret);
+        Diamond {
+            k,
+            x,
+            y,
+            then,
+            other,
+        }
     }
 
     #[test]
@@ -3810,5 +3896,403 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    #[test]
+    fn canonical_facts_propagate_flipped_comparisons() {
+        let Diamond {
+            k: Kit { mut m, writes, .. },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
+        let flipped_true = m.cmp(then, pred::IUGT, y, x);
+        let flipped_false = m.cmp(then, pred::IULE, y, x);
+        let s1 = m.select(then, flipped_true, x, y);
+        let s2 = m.select(then, flipped_false, x, y);
+        m.call(then, writes, vec![s1, s2]);
+        let o1 = m.cmp(other, pred::IULE, y, x);
+        let o2 = m.cmp(other, pred::IUGT, y, x);
+        let s3 = m.select(other, o1, x, y);
+        let s4 = m.select(other, o2, x, y);
+        m.call(other, writes, vec![s3, s4]);
+        m.optimise(FOLD | FACTS | DEAD);
+        assert_eq!(stores(&m, then), [[x, y]]);
+        assert_eq!(stores(&m, other), [[x, y]]);
+        m.write();
+    }
+
+    #[test]
+    fn canonical_reuse_dedups_flipped_int_and_float_compares() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let f32t = m.float();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, one]);
+        let y = m.call(b, reads, vec![two, two]);
+        let fx = m.cast(b, Cast::Bitcast, x, f32t);
+        let fy = m.cast(b, Cast::Bitcast, y, f32t);
+
+        let ci1 = m.cmp(b, pred::IULT, x, y);
+        let ci2 = m.cmp(b, pred::IUGT, y, x);
+        let eq1 = m.cmp(b, pred::EQ, x, y);
+        let eq2 = m.cmp(b, pred::EQ, y, x);
+        let cf1 = m.cmp(b, pred::OLT, fx, fy);
+        let cf2 = m.cmp(b, pred::OGT, fy, fx);
+        let uf1 = m.cmp(b, pred::ULT, fx, fy);
+        let uf2 = m.cmp(b, pred::UGT, fy, fx);
+
+        let s_int = m.select(b, ci2, x, y);
+        let s_eq = m.select(b, eq2, x, y);
+        let s_ord = m.select(b, cf2, x, y);
+        let s_unord = m.select(b, uf2, x, y);
+        m.call(b, writes, vec![s_int, s_eq]);
+        m.call(b, writes, vec![s_ord, s_unord]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+        let body = &m.blocks[b].body;
+        assert_eq!(body.iter().filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..))).count(), 4);
+        let cmp_conds: Vec<V> = body
+            .iter()
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Select(c, _, _) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cmp_conds, vec![ci1, eq1, cf1, uf1]);
+        m.write();
+    }
+
+    fn eval_float_cmp(p: u8, x_bits: u32, y_bits: u32) -> bool {
+        let a = f32::from_bits(x_bits);
+        let b = f32::from_bits(y_bits);
+        if a.is_nan() || b.is_nan() {
+            (p & 8) != 0
+        } else {
+            (p & 1 != 0 && a == b) || (p & 2 != 0 && a > b) || (p & 4 != 0 && a < b)
+        }
+    }
+
+    fn eval_int_cmp(p: u8, x: u32, y: u32) -> bool {
+        match p {
+            pred::EQ => x == y,
+            pred::NE => x != y,
+            pred::IUGT => x > y,
+            pred::IUGE => x >= y,
+            pred::IULT => x < y,
+            pred::IULE => x <= y,
+            pred::SGT => (x as i32) > (y as i32),
+            pred::SGE => (x as i32) >= (y as i32),
+            pred::SLT => (x as i32) < (y as i32),
+            pred::SLE => (x as i32) <= (y as i32),
+            _ => panic!("unexpected integer predicate {p}"),
+        }
+    }
+
+    #[test]
+    fn canonical_cmp_preserves_semantics_exhaustively() {
+        let float_vals: [u32; 10] = [
+            0x7fc0_0001,
+            0xffc0_0001,
+            0xff80_0000,
+            (-1.0f32).to_bits(),
+            0x8000_0000,
+            0x0000_0000,
+            0x8000_0001,
+            0x0000_0001,
+            1.0f32.to_bits(),
+            0x7f80_0000,
+        ];
+        for p in 1..=14u8 {
+            for (vx, vy) in [(V::Inst(0), V::Inst(1)), (V::Inst(1), V::Inst(0))] {
+                let (cp, cx, cy) = canonical_cmp(p, vx, vy);
+                let (cp2, cx2, cy2) = canonical_cmp(cp, cx, cy);
+                assert_eq!((cp, cx, cy), (cp2, cx2, cy2), "idempotence failed for fcmp {p}");
+                for &x in &float_vals {
+                    for &y in &float_vals {
+                        let (rx, ry) = if vx == V::Inst(0) { (x, y) } else { (y, x) };
+                        let (cx_bits, cy_bits) = if cx == vx { (rx, ry) } else { (ry, rx) };
+                        assert_eq!(
+                            eval_float_cmp(p, rx, ry),
+                            eval_float_cmp(cp, cx_bits, cy_bits),
+                            "fcmp {p} -> {cp} mismatch on ({x:#x}, {y:#x})"
+                        );
+                    }
+                }
+            }
+        }
+        let int_vals: [u32; 5] = [0, 1, i32::MAX as u32, i32::MIN as u32, u32::MAX];
+        for p in pred::EQ..=pred::SLE {
+            for (vx, vy) in [(V::Inst(0), V::Inst(1)), (V::Inst(1), V::Inst(0))] {
+                let (cp, cx, cy) = canonical_cmp(p, vx, vy);
+                let (cp2, cx2, cy2) = canonical_cmp(cp, cx, cy);
+                assert_eq!((cp, cx, cy), (cp2, cx2, cy2), "idempotence failed for icmp {p}");
+                for &x in &int_vals {
+                    for &y in &int_vals {
+                        let (rx, ry) = if vx == V::Inst(0) { (x, y) } else { (y, x) };
+                        let (cx_bits, cy_bits) = if cx == vx { (rx, ry) } else { (ry, rx) };
+                        assert_eq!(
+                            eval_int_cmp(p, rx, ry),
+                            eval_int_cmp(cp, cx_bits, cy_bits),
+                            "icmp {p} -> {cp} mismatch on ({x:#x}, {y:#x})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opposite_is_exact_negation() {
+        let float_vals: [u32; 8] = [
+            0x7fc0_0001,
+            0xffc0_0000,
+            0xff80_0000,
+            0x8000_0000,
+            0x0000_0000,
+            0x8000_0001,
+            1.0f32.to_bits(),
+            0x7f80_0000,
+        ];
+        for p in 1..=14u8 {
+            let opp = opposite(p);
+            for &x in &float_vals {
+                for &y in &float_vals {
+                    assert_eq!(
+                        eval_float_cmp(opp, x, y),
+                        !eval_float_cmp(p, x, y),
+                        "opposite({p})={opp} failed on ({x:#x}, {y:#x})"
+                    );
+                }
+            }
+        }
+        let int_vals: [u32; 5] = [0, 1, i32::MAX as u32, i32::MIN as u32, u32::MAX];
+        for p in pred::EQ..=pred::SLE {
+            let opp = opposite(p);
+            for &x in &int_vals {
+                for &y in &int_vals {
+                    assert_eq!(
+                        eval_int_cmp(opp, x, y),
+                        !eval_int_cmp(p, x, y),
+                        "opposite({p})={opp} failed on ({x:#x}, {y:#x})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inst_key_hash_eq_contract_all_cmp_preds() {
+        let Kit { mut m, b, reads, .. } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let a = m.call(b, reads, vec![one, one]);
+        let c = m.call(b, reads, vec![two, two]);
+        let preds: Vec<u8> = (1..=14).chain(pred::EQ..=pred::SLE).collect();
+        let mut ids = Vec::new();
+        for &p in &preds {
+            for (x, y) in [(a, c), (c, a), (a, a)] {
+                let V::Inst(id) = m.cmp(b, p, x, y) else { unreachable!() };
+                ids.push(id);
+            }
+        }
+        let hashes: Vec<u64> = ids
+            .iter()
+            .map(|&id| inst_key_hash(&m.insts, &m.types, id).expect("cmp keyable"))
+            .collect();
+        for (i_idx, &id1) in ids.iter().enumerate() {
+            for (j_idx, &id2) in ids.iter().enumerate() {
+                if inst_key_eq(&m.insts, &m.types, id1, id2) {
+                    assert_eq!(
+                        hashes[i_idx], hashes[j_idx],
+                        "hash mismatch for equal cmp instructions {id1} and {id2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn facts_float_else_arm_keeps_ordered_ge() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let f32t = m.float();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, one]);
+        let y = m.call(b, reads, vec![two, two]);
+        let fx = m.cast(b, Cast::Bitcast, x, f32t);
+        let fy = m.cast(b, Cast::Bitcast, y, f32t);
+        let cond = m.cmp(b, pred::OLT, fx, fy);
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(cond, then, other));
+        m.terminate(join, Term::Ret);
+
+        let t_ogt = m.cmp(then, pred::OGT, fy, fx);
+        let t_uge = m.cmp(then, pred::UGE, fx, fy);
+        let s_t1 = m.select(then, t_ogt, x, y);
+        let s_t2 = m.select(then, t_uge, x, y);
+        m.call(then, writes, vec![s_t1, s_t2]);
+        m.terminate(then, Term::Br(join));
+
+        let o_oge = m.cmp(other, pred::OGE, fx, fy);
+        let o_uge = m.cmp(other, pred::UGE, fx, fy);
+        let o_ule = m.cmp(other, pred::ULE, fy, fx);
+        let o_ogt = m.cmp(other, pred::OGT, fy, fx);
+        let s_keep = m.select(other, o_oge, x, y);
+        let s_uge = m.select(other, o_uge, x, y);
+        let s_ule = m.select(other, o_ule, x, y);
+        let s_ogt = m.select(other, o_ogt, x, y);
+        m.call(other, writes, vec![s_keep, s_uge]);
+        m.call(other, writes, vec![s_ule, s_ogt]);
+        m.terminate(other, Term::Br(join));
+
+        m.optimise(FOLD | FACTS | DEAD);
+        assert_eq!(stores(&m, then), [[x, y]]);
+        assert_eq!(stores(&m, other), [[s_keep, x], [x, y]]);
+        let V::Inst(oge_id) = o_oge else { unreachable!() };
+        assert!(m.blocks[other].body.contains(&oge_id));
+        m.write();
+    }
+
+    #[test]
+    fn facts_symmetric_eq_ord_flipped() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let f32t = m.float();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, one]);
+        let y = m.call(b, reads, vec![two, two]);
+        let fx = m.cast(b, Cast::Bitcast, x, f32t);
+        let fy = m.cast(b, Cast::Bitcast, y, f32t);
+
+        let ceq = m.cmp(b, pred::EQ, x, y);
+        let (t1, e1, mid) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(ceq, t1, e1));
+        let t_eq = m.cmp(t1, pred::EQ, y, x);
+        let t_ne = m.cmp(t1, pred::NE, y, x);
+        let s1 = m.select(t1, t_eq, x, y);
+        let s2 = m.select(t1, t_ne, x, y);
+        m.call(t1, writes, vec![s1, s2]);
+        m.terminate(t1, Term::Br(mid));
+        let e_ne = m.cmp(e1, pred::NE, y, x);
+        let e_eq = m.cmp(e1, pred::EQ, y, x);
+        let s3 = m.select(e1, e_ne, x, y);
+        let s4 = m.select(e1, e_eq, x, y);
+        m.call(e1, writes, vec![s3, s4]);
+        m.terminate(e1, Term::Br(mid));
+
+        let foeq = m.cmp(mid, pred::OEQ, fx, fy);
+        let (t2, e2, mid2) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(mid, Term::CondBr(foeq, t2, e2));
+        let ft_eq = m.cmp(t2, pred::OEQ, fy, fx);
+        let ft_une = m.cmp(t2, pred::UNE, fy, fx);
+        let fs1 = m.select(t2, ft_eq, x, y);
+        let fs2 = m.select(t2, ft_une, x, y);
+        m.call(t2, writes, vec![fs1, fs2]);
+        m.terminate(t2, Term::Br(mid2));
+        let fe_une = m.cmp(e2, pred::UNE, fy, fx);
+        let fe_oeq = m.cmp(e2, pred::OEQ, fy, fx);
+        let fs3 = m.select(e2, fe_une, x, y);
+        let fs4 = m.select(e2, fe_oeq, x, y);
+        m.call(e2, writes, vec![fs3, fs4]);
+        m.terminate(e2, Term::Br(mid2));
+
+        let cord = m.cmp(mid2, pred::ORD, fx, fy);
+        let (t3, e3, exit) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(mid2, Term::CondBr(cord, t3, e3));
+        let t_ord = m.cmp(t3, pred::ORD, fy, fx);
+        let t_uno = m.cmp(t3, pred::UNO, fy, fx);
+        let os1 = m.select(t3, t_ord, x, y);
+        let os2 = m.select(t3, t_uno, x, y);
+        m.call(t3, writes, vec![os1, os2]);
+        m.terminate(t3, Term::Br(exit));
+        let e_uno = m.cmp(e3, pred::UNO, fy, fx);
+        let e_ord = m.cmp(e3, pred::ORD, fy, fx);
+        let os3 = m.select(e3, e_uno, x, y);
+        let os4 = m.select(e3, e_ord, x, y);
+        m.call(e3, writes, vec![os3, os4]);
+        m.terminate(e3, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(FOLD | FACTS | DEAD);
+        for blk in [t1, e1, t2, e2, t3, e3] {
+            assert_eq!(stores(&m, blk), [[x, y]], "block {blk} failed symmetric facts");
+        }
+        m.write();
+    }
+
+    #[test]
+    fn facts_signed_unsigned_not_conflated() {
+        let Diamond { k: Kit { mut m, writes, .. }, x, y, then, other } = diamond();
+        let sgt = m.cmp(then, pred::SGT, y, x);
+        let s = m.select(then, sgt, x, y);
+        m.call(then, writes, vec![s, x]);
+        m.optimise(FOLD | FACTS | DEAD);
+        assert_eq!(stores(&m, then), [[s, x]], "unsigned branch must not fold signed SGT");
+        let _ = other;
+        m.write();
+    }
+
+    #[test]
+    fn canonical_reuse_ab_reduces_live_flipped_compares_and_inst_count() {
+        let build = || {
+            let Kit { mut m, b, reads, writes } = kit();
+            let f32t = m.float();
+            let (one, two) = (m.i32(1), m.i32(2));
+            let a = m.call(b, reads, vec![one, one]);
+            let y = m.call(b, reads, vec![two, two]);
+            let fa = m.cast(b, Cast::Bitcast, a, f32t);
+            let fy = m.cast(b, Cast::Bitcast, y, f32t);
+
+            let pairs = [
+                (m.cmp(b, pred::SLT, a, y), m.cmp(b, pred::SGT, y, a)),
+                (m.cmp(b, pred::IULE, a, y), m.cmp(b, pred::IUGE, y, a)),
+                (m.cmp(b, pred::OLT, fa, fy), m.cmp(b, pred::OGT, fy, fa)),
+                (m.cmp(b, pred::ULE, fa, fy), m.cmp(b, pred::UGE, fy, fa)),
+            ];
+            let mut kept = Vec::with_capacity(pairs.len());
+            for (c1, c2) in pairs {
+                let s1 = m.select(b, c1, a, y);
+                let s2 = m.select(b, c2, y, a);
+                m.call(b, writes, vec![s1, s2]);
+                kept.push(c1);
+            }
+            m.terminate(b, Term::Ret);
+            (m, b, kept)
+        };
+
+        let cmp_count = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..)))
+                .count()
+        };
+
+        let (mut baseline, b_base, _) = build();
+        baseline.optimise(DEAD);
+        let base_cmps = cmp_count(&baseline, b_base);
+        let base_insts = baseline.blocks[b_base].body.len();
+        let base_bytes = baseline.write().len();
+
+        let (mut optimized, b_opt, kept) = build();
+        optimized.optimise(REUSE | DEAD);
+        let opt_cmps = cmp_count(&optimized, b_opt);
+        let opt_insts = optimized.blocks[b_opt].body.len();
+        let opt_bytes = optimized.write().len();
+
+        assert_eq!(base_cmps, 8);
+        assert_eq!(opt_cmps, 4, "all 4 reversed live compare pairs must deduplicate");
+        assert_eq!(opt_insts, base_insts - 4);
+        assert!(opt_bytes < base_bytes);
+
+        let select_conds: Vec<V> = optimized.blocks[b_opt]
+            .body
+            .iter()
+            .filter_map(|&id| match optimized.insts[id as usize].op {
+                Op::Select(c, _, _) => Some(c),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<V> = kept.into_iter().flat_map(|c| [c, c]).collect();
+        assert_eq!(select_conds, expected);
     }
 }
