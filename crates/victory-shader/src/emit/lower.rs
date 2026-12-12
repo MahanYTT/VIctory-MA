@@ -8966,7 +8966,7 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let h = self.size_view_handle(site, &src, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9515,42 +9515,26 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
-    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62):
-    /// `amdxc64` dereferences a null pointer (`0xC0000005`, e.g. `amdxc64.dll+0x861b9f`
-    /// reading `0x8`) during shader compilation when a resource's `getDimensions` size query
-    /// shares a uniform heap handle with loads or samples on the same view (buffers and
-    /// images alike, e.g. `c1eee35dbc50a9ef`). Giving `getDimensions` its own non-uniform
-    /// heap handle prevents `self.handles` and `bitcode::opt` CSE from merging it with the
-    /// uniform load/sample handle.
+    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix:
+    /// `amdxc64` dereferences a null pointer (`0xC0000005` / `amdxc64.dll+0x861b9f`)
+    /// during shader compilation when a buffer's `getDimensions` size query shares a
+    /// uniform heap handle with the buffer's loads. Giving a buffer size query its own
+    /// non-uniform handle (with `bitcode::opt` `heap_index_kinds` keeping its index apart)
+    /// prevents merging while keeping image `getDimensions` handles uniform.
     fn size_view_handle(
         &mut self,
         site: Site,
+        first: u8,
         src: &Source,
         props: (u32, u32),
+        buffer: bool,
     ) -> Result<V, Why> {
-        match src {
-            Source::Loaded { load, first } => {
-                if self.x.res.waterfall.loads.contains(load) {
-                    return self.handle(site, src, false, props);
-                }
-                let index = self.heap_index(*load, *first, false)?;
-                let index = self.listed(src, index, false, props);
-                Ok(self.s.heap_handle(self.cur, index, false, true, props))
-            }
-            Source::Phi { block, args } => {
-                let _ = self.split_join(src)?;
-                let phi = self.descriptor_phi(*block, args, false, 8)?;
-                let phi = self.listed(src, phi, false, props);
-                Ok(self.s.heap_handle(self.cur, phi, false, true, props))
-            }
-            Source::Select { scc, args } => {
-                let _ = self.split_join(src)?;
-                let index = self.select_index(*scc, args, false)?;
-                let index = self.listed(src, index, false, props);
-                Ok(self.s.heap_handle(self.cur, index, false, true, props))
-            }
-            _ => self.handle(site, src, false, props),
+        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+            return self.handle(site, src, false, props);
         }
+        let index = self.heap_index(site, first, false)?;
+        let index = self.listed(src, index, false, props);
+        Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -13485,7 +13469,7 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.size_view_handle(site, src, props)?;
+            let h = self.handle(site, src, false, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -13586,11 +13570,6 @@ impl<'a> Lower<'a> {
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
-            let unorm_dim_h = if *unorm {
-                Some(self.size_view_handle(site, src, load_props)?)
-            } else {
-                None
-            };
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
@@ -13613,12 +13592,12 @@ impl<'a> Lower<'a> {
                     let dir = l.cube_direction(cs[0], cs[1], cs[2]);
                     cs[..3].copy_from_slice(&dir);
                 }
-                if let Some(dim_h) = unorm_dim_h {
+                if *unorm {
                     // Texel coordinates: divided by the size of level 0.
                     let i32t = l.s.t.i32;
                     let dims = l.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = l.s.m.i32(0);
-                    let d = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[dim_h, z]);
+                    let d = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
@@ -13812,13 +13791,12 @@ impl<'a> Lower<'a> {
                         *slot = self.unary(24, sum); // square root
                     }
                     let longer = self.binary(35, len[0], len[1]); // maximum
-                    let dim_h = self.size_view_handle(site, src, load_props)?;
                     let i32t = self.s.t.i32;
                     let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = self.s.m.i32(0);
                     let d = self
                         .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[dim_h, z]);
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
                     let width = self.s.m.extract(c, d, 0);
                     let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
@@ -13910,11 +13888,10 @@ impl<'a> Lower<'a> {
                         let lod = self.binary(35, lod, zero); // maximum
                         let lod = self.unary(26, lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                        let dim_h = self.size_view_handle(site, src, load_props)?;
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let d = self
                             .s
-                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[dim_h, mip]);
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
@@ -16844,11 +16821,7 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     #[test]
-    fn image_size_query_uses_non_uniform_heap_handle_distinct_from_texture_load() {
-        // `s[16:23]` is loaded once, read as numbers (`s18` -> `v6`, triggering `getDimensions`
-        // via `size_view_handle`), and also loaded via `image_load_2d(5, 1, 16, 1)`.
-        // On AMD RDNA 4 (`amdxc64.dll`), sharing a uniform heap handle between an image's
-        // `getDimensions` and its loads/samples crashes the driver compiler (`c1eee35dbc50a9ef`).
+    fn image_size_query_keeps_uniform_heap_handle_on_amd_rdna2() {
         let _ = lower_image_load_cs_with(
             image_load_2d(5, 1, 16, 1),
             &[
@@ -16858,11 +16831,9 @@ pub(in crate::emit) mod int_image_load_tests {
             ],
         );
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
-        // Expect at least one non-uniform SRV/UAV handle (the `getDimensions` size query)
-        // and uniform handles for the actual `image_load` and `buffer_store`.
         assert!(
-            handles.contains(&(false, true)),
-            "image getDimensions must allocate a non-uniform heap handle, got {handles:?}"
+            !handles.contains(&(false, true)),
+            "image getDimensions must keep uniform heap handles on RDNA 2/3/4, got {handles:?}"
         );
         assert!(
             handles.contains(&(false, false)),

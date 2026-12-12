@@ -8,12 +8,13 @@
 //!   (`VICTORY_WARM_BAD=0` / `VICTORY_WARM_BAD=0` leaves the list unread).
 //! - While a pipeline worker compiles inside the AMD D3D12 driver
 //!   (`Compile::begin`), a first-handler vectored exception handler catches
-//!   null/low-address access violations (`EXCEPTION_ACCESS_VIOLATION` with
-//!   fault address `< 0x10000`) inside `amdxc64.dll` on that worker, signals
-//!   `victory-pipeline-watch` with zero allocations/locks in the handler, and
-//!   parks the faulted worker thread safely so the watcher can quarantine the
-//!   key immediately, wake waiting draws, release queue counters, and spawn a
-//!   replacement worker (`VICTORY_COMPILER_GUARD=0` disables the VEH guard).
+//!   unmapped or near-null access violations (`EXCEPTION_ACCESS_VIOLATION`
+//!   with fault address `< 0x10000` or `MEM_FREE`) inside `amdxc64.dll` on
+//!   that worker, signals `victory-pipeline-watch` with zero allocations/locks
+//!   in the handler, and parks the faulted worker thread safely so the watcher
+//!   can quarantine the key immediately, wake waiting draws, release queue
+//!   counters, and spawn a replacement worker (`VICTORY_COMPILER_GUARD=0`
+//!   disables the VEH guard).
 
 #![cfg(windows)]
 
@@ -40,6 +41,7 @@ static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static FAULT_WRITE: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_JOBS: Mutex<Vec<Option<ActiveJob>>> = Mutex::new(Vec::new());
@@ -310,7 +312,7 @@ unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
     const CONTINUE_SEARCH: i32 = 0;
     if info.is_null() {
@@ -324,7 +326,6 @@ unsafe extern "system" fn compiler_crashed(
         let record = &*(*info).ExceptionRecord;
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
         {
             return CONTINUE_SEARCH;
         }
@@ -343,8 +344,22 @@ unsafe extern "system" fn compiler_crashed(
         {
             return CONTINUE_SEARCH;
         }
+        let fault_addr = record.ExceptionInformation[1];
+        if fault_addr >= 0x10000 {
+            let mut fault_region = MEMORY_BASIC_INFORMATION::default();
+            if VirtualQuery(
+                fault_addr as *const _,
+                &mut fault_region,
+                std::mem::size_of_val(&fault_region),
+            ) == 0
+                || fault_region.State != MEM_FREE
+            {
+                return CONTINUE_SEARCH;
+            }
+        }
         let _ = COMPILING.try_with(|c| c.set(false));
-        FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+        FAULT_ADDR[slot].store(fault_addr as u64, Ordering::Relaxed);
+        FAULT_WRITE[slot].store(record.ExceptionInformation[0] == 1, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
         FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
@@ -415,12 +430,14 @@ fn lost(slot: usize) {
     let fault_count = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
     let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
     let addr = FAULT_ADDR[slot].load(Ordering::Relaxed);
+    let op = if FAULT_WRITE[slot].load(Ordering::Relaxed) { "write" } else { "read" };
     let module_base = COMPILER_MODULE.load(Ordering::Acquire) as u64;
     let offset = rip.saturating_sub(module_base);
     tracing::error!(
         key = %job.key,
         shaders = %job.shaders,
         rip = format_args!("amdxc64.dll+{offset:#x}"),
+        access = op,
         address = format_args!("{addr:#x}"),
         caught = fault_count,
         "AMD driver compiler crashed making a pipeline; quarantining in warm-bad.txt and continuing (VICTORY_COMPILER_GUARD=0 to disable)"
@@ -430,7 +447,7 @@ fn lost(slot: usize) {
         if newly_inserted && let Some(dir) = super::blobs::dir() {
             let path = dir.join(WARM_BAD_FILE);
             let fp = warm_fingerprint();
-            let reason = format!("amdxc64.dll+{offset:#x} (read {addr:#x}): {}", job.shaders);
+            let reason = format!("amdxc64.dll+{offset:#x} ({op} {addr:#x}): {}", job.shaders);
             let line = format_bad_entry(&job.key, &fp, &reason);
             if let Err(error) = append_line(&path, &line) {
                 tracing::warn!(%error, "could not record AMD compiler crash in warm-bad.txt");
