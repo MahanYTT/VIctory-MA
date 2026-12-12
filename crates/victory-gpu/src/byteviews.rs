@@ -23,7 +23,8 @@
 //!
 //! `VICTORY_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any Windows device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -38,6 +39,19 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// The last byte a buffer view by element may end at on Microsoft's runtime
+/// (measured: a raw view ending at `0xFFFFFFC0` is accepted, `0xFFFFFFF0` is not).
+const LIMIT: u64 = 0xFFFF_FFC0;
+
+#[inline]
+fn exceeds_element_view_limit(first_element: u64, num_elements: u32, element: u64, on_wine: bool) -> bool {
+    element > 0
+        && !on_wine
+        && first_element
+            .saturating_add(u64::from(num_elements))
+            .saturating_mul(element)
+            > LIMIT
+}
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -124,6 +138,33 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element (on a Windows device without byte-offset views, AMD RDNA 2
+        // among them): a view ending past the buffer's first 4 GiB is refused by
+        // Microsoft's runtime and removes the device or leaves a faulting view.
+        // Substitute a null view instead, logged once. Under Wine, vkd3d-proton
+        // accepts element views anywhere in the buffer.
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if exceeds_element_view_limit(view.FirstElement, view.NumElements, element, crate::host::on_wine()) {
+            let end = view
+                .FirstElement
+                .saturating_add(u64::from(view.NumElements))
+                .saturating_mul(element);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    end = format_args!("{end:#x}"),
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                );
+            });
+            // SAFETY: a null view of the same kind into a slot of a heap of ours.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+            crate::shows::wrote(at, None, "as a null buffer view");
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -158,5 +199,20 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIMIT, exceeds_element_view_limit};
+
+    #[test]
+    fn element_view_limit_clamps_past_4gib_on_windows_only() {
+        assert!(!exceeds_element_view_limit(0, 1024, 4, false));
+        assert!(!exceeds_element_view_limit(0, (LIMIT / 4) as u32, 4, false));
+        assert!(exceeds_element_view_limit(1, (LIMIT / 4) as u32, 4, false));
+        assert!(exceeds_element_view_limit(u64::MAX / 2, 16, 16, false));
+        assert!(!exceeds_element_view_limit(1, (LIMIT / 4) as u32, 4, true));
+        assert!(!exceeds_element_view_limit(1, (LIMIT / 4) as u32, 0, false));
     }
 }

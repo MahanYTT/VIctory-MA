@@ -130,6 +130,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`VICTORY_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "VICTORY_HEAP_FIRST_LANE",
     "VICTORY_LOOP_REPORT",
     "VICTORY_MESH_EDGE_FLAGS",
     "VICTORY_SHADER_LOOP_LIMIT",

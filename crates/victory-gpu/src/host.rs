@@ -3306,6 +3306,23 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         victory_shader::emit::set_host_nvidia(nvidia && !user_zero_off);
+        let amd = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x1002);
+        victory_shader::emit::set_host_amd(amd);
+        if amd {
+            tracing::info!(
+                heap_first_lane = victory_shader::emit::heap_first_lane_enabled(),
+                "host device: AMD GPU detected (Windows AMD shader workarounds active; NVIDIA unaffected)"
+            );
+        }
+        if let Some(programs) = victory_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (VICTORY_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         if nvidia && victory_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = victory_shader::emit::host_float_bits(),

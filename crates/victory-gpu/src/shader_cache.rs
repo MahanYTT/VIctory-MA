@@ -75,8 +75,12 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(victory_shader::emit::host_uses_wave32())]);
         hash.update(&victory_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`victory_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);
+        // data at rows the driver cannot know (`victory_shader::emit::USER_ZERO`),
+        // and whether pixel-shader uniform heap indices are scalarized (Windows AMD).
+        hash.update(&[
+            u8::from(victory_shader::emit::host_nvidia()),
+            u8::from(victory_shader::emit::heap_first_lane_enabled()),
+        ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -86,6 +90,13 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
+            hash.update(&[0]);
+        }
+        // `VICTORY_NO_LIVE_QUADS` as it resolves on this host (including Windows AMD's
+        // default): omitted when it affects no program so NVIDIA/Wine keys stay unchanged.
+        if let Some(value) = victory_shader::emit::no_live_quads_key() {
+            hash.update(b"VICTORY_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.

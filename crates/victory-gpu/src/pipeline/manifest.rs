@@ -527,7 +527,15 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // `VICTORY_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
-    hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);
+    hash.update(&[
+        u8::from(victory_shader::emit::host_nvidia()),
+        u8::from(victory_shader::emit::heap_first_lane_enabled()),
+    ]);
+    if let Some(value) = victory_shader::emit::no_live_quads_key() {
+        hash.update(b"VICTORY_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
     hash.update(&victory_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(victory_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in victory_shader::SWITCHES {
