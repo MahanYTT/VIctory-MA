@@ -48,7 +48,8 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -129,6 +130,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// targets of a half, a quarter and a sixteenth of the size rounding down
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
+
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked (`shaders/replace/b8f3f7979d6bbc50.compute.hlsl`, its stores at
+/// 0x1060): tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit.
+const MAX_TILES: i32 = 256;
 
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
@@ -385,10 +393,38 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1625,6 +1661,66 @@ impl Drop for Feature {
     }
 }
 
+/// What a context waits for before it makes a feature in place of one that
+/// no longer fits.
+#[derive(Default)]
+struct Remake {
+    /// The feature given up: made anew only once it is gone.
+    old: Option<Weak<Feature>>,
+    /// A feature that outlived [`REMAKE_MAX_WAIT`] and was replaced anyway:
+    /// while it is alive no further feature is made, so at most two
+    /// (the current one and this one) exist at once.
+    survivor: Option<Weak<Feature>>,
+    /// What the title asked last (render and output size, auto exposure),
+    /// and since when.
+    asked: Option<(([u32; 2], [u32; 2], bool), Instant)>,
+    /// When the old feature was given up.
+    gave_up: Option<Instant>,
+    /// When the wait was last said.
+    said: Option<Instant>,
+}
+
+/// `VICTORY_DLSS_REMAKE_SETTLE_MS`: how long the title must ask the same
+/// sizes before a feature that no longer fits is replaced (default 1000;
+/// `0` makes the new one at once, once the old one is released). Read once.
+fn remake_settle() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_DLSS_REMAKE_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)
+    });
+    Duration::from_millis(ms)
+}
+
+/// The longest a replacement waits for the old feature's last share to go.
+const REMAKE_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// What to do with a feature that no longer fits, when one was made before.
+#[derive(Debug, PartialEq, Eq)]
+enum RemakeStep {
+    /// Make the new feature now.
+    Make,
+    /// The title still changes what it asks: it has asked this for `stable`.
+    Settling,
+    /// The old feature is still held by lists in flight.
+    Releasing,
+}
+
+fn remake_step(
+    stable: Duration,
+    settle: Duration,
+    old_alive: bool,
+    survivor_alive: bool,
+    waited: Duration,
+) -> RemakeStep {
+    if stable < settle {
+        RemakeStep::Settling
+    } else if old_alive && (survivor_alive || waited < REMAKE_MAX_WAIT) {
+        RemakeStep::Releasing
+    } else {
+        RemakeStep::Make
+    }
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1637,6 +1733,10 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// A feature that no longer fits, given up by the context and waiting
+    /// for the lists that still hold a share to retire; and what is asked
+    /// since when ([`remake_step`]).
+    remake: Mutex<Remake>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1767,6 +1867,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        remake: Mutex::new(Remake::default()),
         fsr,
     };
     tracing::info!(
@@ -2188,21 +2289,77 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
             if fits {
+                remake.asked = None;
                 (slot.clone(), None)
             } else if *refused == Some(asked) {
                 (None, slot.take())
             } else {
-                made_here = true;
-                crate::cardzones::own(list, CARD_UPSCALING);
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                let since = match remake.asked {
+                    Some((a, t)) if a == asked => t,
+                    _ => {
+                        remake.asked = Some((asked, now));
+                        now
+                    }
                 };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                let mut old = slot.take();
+                if let Some(o) = &old {
+                    remake.old = Some(Arc::downgrade(o));
+                    remake.gave_up = Some(now);
+                }
+                let step = if old.is_some() || remake.old.is_some() {
+                    let alive = match &old {
+                        Some(o) => Arc::strong_count(o) > 1,
+                        None => remake.old.as_ref().is_some_and(|w| w.strong_count() > 0),
+                    };
+                    let waited = remake.gave_up.map_or(Duration::ZERO, |t| now - t);
+                    let survivor_alive = remake.survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+                    if !survivor_alive {
+                        remake.survivor = None;
+                    }
+                    let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited);
+                    if step == RemakeStep::Make && alive {
+                        remake.survivor = remake.old.clone();
+                        tracing::info!(
+                            waited_ms = waited.as_millis() as u64,
+                            "DLSS: the old feature outlived the wait; the new one is made and the old one is watched, no further feature is made until one retires"
+                        );
+                    }
+                    step
+                } else {
+                    RemakeStep::Make
+                };
+                if step != RemakeStep::Make {
+                    if remake.said.is_none_or(|t| now - t >= Duration::from_secs(5)) {
+                        remake.said = Some(now);
+                        let held = step == RemakeStep::Releasing && remake.survivor.is_some();
+                        tracing::info!(
+                            held_back = held,
+                            render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+                            waiting_for = if step == RemakeStep::Settling { "the title to settle" } else { "the old feature's release" },
+                            "DLSS: a new feature waits (the old one is given up first, so at most one extra is alive)"
+                        );
+                    }
+                    (None, old)
+                } else {
+                    remake.old = None;
+                    remake.gave_up = None;
+                    remake.asked = None;
+                    drop(old.take());
+                    made_here = true;
+                    crate::cardzones::own(list, CARD_UPSCALING);
+                    let made = {
+                        let _held = lock();
+                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    };
+                    *refused = made.is_none().then_some(asked);
+                    let feature = made.map(Arc::new);
+                    *slot = feature.clone();
+                    (feature, old)
+                }
             }
         };
         // The context's share of a feature replaced goes outside the lock.

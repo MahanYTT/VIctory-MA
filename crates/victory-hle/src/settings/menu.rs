@@ -512,6 +512,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
+    if let Some(live_fp) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        let pick = Some(usize::from(live_fp));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
+        }
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);

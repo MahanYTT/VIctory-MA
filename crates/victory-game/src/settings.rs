@@ -84,6 +84,10 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`victory_hle::population`).
     TrafficDensity,
+    /// How far detail reaches, as a share of the title's own: 0.2 to 1.5,
+    /// 1 the title's own. Scales [`DRAW_DISTANCE_KEYS`] from the title's
+    /// values ([`draw_distance_value`]) in the settings block.
+    DrawDistance,
     /// Display language for the layer's menu, overlay and advisor
     /// (`victory_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -119,7 +123,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
-            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::CrowdDensity | Target::TrafficDensity | Target::DrawDistance => Some("100%"),
         }
     }
 
@@ -127,7 +131,7 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawDistance => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
@@ -261,6 +265,44 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+
+/// The draw distances offered: a fifth of the title's own up to half again.
+const DRAW_DISTANCE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+
+/// The options the draw distance scales together: how far objects and grass
+/// keep their detail, and the size under which small objects are not drawn.
+/// One of them set in the file (or its variable) keeps its own value.
+pub const DRAW_DISTANCE_KEYS: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cull_threshold"];
+
+/// The value option `key` takes at draw distance `scale` from the title's
+/// own `base`; `None` for an option the draw distance does not scale.
+pub fn draw_distance_value(key: &str, base: f64, scale: f64) -> Option<f64> {
+    let distance = |least: f64| if base > 0.0 { (base * scale).clamp(least, 4.0) } else { base };
+    match key {
+        "object_detail_distance" => Some(distance(0.15)),
+        "grass_lod" => Some(distance(0.10)),
+        "small_cull_threshold" => Some(if scale >= 1.0 {
+            base
+        } else if base > 0.0 {
+            (base / scale).min(4.0)
+        } else {
+            ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+        }),
+        _ => None,
+    }
+}
 
 impl Setting {
     /// Text of a value this setting's field can carry in the title's own
@@ -615,7 +657,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
@@ -684,6 +726,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("VICTORY_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "draw_distance",
+        page: Page::Picture,
+        label: "Draw distance",
+        about: "How far objects and grass keep their detail, as a share of the title's own (20% to 150%); below 100% small objects also stop being drawn sooner, which takes load off the CPU. Scales object detail distance, grass detail distance and small object cull size together; one of those set by hand keeps its own value.",
+        target: Target::DrawDistance,
+        choices: DRAW_DISTANCE,
+        when: When::Now,
+        env: Some("VICTORY_DRAW_DISTANCE"),
     },
     Setting {
         key: "scaling_mode",
@@ -867,8 +919,45 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1.5", -1.5), c("-1", -1.0), c("-0.75", -0.75), c("-0.5", -0.5), c("-0.25", -0.25), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod draw_distance_tests {
+    use super::{DRAW_DISTANCE_KEYS, SETTINGS, draw_distance_value};
+
+    #[test]
+    fn detail_distances_follow_the_scale_within_bounds() {
+        assert_eq!(draw_distance_value("object_detail_distance", 1.0, 0.5), Some(0.5));
+        assert_eq!(draw_distance_value("object_detail_distance", 2.0, 1.5), Some(3.0));
+        assert_eq!(draw_distance_value("object_detail_distance", 4.0, 1.5), Some(4.0));
+        assert_eq!(draw_distance_value("object_detail_distance", 0.5, 0.2), Some(0.15));
+        assert_eq!(draw_distance_value("grass_lod", 0.25, 0.2), Some(0.10));
+        assert_eq!(draw_distance_value("grass_lod", 1.0, 1.25), Some(1.25));
+        assert_eq!(draw_distance_value("grass_lod", 0.0, 0.5), Some(0.0));
+        assert_eq!(draw_distance_value("object_detail_distance", -1.0, 0.5), Some(-1.0));
+    }
+
+    #[test]
+    fn small_objects_are_culled_sooner_only_below_full_distance() {
+        assert_eq!(draw_distance_value("small_cull_threshold", 0.5, 1.0), Some(0.5));
+        assert_eq!(draw_distance_value("small_cull_threshold", 0.5, 1.5), Some(0.5));
+        assert_eq!(draw_distance_value("small_cull_threshold", 0.5, 0.5), Some(1.0));
+        assert_eq!(draw_distance_value("small_cull_threshold", 1.0, 0.2), Some(4.0));
+        let from_nothing = draw_distance_value("small_cull_threshold", 0.0, 0.6).unwrap();
+        assert!((from_nothing - 1.0).abs() < 1e-9, "{from_nothing}");
+        assert_eq!(draw_distance_value("small_cull_threshold", 0.0, 1.0), Some(0.0));
+    }
+
+    #[test]
+    fn only_the_draw_distance_keys_are_scaled() {
+        for key in DRAW_DISTANCE_KEYS {
+            assert!(SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(draw_distance_value(key, 1.0, 0.5).is_some(), "{key}");
+        }
+        assert_eq!(draw_distance_value("texture_distance_all", 1.0, 0.5), None);
+    }
+}
 
 #[cfg(test)]
 mod when_tests {

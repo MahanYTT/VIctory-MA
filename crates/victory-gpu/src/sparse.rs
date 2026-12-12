@@ -299,42 +299,68 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 }
 
 /// Dedicated VRAM threshold for committing streamed geometry buffers whole:
-/// 14 GiB.
+/// 20 GiB.
 ///
-/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
-/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
-/// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
-/// tile-mapped buffers.
-const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+/// 16 GB cards (`~16,064–16,384 MiB` dedicated VRAM) commonly drop to a
+/// ~12.5–13.5 GiB WDDM budget once in-world; committing ~1.28 GiB of streamed
+/// geometry whole pushes 4K over the card's budget into PCIe thrashing (e.g.
+/// 13,217 MB used of a 12,741 MB budget at 4K on a 16 GB card -> 3.2 fps).
+/// Keeping 8–16 GB cards on sparse tile-mapped buffers avoids oversubscription,
+/// while 20–32 GB cards still commit geometry whole by default.
+/// `VICTORY_GEOMETRY_WHOLE=1` forces whole buffers on any card (tier >= 2);
+/// `0` forces sparse tile-mapping.
+const GEOMETRY_WHOLE_VRAM: u64 = 20 << 30;
+
+fn parse_geometry_whole_override(value: Option<&str>) -> Option<bool> {
+    let text = value?.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn geometry_whole_override() -> Option<bool> {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_geometry_whole_override(std::env::var("VICTORY_GEOMETRY_WHOLE").ok().as_deref())
+    })
+}
 
 /// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
-/// commit streamed geometry buffers whole instead of tile-mapping them.
+/// commit streamed geometry buffers whole instead of tile-mapping them (unless
+/// overridden via `VICTORY_GEOMETRY_WHOLE`).
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(dedicated_vram: u64, override_flag: Option<bool>) -> bool {
+    override_flag.unwrap_or(dedicated_vram >= GEOMETRY_WHOLE_VRAM)
 }
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
-    /// where it cannot be made (said once): the caller makes the buffer whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 20 GiB dedicated VRAM (or
+    /// `VICTORY_GEOMETRY_WHOLE=1`), or where it cannot be made (said once): the caller makes the
+    /// buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
-        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
-        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
-        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
-        // whole when `None` is returned (zero system RAM commit).
+        // Streamed geometry on a card with >= 20 GiB dedicated VRAM (or
+        // `VICTORY_GEOMETRY_WHOLE=1`): commit whole in VRAM instead of
+        // tile-mapping (`pieces` commits a DEFAULT VRAM buffer whole when
+        // `None` is returned, zero system RAM commit).
         if class == Class::Geometry {
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            let flag = geometry_whole_override();
+            if geometry_whole_fits(vram, flag) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
+                    let why = if flag == Some(true) {
+                        "VICTORY_GEOMETRY_WHOLE=1"
+                    } else {
+                        "dedicated VRAM >= 20 GiB"
+                    };
                     tracing::info!(
                         vram_mb = vram >> 20,
-                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 14 GiB)"
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped ({why})"
                     );
                 });
                 return None;
@@ -670,20 +696,33 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{
+        geometry_whole_fits, parse_geometry_whole_override, round_up_to_chunk, span_chunks,
+    };
 
     #[test]
-    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
-        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits((14 << 30) - 1));
-        // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
-        assert!(geometry_whole_fits(14 << 30));
-        assert!(geometry_whole_fits(16_064 << 20));
-        assert!(geometry_whole_fits(16_338 << 20));
-        assert!(geometry_whole_fits(24 << 30));
+    fn geometry_whole_threshold_keeps_16gb_cards_sparse_and_allows_20gb_plus_or_override() {
+        // Unknown (0), 8 GB, 12 GB, and 16 GB cards stay sparse/tiled by default
+        // so Windows WDDM in-world budget contraction does not push 4K over budget.
+        assert!(!geometry_whole_fits(0, None));
+        assert!(!geometry_whole_fits(8 << 30, None));
+        assert!(!geometry_whole_fits(12 << 30, None));
+        assert!(!geometry_whole_fits(16_064 << 20, None));
+        assert!(!geometry_whole_fits(16_384 << 20, None));
+        assert!(!geometry_whole_fits((20 << 30) - 1, None));
+        // 20 GiB boundary and 24/32 GB cards commit geometry whole by default.
+        assert!(geometry_whole_fits(20 << 30, None));
+        assert!(geometry_whole_fits(24 << 30, None));
+        assert!(geometry_whole_fits(32 << 30, None));
+        // Explicit VICTORY_GEOMETRY_WHOLE override always takes precedence.
+        assert!(geometry_whole_fits(16_064 << 20, Some(true)));
+        assert!(!geometry_whole_fits(24 << 30, Some(false)));
+        assert_eq!(parse_geometry_whole_override(None), None);
+        assert_eq!(parse_geometry_whole_override(Some(" 1 ")), Some(true));
+        assert_eq!(parse_geometry_whole_override(Some("on")), Some(true));
+        assert_eq!(parse_geometry_whole_override(Some("0")), Some(false));
+        assert_eq!(parse_geometry_whole_override(Some("off")), Some(false));
+        assert_eq!(parse_geometry_whole_override(Some("auto")), None);
     }
 
     #[test]

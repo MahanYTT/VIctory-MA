@@ -148,8 +148,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "+sharpener"]),
+            ("look.section.detail", &["taa", "texture_detail", "draw_distance", "+graphics_preset"]),
         ],
     ),
     (
@@ -1234,6 +1234,7 @@ fn view(s: &State) -> View {
                 o.key,
                 "display_mode"
                     | "graphics_preset"
+                    | "sharpener"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"

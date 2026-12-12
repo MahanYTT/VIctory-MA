@@ -2002,6 +2002,43 @@ pub(crate) fn walks_unbuilt(hash: &str) {
     }
 }
 
+/// Whether a dispatch of a program that walks the console's structures, which nothing builds,
+/// is dropped: on AMD GPUs, unless `VICTORY_KEEP_UNBUILT_WALKS=1`. Its walks follow addresses
+/// out of title memory no structure was built in; on an RX 6800 the ray binning pass
+/// `6d7fe7745ab9c6d8` faulted at such an address (DRED: no title memory copy there) one to
+/// two seconds after it first ran, in all five runs that ran it (2026-12-11). On NVIDIA the
+/// runs that ran it stayed up, so it is kept there.
+pub(crate) fn drop_unbuilt_walks() -> bool {
+    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let keep = std::env::var_os("VICTORY_KEEP_UNBUILT_WALKS").is_some_and(|v| v == "1");
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        if amd {
+            tracing::info!(
+                kept = keep,
+                "host ray tracing: on AMD, dispatches of programs that walk the console's structures, \
+                 which nothing builds, are dropped (VICTORY_KEEP_UNBUILT_WALKS=1 keeps them)"
+            );
+        }
+        drops_unbuilt_walks(amd, keep)
+    })
+}
+
+fn drops_unbuilt_walks(amd: bool, keep: bool) -> bool {
+    amd && !keep
+}
+
+#[cfg(test)]
+mod unbuilt_walks_tests {
+    #[test]
+    fn unbuilt_walks_are_dropped_on_amd_only_unless_kept() {
+        assert!(super::drops_unbuilt_walks(true, false));
+        assert!(!super::drops_unbuilt_walks(true, true));
+        assert!(!super::drops_unbuilt_walks(false, false));
+        assert!(!super::drops_unbuilt_walks(false, true));
+    }
+}
+
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
 #[cfg(feature = "diagnostics")]
 static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());

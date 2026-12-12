@@ -391,6 +391,19 @@ fn watch(event: usize, waiting_count: fn() -> u64) {
     }
 }
 
+/// Appends `line` to the list at `path` as a line of its own, in one write.
+fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut last = [b'\n'];
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let before = if last == [b'\n'] { "" } else { "\n" };
+    file.write_all(format!("{before}{line}\n").as_bytes())
+}
+
 fn lost(slot: usize) {
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -415,18 +428,11 @@ fn lost(slot: usize) {
     if !warm_bad_disabled() {
         let newly_inserted = bad_keys(|keys| keys.insert(job.key.clone()));
         if newly_inserted && let Some(dir) = super::blobs::dir() {
-            use std::io::Write;
             let path = dir.join(WARM_BAD_FILE);
             let fp = warm_fingerprint();
             let reason = format!("amdxc64.dll+{offset:#x} (read {addr:#x}): {}", job.shaders);
             let line = format_bad_entry(&job.key, &fp, &reason);
-            // Start on a fresh line even after a previously interrupted append.
-            if let Err(error) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut file| writeln!(file, "\n{line}"))
-            {
+            if let Err(error) = append_line(&path, &line) {
                 tracing::warn!(%error, "could not record AMD compiler crash in warm-bad.txt");
             }
         }

@@ -1056,7 +1056,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| victory_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "VICTORY_CONTROLS", "VICTORY_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1112,6 +1112,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "VICTORY_NO_ADVISOR", "VICTORY_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "VICTORY_STRETCH", "VICTORY_STRETCH", |v| (v == "1").then_some("1")),
+        ("sharpener", "VICTORY_SHARPENER", "VICTORY_SHARPENER", |v| match v {
+            "cas" => Some("cas"),
+            "rcas" => Some("rcas"),
+            _ => None,
+        }),
         ("display_mode", "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "VICTORY_PANEL_CORNER", "VICTORY_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),

@@ -184,6 +184,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--card-budget"),
     },
     Start {
+        key: "sharpener",
+        store: Store::Menu,
+        values: &[("nis", "NIS"), ("cas", "CAS"), ("rcas", "RCAS")],
+        first: Some("VICTORY_SHARPENER"),
+    },
+    Start {
         key: "graphics_preset",
         store: Store::Menu,
         values: &[
@@ -491,6 +497,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "sharpener" {
+        victory_gpu::sharpen::set_sharpener(value);
+        println!("settings       menu: sharpener -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "mfg_unlocker" && mfg_unlocker_live() {

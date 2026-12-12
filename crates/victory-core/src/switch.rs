@@ -64,6 +64,41 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read a switch whose unset value has a default of the caller's (a
+/// three-state switch): `Some(true)` for an on word, `Some(false)` for an
+/// off word, `None` when unset or empty (a value blanked to clear it), and
+/// `None` with a warning for any other value or one that is not text.
+pub fn asked(name: &str) -> Option<bool> {
+    asked_in(name, read_env(name).as_deref())
+}
+
+/// [`asked`] of a value already read; `name` is only for the warning.
+pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    if value
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| unquoted_once(v).is_empty())
+    {
+        return None;
+    }
+    match said(value) {
+        Said::Unset => None,
+        Said::Off => Some(false),
+        Said::On => Some(true),
+        Said::Unknown(value) => {
+            tracing::warn!(
+                "{name}: {value:?} is not a switch word, its default is kept; use 1 or 0"
+            );
+            None
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!(
+                "{name}: {value:?} is not Unicode text, its default is kept; use 1 or 0"
+            );
+            None
+        }
+    }
+}
+
 /// Read an opt-in switch that is enabled only by `word`. The usual off words
 /// disable it; case and surrounding whitespace are ignored, and unknown
 /// values are ignored with a warning.

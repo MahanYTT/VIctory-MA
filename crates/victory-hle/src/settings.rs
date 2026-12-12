@@ -31,7 +31,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use victory_game::hooks::SettingsManager;
-use victory_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use victory_game::settings::{
+    BLOCK_SIZE, DRAW_DISTANCE_KEYS, Kind, SETTINGS, Setting, Target, When, draw_distance_value, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -403,6 +405,7 @@ fn env_with(
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::DrawDistance => parse_scale_env(&text, 0.2, 1.50),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -466,6 +469,7 @@ fn env_values(s: &Setting) -> String {
         Target::HdrPaperWhite => format!("{}, or a number from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number from 200 to 10000", names()),
         Target::CrowdDensity | Target::TrafficDensity => format!("{}, or a number from 0 to 1.5", names()),
+        Target::DrawDistance => format!("{}, or a number from 0.2 to 1.5", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
 }
@@ -538,7 +542,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             victory_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawDistance => {}
     }
 }
 
@@ -597,7 +601,8 @@ fn ours_status(target: Target) -> String {
         | Target::HdrPeakNits
         | Target::Fov(_)
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::DrawDistance => String::new(),
     }
 }
 
@@ -1214,6 +1219,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::WeatherFix
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::DrawDistance
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1270,6 +1276,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::WeatherFix
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::DrawDistance
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1281,6 +1288,29 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Fov(_)
             | Target::Language => {}
         }
+    }
+}
+
+fn by_draw_distance(key: &str) -> bool {
+    DRAW_DISTANCE_KEYS.contains(&key)
+}
+
+fn draw_distance(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawDistance).and_then(Opt::written)
+}
+
+/// Puts the draw distance into `block`: each field it scales, from the
+/// title's own value at `scale`, or the title's own value again for `None`.
+/// A field set in the file or by its variable keeps that value.
+///
+/// # Safety
+/// As [`write`].
+unsafe fn put_draw_distance(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts.iter().filter(|o| by_draw_distance(o.def.key) && o.written().is_none()) {
+        let Some(base) = o.title else { continue };
+        let v = scale.and_then(|s| draw_distance_value(o.def.key, base, s)).unwrap_or(base);
+        // SAFETY: the caller's block; the option is a field of it (the table).
+        unsafe { put(block, o.def.target, v) };
     }
 }
 
@@ -1296,11 +1326,18 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let draw = draw_distance(&s.opts);
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
+        // The world LOD scale the title resets after start-up: held at what the option asks,
+        // set itself or scaled by the draw distance (the key was renamed from `lod_scale` to
+        // `object_detail_distance`).
+        if o.def.key == "object_detail_distance" {
+            lod_want(o.written().or_else(|| {
+                let base = o.title?;
+                draw.and_then(|d| draw_distance_value(o.def.key, base, d))
+            }));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1310,7 +1347,13 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         match o.written() {
-            None => o.title = Some(was),
+            None if first || o.title.is_none() || draw.is_none() || !by_draw_distance(o.def.key) => {
+                o.title = Some(was);
+                if o.def.key == "object_detail_distance" {
+                    lod_want(draw.and_then(|d| draw_distance_value(o.def.key, was, d)));
+                }
+            }
+            None => {}
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1331,6 +1374,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw {
+        // SAFETY: the caller's block, writable.
+        unsafe { put_draw_distance(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_distance {}%", (scale * 100.0).round()));
         }
     }
     if first {
@@ -1422,17 +1472,36 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut redraw = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawDistance {
+            redraw = true;
+            given.push(format!("{}={}", o.def.key, pick.map_or("default", |i| o.def.choices[i].text)));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            redraw |= pick.is_none() && by_draw_distance(o.def.key);
+            if o.def.key == "object_detail_distance" {
+                lod_want(pick.map(|i| o.def.choices[i].value));
+            }
+        }
+    }
+    if redraw {
+        let draw = draw_distance(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { put_draw_distance(block, &s.opts, draw) };
+        if let Some(obj) = s.opts.iter().find(|o| o.def.key == "object_detail_distance") {
+            lod_want(obj.written().or_else(|| {
+                let base = obj.title?;
+                draw.and_then(|d| draw_distance_value(obj.def.key, base, d))
+            }));
         }
     }
     QUEUED.store(false, Ordering::Release);

@@ -139,6 +139,14 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Additional swap chain presents made by a frame generator (such as
+/// Streamline DLSS-G) on top of the title's own present.
+pub(crate) fn presented_more(count: u64) {
+    if count > 0 {
+        PRESENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// The presents counted so far.
 #[cfg(test)]
 pub(crate) fn presents() -> u64 {

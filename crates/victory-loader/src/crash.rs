@@ -369,6 +369,48 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Title `int3`s stepped over unconditionally: a break meant only for a debugger,
+/// after which the title's own code jumps directly to its normal return (`int3; jmp short`).
+/// `b99f876b74d4a77f+0x2279daa`: the frame-stall watchdog after three or more slow frames
+/// while low-memory cards wait on streaming.
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("victory-image-b99f876b74d4a77f", "+0x2279daa")];
+
+fn always_stepped_over(site: &str, next: u8) -> bool {
+    next == 0xeb && ALWAYS_STEPPED_OVER.iter().any(|(image, offset)| site.starts_with(image) && site.ends_with(offset))
+}
+
+unsafe fn skip_frame_stall_break(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = context.Rip as usize;
+    let room = 0x1000 - (at & 0xfff);
+    if room < 2 {
+        return false;
+    }
+    // SAFETY: the faulting instruction's page was readable when fetched, and `room >= 2` keeps both bytes inside the same page.
+    let code = unsafe { std::slice::from_raw_parts(at as *const u8, 2) };
+    if code[0] != 0xcc {
+        return false;
+    }
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    if !always_stepped_over(&site, code[1]) {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(site, "the title's frame-stall break (int3) was stepped over, as a debugger would");
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -390,6 +432,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    if unsafe { skip_frame_stall_break(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

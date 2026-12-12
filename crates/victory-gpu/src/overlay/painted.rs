@@ -307,13 +307,8 @@ impl Recorder {
         } else {
             0
         };
-        let screen_fps = if fg_mult > 1 && streamline_live {
-            title * f64::from(fg_mult)
-        } else if fg_mult > 1 {
-            screen
-        } else {
-            title
-        };
+        // `PRESENTS` tracks both NGX and Streamline actually presented generated frames.
+        let screen_fps = if fg_mult > 1 { screen } else { title };
         let (fg_label, fg_value, fg_active) =
             framegen_summary(screen_fps, streamline_live, streamline_n, generator, gen_each);
 

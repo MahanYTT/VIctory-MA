@@ -1,4 +1,4 @@
-use victory_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Target};
+use victory_game::settings::{BLOCK_SIZE, DRAW_DISTANCE_KEYS, Kind, SETTINGS, Target};
 
 #[test]
 fn settings_fields_fit_in_the_title_block() {
@@ -25,6 +25,14 @@ fn settings_fields_fit_in_the_title_block() {
             } => {
                 check_field(width_at, 4);
                 check_field(height_at, 4);
+            }
+            Target::DrawDistance => {
+                for key in DRAW_DISTANCE_KEYS {
+                    assert!(
+                        SETTINGS.iter().any(|s| s.key == key && matches!(s.target, Target::Field { .. })),
+                        "draw_distance target {key} must be a block field"
+                    );
+                }
             }
             target => assert!(
                 !target.in_block(),

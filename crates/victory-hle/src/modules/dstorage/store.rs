@@ -326,18 +326,54 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
+/// Opens one store file, retrying briefly when Windows reports `ERROR_SHARING_VIOLATION`
+/// (`os error 32`), e.g. while an in-app restart is exiting and releasing its handle.
+fn open_with_sharing_retry<T>(
+    mut open: impl FnMut() -> std::io::Result<T>,
+    sharing_error: i32,
+    attempts: usize,
+    delay: std::time::Duration,
+) -> std::io::Result<T> {
+    let mut tries = 0usize;
+    loop {
+        match open() {
+            Ok(file) => return Ok(file),
+            Err(err)
+                if tries + 1 < attempts && err.raw_os_error() == Some(sharing_error) =>
+            {
+                tries += 1;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    const SHARING_VIOLATION: i32 = 32;
+    const OPEN_ATTEMPTS: usize = 30;
+    const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
     let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+        let path = dir.join(name);
+        open_with_sharing_retry(
+            || {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    // A second process does not write the same store.
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&path)
+            },
+            SHARING_VIOLATION,
+            OPEN_ATTEMPTS,
+            OPEN_RETRY_DELAY,
+        )
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];
@@ -1418,5 +1454,41 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_retries_sharing_violation_across_restart_and_stops_on_other_errors() {
+        let mut calls = 0usize;
+        let got = open_with_sharing_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            32,
+            5,
+            std::time::Duration::ZERO,
+        )
+        .expect("transient sharing violation should succeed");
+        assert_eq!(got, 42);
+        assert_eq!(calls, 3);
+
+        // Non-sharing errors fail on the first try without burning retries.
+        let mut other_calls = 0usize;
+        let err = open_with_sharing_retry::<()>(
+            || {
+                other_calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            32,
+            5,
+            std::time::Duration::ZERO,
+        )
+        .expect_err("access denied should fail immediately");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(other_calls, 1);
     }
 }

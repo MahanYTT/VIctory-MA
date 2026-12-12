@@ -2115,10 +2115,35 @@ const HOOKS: &[Hooks] = &[Hooks {
         force_stereo_rva: 0x9AE_A534,
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        view_state_pre_toggle_call: 0x422_42BA,
+        view_state_pre_toggle_target: 0x20B_9640,
+        register_prompt_call: 0x422_426F,
+        register_prompt_target: 0x41_7E80,
+        native_prompt_allow_patch: 0x36C_A407,
+        cam_postfx_start_call: 0x423_8A7D,
+        cam_postfx_start_target: 0xB2_CB00,
+        prompt_mgr: 0xA9B_3E18,
+        prompt_fired: 0x14_C9A0,
+        dominant_director: 0x98C_14E8,
+        gameplay_director: 0x99F_ECE8,
+        set_view_mode: 0x571_1080,
+        get_pref_dist: 0x6D_E5D0,
+        apply_dist_mode: 0x571_0FC0,
+        update_presets: 0x422_4500,
+        view_state_layout: ViewStateLayout {
+            suppress_owner_at: 0x30,
+            suppress_flag_ptr_at: 0x38,
+            mode_at: 0x98,
+            override_target_at: 0xA8,
+            suppress_frame_at: 0xD3,
+            suspended_fp_at: 0xD4,
+            override_active_at: 0xD6,
+            pref_tp_at: 0xD8,
+            ped_forbids_fp_at: 0xDE,
+            user_toggled_at: 0xDF,
+            use_pref_dist_at: 0xE8,
+            director_override_at: 0xE9,
+        },
     }),
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
@@ -2170,29 +2195,47 @@ pub struct Population {
     pub vehicle_parked_density: Function,
 }
 
-/// The title's first-person view, which no control of its reaches
-/// (`victory_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// Byte offsets of fields inside the title's view-state object.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewStateLayout {
+    pub suppress_owner_at: usize,
+    pub suppress_flag_ptr_at: usize,
+    pub mode_at: usize,
+    pub override_target_at: usize,
+    pub suppress_frame_at: usize,
+    pub suspended_fp_at: usize,
+    pub override_active_at: usize,
+    pub pref_tp_at: usize,
+    pub ped_forbids_fp_at: usize,
+    pub user_toggled_at: usize,
+    pub use_pref_dist_at: usize,
+    pub director_override_at: usize,
+}
+
+/// The title's first-person view (`victory_hle::firstperson`), driven through the
+/// title's native `view_state::Update` transition path (`title+0x42240E0`)
+/// instead of overwriting `view_mode` every frame from the camera selector.
 ///
-/// Its field of view is not this hook's (issue #490): `victory_hle::fov`
-/// widens it, and the third-person one, where the viewport is made from
-/// the camera frame.
+/// Its field of view is widened separately by `victory_hle::fov` where the
+/// viewport is made from the camera frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    pub view_state_pre_toggle_call: usize,
+    pub view_state_pre_toggle_target: usize,
+    pub register_prompt_call: usize,
+    pub register_prompt_target: usize,
+    pub native_prompt_allow_patch: usize,
+    pub cam_postfx_start_call: usize,
+    pub cam_postfx_start_target: usize,
+    pub prompt_mgr: usize,
+    pub prompt_fired: usize,
+    pub dominant_director: usize,
+    pub gameplay_director: usize,
+    pub set_view_mode: usize,
+    pub get_pref_dist: usize,
+    pub apply_dist_mode: usize,
+    pub update_presets: usize,
+    pub view_state_layout: ViewStateLayout,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
