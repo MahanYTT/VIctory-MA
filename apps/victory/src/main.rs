@@ -62,6 +62,31 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: victory_gpu::Counting<mimalloc::MiMalloc> = victory_gpu::Counting(mimalloc::MiMalloc);
 
+/// mimalloc v3 commit tuning: purge freed pages after 200 ms instead of v3's
+/// 1000 ms default and commit page memory on demand to reduce process commit.
+/// Enum ids of `mi_option_e` in `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49:
+/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+/// Applies mimalloc v3 defaults while allowing `MIMALLOC_PURGE_DELAY` and
+/// `MIMALLOC_PAGE_COMMIT_ON_DEMAND` environment overrides to win.
+#[cfg(windows)]
+fn tune_allocator() {
+    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "victory",
@@ -467,6 +492,8 @@ fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    tune_allocator();
     agility::choose();
     victory_core::logging::init();
     victory_tracy::thread_name("victory-main");

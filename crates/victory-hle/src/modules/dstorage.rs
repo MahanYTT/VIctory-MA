@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -304,13 +303,31 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file's length, asked of the host once ([`File::len`]).
+    len: std::sync::OnceLock<u64>,
 }
 
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+            len: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The file's length: asked of the host at the first read and kept.
+    /// Read-only archive files stay the same length while open.
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1358,13 +1375,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
-        } else { None };
+        if options & MEMORY_SOURCE == 0 {
+            return with_file_bytes(request, |data| {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(data);
+                        Ok(size)
+                    })
+                })
+                .map_err(|hr| fail(hr, "copying"))
+            })
+            .map(|()| Served::Plain);
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                read_into(request, out)?;
                 Ok(size)
             })
         })
@@ -1380,9 +1405,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -1394,20 +1420,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
-    let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
+    with_unpacked_source(request, bc, |source| {
+        let mut kept = None;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
+        })?;
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        Ok(())
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
-    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1430,17 +1458,121 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+/// Largest thread-local source/intermediate scratch buffer retained between
+/// requests.
+const SCRATCH_RETAIN_CAP: usize = 16 << 20;
+
+thread_local! {
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reusable thread-local byte scratch for file reads and ZLIB intermediates.
+/// Outlier allocations above [`SCRATCH_RETAIN_CAP`] are never retained in TLS.
+struct Scratch {
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
+        if len == 0 {
+            return Self { slot, buf: Vec::new(), len: 0 };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self { slot, buf: vec![0; len], len };
+        }
+        let mut buf = slot
+            .try_with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if buf.len() < len {
+            if buf.capacity() < len {
+                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
+                buf.reserve_exact(target - buf.len());
+            }
+            buf.resize(len, 0);
+        }
+        Self { slot, buf, len }
     }
-    Ok(source)
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            let _ = self.slot.try_with(|cell| {
+                if let Ok(mut held) = cell.try_borrow_mut()
+                    && buf.capacity() >= held.capacity()
+                {
+                    *held = buf;
+                }
+            });
+        }
+    }
+}
+
+/// Checks `request`'s file bounds using [`File::len`] (cached once per open file),
+/// reads `source_size` bytes into [`SOURCE_SCRATCH`], and passes the slice to `f`.
+fn with_file_bytes<R>(request: &Request, f: impl FnOnce(&[u8]) -> Result<R, HRESULT>) -> Result<R, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return f(&[]);
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.len().map_err(|error| fail(request, from_win32(&error), "reading the source"))?;
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(fail(request, END_OF_FILE, "reading the source"));
+    }
+    let mut scratch = Scratch::take(&SOURCE_SCRATCH, size);
+    read_into(request, scratch.as_mut_slice()).map_err(|hr| fail(request, hr, "reading the source"))?;
+    f(scratch.as_slice())
+}
+
+/// Runs `f` on a compressed request's source as the last stage takes it:
+/// borrowed from memory or read into [`SOURCE_SCRATCH`], and with zlib before
+/// BCPack (the console's order) inflated into [`INTERMEDIATE_SCRATCH`].
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let zlib_before_bcpack = bc != 0 && request.options & ZLIB != 0;
+    if request.options & MEMORY_SOURCE != 0 {
+        let source_size = request.source_size as usize;
+        // SAFETY: the title's source holds `source_size` bytes until completion.
+        let source = unsafe { std::slice::from_raw_parts(request.source.cast(), source_size) };
+        if !zlib_before_bcpack {
+            return f(source);
+        }
+        let mut packed = Scratch::take(&INTERMEDIATE_SCRATCH, request.intermediate_size as usize);
+        let n = inflate(source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
+        return f(&packed.as_slice()[..n]);
+    }
+    let _zone = victory_tracy::zone!("dstorage: read the source");
+    if !zlib_before_bcpack {
+        return with_file_bytes(request, f);
+    }
+    let mut packed = Scratch::take(&INTERMEDIATE_SCRATCH, request.intermediate_size as usize);
+    let n = with_file_bytes(request, |source| {
+        inflate(source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))
+    })?;
+    f(&packed.as_slice()[..n])
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1530,8 +1662,9 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
-/// Checks the range against the file's length before allocating `source_size`
+/// Checks the range against the file's cached length before allocating `source_size`
 /// so past-EOF requests fail immediately with [`END_OF_FILE`].
+#[cfg(test)]
 fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
@@ -1539,7 +1672,7 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -1550,19 +1683,6 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
     Ok(bytes)
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = victory_tracy::zone!("dstorage: read the source");
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    Ok(Cow::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1728,6 +1848,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            len: std::sync::OnceLock::new(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -1808,6 +1929,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            len: std::sync::OnceLock::new(),
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
@@ -2536,7 +2658,7 @@ mod queue_tests {
             name: std::ptr::null(),
         };
         assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        assert_eq!(with_unpacked_source(&request, 0, |_| Ok(())).unwrap_err(), END_OF_FILE);
         let in_range = Request { offset: 1, source_size: 4, ..request };
         assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
         release::<File>(file.cast());

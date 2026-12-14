@@ -375,6 +375,138 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// How a `RECTANGLES` (`TOPO(19)`) pipeline turns each 3-vertex console
+/// rectangle into two triangles on the host.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RectMode {
+    /// Not a rectangle pipeline, or falls back to CPU vertex-buffer expansion.
+    None,
+    /// Completed in a host geometry stage (`victory_shader::emit::rect_list_gs`):
+    /// draws go out as 3 vertices per rectangle.
+    GeometryShader,
+    /// Completed directly in a zero-GS vertex shader replacement: no GS stage
+    /// is attached and `draw` / `indirect` expand counts `3 -> 6` vertices per
+    /// rectangle into a native `TRIANGLELIST`.
+    ExpandTriangles,
+}
+
+/// Vertex shader hashes whose replacement expands each console 3-vertex
+/// rectangle into 6 triangle-list vertices without a geometry shader, reading
+/// only system values (`SV_VertexID`/`SV_InstanceID`). Sorted for binary search.
+const ZERO_GS_RECT_VS: &[&str] = &[
+    "1d7b30217b395cd8", // tiled-lighting TOPO(19) VS
+    "23f70fe3863757dc", // tiled-lighting TOPO(19) VS
+    "25ebc92075b62822", // tiled-lighting TOPO(19) VS
+    "72c739b61097456d", // tiled-lighting TOPO(19) VS
+    "e732a8b4bea4c0dd", // VS_TileGridDefaultPass (DoF composite)
+];
+
+/// Parsed DXBC `ISG1`/`OSG1` signature element for zero-GS compatibility checks.
+struct DxbcSigElem<'a> {
+    name: &'a [u8],
+    index: u32,
+    sys_val: u32,
+    mask: u8,
+    rw_mask: u8,
+}
+
+/// Parses a DXBC `ISG1`/`OSG1` part into its signature elements.
+fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = part.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let count = u32_at(0)? as usize;
+    let base = u32_at(4)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = base.checked_add(32usize.checked_mul(i)?)?;
+        let name_at = u32_at(at + 4)? as usize;
+        let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+        out.push(DxbcSigElem {
+            name,
+            index: u32_at(at + 8)?,
+            sys_val: u32_at(at + 12)?,
+            mask: *part.get(at + 24)?,
+            rw_mask: *part.get(at + 25)?,
+        });
+    }
+    Some(out)
+}
+
+/// Whether a `RECTANGLES` (`TOPO(19)`) pipeline can bypass `rect_list_gs` and
+/// run in `RectMode::ExpandTriangles`:
+/// - the vertex shader is in [`ZERO_GS_RECT_VS`] and its replacement is active;
+/// - the replacement VS reads zero vertex-buffer inputs (`ISG1` has only
+///   system values) and exports `SV_Position`;
+/// - the pixel shader (if present) does not require `SV_PrimitiveID`,
+///   `SV_Barycentrics`, or `AttributeAtVertex` (`SFI0` bit 17 = `0x2_0000`),
+///   and every non-system-value input it reads is exported by the VS.
+fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> bool {
+    if !vs_replaced || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
+        return false;
+    }
+    let Ok(vs) = victory_shader::Container::parse(vs_dxil) else {
+        return false;
+    };
+    // Confirm the replacement VS reads no IA vertex buffer inputs.
+    if let Some(isg) = vs.part(victory_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        if inputs.iter().any(|e| e.sys_val == 0) {
+            return false;
+        }
+    }
+    let Some(osg) = vs.part(victory_shader::FourCC::OSG1).and_then(|p| parse_dxbc_sig(p.data)) else {
+        return false;
+    };
+    // D3D_NAME_POSITION == 1.
+    if !osg.iter().any(|e| e.sys_val == 1) {
+        return false;
+    }
+    let Some(ps_bytes) = ps_dxil else {
+        return true;
+    };
+    let Ok(ps) = victory_shader::Container::parse(ps_bytes) else {
+        return false;
+    };
+    // D3D_SHADER_REQUIRES_BARYCENTRICS (covers SV_Barycentrics and AttributeAtVertex).
+    const D3D_SHADER_REQUIRES_BARYCENTRICS: u32 = 0x2_0000;
+    if let Some(sfi) = ps.part(victory_shader::FourCC::SFI0) {
+        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return false;
+        };
+        if flags & D3D_SHADER_REQUIRES_BARYCENTRICS != 0 {
+            return false;
+        }
+    }
+    if let Some(isg) = ps.part(victory_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        for inp in inputs {
+            // Reject SV_PrimitiveID (7) and SV_Barycentrics (23): splitting one
+            // rectangle into two triangles changes primitive ID and barycentrics.
+            if inp.sys_val == 7 || inp.sys_val == 23 {
+                return false;
+            }
+            if inp.sys_val == 0 && inp.rw_mask != 0 {
+                let matched = osg.iter().any(|o| {
+                    o.sys_val == 0
+                        && o.index == inp.index
+                        && o.name.eq_ignore_ascii_case(inp.name)
+                        && (o.mask & inp.mask) == inp.mask
+                });
+                if !matched {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -564,10 +696,10 @@ pub(crate) struct HostPipeline {
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
-    /// Has the geometry stage that completes the console's rectangles
-    /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
-    /// as the title gives them, three vertices a rectangle.
-    pub(crate) rects: bool,
+    /// How `RECTANGLES` (`TOPO(19)`) draws are completed on the host:
+    /// geometry stage (`rect_list_gs`), zero-GS vertex expansion
+    /// (`ExpandTriangles`), or CPU fallback (`None`).
+    pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -694,6 +826,12 @@ impl HostPipeline {
         }
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
+        }
+        let dxils: Vec<Option<std::sync::Arc<[u8]>>> =
+            stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad)).collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+            return None;
         }
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
@@ -858,17 +996,17 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| dxils.get(i).and_then(|o| o.as_deref()).unwrap_or(&[]);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -909,7 +1047,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -967,7 +1105,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -976,18 +1114,34 @@ impl HostPipeline {
             });
         }
 
+        let zero_gs_rect = g.topology.0 == RECTANGLES
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad) else {
+                    return false;
+                };
+                let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
+                zero_gs_rect_eligible(
+                    &vs_shader.hash,
+                    vs_t.replaced,
+                    dxils[0].as_deref().unwrap_or(&[]),
+                    ps_dxil,
+                )
+            });
+
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
-        // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
+        // shader made — unless a zero-GS vertex replacement is active and
+        // expands each rectangle directly into two CCW triangles (`3 -> 6`
+        // vertices), eliminating Geometry Shader VPC/serializer overhead.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+        if g.topology.0 == RECTANGLES && !zero_gs_rect {
+            let vs = dxils[0].as_deref()?;
+            match victory_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
+        } else if zero_gs_rect {
+            tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1004,9 +1158,13 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: g.inputs.as_ptr(),
-                NumElements: g.inputs.len() as u32,
+            InputLayout: if zero_gs_rect {
+                D3D12_INPUT_LAYOUT_DESC::default()
+            } else {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: g.inputs.as_ptr(),
+                    NumElements: g.inputs.len() as u32,
+                }
             },
             IBStripCutValue: g.strip_cut,
             // The console's rectangle and quad types draw as triangles on
@@ -1021,10 +1179,13 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
+        // A pipeline with the geometry stage or zero-GS rectangle expansion
+        // has a name of its own on disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None if zero_gs_rect => {
+                super::blobs::name("graphics rectangles zero-gs", &root_blob, &[dxil(0), dxil(1)], &state)
+            }
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1093,9 +1254,15 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            slots: if zero_gs_rect { 0 } else { g.slots() },
+            inputs: if zero_gs_rect { Vec::new() } else { g.elements() },
+            rects: if zero_gs_rect {
+                RectMode::ExpandTriangles
+            } else if rect_gs.is_some() {
+                RectMode::GeometryShader
+            } else {
+                RectMode::None
+            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
@@ -1381,6 +1548,7 @@ fn note_pipeline_oom(error: &windows::core::Error) {
     }
 }
 
+#[cfg(test)]
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
@@ -1805,5 +1973,104 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    fn dxbc_container(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let header_len = 32 + 4 * parts.len();
+        let mut offsets = Vec::with_capacity(parts.len());
+        let mut body = Vec::new();
+        for (fourcc, data) in parts {
+            offsets.push((header_len + body.len()) as u32);
+            body.extend_from_slice(fourcc);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        let total = (header_len + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn sig_part(elems: &[(&[u8], u32, u32, u8, u8)]) -> Vec<u8> {
+        let base = 8u32;
+        let strings_off = base + 32 * elems.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+        out.extend_from_slice(&base.to_le_bytes());
+        let mut string_buf = Vec::new();
+        for (i, &(name, index, sys_val, mask, rw_mask)) in elems.iter().enumerate() {
+            let name_at = strings_off + string_buf.len() as u32;
+            string_buf.extend_from_slice(name);
+            string_buf.push(0);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&name_at.to_le_bytes());
+            out.extend_from_slice(&index.to_le_bytes());
+            out.extend_from_slice(&sys_val.to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&(i as u32).to_le_bytes());
+            out.push(mask);
+            out.push(rw_mask);
+            out.extend_from_slice(&[0u8; 2]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.extend_from_slice(&string_buf);
+        out
+    }
+
+    #[test]
+    fn zero_gs_rect_vs_table_is_sorted() {
+        assert!(ZERO_GS_RECT_VS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn zero_gs_rect_eligibility_and_ps_incompatibility_checks() {
+        let vs_tile = dxbc_container(&[
+            (*b"ISG1", sig_part(&[(b"SV_VertexID", 0, 6, 1, 1), (b"SV_InstanceID", 0, 8, 1, 1)])),
+            (*b"OSG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0x3, 0x3)])),
+        ]);
+        let vs_with_vb = dxbc_container(&[
+            (*b"ISG1", sig_part(&[(b"POSITION", 0, 0, 0x7, 0x3), (b"SV_VertexID", 0, 6, 1, 1)])),
+            (*b"OSG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0x3, 0x3)])),
+        ]);
+        let ps_uv = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0x3, 0x3)]),
+        )]);
+        let ps_pos_only = dxbc_container(&[(*b"ISG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf)]))]);
+        let ps_prim_id = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"SV_PrimitiveID", 0, 7, 1, 1)]),
+        )]);
+        let ps_bary = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"SV_Barycentrics", 0, 23, 0x7, 0x7)]),
+        )]);
+        let ps_attr_at_vert = dxbc_container(&[
+            (*b"ISG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf)])),
+            (*b"SFI0", 0x2_0000u64.to_le_bytes().to_vec()),
+        ]);
+        let ps_missing_attr = dxbc_container(&[(
+            *b"ISG1",
+            sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 1, 0, 0x3, 0x3)]),
+        )]);
+
+        assert!(zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_uv)));
+        assert!(zero_gs_rect_eligible("25ebc92075b62822", true, &vs_tile, Some(&ps_pos_only)));
+        assert!(zero_gs_rect_eligible("1d7b30217b395cd8", true, &vs_tile, None));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", false, &vs_tile, Some(&ps_uv)));
+        assert!(!zero_gs_rect_eligible("0000000000000000", true, &vs_tile, Some(&ps_uv)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_with_vb, Some(&ps_uv)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_prim_id)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
     }
 }

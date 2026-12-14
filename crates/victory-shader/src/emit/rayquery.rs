@@ -602,10 +602,20 @@ fn emit_ray_valid(
         (s.m.bin(c, Bin::And, ordered, in_order), clamped)
     };
     for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
+        let finite = emit_is_finite_f32(s, c, v);
+        valid = s.m.bin(c, Bin::And, valid, finite);
     }
     (valid, clamped_tmin)
+}
+
+/// Whether an f32 value is finite (neither NaN nor +/-Inf), tested on its bits so a
+/// host compiler's fast-math cannot fold it away.
+fn emit_is_finite_f32(s: &mut crate::emit::shader::Shader, c: usize, f: V) -> V {
+    let bits = s.m.cast(c, Cast::Bitcast, f, s.t.i32);
+    let mask = s.m.i32(0x7FFF_FFFF);
+    let abs = s.m.bin(c, Bin::And, bits, mask);
+    let inf = s.m.i32(0x7F80_0000);
+    s.m.cmp(c, pred::IULT, abs, inf)
 }
 
 #[cfg(test)]
@@ -1071,6 +1081,30 @@ mod tests {
             (
                 "nan_direction_z_rejected",
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::NAN]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "inf_origin_x_rejected",
+                ray_case(0.5, 1.0, [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_origin_y_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::NEG_INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "inf_direction_z_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::INFINITY]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_direction_x_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::NEG_INFINITY, 0.0, 1.0]),
                 Some(0),
                 ExpectTmin::Any,
             ),

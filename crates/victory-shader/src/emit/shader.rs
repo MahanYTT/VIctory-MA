@@ -155,6 +155,51 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
     (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`VICTORY_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]): dword offsets in the bucket, each a
+/// running sum (u32, wrapping) the host reads and differences.
+pub mod mesh_report_cell {
+    /// Groups of programs with a count plan, thread 0 of each.
+    pub const GROUPS: u32 = 0;
+    /// The program's own vertex count (clamped to the declared maximum).
+    pub const VERTICES: u32 = 1;
+    /// The declared maximum vertex count (what the host is told today).
+    pub const VERTICES_DECLARED: u32 = 2;
+    /// The program's own primitive count (clamped).
+    pub const PRIMITIVES: u32 = 3;
+    /// The declared maximum primitive count.
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    /// Verify: a count above the declared maximum before the clamp.
+    pub const OVER_MAX: u32 = 5;
+    /// Verify: a host wave whose lanes hold different counts.
+    pub const UNEQUAL: u32 = 6;
+    /// Verify: a lane at or past the primitive count exported a primitive that is not culled.
+    pub const CUT_PRIMITIVES: u32 = 7;
+    /// Verify: a lane at or past the vertex count exported a position.
+    pub const CUT_VERTICES: u32 = 8;
+    /// Verify: a primitive that is not culled names a vertex at or past the vertex count.
+    pub const CUT_INDICES: u32 = 9;
+    /// Groups of mesh programs without a count plan (the fallback class).
+    pub const FALLBACK_GROUPS: u32 = 10;
+    /// Cells in use.
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: two past
+/// [`heap_view_slot`] (the slot after the loop report's), the same in every
+/// shader translated under one limit. The host shows the buffer there,
+/// writable; where it does not, the slot is null and the adds do nothing.
+pub fn mesh_report_slot() -> u32 {
+    heap_view_slot() + 2
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -433,12 +478,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -810,6 +862,18 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable
+    /// raw buffer, made in `block`.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
@@ -843,11 +907,23 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -858,6 +934,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;
@@ -1221,8 +1300,8 @@ impl Shader {
             features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        let isg1 = program_signature(&self.inputs, true);
+        let osg1 = program_signature(&self.outputs, false);
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
@@ -1241,7 +1320,7 @@ impl Shader {
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];
-        let psg1 = container::signature(&self.prims, false);
+        let psg1 = program_signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {
@@ -1298,6 +1377,59 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+fn program_signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+    let mut signature = container::signature(elements, input);
+    const HEADER_SIZE: usize = 8;
+    const ROW_SIZE: usize = 32;
+    let rows = &mut signature[HEADER_SIZE..HEADER_SIZE + elements.len() * ROW_SIZE];
+    let (rows, []) = rows.as_chunks_mut::<ROW_SIZE>() else {
+        unreachable!()
+    };
+    // The validator orders elements packed in the same register by their
+    // semantic-name offsets. The names themselves stay in metadata order.
+    rows.sort_by_key(|row| {
+        let field = |start| u32::from_le_bytes(row[start..start + 4].try_into().unwrap());
+        (field(20), field(4))
+    });
+    signature
+}
+
+#[cfg(test)]
+#[test]
+fn packed_signature_rows_follow_semantic_name_offsets() {
+    let element = |name: &str, row, col| SigElement {
+        name: name.into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: 2,
+        row: Some(row),
+        col,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+    let elements = [
+        element("COLUMN_Y", 1, 1),
+        element("LATER_REGISTER", 2, 0),
+        element("COLUMN_X", 1, 0),
+    ];
+    for input in [true, false] {
+        let sig = program_signature(&elements, input);
+        let name_start = 8 + 32 * elements.len();
+        let mask = |row: usize| sig[8 + 32 * row + 24];
+        let name_offset = |row: usize| {
+            let at = 8 + 32 * row + 4;
+            u32::from_le_bytes(sig[at..at + 4].try_into().unwrap()) as usize
+        };
+        assert_eq!([mask(0), mask(1), mask(2)], [2, 1, 1]);
+        assert_eq!(name_offset(0), name_start);
+        assert_eq!(name_offset(1), name_start + 9 + 15);
+        assert_eq!(name_offset(2), name_start + 9);
+        assert_eq!(&sig[name_start..], b"COLUMN_Y\0LATER_REGISTER\0COLUMN_X\0");
     }
 }
 

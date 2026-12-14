@@ -17,8 +17,9 @@
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -71,21 +72,72 @@ struct Copied {
     texture: ID3D12Resource,
 }
 
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
+/// The copies recorded in lists not submitted yet, those submitted and not
+/// presented yet (in submission order), and those handed to a present whose
+/// frame-generation command list has not retired on the GPU yet.
 static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static HUD_IN_USE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+const HUD_SLOTS: usize = 12;
+
 /// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
+/// lists may already be recorded and queued ahead on the GPU), with their
+/// size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; HUD_SLOTS],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+struct HudlessLease {
+    texture: ID3D12Resource,
+    addr: usize,
+}
+
+impl Drop for HudlessLease {
+    fn drop(&mut self) {
+        release_in_use_slot(&mut lock(&HUD_IN_USE), self.addr);
+    }
+}
+
+/// RAII handle to a presented frame's hudless texture copy. Keeps its slot
+/// marked in use in [`HUD_IN_USE`] until every holder (including
+/// `crate::dlssfg`'s GPU fence retirement list) drops it.
+#[derive(Clone)]
+pub(crate) struct HudlessTexture(Arc<HudlessLease>);
+
+impl Deref for HudlessTexture {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.texture
+    }
+}
+
+fn release_in_use_slot(in_use: &mut Vec<usize>, addr: usize) {
+    if let Some(pos) = in_use.iter().position(|&a| a == addr) {
+        in_use.swap_remove(pos);
+    }
+}
+
+fn pick_free_slot(slots: &[usize], start_id: u64, busy_addrs: &[usize]) -> Option<usize> {
+    let n = slots.len();
+    if n == 0 {
+        return None;
+    }
+    for i in 0..n {
+        let pick = (start_id as usize + i) % n;
+        let addr = slots[pick];
+        if !busy_addrs.contains(&addr) {
+            return Some(pick);
+        }
+    }
+    None
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -186,7 +238,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // list has run.
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.retain(|c| id.saturating_sub(c.id) < 32);
     pending.push(Copied { id, target: shown, texture: copy });
     drop(pending);
     list.mark_hudless(id);
@@ -207,11 +259,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
+/// One of the [`HUD_SLOTS`] textures the colour without the interface is
+/// copied to (the first of them, from `id` on, that no pending, submitted, or
+/// in-flight frame-generation evaluation still names), made like `target` in
+/// the swap chain's format; `None` if `target` is no plain 2D texture of a
+/// format that is shown, or all slots are in use.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
@@ -240,29 +292,42 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+        let textures = (0..HUD_SLOTS)
+            .map(|i| {
+                let tex = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                crate::host::name(&tex, || format!("hudless copy texture {i}"));
+                Some(tex)
+            })
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures: [ID3D12Resource; HUD_SLOTS] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
+    // A texture a copy still to be presented or still retiring from an
+    // earlier frame-generation evaluation names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    let in_use = lock(&HUD_IN_USE);
+    let slot_addrs: [usize; HUD_SLOTS] = std::array::from_fn(|i| textures[i].as_raw() as usize);
+    let mut busy_addrs: Vec<usize> = Vec::with_capacity(pending.len() + submitted.len() + in_use.len());
+    busy_addrs.extend(pending.iter().map(|c| c.texture.as_raw() as usize));
+    busy_addrs.extend(submitted.iter().map(|c| c.texture.as_raw() as usize));
+    busy_addrs.extend(in_use.iter().copied());
+    if let Some(pick) = pick_free_slot(&slot_addrs, id, &busy_addrs) {
+        return Some(textures[pick].clone());
     }
-    drop((pending, submitted));
+    drop((pending, submitted, in_use));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
+}
+
+/// Discards an unsubmitted hudless copy `id` when its recording list is reset
+/// without submission.
+pub(crate) fn discard(id: u64) {
+    if id == 0 {
+        return;
+    }
+    lock(&HUD_PENDING).retain(|c| c.id != id);
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -278,7 +343,7 @@ pub(crate) fn submitted(id: u64) {
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
+        if submitted.len() >= 32 {
             submitted.remove(0);
         }
         submitted.push(copied);
@@ -290,14 +355,20 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessTexture> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let first = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+        submitted.retain(|c| c.target != shown_addr);
+        if let Some(c) = &first {
+            lock(&HUD_IN_USE).push(c.texture.as_raw() as usize);
+        }
+        first
+    };
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -322,5 +393,30 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|c| {
+        let addr = c.texture.as_raw() as usize;
+        HudlessTexture(Arc::new(HudlessLease { texture: c.texture, addr }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HUD_SLOTS, pick_free_slot, release_in_use_slot};
+
+    #[test]
+    fn hudless_slot_picker_skips_in_use_until_fence_retired() {
+        let slots: [usize; HUD_SLOTS] = std::array::from_fn(|i| 0x1000 + i);
+        let mut in_use = vec![slots[0], slots[1], slots[2], slots[3]];
+        // Even with 4 frames still retiring on the GPU, slot 4 is chosen instead
+        // of overwriting slot 0 while `CARD_KEPT` is still reading it.
+        assert_eq!(pick_free_slot(&slots, 0, &in_use), Some(4));
+
+        // Fill all 12 slots: returns None rather than aliasing an in-flight texture.
+        let all_busy = slots.to_vec();
+        assert_eq!(pick_free_slot(&slots, 0, &all_busy), None);
+
+        // Retiring slot 2 releases only one instance and makes slot 2 selectable again.
+        release_in_use_slot(&mut in_use, slots[2]);
+        assert_eq!(pick_free_slot(&slots, 2, &in_use), Some(2));
+    }
 }

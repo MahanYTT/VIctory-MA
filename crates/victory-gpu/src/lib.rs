@@ -78,6 +78,8 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub mod offthread;
+pub mod phase_audit;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
@@ -148,7 +150,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, is_title_window, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_record_thread, on_report,
     presentation_hwnd, set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

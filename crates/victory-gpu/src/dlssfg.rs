@@ -939,13 +939,84 @@ pub(crate) struct Dispatched {
     pub vectors_at_output: bool,
 }
 
+struct InputCopiesPair<T = ID3D12Resource> {
+    depth: T,
+    vectors: T,
+    made_for: [(u64, u32, i32); 2],
+}
+
+const MAX_COPIES_POOL: usize = 12;
+
+/// Idle depth + motion-vector copy pairs whose recording [`HostList`] and
+/// frame-generation evaluation have both retired on the GPU.
+static COPIES_POOL: Mutex<Vec<InputCopiesPair>> = Mutex::new(Vec::new());
+
+fn take_from_copies_pool<T>(
+    pool: &mut Vec<InputCopiesPair<T>>,
+    key: [(u64, u32, i32); 2],
+) -> (Option<InputCopiesPair<T>>, Vec<InputCopiesPair<T>>) {
+    let mut stale = Vec::new();
+    let mut found = None;
+    while let Some(pair) = pool.pop() {
+        if pair.made_for == key {
+            found = Some(pair);
+            break;
+        }
+        stale.push(pair);
+    }
+    if found.is_some() && pool.iter().any(|p| p.made_for != key) {
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].made_for != key {
+                stale.push(pool.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    (found, stale)
+}
+
+fn return_to_copies_pool<T>(
+    pool: &mut Vec<InputCopiesPair<T>>,
+    pair: InputCopiesPair<T>,
+) -> Vec<InputCopiesPair<T>> {
+    let mut stale = Vec::new();
+    if pool.first().is_some_and(|p| p.made_for != pair.made_for) {
+        stale = std::mem::take(pool);
+    }
+    if pool.len() < MAX_COPIES_POOL {
+        pool.push(pair);
+    } else {
+        stale.push(pair);
+    }
+    stale
+}
+
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
-/// a list holds a share until the list has run.
+/// a list holds a share until the list has run; when the last share drops,
+/// [`Drop`] returns the textures to [`COPIES_POOL`] so an in-flight frame's
+/// copy never overwrites textures still read by an earlier frame's evaluation.
 struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
+}
+
+impl Drop for InputCopies {
+    fn drop(&mut self) {
+        let pair = InputCopiesPair {
+            depth: self.depth.clone(),
+            vectors: self.vectors.clone(),
+            made_for: self.made_for,
+        };
+        let stale = {
+            let mut pool = held(&COPIES_POOL);
+            return_to_copies_pool(&mut pool, pair)
+        };
+        drop(stale);
+    }
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -964,8 +1035,6 @@ struct Inputs {
     vectors_at_output: bool,
     camera: Option<Camera>,
 }
-
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1027,14 +1096,27 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Our copies for a depth and a motion vector texture of the title: an
+/// idle pair from [`COPIES_POOL`] whose GPU flights have retired if one fits,
+/// else new ones.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let key = [depth_key, vectors_key];
+    let reused = {
+        let (found, stale) = {
+            let mut pool = held(&COPIES_POOL);
+            take_from_copies_pool(&mut pool, key)
+        };
+        drop(stale);
+        found
+    };
+    if let Some(pair) = reused {
+        return Some(Arc::new(InputCopies {
+            depth: pair.depth,
+            vectors: pair.vectors,
+            made_for: pair.made_for,
+        }));
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -1043,18 +1125,22 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
+    let depth_tex = texture(&like(depth_desc), INPUT_REST)?;
+    let vectors_tex = texture(&like(vectors_desc), INPUT_REST)?;
+    let pair_num = COPIES_MADE.fetch_add(1, Relaxed) + 1;
+    crate::host::name(&depth_tex, || format!("dlssfg depth copy {pair_num}"));
+    crate::host::name(&vectors_tex, || format!("dlssfg vectors copy {pair_num}"));
     let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        depth: depth_tex,
+        vectors: vectors_tex,
+        made_for: key,
     });
-    COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
+        pair = pair_num,
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
     Some(made)
 }
 
@@ -1165,6 +1251,43 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+#[cfg(test)]
+#[test]
+fn input_copies_pool_isolates_inflight_frames_and_evicts_on_resize() {
+    let key_720p = [(1280, 720, 45), (1280, 720, 34)];
+    let key_1080p = [(1920, 1080, 45), (1920, 1080, 34)];
+    let mut pool: Vec<InputCopiesPair<usize>> = Vec::new();
+
+    // Frame 1 and Frame 2 both in flight: pool is empty while Frame 1 is held,
+    // so Frame 2 never reuses Frame 1's textures before Frame 1 retires.
+    assert!(take_from_copies_pool(&mut pool, key_720p).0.is_none());
+
+    // Frame 1 retires on GPU -> returned to pool; Frame 3 reuses pair #1.
+    let stale = return_to_copies_pool(
+        &mut pool,
+        InputCopiesPair { depth: 101, vectors: 201, made_for: key_720p },
+    );
+    assert!(stale.is_empty());
+    let stale = return_to_copies_pool(
+        &mut pool,
+        InputCopiesPair { depth: 102, vectors: 202, made_for: key_720p },
+    );
+    assert!(stale.is_empty());
+    assert_eq!(pool.len(), 2);
+
+    let (reused, stale) = take_from_copies_pool(&mut pool, key_720p);
+    assert!(stale.is_empty());
+    assert_eq!(reused.unwrap().depth, 102);
+    assert_eq!(pool.len(), 1);
+
+    // Resolution change drains stale 720p pairs and keeps only 1080p pairs.
+    let (reused_1080, stale) = take_from_copies_pool(&mut pool, key_1080p);
+    assert!(reused_1080.is_none());
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].depth, 101);
+    assert!(pool.is_empty());
 }
 
 type M4 = [[f64; 4]; 4];
@@ -1756,6 +1879,28 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.run_with(host, name, None, record)
+    }
+
+    /// As [`Presenting::run`], ordering the graphics queue behind any active
+    /// compute flights that touch the title textures in `reading`.
+    fn run_reading(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        reading: &[usize],
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        self.run_with(host, name, Some(reading), record)
+    }
+
+    fn run_with(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        reading: Option<&[usize]>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1764,12 +1909,14 @@ impl Presenting {
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
+                let slot_index = self.lists.len();
                 // SAFETY: plain object creation.
                 let made = unsafe {
                     (|| -> windows::core::Result<OwnList> {
                         let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        crate::host::name(&list, || format!("dlssfg framegen list {slot_index}"));
                         list.Close()?;
                         Ok(OwnList {
                             allocator,
@@ -1802,7 +1949,10 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                match reading {
+                    Some(textures) => host.run_own_reading(&own.list, &self.fence, self.sent + 1, textures.iter().copied()),
+                    None => host.run_own(&own.list, &self.fence, self.sent + 1),
+                }
             })()
         };
         match ran {
@@ -2395,13 +2545,15 @@ mod give_up_tests {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    {
+    let pending = {
         let mut pending = held(&PENDING);
-        pending.clear();
         PENDING_ANY.store(false, Relaxed);
-    }
-    *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+        std::mem::take(&mut *pending)
+    };
+    let submitted = held(&SUBMITTED).take();
+    drop((pending, submitted));
+    let pooled = std::mem::take(&mut *held(&COPIES_POOL));
+    drop(pooled);
 }
 
 /// Calls `Present` on `swap_chain`.
@@ -2683,7 +2835,10 @@ pub(crate) fn present(
         // The colour without the interface is only wanted where the interface is no
         // plane of the present ([`crate::hudless`]).
         let hudless = if over.is_empty() { hudless } else { None };
-        let ran = p.run(host, CARD_KEPT, |list, zones| {
+        let reading: Vec<usize> = std::iter::once(std::ptr::from_ref(shown) as usize)
+            .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize))
+            .collect();
+        let ran = p.run_reading(host, CARD_KEPT, &reading, |list, zones| {
             if feature.is_none() {
                 made = Some(make_feature(list, wanted).map(Arc::new));
                 feature = made.clone().flatten();
@@ -2741,7 +2896,7 @@ pub(crate) fn present(
                                 earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                                 reset,
                                 count: each,
-                                hudless: hudless.as_ref(),
+                                hudless: hudless.as_deref(),
                             };
                             for index in 1..=each {
                                 let result = evaluate(list, &evaluation, index);
@@ -2756,7 +2911,7 @@ pub(crate) fn present(
                             // interface its configuration names, and moves all it is
                             // given: it is given that picture, and the interface is
                             // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                            let bare = hudless.as_ref().filter(|h| {
+                            let bare = hudless.as_deref().filter(|h| {
                                 context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                     let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                     (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2782,7 +2937,7 @@ pub(crate) fn present(
                                 up,
                                 right,
                                 forward,
-                                hudless: hudless.as_ref(),
+                                hudless: hudless.as_deref(),
                             };
                             failure = context.generate(list, &frame).err();
                             if let (None, Some(bare)) = (&failure, bare) {

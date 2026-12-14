@@ -77,6 +77,7 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    let _audit = crate::phase_audit::table_fills();
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
@@ -105,6 +106,16 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
         NOTE.set((0, 0));
         layout
     })
+}
+
+/// The slot count declared by a `rage_desc_table_layout` at `layout` (+8).
+#[inline]
+pub(crate) fn layout_count(layout: u64) -> u32 {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: `layout` is a valid title `rage_desc_table_layout` whose slot count sits at +8.
+    u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
 }
 
 /// What describes `table`, bound with no fill of the calling thread's

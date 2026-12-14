@@ -299,17 +299,16 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 }
 
 /// Dedicated VRAM threshold for committing streamed geometry buffers whole:
-/// 20 GiB.
+/// 14 GiB.
 ///
-/// 16 GB cards (`~16,064–16,384 MiB` dedicated VRAM) commonly drop to a
-/// ~12.5–13.5 GiB WDDM budget once in-world; committing ~1.28 GiB of streamed
-/// geometry whole pushes 4K over the card's budget into PCIe thrashing (e.g.
-/// 13,217 MB used of a 12,741 MB budget at 4K on a 16 GB card -> 3.2 fps).
-/// Keeping 8–16 GB cards on sparse tile-mapped buffers avoids oversubscription,
-/// while 20–32 GB cards still commit geometry whole by default.
-/// `VICTORY_GEOMETRY_WHOLE=1` forces whole buffers on any card (tier >= 2);
-/// `0` forces sparse tile-mapping.
-const GEOMETRY_WHOLE_VRAM: u64 = 20 << 30;
+/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
+/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
+/// 16,338 MiB instead of 16,384 MiB), eliminating 4 MiB reserved-tile
+/// `UpdateTileMappings` stalls on the graphics queue (which serialize copy-queue
+/// work behind tile mappings) while keeping 8–12 GB GPUs on sparse tile-mapped
+/// buffers. `VICTORY_GEOMETRY_WHOLE=1` forces whole buffers on any card
+/// (tier >= 2); `0` forces sparse tile-mapping.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 
 fn parse_geometry_whole_override(value: Option<&str>) -> Option<bool> {
     let text = value?.trim().to_ascii_lowercase();
@@ -338,12 +337,12 @@ fn geometry_whole_fits(dedicated_vram: u64, override_flag: Option<bool>) -> bool
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 20 GiB dedicated VRAM (or
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM (or
     /// `VICTORY_GEOMETRY_WHOLE=1`), or where it cannot be made (said once): the caller makes the
     /// buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        // Streamed geometry on a card with >= 20 GiB dedicated VRAM (or
+        // Streamed geometry on a card with >= 14 GiB dedicated VRAM (or
         // `VICTORY_GEOMETRY_WHOLE=1`): commit whole in VRAM instead of
         // tile-mapping (`pieces` commits a DEFAULT VRAM buffer whole when
         // `None` is returned, zero system RAM commit).
@@ -356,7 +355,7 @@ impl Sparse {
                     let why = if flag == Some(true) {
                         "VICTORY_GEOMETRY_WHOLE=1"
                     } else {
-                        "dedicated VRAM >= 20 GiB"
+                        "dedicated VRAM >= 14 GiB"
                     };
                     tracing::info!(
                         vram_mb = vram >> 20,
@@ -485,7 +484,7 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -537,6 +536,11 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Whether any reserved-buffer chunk mappings or unmappings await [`send`].
+pub(crate) fn has_pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
@@ -550,6 +554,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
+    let mut back_bytes: usize = 0;
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
@@ -585,6 +590,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
+            back_bytes = back_bytes.saturating_add(usize::try_from(e.chunk).unwrap_or(usize::MAX));
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -596,6 +602,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
+                back_bytes = back_bytes.saturating_add(usize::try_from(e.chunk).unwrap_or(usize::MAX));
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
@@ -615,9 +622,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry {
         host.geometry_tiles_sent();
     }
-    // The buffers before their pieces: no buffer left maps a piece given back.
+    // The buffers before their pieces: no buffer left maps a piece given back
+    // (preserve left-to-right tuple drop order: ended before back).
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire((ended, back));
+        crate::host::retire_release_many(ended.len() + back.len(), back_bytes, (ended, back));
     }
 }
 
@@ -701,21 +709,21 @@ mod span_tests {
     };
 
     #[test]
-    fn geometry_whole_threshold_keeps_16gb_cards_sparse_and_allows_20gb_plus_or_override() {
-        // Unknown (0), 8 GB, 12 GB, and 16 GB cards stay sparse/tiled by default
-        // so Windows WDDM in-world budget contraction does not push 4K over budget.
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
         assert!(!geometry_whole_fits(0, None));
         assert!(!geometry_whole_fits(8 << 30, None));
         assert!(!geometry_whole_fits(12 << 30, None));
-        assert!(!geometry_whole_fits(16_064 << 20, None));
-        assert!(!geometry_whole_fits(16_384 << 20, None));
-        assert!(!geometry_whole_fits((20 << 30) - 1, None));
-        // 20 GiB boundary and 24/32 GB cards commit geometry whole by default.
-        assert!(geometry_whole_fits(20 << 30, None));
+        assert!(!geometry_whole_fits((14 << 30) - 1, None));
+        // 14 GiB boundary and 16 GB cards (including those reporting slightly < 16,384 MiB).
+        assert!(geometry_whole_fits(14 << 30, None));
+        assert!(geometry_whole_fits(16_064 << 20, None));
+        assert!(geometry_whole_fits(16_338 << 20, None));
+        assert!(geometry_whole_fits(16_384 << 20, None));
         assert!(geometry_whole_fits(24 << 30, None));
-        assert!(geometry_whole_fits(32 << 30, None));
         // Explicit VICTORY_GEOMETRY_WHOLE override always takes precedence.
-        assert!(geometry_whole_fits(16_064 << 20, Some(true)));
+        assert!(geometry_whole_fits(12 << 30, Some(true)));
+        assert!(!geometry_whole_fits(16_384 << 20, Some(false)));
         assert!(!geometry_whole_fits(24 << 30, Some(false)));
         assert_eq!(parse_geometry_whole_override(None), None);
         assert_eq!(parse_geometry_whole_override(Some(" 1 ")), Some(true));

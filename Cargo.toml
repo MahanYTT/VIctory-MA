@@ -110,7 +110,7 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: every title call enters `victory-hle` and crosses into
 # `victory-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

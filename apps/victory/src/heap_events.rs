@@ -20,6 +20,9 @@ static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 thread_local! {
     /// Reused on the update thread: the card-owned frame-heap ranges at each flip.
     static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
+    /// Reused on the update thread: verified double/triple-buffered CPU frame-heap ranges
+    /// eligible for zero-copy ReBAR (`GPU_UPLOAD`) direct writes.
+    static DIRECT_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(9));
 }
 
 /// The functions as they were, one per hook, by the indices below.
@@ -285,6 +288,32 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         }
         heapfeed::cards_own(&cards);
     });
+    let rebar_mask = heapfeed::rebar_frame_heap_mask();
+    if rebar_mask != 0 && heapfeed::has_mapped() {
+        DIRECT_RANGES.with(|scratch| {
+            let mut direct = scratch.borrow_mut();
+            direct.clear();
+            for &heap in &f.written_back {
+                if heap >= 32 || (rebar_mask & (1u32 << heap)) == 0 {
+                    continue;
+                }
+                // SAFETY: by the contract, a u32 per heap each and the heap's
+                // buffer slots. Only double- or triple-buffered CPU frame heaps
+                // (`count >= 2`) are eligible for direct ReBAR writes.
+                unsafe {
+                    let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                    let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                    if count >= 2 && size != 0 {
+                        for slot in 0..count {
+                            let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                            push_card_range(&mut direct, buffer, size);
+                        }
+                    }
+                }
+            }
+            heapfeed::direct_ranges(&direct);
+        });
+    }
     // The heap's parts by name are consumed only by the diagnostic heap check.
     #[cfg(feature = "diagnostics")]
     {

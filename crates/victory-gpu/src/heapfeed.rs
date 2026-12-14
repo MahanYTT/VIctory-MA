@@ -202,8 +202,25 @@ struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
     start: usize,
     end: usize,
+    /// Persistent write-only CPU mapping of the `GPU_UPLOAD` / CVV card buffer
+    /// (0 when backed by unmapped `D3D12_HEAP_TYPE_DEFAULT` VRAM). Valid for
+    /// the lifetime of `shadow` (which `FED` holds for the run).
+    mapped: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+}
+
+/// Drains this CPU core's write-combining buffers to PCIe so direct ReBAR
+/// writes to the mapped `GPU_UPLOAD` heap are visible before GPU submission.
+#[inline]
+fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is guaranteed on all x86-64 CPUs (SSE2 baseline).
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
@@ -284,10 +301,25 @@ fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
 /// cumulative bridged gap bytes stay within `max_total_gap` (reserving 25% of
 /// `max_total_gap` for narrow `<= 64` B gaps so high-address pools are not
 /// starved under large `max_gap`).
+#[cfg(test)]
 fn coalesce_spans_into(
     writes: &mut [SmallWrite],
     heap_start: usize,
     cards_own: &[(usize, usize)],
+    max_gap: u64,
+    max_span: u64,
+    max_total_gap: u64,
+    out: &mut Vec<CoalescedBlock>,
+) {
+    coalesce_spans_excluding(writes, heap_start, cards_own, &[], max_gap, max_span, max_total_gap, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coalesce_spans_excluding(
+    writes: &mut [SmallWrite],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    direct_ranges: &[(usize, usize)],
     max_gap: u64,
     max_span: u64,
     max_total_gap: u64,
@@ -328,7 +360,9 @@ fn coalesce_spans_into(
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w.at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
+                    if !intersects_sorted(gap_from, gap_to, cards_own)
+                        && !intersects_sorted(gap_from, gap_to, direct_ranges)
+                    {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -499,6 +533,11 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Verified double/triple-buffered CPU frame-heap ranges (`[from, to)`,
+    /// sorted, disjoint, clipped to `heap`, and excluding `cards_own`) that
+    /// stream directly into `heap.mapped` (`GPU_UPLOAD` / CVV) without staging
+    /// or copy-queue copies ([`direct_ranges`]).
+    direct_ranges: Vec<(usize, usize)>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -523,6 +562,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    direct_ranges: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -567,6 +607,21 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the fed graphics heap is backed by CPU-mapped VRAM (`GPU_UPLOAD` / CVV).
+static HAS_MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the fed graphics heap has a live CPU-mapped VRAM (`GPU_UPLOAD` / CVV)
+/// backing for direct zero-copy frame-heap writes.
+pub fn has_mapped() -> bool {
+    HAS_MAPPED.load(Ordering::Acquire)
+}
+
+/// Bitmask of CPU frame heaps eligible for direct ReBAR writes
+/// (`VICTORY_HEAP_REBAR` / `VICTORY_HEAP_REBAR_MASK`).
+pub fn rebar_frame_heap_mask() -> u32 {
+    crate::perf_flags::rebar_frame_heap_mask()
+}
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -574,12 +629,14 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// feed's lock was held by announcements; and direct ReBAR zero-copy writes
+/// and their bytes.
+static COUNTS: [AtomicU64; 2 * EVENTS + 8] = [const { AtomicU64::new(0) }; 2 * EVENTS + 8];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+const DIRECT: usize = 2 * EVENTS + 6;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -685,10 +742,11 @@ impl Feed {
         let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
-        coalesce_spans_into(
+        coalesce_spans_excluding(
             &mut writes,
             heap_start,
             &self.cards_own,
+            &self.direct_ranges,
             max_gap,
             MAX_SPAN_BYTES,
             MAX_BRIDGED_GAP_BYTES,
@@ -854,6 +912,190 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// Streams title bytes `[from, to)` directly into the persistently mapped
+    /// `GPU_UPLOAD` / CVV card buffer at `mapped + (from - start)` when no older
+    /// buffered small write or unsent copy-queue copy conflicts with `[from, to)`.
+    /// Returns `false` if a conflict forces falling back to [`Feed::queue`] so
+    /// chronological last-writer-wins order is preserved.
+    fn direct_write(&mut self, start: usize, mapped: usize, from: usize, to: usize) -> bool {
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        if !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from,
+                rel_to,
+                pad,
+            )
+        {
+            return false;
+        }
+        if !self.queued.is_empty() && queued_conflicts(&self.queued, rel_from, rel_to) {
+            return false;
+        }
+        let rel = from - start;
+        let byte_len = to - from;
+        let dst = (mapped + rel) as *mut u8;
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[rel..rel + byte_len];
+            take(from, beside.as_mut_ptr(), byte_len);
+            // SAFETY: `dst` points to `[rel, rel + byte_len)` inside the
+            // persistently mapped write-only `GPU_UPLOAD` card buffer,
+            // disjoint from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, byte_len) };
+            return true;
+        }
+        take(from, dst, byte_len);
+        true
+    }
+}
+
+/// Whether `[rel_from, rel_to)` overlaps any unsent copy-queue entry in `queued`.
+fn queued_conflicts(queued: &[Queued], rel_from: u64, rel_to: u64) -> bool {
+    queued.iter().any(|q| q.at < rel_to && q.at + q.len > rel_from)
+}
+
+/// Normalizes candidate direct-write ranges: clips to `heap_bounds` (when known),
+/// subtracts `cards_own`, sorts, and merges touching/overlapping intervals.
+fn normalize_direct_ranges(
+    ranges: &[(usize, usize)],
+    heap_bounds: Option<(usize, usize)>,
+    cards_own: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut clipped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(a, b) in ranges {
+        if a >= b {
+            continue;
+        }
+        let (a, b) = match heap_bounds {
+            Some((hs, he)) => (a.max(hs), b.min(he)),
+            None => (a, b),
+        };
+        if a >= b {
+            continue;
+        }
+        for piece in outside(a, b, cards_own) {
+            clipped.push(piece);
+        }
+    }
+    clipped.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(clipped.len());
+    for (a, b) in clipped {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    joined
+}
+
+const SPLIT_INLINE: usize = 8;
+
+/// Stack-first ordered partition of `[from, to)` into `(start, end, is_direct)`
+/// sub-intervals against sorted disjoint `direct` ranges.
+struct SplitPieces {
+    inline: [(usize, usize, bool); SPLIT_INLINE],
+    inline_len: usize,
+    spilled: Vec<(usize, usize, bool)>,
+}
+
+impl SplitPieces {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0, false); SPLIT_INLINE],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, piece: (usize, usize, bool)) {
+        if self.inline_len < SPLIT_INLINE {
+            self.inline[self.inline_len] = piece;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(piece);
+        }
+    }
+}
+
+struct SplitIntoIter {
+    inline: [(usize, usize, bool); SPLIT_INLINE],
+    inline_idx: usize,
+    inline_len: usize,
+    spilled: std::vec::IntoIter<(usize, usize, bool)>,
+}
+
+impl Iterator for SplitIntoIter {
+    type Item = (usize, usize, bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inline_idx < self.inline_len {
+            let item = self.inline[self.inline_idx];
+            self.inline_idx += 1;
+            Some(item)
+        } else {
+            self.spilled.next()
+        }
+    }
+}
+
+impl IntoIterator for SplitPieces {
+    type Item = (usize, usize, bool);
+    type IntoIter = SplitIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        SplitIntoIter {
+            inline: self.inline,
+            inline_idx: 0,
+            inline_len: self.inline_len,
+            spilled: self.spilled.into_iter(),
+        }
+    }
+}
+
+/// Partitions `[from, to)` into contiguous `(a, b, is_direct)` sub-ranges in
+/// address order, where `direct` is sorted and disjoint.
+fn split_by_ranges(from: usize, to: usize, direct: &[(usize, usize)]) -> SplitPieces {
+    let mut out = SplitPieces::new();
+    if from >= to {
+        return out;
+    }
+    if direct.is_empty() || to <= direct[0].0 || from >= direct[direct.len() - 1].1 {
+        out.push((from, to, false));
+        return out;
+    }
+    let mut at = from;
+    let first = direct.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in &direct[first..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at, a, false));
+        }
+        let d_start = at.max(a);
+        let d_end = to.min(b);
+        if d_start < d_end {
+            out.push((d_start, d_end, true));
+            at = d_end;
+        }
+        if at >= to {
+            break;
+        }
+    }
+    if at < to {
+        out.push((at, to, false));
+    }
+    out
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -871,9 +1113,10 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<*mut u8>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped_addr = mapped.map_or(0, |p| p as usize);
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -886,7 +1129,22 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if mapped_addr != 0 {
+            let byte_len = end - start;
+            let dst = mapped_addr as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                take(start, model.as_mut_ptr(), byte_len);
+                // SAFETY: `dst` is the persistently mapped write-only `GPU_UPLOAD`
+                // fed-heap buffer of at least `byte_len` bytes, disjoint from `model`.
+                unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), dst, byte_len) };
+            } else {
+                take(start, dst, byte_len);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, dst, byte_len);
+            wc_sfence();
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -911,17 +1169,30 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        if !feed.direct_ranges.is_empty() {
+            let existing = std::mem::take(&mut feed.direct_ranges);
+            feed.direct_ranges = normalize_direct_ranges(&existing, Some((start, end)), &feed.cards_own);
+        }
+        feed.heap = Some(Heap { start, end, mapped: mapped_addr, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        HAS_MAPPED.store(mapped_addr != 0, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped_addr != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one CPU-mapped GPU_UPLOAD buffer in the card's memory \
+                 (ReBAR), double-buffered CPU frame heaps streamed directly to VRAM and other announcements via the \
+                 copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1107,27 +1378,63 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, mapped, from, to) = (heap.start, heap.mapped, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut wrote_direct = false;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+            let use_direct = mapped != 0 && !feed.direct_ranges.is_empty();
+            'pieces: for (a, b) in pieces {
+                if use_direct {
+                    let sub_pieces = split_by_ranges(a, b, &feed.direct_ranges);
+                    for (sa, sb, is_direct) in sub_pieces {
+                        if is_direct && feed.direct_write(start, mapped, sa, sb) {
+                            wrote_direct = true;
+                            kept += sb - sa;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (sb - sa) as u64);
+                            count(DIRECT, 1);
+                            count(DIRECT + 1, (sb - sa) as u64);
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(sa, sb, event, model, start);
+                            }
+                            continue;
+                        }
+                        match feed.queue(start, sa, sb, &mut made) {
+                            Ok(()) => {
+                                kept += sb - sa;
+                                count(2 * event as usize, 1);
+                                count(2 * event as usize + 1, (sb - sa) as u64);
+                                #[cfg(feature = "diagnostics")]
+                                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                    follow.stated(sa, sb, event, model, start);
+                                }
+                            }
+                            Err(want) => {
+                                wanted = Some((want, sa));
+                                break 'pieces;
+                            }
                         }
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                } else {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -1140,6 +1447,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 count(REFUSED + 1, (passed - kept) as u64);
             }
+        }
+        if wrote_direct {
+            wc_sfence();
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
@@ -1183,7 +1493,41 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut guard = feed();
+    guard.cards_own = joined;
+    if !guard.direct_ranges.is_empty() {
+        let bounds = guard.heap.as_ref().map(|h| (h.start, h.end));
+        let existing = std::mem::take(&mut guard.direct_ranges);
+        guard.direct_ranges = normalize_direct_ranges(&existing, bounds, &guard.cards_own);
+    }
+}
+
+/// Registers the verified double/triple-buffered CPU frame-heap ranges
+/// (`[from, to)`, heaps 1–3) eligible for direct zero-copy ReBAR writes into
+/// the mapped `GPU_UPLOAD` card buffer. Clipped to the fed heap and guaranteed
+/// disjoint from [`cards_own`]. Called at each frame flip.
+pub fn direct_ranges(ranges: &[(usize, usize)]) {
+    let mut guard = feed();
+    let bounds = guard.heap.as_ref().map(|h| (h.start, h.end));
+    let next = normalize_direct_ranges(ranges, bounds, &guard.cards_own);
+    if guard.direct_ranges == next {
+        return;
+    }
+    let total_bytes: usize = next.iter().map(|&(a, b)| b - a).sum();
+    let span_count = next.len();
+    guard.direct_ranges = next;
+    drop(guard);
+    if span_count > 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                spans = span_count,
+                mib = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+                mask = format_args!("{:#x}", rebar_frame_heap_mask()),
+                "fed graphics heap: zero-copy ReBAR direct-write backing active for verified double/triple-buffered CPU frame heaps"
+            );
+        });
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2074,7 +2418,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -2097,7 +2441,8 @@ pub(crate) fn line(frames: f64) {
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
-         ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
+         ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); direct ReBAR \
+         writes {:.1} ({:.2} MB); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
          the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
          title memory that faulted {:.2}",
@@ -2119,6 +2464,8 @@ pub(crate) fn line(frames: f64) {
         i.1,
         l.0,
         l.1,
+        n(c[DIRECT]),
+        mb(c[DIRECT + 1]),
         n(c[REFUSED]),
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
@@ -2964,6 +3311,146 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn rebar_direct_ranges_normalize_split_and_block_coalesce_gap_bridges() {
+        let heap_start = 0x5000_0000usize;
+        let heap_end = heap_start + 0x10_0000;
+        let cards_own = [(heap_start + 0x2_0000, heap_start + 0x3_0000)];
+
+        // Candidate spans: one outside heap, one touching another, one overlapping cards_own.
+        let normalized = normalize_direct_ranges(
+            &[
+                (heap_start - 0x1000, heap_start + 0x1000),
+                (heap_start + 0x1000, heap_start + 0x4000),
+                (heap_start + 0x1_8000, heap_start + 0x3_8000),
+                (heap_end + 0x1000, heap_end + 0x2000),
+            ],
+            Some((heap_start, heap_end)),
+            &cards_own,
+        );
+        assert_eq!(
+            normalized,
+            vec![
+                (heap_start, heap_start + 0x4000),
+                (heap_start + 0x1_8000, heap_start + 0x2_0000),
+                (heap_start + 0x3_0000, heap_start + 0x3_8000),
+            ]
+        );
+
+        // `split_by_ranges` partitions mixed ranges exhaustively with zero heap alloc inline.
+        let split = split_by_ranges(heap_start + 0x2000, heap_start + 0x3_C000, &normalized);
+        assert_eq!(split.spilled.capacity(), 0);
+        let pieces: Vec<_> = split.into_iter().collect();
+        assert_eq!(
+            pieces,
+            vec![
+                (heap_start + 0x2000, heap_start + 0x4000, true),
+                (heap_start + 0x4000, heap_start + 0x1_8000, false),
+                (heap_start + 0x1_8000, heap_start + 0x2_0000, true),
+                (heap_start + 0x2_0000, heap_start + 0x3_0000, false),
+                (heap_start + 0x3_0000, heap_start + 0x3_8000, true),
+                (heap_start + 0x3_8000, heap_start + 0x3_C000, false),
+            ]
+        );
+
+        // Gap coalescing must NEVER bridge across a `direct_ranges` interval.
+        let direct = [(heap_start + 200, heap_start + 260)];
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 64 },
+            SmallWrite { at: 300, scratch_off: 64, len: 64 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_excluding(
+            &mut writes,
+            heap_start,
+            &[],
+            &direct,
+            512,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2, "must not bridge copy-queue gap across direct ReBAR range");
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 64));
+        assert_eq!((blocks[1].start, blocks[1].end), (300, 364));
+    }
+
+    #[test]
+    fn rebar_direct_write_streams_bytes_and_defers_on_pending_conflict() {
+        let mut title_mem = vec![0xAAu8; 256];
+        let mut mapped_vram = vec![0x00u8; 256];
+        let start = title_mem.as_ptr() as usize;
+        let mapped = mapped_vram.as_mut_ptr() as usize;
+
+        let mut f = Feed {
+            heap: None,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("test", |_, _| {}),
+            cards_own: Vec::new(),
+            direct_ranges: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: Some(vec![0u8; 256]),
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+
+        // Conflict-free write streams directly into `mapped_vram` (and updates `model` under diagnostics).
+        title_mem[32..96].fill(0x5A);
+        assert!(f.direct_write(start, mapped, start + 32, start + 96));
+        assert_eq!(&mapped_vram[32..96], &[0x5A; 64]);
+        assert_eq!(&mapped_vram[0..32], &[0x00; 32]);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(&f.model.as_ref().unwrap()[32..96], &[0x5A; 64]);
+
+        // Pending small write overlapping [128..160) forces fallback (`false`) so chronological order holds.
+        f.pending_small.push(SmallWrite { at: 128, scratch_off: 0, len: 32 });
+        f.pending_min_at = 128;
+        f.pending_max_end = 160;
+        title_mem[128..160].fill(0xCC);
+        assert!(!f.direct_write(start, mapped, start + 128, start + 160));
+        assert_eq!(&mapped_vram[128..160], &[0x00; 32]);
+    }
+
+    #[test]
+    fn rebar_mapped_uav_heap_creates_places_and_maps_when_supported() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const SIZE: u64 = 1 << 20;
+        const LEAD: u64 = 128 << 10;
+        let Some((buffer, heap, mapped)) = host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, SIZE, LEAD) else {
+            // Bare runner / non-ReBAR GPU cleanly falls back to DEFAULT VRAM.
+            assert!(
+                !host.gpu_upload_supported(),
+                "GPUUploadHeapSupported is true on this adapter, so mapped_uav_buffer_in_heap must succeed"
+            );
+            return;
+        };
+        assert!(!mapped.is_null());
+        // Verify `Shadow::on_element`'s overlapping placed UAV buffer at offset 0 on the same heap succeeds.
+        let alias = host.uav_buffer_from(&heap, 0, LEAD + SIZE);
+        assert!(alias.is_some(), "uav_buffer_from on GPU_UPLOAD heap must succeed for Shadow::on_element");
+        // Verify direct write-only streaming + sfence succeeds cleanly with zero D3D12 debug errors.
+        let pattern = [0xA5u8; 4096];
+        // SAFETY: `mapped` covers `SIZE` bytes of write-only CPU-mapped VRAM.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped, pattern.len());
+        }
+        wc_sfence();
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error on GPU_UPLOAD heap");
+        drop(alias);
+        drop(buffer);
+        drop(heap);
     }
 
     #[test]

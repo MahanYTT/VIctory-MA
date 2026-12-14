@@ -1826,6 +1826,7 @@ pub fn wait_until_all_made() {
             "pipelines (VICTORY_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+    super::shed_dxil();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1912,6 +1913,7 @@ fn progress() {
                         compiler_crashes_recovered = super::crashed::caught_workers(),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    super::shed_dxil();
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -2704,7 +2706,9 @@ static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 /// a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
-    if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+    let peak = PEAK.swap(0, Ordering::Relaxed);
+    if peak >= 10 {
+        super::shed_dxil();
         let (from_blob, compiled) = super::blobs::in_play_counts();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),

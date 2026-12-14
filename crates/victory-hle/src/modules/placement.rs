@@ -265,6 +265,7 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         victory_gpu::on_frame_thread(frame_thread);
+        victory_gpu::on_record_thread(record_thread);
         #[cfg(feature = "diagnostics")]
         victory_gpu::on_report(report);
     }
@@ -351,6 +352,41 @@ pub fn title_thread() {
 /// (`victory_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Mask of fast same-class cores outside `better()` (e.g. CCD1 on dual-CCD X3D),
+/// or `None` when workers should remain unbound (single-CCD or hybrid P/E CPUs).
+fn record_mask() -> Option<usize> {
+    static RECORD: OnceLock<Option<usize>> = OnceLock::new();
+    *RECORD.get_or_init(|| {
+        let better = bound_to()? as u64;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let fastest = cores.iter().map(|c| c.0).max()?;
+        let fast = cores.iter().filter(|c| c.0 == fastest).fold(0u64, |all, c| all | c.1);
+        let ccd1 = (fast & allowed as u64) & !better;
+        if ccd1.count_ones() >= 4 {
+            tracing::info!(
+                bound = listed(ccd1),
+                "thread placement: off-thread D3D12 recording workers bound to secondary fast CCD"
+            );
+            Some(ccd1 as usize)
+        } else {
+            None
+        }
+    })
+}
+
+/// Places an off-thread D3D12 recording worker (`victory_gpu::on_record_thread`).
+fn record_thread() {
+    let Some(mask) = record_mask() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The report's line, when threads were bound since the last one.

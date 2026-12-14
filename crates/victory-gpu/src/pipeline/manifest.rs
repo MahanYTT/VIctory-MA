@@ -62,6 +62,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_WORKER_STACK_MB",
     "VICTORY_LOG",
     "VICTORY_CARD_TIMES",
+    "VICTORY_PHASE_AUDIT",
+    "VICTORY_PHASE1_PRIORITY",
+    "VICTORY_LRU_TABLES",
+    "VICTORY_OFFTHREAD_RECORD",
+    "VICTORY_OFFTHREAD_WORKERS",
     "VICTORY_TRACY_FINE",
     "VICTORY_TRACY_WAIT",
     "VICTORY_INPUT_SCRIPT",
@@ -746,6 +751,11 @@ mod tests {
             ("VICTORY_TRACY_WAIT", "10"),
             ("VICTORY_DSP_REVERB", "0"),
             ("VICTORY_SUBRENDER_WORKERS", "6"),
+            ("VICTORY_PHASE_AUDIT", "1"),
+            ("VICTORY_PHASE1_PRIORITY", "0"),
+            ("VICTORY_LRU_TABLES", "0"),
+            ("VICTORY_OFFTHREAD_RECORD", "1"),
+            ("VICTORY_OFFTHREAD_WORKERS", "4"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

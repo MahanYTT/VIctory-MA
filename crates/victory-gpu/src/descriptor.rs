@@ -309,6 +309,35 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Allocates `n` contiguous dynamic view slots from the live shader-visible
+/// title view heap at `heap`, returning `(first, cpu_start, gpu_start, step)`.
+/// Callers must give them back with [`release_dynamic`].
+pub(crate) fn take_dynamic(
+    heap: usize,
+    n: u32,
+) -> Option<(
+    u32,
+    windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+    u32,
+)> {
+    if heap == 0 || n == 0 {
+        return None;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(_, _, h)| h == heap) {
+        return None;
+    }
+    // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+    let title_heap = unsafe { &*(heap as *const Heap) };
+    if title_heap.samplers() {
+        return None;
+    }
+    let host = title_heap.host()?;
+    let first = host.dynamic(n)?;
+    Some((first, host.cpu(first), host.gpu_handle(first), host.step()))
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -1564,6 +1593,31 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Snapshots up to `count` 32-byte descriptor records starting at `table`
+/// (clipped to the shader-visible view heap's end) for off-thread table translation.
+pub(crate) fn snapshot_view_table(table: u64, count: u32, out: &mut Vec<[u64; 4]>) -> (u32, u32) {
+    const SNAP_CAP: u32 = 1024;
+    let Some((heap, _)) = shader_slot(table) else {
+        return (0, 0);
+    };
+    if heap.samplers() {
+        return (0, 0);
+    }
+    let in_heap = u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX);
+    let n = count.min(in_heap);
+    if n == 0 || n > SNAP_CAP {
+        return (0, 0);
+    }
+    let start = out.len() as u32;
+    out.reserve(n as usize);
+    for k in 0..u64::from(n) {
+        // SAFETY: `table + k * 32` is within `[heap.start(), heap.end())` and is a 32-byte title descriptor slot.
+        let rec = unsafe { ((table + k * 32) as *const [u64; 4]).read_unaligned() };
+        out.push(rec);
+    }
+    (start, n)
 }
 
 /// A description of `N` words, if the title passes one.

@@ -199,6 +199,14 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
+/// As [`heap`], attributing the heap to an explicit [`Place`] (e.g. NVAPI CVV
+/// heaps whose D3D12 descriptor reports `CUSTOM/L0` despite residing in VRAM).
+pub(crate) fn heap_at(pool: Pool, heap: &ID3D12Heap, place: Place) {
+    // SAFETY: a plain query of a live heap.
+    let desc = unsafe { heap.GetDesc() };
+    tag(heap, pool, place, desc.SizeInBytes);
+}
+
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {

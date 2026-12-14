@@ -1341,40 +1341,54 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+    let trace_or_card = victory_tracy::ON || victory_hle::cardzones::times();
+    let names = trace_or_card
+        .then(|| PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied())
+        .flatten();
     let _zone = victory_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = victory_hle::cardzones::title_records(names.map(|n| n.0));
+    let before = trace_or_card.then(|| victory_hle::cardzones::title_records(names.map(|n| n.0)));
+    let _boost = (id == victory_hle::phase_audit::LIGHTING_PHASE_ID)
+        .then(victory_hle::phase_audit::boost_phase1)
+        .flatten();
+    let _audit = victory_hle::phase_audit::enabled().then(|| victory_hle::phase_audit::enter_phase(id));
     let result = original(phase);
-    victory_hle::cardzones::title_records(before);
+    if let Some(before) = before {
+        victory_hle::cardzones::title_records(before);
+    }
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Detours the title's call of a render phase in the image at `base` when any
+/// of Tracy zones, `VICTORY_CARD_TIMES`, `VICTORY_PHASE_AUDIT`, or
+/// `VICTORY_PHASE1_PRIORITY` is active. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !victory_tracy::ON {
+    let trace_or_card = victory_tracy::ON || victory_hle::cardzones::times();
+    let audit = victory_hle::phase_audit::enabled();
+    let boost = victory_hle::phase_audit::priority_boost_enabled();
+    if !(trace_or_card || audit || boost) {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    const WITHOUT: &str = "render phases are neither grouped, audited, nor prioritized on Phase 1";
     let Some(phases) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
     };
     PHASE_ID.store(phases.id, Ordering::Relaxed);
-    let _ = PHASE_NAMES.set(
-        (0..256u32)
-            .map(|id| -> (&'static str, &'static str) {
-                let text = match phases.names.iter().find(|(n, _)| *n == id) {
-                    Some((_, name)) => format!("phase {id}: {name}"),
-                    None => format!("phase {id}"),
-                };
-                let recorded = format!("title records {text}");
-                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
-            })
-            .collect(),
-    );
+    victory_hle::phase_audit::set_names(phases.names);
+    if trace_or_card {
+        let _ = PHASE_NAMES.set(
+            (0..256u32)
+                .map(|id| -> (&'static str, &'static str) {
+                    let text = match phases.names.iter().find(|(n, _)| *n == id) {
+                        Some((_, name)) => format!("phase {id}: {name}"),
+                        None => format!("phase {id}"),
+                    };
+                    let recorded = format!("title records {text}");
+                    (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
+                })
+                .collect(),
+        );
+    }
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
@@ -1447,6 +1461,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     victory_hle::reflex::frame_posted(token);
+    victory_hle::phase_audit::frame_token();
     victory_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)

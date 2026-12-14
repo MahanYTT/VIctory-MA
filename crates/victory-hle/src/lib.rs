@@ -52,6 +52,7 @@ pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::bvh;
 pub use victory_gpu::cardmem;
 pub use victory_gpu::cardzones;
+pub use victory_gpu::phase_audit;
 pub use victory_gpu::dlss;
 pub use victory_gpu::dlssfg;
 pub use victory_gpu::mfg;

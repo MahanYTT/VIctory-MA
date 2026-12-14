@@ -96,7 +96,7 @@ enum PixOp {
 }
 
 /// One thing a waiting queue holds back.
-enum Held {
+enum Held<L = crate::list::Detached> {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
@@ -106,7 +106,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<L>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -379,6 +379,62 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// Coalesces consecutive ready `Held::Run` entries at the front of `held`
+/// into `(lists, order, after)`, consuming already-met fence waits that bridge
+/// to a following ready `Held::Run` and stopping cleanly at `Held::Signal`,
+/// `Held::Pix`, any unmet fence wait, and every `Held::Value`. A value wait is
+/// decided on memory the runs before it may still write: met now, it can be
+/// unmet once the earlier run has run (on the synchronous path that run ends
+/// before the next wait is checked), so it is checked after that run, never
+/// folded into the same submission.
+fn coalesce_ready_runs<L>(
+    held: &mut Vec<Held<L>>,
+    lists: &mut Vec<L>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+    fence_value: impl Fn(This) -> u64,
+) -> usize {
+    let mut coalesced = 0usize;
+    loop {
+        let mut scan = 0usize;
+        let bridged_after = *after;
+        let mut found_run = false;
+        while scan < held.len() {
+            match &held[scan] {
+                Held::Wait(fence, value) => {
+                    if fence_value(fence.as_this()) < *value {
+                        break;
+                    }
+                    scan += 1;
+                }
+                Held::Run(..) => {
+                    found_run = true;
+                    break;
+                }
+                Held::Value(..) | Held::Signal(..) | Held::Pix(..) => break,
+            }
+        }
+        if !found_run {
+            break;
+        }
+        // Consumed met `Held::Wait` entries drop their `FenceRef` cleanly here.
+        held.drain(..scan);
+        let Held::Run(next_lists, next_order, next_after) = held.remove(0) else {
+            unreachable!("scan stopped at Held::Run");
+        };
+        let mut merged_after = bridged_after;
+        for (b, a) in merged_after.iter_mut().zip(next_after) {
+            *b = (*b).max(a);
+        }
+        *after = merged_after;
+        let base = lists.len();
+        lists.extend(next_lists);
+        order.extend(next_order.into_iter().map(|i| base + i));
+        coalesced += 1;
+    }
+    coalesced
+}
+
 fn drain_held(all: bool) {
     drain_held_with(all, emit_pix_op);
 }
@@ -439,7 +495,14 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
+                        let coalesced = coalesce_ready_runs(
+                            &mut held,
+                            &mut lists,
+                            &mut order,
+                            &mut after,
+                            crate::fence::value,
+                        );
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -451,20 +514,11 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
+                        if coalesced > 0 {
+                            crate::copystat::add(crate::copystat::C::PartsTogether, coalesced as u64);
                         }
+                        let _ = coalesced;
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
@@ -1943,5 +1997,106 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn drain_coalesces_consecutive_ready_runs_and_stops_at_signals_pix_value_and_unmet_waits() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: valid console fence object with standard vtable slot 2 (`Release`).
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let met_wait = make_fence(5);
+        let unmet_wait = make_fence(0);
+        let sig_fence = make_fence(0);
+
+        let mut held: Vec<Held<u32>> = vec![
+            Held::Wait(crate::fence::FenceRef::retain(met_wait), 5),
+            Held::Run(vec![30, 40], vec![1, 0], [8, 2]),
+            Held::Run(vec![50], vec![0], [4, 9]),
+            Held::Signal(crate::fence::FenceRef::retain(sig_fence), 7),
+            Held::Run(vec![60], vec![0], [100, 100]),
+        ];
+        assert_eq!(refs(met_wait), 2);
+        assert_eq!(refs(sig_fence), 2);
+
+        let mut lists = vec![10u32, 20];
+        let mut order = vec![0usize, 1];
+        let mut after = [3u64, 4];
+        let coalesced = coalesce_ready_runs(&mut held, &mut lists, &mut order, &mut after, crate::fence::value);
+        assert_eq!(coalesced, 2);
+        assert_eq!(lists, vec![10, 20, 30, 40, 50]);
+        assert_eq!(order, vec![0, 1, 3, 2, 4]);
+        assert_eq!(after, [8, 9]);
+        assert_eq!(refs(met_wait), 1, "consumed met wait must drop its fence reference");
+        assert_eq!(refs(sig_fence), 2, "unreached signal must retain its fence reference");
+        assert!(matches!(&held[0], Held::Signal(_, 7)));
+        assert_eq!(held.len(), 2);
+
+        let mut pix_held: Vec<Held<u32>> = vec![
+            Held::Pix(PixOp::EndEvent),
+            Held::Run(vec![99], vec![0], [50, 50]),
+        ];
+        assert_eq!(
+            coalesce_ready_runs(&mut pix_held, &mut lists, &mut order, &mut after, crate::fence::value),
+            0
+        );
+        assert_eq!(pix_held.len(), 2);
+
+        let mut wait_held: Vec<Held<u32>> = vec![
+            Held::Wait(crate::fence::FenceRef::retain(unmet_wait), 2),
+            Held::Run(vec![99], vec![0], [50, 50]),
+        ];
+        assert_eq!(refs(unmet_wait), 2);
+        assert_eq!(
+            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, crate::fence::value),
+            0
+        );
+        assert_eq!(refs(unmet_wait), 2);
+
+        // A value wait holds the run behind it whether or not memory meets it
+        // now: the run before it may still change that memory.
+        let mut val_held: Vec<Held<u32>> = vec![
+            Held::Value(crate::list::ValueWait::for_test(2)),
+            Held::Run(vec![99], vec![0], [50, 50]),
+        ];
+        assert_eq!(coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, crate::fence::value), 0);
+        assert_eq!(val_held.len(), 2);
+
+        let mut met_wait_then_value: Vec<Held<u32>> = vec![
+            Held::Run(vec![70], vec![0], [1, 1]),
+            Held::Value(crate::list::ValueWait::for_test(1)),
+            Held::Run(vec![80], vec![0], [1, 1]),
+        ];
+        let (mut l2, mut o2, mut a2) = (vec![], vec![], [0u64, 0]);
+        assert_eq!(coalesce_ready_runs(&mut met_wait_then_value, &mut l2, &mut o2, &mut a2, crate::fence::value), 1);
+        assert_eq!(l2, vec![70]);
+        assert!(matches!(&met_wait_then_value[0], Held::Value(_)));
+
+        drop(held);
+        drop(wait_held);
+        assert_eq!(release_com(met_wait), 0);
+        assert_eq!(release_com(unmet_wait), 0);
+        assert_eq!(release_com(sig_fence), 0);
     }
 }

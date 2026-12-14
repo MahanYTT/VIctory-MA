@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
@@ -492,15 +493,42 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
+    let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+    let buf_barriers = if list7.is_some() {
+        crate::host::buffer_copy_barriers(
+            copies.iter().map(|c| &c.shadow.buffer),
+            crate::barriers::ACCESS_COPY_SOURCE,
+            true,
+        )
+    } else {
+        Vec::new()
+    };
+    let legacy_barriers = if list7.is_none() {
+        crate::host::uav_barriers(copies.iter().map(|c| &c.shadow.buffer))
+    } else {
+        Vec::new()
+    };
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        if let Some(list7) = &list7 {
+            crate::barriers::record_buffers(list7, &buf_barriers);
+        } else if !legacy_barriers.is_empty() {
+            list.ResourceBarrier(&legacy_barriers);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
+        }
+        if let Some(list7) = &list7 {
+            let after = crate::host::buffer_copy_barriers(
+                copies.iter().map(|c| &c.shadow.buffer),
+                crate::barriers::ACCESS_COPY_SOURCE,
+                false,
+            );
+            crate::barriers::record_buffers(list7, &after);
         }
     }
 }

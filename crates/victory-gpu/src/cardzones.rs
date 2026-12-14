@@ -123,7 +123,7 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// Whether the card's time is summed by what ran (`VICTORY_CARD_TIMES` on, in
 /// the switch words of `victory_core::switch`: `set VICTORY_CARD_TIMES=0 && ...`
 /// stores `"0 "`, which is off).
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| victory_core::switch::on("VICTORY_CARD_TIMES"))
 }
@@ -173,6 +173,11 @@ thread_local! {
 /// title's recording, which puts back what it got.
 pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
+}
+
+#[inline(always)]
+pub(crate) fn current_scope() -> Option<&'static str> {
+    SCOPE.get()
 }
 
 /// The timestamps of a list and where they are read.

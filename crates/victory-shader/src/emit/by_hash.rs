@@ -180,7 +180,7 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
 }
 
 /// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
-pub(super) fn current_hash() -> u64 {
+pub(crate) fn current_hash() -> u64 {
     HASH.get()
 }
 
@@ -675,17 +675,23 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
+    let one_wave_pairable = program.is_some_and(|p| {
+        super::one_console_wave(p)
+            && (features.backward_branch
+                || matches!(p.io, crate::native::StageIo::Cs(cs) if (cs.rsrc2 >> 15) & 0x1FF != 0))
+    });
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+        && ((rule_of(h) == Some(Rule::LanePairs)
+            && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64))
+            || one_wave_pairable)
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
