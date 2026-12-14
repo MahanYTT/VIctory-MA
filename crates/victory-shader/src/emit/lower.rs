@@ -5865,9 +5865,9 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
-        use super::f16native::{F16Native, f16_native};
+        use super::f16native::{F16Native, explicit_override, f16_native};
         let mode = f16_native();
-        if mode == F16Native::Off {
+        if mode == F16Native::Off || (super::host_is_amd() && !explicit_override()) {
             return self.f16_emulated(f, rtz);
         }
         let before = self.s.m.inst_count();
@@ -5916,8 +5916,12 @@ impl<'a> Lower<'a> {
         } else {
             self.s.m.select(c, over, inf, normal)
         };
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let zero = k(self, 0);
+        let small_a = self.s.m.select(c, small, a, zero);
         let scale = k(self, 0x0C00_0000);
-        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.s.m.bin(c, Bin::Add, small_a, scale);
         let scaled = self.as_float(scaled);
         let scaled = if exact {
             scaled
@@ -5925,8 +5929,6 @@ impl<'a> Lower<'a> {
             self.unary(if rtz { 29 } else { 26 }, scaled)
         };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);

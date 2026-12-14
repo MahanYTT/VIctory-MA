@@ -7841,9 +7841,14 @@ impl Module {
     }
 
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
-    /// covering `tid`) into a 32-lane wave-cooperative scan.
+    /// covering `tid`) into a 32-lane wave-cooperative scan on 32-lane hosts.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
-        if self.blocks.len() < 5
+        self.rewrite_interval_scan_loops_for(crate::emit::lower::host_max_wave())
+    }
+
+    fn rewrite_interval_scan_loops_for(&mut self, host_max_wave: u32) -> bool {
+        if host_max_wave > 32
+            || self.blocks.len() < 5
             || !self
                 .funcs
                 .iter()
@@ -12946,6 +12951,103 @@ mod pr3145_tests {
             m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
             "expected cooperative interval scan rewrite to introduce waveActiveBallot"
         );
+    }
+
+    #[test]
+    fn wave32_cooperative_interval_scan_skips_wave64_hosts() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k5 = m.i32(5);
+        let k64 = m.i32(64);
+        let k176 = m.i32(176);
+        let k4096 = m.i32(4096);
+        let kneg1 = m.i32((-1i32) as u32);
+        let bfalse = m.bool(false);
+        let undef32 = m.undef(i32t);
+        let k3_i8 = m.k(i8t, 8, 3);
+        let res_ty = m.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32t, f32t, f32t, f32t, i32t],
+        );
+        let handle = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            i32t,
+            218,
+            &[k0, k0, bfalse, bfalse],
+        );
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let lid = m.emit_dx_op(entry, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+        let gbase = m.bin(entry, Bin::Shl, gid, k5);
+        let tid = m.bin(entry, Bin::Add, gbase, lid);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let cbuf = m.emit_dx_op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            cbuf_ty,
+            59,
+            &[handle, k0],
+        );
+        let count = m.extract(entry, cbuf, 0);
+        let pre = m.new_block();
+        let hdr = m.new_block();
+        let latch = m.new_block();
+        let found = m.new_block();
+        let miss = m.new_block();
+        let join = m.new_block();
+        m.terminate(entry, Term::Br(pre));
+        m.terminate(pre, Term::Br(hdr));
+        let k_phi = m.phi(hdr, i32t);
+        let i_phi = m.phi(hdr, i32t);
+        let idx = m.bin(hdr, Bin::Add, i_phi, k4);
+        let off_mul = m.bin(hdr, Bin::Mul, idx, k176);
+        let byte_off = m.bin(hdr, Bin::Add, off_mul, k64);
+        let raw = m.emit_dx_op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ty,
+            139,
+            &[handle, byte_off, undef32, k3_i8, k4],
+        );
+        let fs = m.extract(hdr, raw, 0);
+        let start = m.cast(hdr, Cast::Bitcast, fs, i32t);
+        let fl = m.extract(hdr, raw, 1);
+        let len = m.cast(hdr, Cast::Bitcast, fl, i32t);
+        let end = m.bin(hdr, Bin::Add, start, len);
+        let c1 = m.cmp(hdr, pred::IULE, start, tid);
+        let c2 = m.cmp(hdr, pred::IUGT, end, tid);
+        let hit = m.bin(hdr, Bin::And, c1, c2);
+        m.terminate(hdr, Term::CondBr(hit, found, latch));
+        let next_i = m.bin(latch, Bin::Add, i_phi, k1);
+        let dc = m.cmp(latch, pred::IUGE, next_i, count);
+        let next_k = m.bin(latch, Bin::Add, k_phi, k1);
+        let dl = m.cmp(latch, pred::IUGE, next_k, k4096);
+        let exit = m.bin(latch, Bin::Or, dc, dl);
+        m.terminate(latch, Term::CondBr(exit, miss, hdr));
+        m.terminate(found, Term::Br(join));
+        m.terminate(miss, Term::Br(join));
+        let res = m.phi(join, i32t);
+        m.set_phi(k_phi, vec![(k0, pre), (next_k, latch)]);
+        m.set_phi(i_phi, vec![(k0, pre), (next_i, latch)]);
+        m.set_phi(res, vec![(idx, found), (kneg1, miss)]);
+        m.call(join, writes, vec![res, k0]);
+        m.terminate(join, Term::Ret);
+
+        assert!(!m.rewrite_interval_scan_loops_for(64));
+        assert!(m.rewrite_interval_scan_loops_for(32));
     }
 
     #[test]

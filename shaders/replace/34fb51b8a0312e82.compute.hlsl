@@ -67,17 +67,34 @@ uint raw_off(uint base_off, uint off)
     return min(select(sum < base_off, off, sum), RAW_MAX_OFFSET);
 }
 
+float3 safe_normalize(float3 v, float3 fallback)
+{
+    float l2 = dot(v, v);
+    return (l2 > 0.0f) ? (v * rsqrt(l2)) : fallback;
+}
+
+float3 sanitize_hdr(float3 c)
+{
+    return select(isfinite(c), max(c, 0.0f), 0.0f);
+}
+
 float3 decode_oct(float2 e)
 {
     float nz = 1.0f - abs(e.x) - abs(e.y);
     float t  = saturate(-nz);
     float2 xy = e + select(e >= 0.0f, -t, t);
-    return normalize(float3(xy, nz));
+    return safe_normalize(float3(xy, nz), float3(0.0f, 0.0f, 1.0f));
 }
 
 float2 encode_oct_unorm(float3 n)
 {
-    float invL1 = 1.0f / (abs(n.x) + abs(n.y) + abs(n.z));
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (l1 <= 0.0f)
+    {
+        n = float3(0.0f, 0.0f, 1.0f);
+        l1 = 1.0f;
+    }
+    float invL1 = 1.0f / l1;
     float2 oct = n.xy * invL1;
     float negZ = saturate(-n.z * invL1);
     oct += select(oct >= 0.0f, negZ, -negZ);
@@ -98,24 +115,25 @@ uint pack_rgb9e5(float3 rgb)
 
 float3 tonemap_fwd(float3 c, float s)
 {
-    return c / mad(s, dot(c, LUMA_WEIGHTS), 1.0f);
+    float3 x = sanitize_hdr(c);
+    return x / max(mad(s, dot(x, LUMA_WEIGHTS), 1.0f), 1.0e-5f);
 }
 
 float3 tonemap_inv(float3 c, float s)
 {
-    return c / mad(-dot(c, LUMA_WEIGHTS), s, 1.0f);
+    float3 x = sanitize_hdr(c);
+    return x / max(mad(-dot(x, LUMA_WEIGHTS), s, 1.0f), 1.0e-5f);
 }
 
 float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 {
-    bool4 pos = (w > 0.0f);
-    return float3(
-        dot(select(pos, gR, 0.0f), w),
-        dot(select(pos, gG, 0.0f), w),
-        dot(select(pos, gB, 0.0f), w));
+    bool4 pos = (w > 0.0f) & isfinite(gR) & isfinite(gG) & isfinite(gB);
+    return sanitize_hdr(float3(
+        dot(select(pos, max(gR, 0.0f), 0.0f), w),
+        dot(select(pos, max(gG, 0.0f), 0.0f), w),
+        dot(select(pos, max(gB, 0.0f), 0.0f), w)));
 }
 
-[WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -176,11 +194,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
 
         float clearDepth = asfloat(camBuf.Load(raw_off(camBase, 56u)));
-        uint3 uavGbuf = t_tables.Load3(t1Base + 64u); // tab1 + 512, 544, 576
+        uint4 uavGbuf = t_tables.Load4(t1Base + 64u); // tab1 + 512, 544, 576, 608
+        uint2 uavSpecA = t_tables.Load2(t1Base + 96u); // tab1 + 768 outSpecA, + 800 outSpec2U
         RWTexture2D<float4> outLinearDepth = ResourceDescriptorHeap[min(uavGbuf.x, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outMeta        = ResourceDescriptorHeap[min(uavGbuf.y, NULL_VIEW_SLOT)];
         RWTexture2D<float4> outNormalOct   = ResourceDescriptorHeap[min(uavGbuf.z, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outSpecAlways  = ResourceDescriptorHeap[min(uavSpecA.x, NULL_VIEW_SLOT)];
         outLinearDepth[pix] = clearDepth.xxxx;
+        outMeta[pix]        = 0.0f;
         outNormalOct[pix]   = 0.0f;
+        outSpecAlways[pix]  = 0.0f;
+
+        uint cbTonemapClearBase;
+        ByteAddressBuffer cbTonemapClear = open_cbv_word(table_word_at(t0Base, 3840u), cbTonemapClearBase);
+        uint packSpecClear = cbTonemapClear.Load(min(cbTonemapClearBase + 672u, RAW_MAX_OFFSET));
+        if (packSpecClear != 0u)
+        {
+            RWTexture2D<float4> outSpec2P = ResourceDescriptorHeap[min(uavGbuf.w, NULL_VIEW_SLOT)];
+            outSpec2P[pix] = 0.0f;
+        }
+        else
+        {
+            RWTexture2D<float4> outSpec2U = ResourceDescriptorHeap[min(uavSpecA.y, NULL_VIEW_SLOT)];
+            outSpec2U[pix] = 0.0f;
+        }
         return;
     }
 
@@ -209,7 +246,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
     uint   roughWord = asuint(gbufRoughTex.Load(int3(pix, 0)).x);
     uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
-    float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
+    float3 curDiff   = sanitize_hdr(curDiffTex.Load(int3(pix, 0)).xyz * expCur.x);
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
     float4 cam8    = asfloat(camBuf.Load4(raw_off(camBase, 8u)));
@@ -286,7 +323,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
 
         float3 clipXYW = pos.x * r0.xyw + pos.y * r1.xyw + pos.z * r2.xyw + r3.xyw;
-        float2 clipNdc = clipXYW.xy / clipXYW.z;
+        float2 clipNdc = (abs(clipXYW.z) > 1.0e-6f) ? (clipXYW.xy / clipXYW.z) : float2(0.0f, 0.0f);
         float du = mad(-0.5f, clipNdc.x, prevUV.x - 0.5f);
         float dv = prevUV.y - mad(clipNdc.y, -0.5f, 0.5f);
         float uvDiff = sqrt(du * du + dv * dv);
@@ -333,7 +370,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 t  = saturate(-nz);
             float4 ox = ex + select(ex >= 0.0f, -t, t);
             float4 oy = ey + select(ey >= 0.0f, -t, t);
-            float4 invL = rsqrt(ox * ox + oy * oy + nz * nz);
+            float4 invL = rsqrt(max(ox * ox + oy * oy + nz * nz, 1.0e-12f));
             float4 ndot = (ox * N.x + oy * N.y + nz * N.z) * invL;
             disocc = select(ndot < 0.75f, 1.0f, disocc);
 
@@ -403,9 +440,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float ao4 = ao2 * ao2;
                 float prevRough2 = dot(reprojW, tapRough2);
                 float2 cbMain176 = asfloat(cbMain.Load2(min(cbMainBase + 184u, RAW_MAX_OFFSET))); // +176 .zw
+                float deltaRough = abs(rough3 - prevRough2) - cbMain176.y;
                 float invDenom = 1.0f / (cbMain176.x - cbMain176.y);
                 invDenom = select(isinf(invDenom), abs(invDenom), invDenom);
-                float roughRamp = saturate((abs(rough3 - prevRough2) - cbMain176.y) * invDenom);
+                float roughRamp = (deltaRough == 0.0f) ? 0.0f : saturate(deltaRough * invDenom);
                 float roughMod = mad(cbMain512.z, rough3 - 1.0f, 1.0f);
                 conf = (reprojConf * ao4) * roughRamp * roughMod;
             }
@@ -477,9 +515,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
                 mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
                 mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
-            float3 prevDir = normalize(prevRay * negMaxPrevDepth);
-            float3 curDir  = normalize(pos);
-            viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+            float3 prevScaled = prevRay * negMaxPrevDepth;
+            float prevLen2 = dot(prevScaled, prevScaled);
+            float curLen2  = dot(pos, pos);
+            if ((prevLen2 > 0.0f) & (curLen2 > 0.0f))
+            {
+                float3 prevDir = prevScaled * rsqrt(prevLen2);
+                float3 curDir  = pos * rsqrt(curLen2);
+                viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+            }
         }
     }
 
@@ -487,7 +531,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (hasSpec)
     {
         Texture2D<float4> curSpecTex = ResourceDescriptorHeap[min(tab1_256.w, NULL_VIEW_SLOT)];
-        float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 curSpec = sanitize_hdr(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x);
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
         if (blendFactor > 0.0f)
@@ -501,7 +545,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }
 
-        float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
+        float3 specFinal = sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
 
         if (packSpecFlag != 0u)
         {
@@ -523,7 +567,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (hasTrans)
     {
         Texture2D<float4> curTransTex = ResourceDescriptorHeap[min(tab1_032.z, NULL_VIEW_SLOT)];
-        float3 transVal = curTransTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 transVal = sanitize_hdr(curTransTex.Load(int3(pix, 0)).xyz * expCur.x);
 
         if (blendFactor > 0.0f)
         {
@@ -531,7 +575,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gTR = prevTransTex.GatherRed(s1, gatherUV);
             float4 gTG = prevTransTex.GatherGreen(s1, gatherUV);
             float4 gTB = prevTransTex.GatherBlue(s1, gatherUV);
-            float4 tw = select((gTR + gTG + gTB) > 0.0f, reprojW, 0.0f);
+            bool4 finiteT = isfinite(gTR) & isfinite(gTG) & isfinite(gTB);
+            float4 tw = select(finiteT & ((gTR + gTG + gTB) > 0.0f), reprojW, 0.0f);
             float twSum = tw.x + tw.y + tw.z + tw.w;
             if (twSum > 0.0f)
             {
@@ -546,7 +591,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        transFinal = transVal * expCur.y;
+        transFinal = sanitize_hdr(transVal * expCur.y);
     }
 
     if (packSpecFlag != 0u)

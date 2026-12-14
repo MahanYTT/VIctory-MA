@@ -26,7 +26,7 @@ fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("VICTORY_BUILD").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "v2026.12.14-ma.1".to_owned());
+        .unwrap_or_else(|| "v2026.12.14-ma.2".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         cc::Build::new()
@@ -122,7 +122,6 @@ fn compile(
         "main",
         "-HV",
         "2021",
-        "-enable-16bit-types",
         "-O3",
         "-Qstrip_reflect",
         "-Qstrip_debug",
@@ -183,7 +182,7 @@ fn replacements() -> PathBuf {
         let _ = std::fs::remove_dir_all(&stale_od);
     }
     let flags_path = out.join(".compile-flags");
-    let flags_tag = format!("16bit=1;o3=1;rt_counts={}\n", u8::from(rt_counts));
+    let flags_tag = format!("16bit=0;o3=1;rt_counts={}\n", u8::from(rt_counts));
     let flags_changed = std::fs::read_to_string(&flags_path).ok().as_deref() != Some(flags_tag.as_str());
     let compiler = dxc();
     if compiler.is_file() {

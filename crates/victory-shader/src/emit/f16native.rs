@@ -60,15 +60,28 @@ fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
     }
 }
 
+fn setting_inner() -> (F16Native, Option<&'static str>, bool) {
+    static SET: std::sync::OnceLock<(F16Native, Option<&'static str>, bool)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("VICTORY_F16_NATIVE");
+        let explicit = v
+            .as_ref()
+            .is_some_and(|s| !s.to_string_lossy().trim().is_empty());
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())), explicit)
+    })
+}
+
 /// The switch as set (read once), and the value it was set to when that is
 /// none of the known ones (then off).
 pub fn f16_native_setting() -> (F16Native, Option<&'static str>) {
-    static SET: std::sync::OnceLock<(F16Native, Option<&'static str>)> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        let v = std::env::var_os("VICTORY_F16_NATIVE");
-        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
-        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
-    })
+    let (mode, unknown, _) = setting_inner();
+    (mode, unknown)
+}
+
+/// Whether `VICTORY_F16_NATIVE` was explicitly set by the environment.
+pub(crate) fn explicit_override() -> bool {
+    setting_inner().2
 }
 
 /// The mode translations run in (`VICTORY_F16_NATIVE`).

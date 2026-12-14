@@ -3322,14 +3322,12 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`victory_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `VICTORY_HOST_FLOAT` only acts there too. `VICTORY_NVIDIA_USER_ZERO=0`
         // disables `USER_ZERO` as an escape hatch for older NVIDIA drivers.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let nvidia = adapter_desc.as_ref().is_some_and(|d| d.VendorId == 0x10de);
         let user_zero_off = victory_core::switch::env("VICTORY_NVIDIA_USER_ZERO")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         if nvidia && user_zero_off {
@@ -3338,13 +3336,15 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         victory_shader::emit::set_host_nvidia(nvidia && !user_zero_off);
-        let amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let amd = adapter_desc.as_ref().is_some_and(|d| d.VendorId == 0x1002);
         victory_shader::emit::set_host_amd(amd);
+        let rx_9000 = match adapter_desc.as_ref() {
+            Some(d) => victory_shader::emit::set_host_rx_9000(d.VendorId, d.DeviceId),
+            None => victory_shader::emit::set_host_rx_9000(0, 0),
+        };
         if amd {
             tracing::info!(
+                rx_9000,
                 heap_first_lane = victory_shader::emit::heap_first_lane_enabled(),
                 "host device: AMD GPU detected (Windows AMD shader workarounds active; NVIDIA unaffected)"
             );

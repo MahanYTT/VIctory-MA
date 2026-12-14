@@ -50,7 +50,6 @@ uint raw_off(uint base_off, uint off)
 
 groupshared float g_tile[216];
 
-[WaveSize(32)]
 [numthreads(4, 4, 4)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {

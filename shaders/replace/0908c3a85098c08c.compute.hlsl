@@ -51,7 +51,6 @@ static const float2 kOffsets[4] = {
     float2( 1.0f, -1.0f),
 };
 
-[WaveSize(32)]
 [numthreads(4, 4, 4)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
