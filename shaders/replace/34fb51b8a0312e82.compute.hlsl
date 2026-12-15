@@ -293,6 +293,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
+    float4 gPrevDepthRaw = 0.0f;
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
@@ -306,7 +307,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (reprojInBounds)
     {
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        gPrevDepthRaw = prevDepthTex.GatherRed(s0, gatherUV);
+        float4 gPrevDepth = abs(gPrevDepthRaw);
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -514,6 +516,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 7. Specular GI temporal accumulation.
+    float3 specFinal = 0.0f;
     if (hasSpec)
     {
         float3 curSpec = sanitize_hdr(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x);
@@ -521,30 +524,39 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         if (blendFactor > 0.0f)
         {
+            // Previous-frame `outLinearDepth` encodes `hasSpec` in its sign bit (`-linearZ`);
+            // mask out `+linearZ` (`!hasSpec`) taps so aliased `R9G9B9E5` history bytes from
+            // non-specular pixels never bleed into specular accumulation, and renormalize.
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
-            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-            tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            bool4 finiteS = isfinite(gSpecR) & isfinite(gSpecG) & isfinite(gSpecB);
+            float4 sw = select((gPrevDepthRaw < 0.0f) & finiteS, reprojW, 0.0f);
+            float swSum = sw.x + sw.y + sw.z + sw.w;
+            if (swSum > 0.0f)
+            {
+                float3 prevSpec = (weighted_gather_rgb(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
+                float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+                tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            }
         }
 
-        float3 specFinal = sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
-
-        if (packSpecFlag != 0u)
-        {
-            RWTexture2D<float4> outSpec2P = uavTab1_608;
-            outSpec2P[pix] = asfloat(pack_rgb9e5(specFinal)).xxxx;
-        }
-        else
-        {
-            RWTexture2D<float4> outSpec2U = uavTab1_800;
-            outSpec2U[pix] = float4(specFinal, 0.0f);
-        }
-
-        RWTexture2D<float4> outSpecAlways = uavTab1_768;
-        outSpecAlways[pix] = float4(specFinal, 0.0f);
+        specFinal = sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
     }
+
+    if (packSpecFlag != 0u)
+    {
+        RWTexture2D<float4> outSpec2P = uavTab1_608;
+        outSpec2P[pix] = select(hasSpec, asfloat(pack_rgb9e5(specFinal)).xxxx, 0.0f);
+    }
+    else
+    {
+        RWTexture2D<float4> outSpec2U = uavTab1_800;
+        outSpec2U[pix] = float4(specFinal, 0.0f);
+    }
+
+    RWTexture2D<float4> outSpecAlways = uavTab1_768;
+    outSpecAlways[pix] = float4(specFinal, 0.0f);
 
     // 8. Secondary specular / translucent GI temporal accumulation.
     float3 transFinal = 0.0f;

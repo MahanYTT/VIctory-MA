@@ -85,17 +85,43 @@ pub(crate) const COMPUTE: usize = 1;
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
 /// and sanitized compute barriers) so compute work can overlap graphics on GPU.
 /// Disabled when `VICTORY_ONE_QUEUE=1`.
+fn parse_async_compute_for(env_val: Option<&str>, is_amd: bool) -> bool {
+    match env_val.map(str::trim) {
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        // On AMD RDNA GPUs, a D3D12_COMMAND_LIST_TYPE_COMPUTE queue forces
+        // `barriers::sanitize_compute_texture` to rewrite `LAYOUT_RENDER_TARGET`
+        // and `LAYOUT_DEPTH_STENCIL_*` transitions to `LAYOUT_COMMON`, skipping
+        // hardware DCC and HTILE decompression; default to a second DIRECT queue
+        // on AMD unless `VICTORY_ASYNC_COMPUTE=1` is explicitly requested.
+        _ => !is_amd,
+    }
+}
+
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Default ON in VIctory-MA (benchmarked +14.2% city 1% lows, faster load); opt out via `VICTORY_ASYNC_COMPUTE=0`/`off`.
+        let env_val = std::env::var("VICTORY_ASYNC_COMPUTE").ok();
         let on = !one()
-            && match std::env::var("VICTORY_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+            && parse_async_compute_for(env_val.as_deref(), victory_shader::emit::host_is_amd());
         if on {
-            tracing::info!("host queues: true async compute queue enabled (VICTORY_ASYNC_COMPUTE=1)");
+            tracing::info!("host queues: true async compute queue enabled (VICTORY_ASYNC_COMPUTE=0 to use a direct queue)");
+        } else if victory_shader::emit::host_is_amd() && !one() {
+            tracing::info!("host queues: second direct queue used for compute on AMD to preserve native DCC/HTILE barriers (VICTORY_ASYNC_COMPUTE=1 to force compute queue)");
         }
         on
     })
@@ -492,4 +518,25 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_async_compute_for;
+
+    #[test]
+    fn async_compute_defaults_off_on_amd_and_on_elsewhere_with_explicit_overrides() {
+        assert!(parse_async_compute_for(None, false));
+        assert!(parse_async_compute_for(Some(""), false));
+        assert!(!parse_async_compute_for(None, true));
+        assert!(!parse_async_compute_for(Some(""), true));
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
+            assert!(parse_async_compute_for(Some(on), false));
+            assert!(parse_async_compute_for(Some(on), true));
+        }
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", " 0 "] {
+            assert!(!parse_async_compute_for(Some(off), false));
+            assert!(!parse_async_compute_for(Some(off), true));
+        }
+    }
 }

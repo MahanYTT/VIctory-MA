@@ -319,6 +319,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         RWTexture2D<float4> outMatClass = uavTab1_64;
         RWTexture2D<float4> outGiFlags  = uavTab1_192;
         outMatClass[pix] = 1.0f;
+        uavTab1_96[pix]  = float4(0.5f, 0.5f, 1.0f, 1.0f);
+        uavTab1_160[pix] = float4(0.5f, 0.5f, 1.0f, 0.0f);
         RWTexture2D<float4> outClr224 = uavTab1_224;
         RWTexture2D<float4> outClr128 = uavTab1_128;
         outClr224[clampedPix] = 0.0f;

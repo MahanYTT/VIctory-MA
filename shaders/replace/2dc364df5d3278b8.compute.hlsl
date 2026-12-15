@@ -262,6 +262,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             RWTexture2D<float4> outDiffU = uavTab1_448;
             outDiffU[pix] = 0.0f;
         }
+        uavTab1_352[pix] = 0.0f;
+        uavTab1_384[pix] = 0.0f;
+        uavTab1_416[pix] = 0.0f;
+        if (((pixX | pixY) & 1u) == 0u)
+        {
+            uavTab1_512[pix >> 1u] = 0.0f;
+        }
         return;
     }
 
@@ -643,6 +650,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (!doSpec1)
     {
         outSpec1Tex[pix] = 0.0f;
+    }
+    if (!doSpec2)
+    {
+        uavTab1_416[pix] = 0.0f;
     }
 
     uint3 selProbeRaw = 0u;
