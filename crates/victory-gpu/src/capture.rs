@@ -3,7 +3,7 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `VICTORY_CAPTURE_FRAMES` lists with
-//! `VICTORY_DUMP_TARGETS` on, and for a frame asked for on demand
+//! `VICTORY_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
 
 use std::path::PathBuf;
@@ -19,10 +19,16 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// Whether frames are captured (`VICTORY_CAPTURE` names a folder): without
-/// it the capture key has nothing to do, so input leaves the key alone.
-pub fn on() -> bool {
-    folder().is_some()
+/// With `VICTORY_CAPTURE_SCENE=1`, read back the rendered scene plane directly
+/// instead of the swap-chain back buffer (avoids occluded swap-chain reads).
+pub(crate) fn scene_only() -> bool {
+    static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCENE.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+fn full_res() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
@@ -214,10 +220,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `VICTORY_CAPTURE_WORLD` is on.
+/// Whether `VICTORY_CAPTURE_WORLD` is set.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| victory_core::switch::on("VICTORY_CAPTURE_WORLD"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD").is_some())
 }
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
@@ -232,7 +238,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+        tracing::info!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
@@ -273,14 +279,15 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let step = if full_res() { 1usize } else { 2usize };
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -458,18 +465,17 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `VICTORY_DUMP_TARGETS` on
+/// demand ([`key`], the file `now`), or with `VICTORY_DUMP_TARGETS` set
 /// every captured frame ([`recorded`]).
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read `VICTORY_DUMP_TARGETS` first: behind `||` (and behind `recorded`
-    // and `folder`) it was never read -- and never warned on an unknown
-    // word -- while no frame was recorded, no folder was set, or a frame
-    // was asked for on demand.
-    let all = *ALL.get_or_init(|| victory_core::switch::on("VICTORY_DUMP_TARGETS"));
     // `recorded` first: its `listed` is what finds the file.
-    recorded(window).is_some_and(|frame| folder().is_some() && (on_demand(frame) || all))
+    recorded(window).is_some_and(|frame| {
+        folder().is_some()
+            && (on_demand(frame)
+                || *ALL.get_or_init(|| std::env::var_os("VICTORY_DUMP_TARGETS").is_some()))
+    })
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1169,6 +1175,7 @@ fn dump_one(
         (read, stencil)
     };
     let (read, stencil) = read;
+    list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {
@@ -1279,7 +1286,7 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
@@ -1291,7 +1298,7 @@ fn half(h: u16) -> f32 {
     if sign == 1 { -v } else { v }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
 fn small_float(bits: u32, man: u32) -> f32 {
@@ -1304,9 +1311,9 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
+#[cfg(any(test, feature = "diagnostics"))]
+/// Rows of a host format as 8-bit RGBA: 8-bit and packed BGR colors at full UNORM scale,
+/// other channels scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
@@ -1514,21 +1521,6 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
-/// Whether [`probe`] may copy from a resource: a single-sampled,
-/// non-degenerate TEXTURE2D of one of the 8-bit colour formats the grid's
-/// 256-byte footprints name. The guards [`probe_cells`] applies before it
-/// copies a pixel box: a multisampled, 3D or volume resource, or one under
-/// 64 pixels on a side, is a validation error (device removal on strict
-/// drivers) at `CopyTextureRegion`.
-fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
-    matches!(format, 27..=29 | 87 | 90 | 91)
-        && samples == 1
-        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
-        && width >= 64
-        && height >= 64
-}
-
-#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1538,7 +1530,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
+    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1653,7 +1645,7 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
-#[cfg(all(test, feature = "diagnostics"))]
+#[cfg(test)]
 mod packed_bgr_tests {
     #[test]
     fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
@@ -1674,42 +1666,6 @@ mod packed_bgr_tests {
                 Some(expected),
                 "format {format}"
             );
-        }
-    }
-}
-
-#[cfg(all(test, feature = "diagnostics"))]
-mod probe_shape_tests {
-    use super::probeable;
-
-    const TEXTURE2D: i32 = 3;
-    const TEXTURE1D: i32 = 2;
-    const TEXTURE3D: i32 = 4;
-
-    #[test]
-    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
-        // Multisampled (SampleDesc.Count > 1).
-        assert!(!probeable(27, 2, TEXTURE2D, 1920, 1080), "2x MSAA target");
-        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
-        // Non-TEXTURE2D.
-        assert!(!probeable(27, 1, TEXTURE1D, 1920, 1080), "1D texture");
-        assert!(!probeable(27, 1, TEXTURE3D, 1920, 1080), "3D texture");
-        assert!(!probeable(27, 1, 0, 1920, 1080), "buffer");
-        // Degenerate extents (the pixel box would fall outside).
-        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
-        assert!(!probeable(27, 1, TEXTURE2D, 1920, 0), "height 0");
-        assert!(!probeable(27, 1, TEXTURE2D, 0, 0), "zero-sized");
-        // Formats outside the 8-bit colour set the footprints name.
-        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "R32G32B32A32_FLOAT");
-    }
-
-    #[test]
-    fn probe_still_accepts_single_sampled_texture2d_targets() {
-        // The formats the pre-fix check accepted, single-sampled and at
-        // least 64 on a side: still probed.
-        for format in [27i32, 28, 29, 87, 90, 91] {
-            assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
-            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
     }
 }

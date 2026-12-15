@@ -15,18 +15,17 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and returned to the
-//! thread that created it (or dropped if that thread has ended). Keeping
-//! reset allocators affine to their thread prevents a thread that records
-//! dozens of lists a frame from rotating its allocators into lighter
-//! threads' pools and inflating every pool's command-buffer high-water
-//! mark. The lists the card may still run hold their
+//! and every lease is back, the allocator is reset and kept for the next
+//! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -40,123 +39,13 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
 ];
 
-/// Steady-state idle allocator caps by kind (`DIRECT`, `COPY`, `COMPUTE`) and idle age limit.
-const IDLE_CAP: [usize; 3] = [24, 8, 12];
-const IDLE_MAX_MS: u64 = 30_000;
-
-/// Moves excess (oldest beyond `cap`) and expired (`now_ms - last_used > max_idle_ms`)
-/// entries out of `pool` into `out`, keeping LIFO recency on survivors.
-fn trim_kind<T>(
-    pool: &mut Vec<T>,
-    cap: usize,
-    now_ms: u64,
-    max_idle_ms: u64,
-    last_used: impl Fn(&T) -> u64,
-    out: &mut Vec<T>,
-) {
-    let excess = pool.len().saturating_sub(cap);
-    if excess > 0 {
-        out.extend(pool.drain(..excess));
-    }
-    let mut keep = 0usize;
-    for i in 0..pool.len() {
-        let age = now_ms.saturating_sub(last_used(&pool[i]));
-        if age > max_idle_ms {
-            continue;
-        }
-        if keep != i {
-            pool.swap(keep, i);
-        }
-        keep += 1;
-    }
-    if keep < pool.len() {
-        out.extend(pool.drain(keep..));
-    }
-}
-
-/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
-struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 3]>,
-}
-
-impl<T> Home<T> {
-    fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
-    }
-
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        let evicted = {
-            let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-            let pool = &mut by_kind[kind];
-            pool.push(item);
-            free_count.fetch_add(1, Relaxed);
-            let cap = IDLE_CAP[kind];
-            if pool.len() > cap {
-                let excess = pool.len() - cap;
-                free_count.fetch_sub(excess, Relaxed);
-                pool.drain(..excess).collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        };
-        drop(evicted);
-    }
-
-    fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
-        if item.is_some() {
-            free_count.fetch_sub(1, Relaxed);
-        }
-        item
-    }
-
-    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained =
-            Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len() + by_kind[COMPUTE].len());
-        for q in &mut *by_kind {
-            free_count.fetch_sub(q.len(), Relaxed);
-            drained.append(q);
-        }
-        drained
-    }
-
-    fn trim_into(
-        &self,
-        caps: [usize; 3],
-        now_ms: u64,
-        max_idle_ms: u64,
-        free_count: &AtomicUsize,
-        last_used: impl Fn(&T) -> u64,
-        out: &mut Vec<T>,
-    ) -> [usize; 3] {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = [0usize; 3];
-        for (kind, pool) in by_kind.iter_mut().enumerate() {
-            let before = pool.len();
-            trim_kind(pool, caps[kind], now_ms, max_idle_ms, &last_used, out);
-            let removed = before - pool.len();
-            if removed > 0 {
-                free_count.fetch_sub(removed, Relaxed);
-            }
-            kept[kind] = pool.len();
-        }
-        kept
-    }
-}
-
-/// Reset allocators currently held across all threads' [`Home`] pools.
-static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Registered per-thread [`Home`] pools so [`trim_idle`] can expire long-idle
-/// allocators and enforce global [`IDLE_CAP`] limits outside pool locks.
-static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
-
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
-    last_used_ms: AtomicU64,
-    home: Weak<Home<Arc<Pooled>>>,
+    /// An exclusive native recording. Check busy allocators without
+    /// acquiring their lease-state locks.
+    recording: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -172,8 +61,6 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -199,7 +86,7 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.recording.store(false, Release);
         }
     }
 }
@@ -208,7 +95,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            self.pooled.recording.store(false, Release);
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
@@ -222,63 +109,26 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Resets an allocator no lease and no thread holds and returns it to its
-/// owning thread's [`Home`] pool, or drops it if that thread has ended.
+/// Allocators reset, with no list recorded from them, by kind.
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    let Some(home) = pooled.home.upgrade() else {
-        return;
-    };
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    pooled.last_used_ms.store(crate::host::now_ms(), Relaxed);
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
-/// Drops excess or long-idle allocators from all live [`Home`] pools outside
-/// pool locks.
-pub(crate) fn trim_idle(now_ms: u64) {
-    let live: Vec<Arc<Home<Arc<Pooled>>>> = {
-        let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::with_capacity(homes.len());
-        homes.retain(|w| {
-            if let Some(h) = w.upgrade() {
-                out.push(h);
-                true
-            } else {
-                false
-            }
-        });
-        out
-    };
-    let mut dropped = Vec::new();
-    let mut budget = IDLE_CAP;
-    for home in live {
-        let kept = home.trim_into(
-            budget,
-            now_ms,
-            IDLE_MAX_MS,
-            &FREE_COUNT,
-            |p| p.last_used_ms.load(Relaxed),
-            &mut dropped,
-        );
-        for (b, k) in budget.iter_mut().zip(kept) {
-            *b = b.saturating_sub(k);
-        }
-    }
-    drop(dropped);
-}
-
-/// A thread's allocators for the frame, by kind, and its affine free pool.
+/// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
-    home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -289,32 +139,7 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-    use super::{COMPUTE, COPY, DIRECT, Home, IDLE_CAP, drain_preserving_capacity, trim_kind};
-
-    #[test]
-    fn trim_kind_caps_oldest_and_expires_idle_entries() {
-        let mut pool = vec![(1u32, 100u64), (2, 200), (3, 35_000), (4, 36_000), (5, 37_000)];
-        let mut dropped = Vec::new();
-        trim_kind(&mut pool, 4, 40_000, 30_000, |&(_, t)| t, &mut dropped);
-        assert_eq!(dropped, vec![(1, 100), (2, 200)]);
-        assert_eq!(pool, vec![(3, 35_000), (4, 36_000), (5, 37_000)]);
-    }
-
-    #[test]
-    fn home_caps_per_kind_and_supports_compute_allocators() {
-        let free_count = AtomicUsize::new(0);
-        let home = Arc::new(Home::new());
-        for i in 0..(IDLE_CAP[COPY] + 3) {
-            home.push(COPY, i, &free_count);
-        }
-        home.push(COMPUTE, 99, &free_count);
-        assert_eq!(free_count.load(Relaxed), IDLE_CAP[COPY] + 1);
-        assert_eq!(home.pop(COMPUTE, &free_count), Some(99));
-        assert_eq!(home.pop(COPY, &free_count), Some(IDLE_CAP[COPY] + 2));
-    }
+    use super::drain_preserving_capacity;
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -330,44 +155,6 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
-    }
-
-    #[test]
-    fn home_keeps_allocators_affine_per_thread_and_tracks_free_count() {
-        let free_count = AtomicUsize::new(0);
-        let heavy = Arc::new(Home::new());
-        let light = Arc::new(Home::new());
-
-        heavy.push(DIRECT, "heavy-1", &free_count);
-        heavy.push(DIRECT, "heavy-2", &free_count);
-        light.push(DIRECT, "light-1", &free_count);
-        light.push(COPY, "light-copy", &free_count);
-        assert_eq!(free_count.load(Relaxed), 4);
-
-        assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
-        assert_eq!(light.pop(DIRECT, &free_count), None);
-        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
-        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
-        assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
-        assert_eq!(free_count.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
-        let free_count = AtomicUsize::new(0);
-        let home = Arc::new(Home::new());
-        let weak = Arc::downgrade(&home);
-
-        home.push(DIRECT, 10u32, &free_count);
-        home.push(COPY, 20u32, &free_count);
-        assert_eq!(free_count.load(Relaxed), 2);
-
-        let drained = home.drain_all(&free_count);
-        assert_eq!(drained, [10, 20]);
-        assert_eq!(free_count.load(Relaxed), 0);
-
-        drop(home);
-        assert!(weak.upgrade().is_none());
     }
 }
 
@@ -391,16 +178,11 @@ impl Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
-        if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
-        }
     }
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
-    };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -418,22 +200,11 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken
-                        .home
-                        .get_or_insert_with(|| {
-                            let h = Arc::new(Home::new());
-                            HOMES
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(Arc::downgrade(&h));
-                            h
-                        })
-                        .clone();
-                    let p = take(kind, true, Some(&home))?;
+                    let p = take(kind, true)?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -442,7 +213,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false, None)?;
+            let p = take(kind, false)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -454,11 +225,10 @@ fn open_with<T>(
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if pooled.recording.load(Relaxed) || pooled.recording.swap(true, Acquire) {
         return false;
     }
-    state.recording = true;
+    let mut state = lock(pooled);
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
@@ -467,34 +237,21 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
-/// taken by a thread (`taken`) or by one list alone.
-fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
+/// or by one list alone.
+fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     let pooled = match kept {
         Some(p) => p,
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(
-                match kind {
-                    COPY => "copy command allocator",
-                    COMPUTE => "compute command allocator",
-                    _ => "command allocator",
-                },
-                0,
-            );
+            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled {
-                allocator,
-                kind,
-                last_used_ms: AtomicU64::new(crate::host::now_ms()),
-                home: home.map(Arc::downgrade).unwrap_or_default(),
-                state: Mutex::default(),
-            })
+            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;
@@ -542,15 +299,16 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): untouched host lists skipped without
-/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
-/// clear, texture state, barrier, or bottom-of-pipe write).
+/// Since the last report (diagnostics): host lists sent that hold no work
+/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
+/// texture state or bottom-of-pipe write; barriers on no texture and state
+/// alone do not count).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// An untouched host list with no work was skipped without submission (diagnostics).
+/// A host list with no work by that measure was sent (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn skipped_untouched() {
+pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -558,10 +316,10 @@ pub(crate) fn skipped_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE_COUNT.load(Relaxed);
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists skipped as untouched (no work or barriers) {:.1}",
+        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]

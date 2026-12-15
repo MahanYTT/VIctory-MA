@@ -24,6 +24,7 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+// Adapted from hodenbaer's #1505 (bbc4959765855a2c1938f800e5d4c37eae6aa3af).
 /// Pipeline workers catch translation panics and reuse the thread. Restore
 /// each temporary mode on unwind too, before another shader can inherit it.
 fn with_translation_setting<T: Copy + 'static, R>(
@@ -57,55 +58,52 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
-/// Subsystem sources included per-program via [`emit::rules_for`] rather than
-/// hashing them into every shader's global key (`emit/rayquery.rs` and
-/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
-/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
-/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
-/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
-/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
-pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
-pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
-pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
-pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
-pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
-pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
-pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
-pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
-
-/// The translator's core sources, by which translations kept on disk tell
+/// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`victory-gpu` `shader_cache`): a
-/// rebuild that changed no file here keeps them (the fork victory-amd,
-/// 4436f8f1).
-///
-/// Excluded here (all verified in `tests/sources.rs`):
-/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
-///   keyed per program via [`emit::rules_for`].
-/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
-///   program inside [`emit::rules_for`].
-/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
-///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+/// rebuild that changed no file here keeps them (the fork radeon,
+/// 4436f8f1). Every source file of the crate but the data files of the
+/// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
+/// tables read by the code of `emit::by_hash` and `emit::sites`): each
+/// translation is kept by what of them applies to its program instead
+/// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        include_str!("emit/abi.rs"),
+        include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        // A single-wave compute group with a divergent loop barrier can need
+        // lane pairs even without an entry in the rules by hash.
+        include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/counted.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
+        include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/own_bits.rs"),
+        include_str!("emit/postfx.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
+        include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -121,45 +119,136 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
-/// rather than globally in [`sources`].
-pub fn scoped_sources() -> &'static [&'static str] {
-    &[
-        SCOPED_ALIKE,
-        SCOPED_OWN_BITS,
-        SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
-        SCOPED_PAIRS,
-        SCOPED_INTERSECT,
-        SCOPED_PERM,
-        SCOPED_COUNTED,
-    ]
-}
-
-/// Crate source files outside shader translation (`emit::translate` /
-/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
-/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
-pub fn aux_sources() -> &'static [&'static str] {
-    &[
-        include_str!("emit/buffer_tests.rs"),
-        include_str!("emit/host.rs"),
-        include_str!("emit/partial_wave_tests.rs"),
-        include_str!("emit/rect.rs"),
-        include_str!("emit/validator.rs"),
-        include_str!("ir/tests.rs"),
-    ]
-}
-
 /// The switches the translation of a shader reads (`VICTORY_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`VICTORY_DEPTH_OF_FIELD`, `VICTORY_VIGNETTE`, `VICTORY_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `victory-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]). Both caches include the effective
+/// [`emit::shader_opt`] mask directly, so `VICTORY_AMD_FAST_FP` changes their
+/// keys only through that mask.
 pub const SWITCHES: &[&str] = &[
-    "VICTORY_AMD_FAST_FP",
+    "VICTORY_ABI_WIDE_LOADS",
+    "VICTORY_ADA_FEEDBACK",
+    "VICTORY_BINDLESS_WIDE",
+    "VICTORY_BOUNDED_ROOT_BYTES",
+    "VICTORY_BUNDLE_TABLE_SRVS",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_CLASSIFIER_UINT",
+    "VICTORY_COHERENT_VIEWS",
+    "VICTORY_EARLY_DEPTH_RECOVER",
+    "VICTORY_EXACT_VIEW_ID",
+    "VICTORY_EXEC_CLEANUP",
+    "VICTORY_EXEC_EDGES",
     "VICTORY_F16_NATIVE",
+    "VICTORY_FORWARD_RAW_LANES",
+    "VICTORY_GFX_REG_OPT",
+    "VICTORY_HALF_INDEX",
     "VICTORY_HEAP_FIRST_LANE",
+    "VICTORY_HEAP_NONUNIFORM",
+    "VICTORY_INPUT_CASTS",
+    "VICTORY_INTERP_HIGH_HALF",
+    "VICTORY_JOINED_TABLES",
+    "VICTORY_LIGHTING_GATES",
+    "VICTORY_LOCAL_INPUTS",
+    "VICTORY_LOCAL_LANE_READS",
+    "VICTORY_LOOP_LIGHTING_GATES",
     "VICTORY_LOOP_REPORT",
+    "VICTORY_LOOP_SHAPE",
+    "VICTORY_LOOP_SHAPE_DEMOTE",
+    "VICTORY_LOOP_SHAPE_OFF",
+    "VICTORY_MATERIAL_READS",
     "VICTORY_MESH_EDGE_FLAGS",
     "VICTORY_MESH_EXACT",
+    "VICTORY_MESH_THREAD_BOUNDS",
+    "VICTORY_NEXTGEN_CODEGEN",
+    "VICTORY_NO_LIVE_QUADS",
+    "VICTORY_PACKED_SHIFTS",
+    "VICTORY_PAIRED_SHADOWS",
+    "VICTORY_PINGPONG_EXCHANGE",
+    "VICTORY_PIXEL_WAVE_SKIP",
+    "VICTORY_PLAIN_INTS",
+    "VICTORY_PROMOTE_BINDINGS",
+    "VICTORY_PROMOTE_CBVS",
+    "VICTORY_PROMOTE_SAMPLERS",
+    "VICTORY_PROMOTE_SRVS",
+    "VICTORY_PROMOTE_TABLE_SRVS",
+    "VICTORY_PROMOTE_TABLE_UAVS",
+    "VICTORY_REMATERIALIZE",
+    "VICTORY_ROOT_BUDGET_GUARD",
+    "VICTORY_SCHED_LOADS",
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_SHADER_OPT",
+    "VICTORY_SHADOW_CS_RELIEF",
+    "VICTORY_STAGE_WEIGHTS",
+    "VICTORY_UNIFIED_ABI_PLANNER",
+    "VICTORY_WAVE32_INTRINSICS",
+    "VICTORY_WAVE_FAST_SKIP",
+    "VICTORY_WAVE_UNIFORM_OPT",
 ];
+
+/// Keep the paired-code allocator fallback and the three paired shadow routes
+/// independently reversible via `VICTORY_PAIRED_SHADOWS=0` (adapted from
+/// @frizzynero / nerofrizzy/optimizer v0.1.1).
+pub(crate) fn paired_shadows() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("VICTORY_PAIRED_SHADOWS")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+#[cfg(test)]
+mod sources_completeness_tests {
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(rel);
+            }
+        }
+    }
+
+    #[test]
+    fn sources_includes_emit_abi_and_every_non_table_translator_file() {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_root, &src_root, &mut files);
+        let listed = super::sources();
+        // Explicitly verify the new promoted-ABI planner is hashed into shader cache keys.
+        let abi_src = std::fs::read_to_string(src_root.join("emit/abi.rs")).unwrap();
+        assert!(
+            listed.iter().any(|&s| s == abi_src),
+            "victory_shader::sources() must include emit/abi.rs"
+        );
+        for rel in files {
+            // Excluded per sources() contract: per-hash rule tables and test-only files.
+            if rel.starts_with("emit/by_hash/")
+                || rel == "emit/sites/table.rs"
+                || rel.ends_with("_tests.rs")
+                || rel.ends_with("/tests.rs")
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(src_root.join(&rel)).unwrap();
+            assert!(
+                listed.iter().any(|&s| s == content),
+                "victory_shader::sources() is missing {rel}"
+            );
+        }
+    }
+}

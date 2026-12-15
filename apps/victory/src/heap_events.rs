@@ -20,9 +20,6 @@ static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 thread_local! {
     /// Reused on the update thread: the card-owned frame-heap ranges at each flip.
     static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
-    /// Reused on the update thread: verified double/triple-buffered CPU frame-heap ranges
-    /// eligible for zero-copy ReBAR (`GPU_UPLOAD`) direct writes.
-    static DIRECT_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(9));
 }
 
 /// The functions as they were, one per hook, by the indices below.
@@ -278,63 +275,57 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
             // SAFETY: by the contract, a u32 per heap each and the heap's
             // buffer slots.
             unsafe {
-                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                    .min(f.buffer_slots);
                 let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
                 for slot in 0..count {
-                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    let buffer: usize = global(
+                        image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot,
+                    );
                     push_card_range(&mut cards, buffer, size);
                 }
             }
         }
         heapfeed::cards_own(&cards);
     });
-    let rebar_mask = heapfeed::rebar_frame_heap_mask();
-    if rebar_mask != 0 && heapfeed::has_mapped() {
-        DIRECT_RANGES.with(|scratch| {
-            let mut direct = scratch.borrow_mut();
-            direct.clear();
-            for &heap in &f.written_back {
-                if heap >= 32 || (rebar_mask & (1u32 << heap)) == 0 {
-                    continue;
-                }
-                // SAFETY: by the contract, a u32 per heap each and the heap's
-                // buffer slots. Only double- or triple-buffered CPU frame heaps
-                // (`count >= 2`) are eligible for direct ReBAR writes.
-                unsafe {
-                    let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-                    let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-                    if count >= 2 && size != 0 {
-                        for slot in 0..count {
-                            let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                            push_card_range(&mut direct, buffer, size);
-                        }
-                    }
-                }
-            }
-            heapfeed::direct_ranges(&direct);
-        });
-    }
-    // The heap's parts by name are consumed only by the diagnostic heap check.
+    // These names are consumed only by the diagnostic heap comparison. Do
+    // not build and drop this per-frame vector in ordinary release builds.
     #[cfg(feature = "diagnostics")]
     {
         let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
         for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
             // SAFETY: by the contract, as above.
             unsafe {
-                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                    .min(f.buffer_slots);
                 let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
                 for (slot, &name) in names.iter().enumerate().take(count) {
-                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    let buffer: usize = global(
+                        image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot,
+                    );
                     if buffer != 0 && size != 0 {
-                        parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+                        parts.push(heapfeed::Region {
+                            name,
+                            from: buffer,
+                            to: buffer + size,
+                        });
                     }
                 }
             }
         }
         // SAFETY: by the contract: the gpupool region's address and size.
-        let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+        let (pool, bytes) = unsafe {
+            (
+                global::<usize>(image + f.gpupool),
+                global::<u64>(image + f.gpupool_size) as usize,
+            )
+        };
         if pool != 0 && bytes != 0 {
-            parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
+            parts.push(heapfeed::Region {
+                name: "the gpupool region",
+                from: pool,
+                to: pool + bytes,
+            });
         }
         heapfeed::regions(&parts);
     }
@@ -1616,4 +1607,87 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_card_range, CARD_RANGES};
+
+    const INPUTS: [(usize, usize); 5] = [
+        (0x1000, 0x100),
+        (0, 0x200),
+        (0x2000, 0),
+        (0x3000, 0x80),
+        (0x4000, 0x40),
+    ];
+
+    #[test]
+    fn card_ranges_filter_null_entries_and_reuse_capacity() {
+        CARD_RANGES.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            for _ in 0..2 {
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, buffer, size);
+                }
+                assert_eq!(
+                    scratch.as_slice(),
+                    &[(0x1000, 0x1100), (0x3000, 0x3080), (0x4000, 0x4040)]
+                );
+            }
+
+            let capacity = scratch.capacity();
+            for _ in 0..10_000 {
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, buffer, size);
+                }
+            }
+            assert_eq!(
+                scratch.capacity(),
+                capacity,
+                "repeated frame flips must not grow the scratch vector"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark"]
+    fn benchmark_card_range_scratch_reuse() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const FRAMES: usize = 1_000_000;
+
+        let started = Instant::now();
+        let mut fresh_total = 0usize;
+        for _ in 0..FRAMES {
+            let mut fresh = Vec::with_capacity(3);
+            for (buffer, size) in INPUTS {
+                push_card_range(&mut fresh, black_box(buffer), black_box(size));
+            }
+            fresh_total += black_box(fresh).len();
+        }
+        let fresh_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let mut reused_total = 0usize;
+        for _ in 0..FRAMES {
+            CARD_RANGES.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, black_box(buffer), black_box(size));
+                }
+                reused_total += black_box(&scratch).len();
+            });
+        }
+        let reused_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(fresh_total, reused_total);
+        assert_eq!(reused_total, FRAMES * 3);
+        println!(
+            "card-range scratch A/B ({FRAMES} flips): fresh Vec = {fresh_ms:.2} ms; reused Vec = {reused_ms:.2} ms"
+        );
+    }
 }

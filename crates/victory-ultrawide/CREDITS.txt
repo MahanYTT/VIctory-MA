@@ -1,0 +1,10 @@
+victory-ultrawide
+============
+
+VIctory-MA's ultrawide support (launcher: Graphics > Ultrawide, or VICTORY_ULTRAWIDE=1)
+is victory-ultrawide v0.1.9 by outcome, built into victory.exe from its source
+(commit 2368fc4).
+
+Project: built-in ultrawide module
+
+Thanks to outcome for the mod.

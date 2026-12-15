@@ -517,34 +517,29 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
+    let map = finals();
+    if !has_overlapping(&map.map, from, to) {
+        return;
+    }
+    // A lock of the title's is open and its pointer not yet back with the
+    // title: the last moment the range's bytes are as its event left them.
     #[cfg(feature = "diagnostics")]
-    if matches!(why, Ended::LockOpened) {
-        let over = overlapping(&finals().map, from, to);
-        if over.is_empty() {
-            return;
-        }
-        // A lock of the title's is open and its pointer not yet back with the
-        // title: the last moment the range's bytes are as its event left them.
-        for f in &over {
+    let checked = matches!(why, Ended::LockOpened).then(|| overlapping(&map.map, from, to));
+    drop(map);
+    #[cfg(feature = "diagnostics")]
+    if let Some(checked) = checked {
+        for f in &checked {
             check::again(f, "the next lock");
         }
-    } else if !has_overlapping(&finals().map, from, to) {
-        return;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    if !has_overlapping(&finals().map, from, to) {
-        return;
-    }
-    let gone = FINALS.remove_overlapping(from, to);
-    gone_for(&gone, why);
+    gone_for(&FINALS.remove_overlapping(from, to), why);
 }
 
 /// Ends the final ranges of `class` whose origin is `origin`, from `origin`
 /// on in address order (a buffer's: they lie in its allocation, which
 /// starts at its origin and holds no other buffer's).
 pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
-    let gone = FINALS.remove_origin(class, origin);
-    gone_for(&gone, why);
+    gone_for(&FINALS.remove_origin(class, origin), why);
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
@@ -640,59 +635,37 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut bytes = b - a;
+                missing(parts, a, b, |x, y| bytes -= y - x);
+                bytes
             }
             _ => 0,
         }
     }
 }
 
-/// Inserts `[a, b)` into a sorted, disjoint interval list and coalesces any
-/// touching or overlapping runs in place without extra heap allocation.
+/// Inserts a range into the sorted intervals, merging touching runs in place.
 fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
-    if parts.is_empty() {
-        parts.push((a, b));
-        return;
+    let first = parts.partition_point(|&(_, end)| end < a);
+    let end = first + parts[first..].partition_point(|&(start, _)| start <= b);
+    if first == end {
+        parts.insert(first, (a, b));
+    } else {
+        parts[first] = (a.min(parts[first].0), b.max(parts[end - 1].1));
+        drop(parts.drain(first + 1..end));
     }
-    // Common sequential fast path: appending at or past the last interval.
-    if let Some(last) = parts.last_mut()
-        && a >= last.0
-    {
-        if a <= last.1 {
-            last.1 = last.1.max(b);
-        } else {
-            parts.push((a, b));
-        }
-        return;
-    }
-    parts.push((a, b));
-    parts.sort_unstable();
-    let mut write = 0usize;
-    for read in 1..parts.len() {
-        let (x, y) = parts[read];
-        if x <= parts[write].1 {
-            parts[write].1 = parts[write].1.max(y);
-        } else {
-            write += 1;
-            parts[write] = (x, y);
-        }
-    }
-    parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Visits the gaps of `parts` in `[a, b)`, in order.
+fn missing(parts: &[(usize, usize)], a: usize, b: usize, mut visit: impl FnMut(usize, usize)) {
     let mut at = a;
-    for &(x, y) in parts {
-        if y <= at {
-            continue;
-        }
+    let first = parts.partition_point(|&(_, end)| end <= a);
+    for &(x, y) in &parts[first..] {
         if x >= b {
             break;
         }
         if x > at {
-            out.push((at, x));
+            visit(at, x);
         }
         at = at.max(y);
         if at >= b {
@@ -700,9 +673,40 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
         }
     }
     if at < b {
-        out.push((at, b));
+        visit(at, b);
     }
-    out
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{Class, Final, Held, missing};
+
+    #[test]
+    fn held_ranges_merge_adjacent_parts_and_keep_gaps() {
+        let held = Held::default();
+        let f = Final {
+            start: 0,
+            end: 80,
+            generation: 1,
+            class: Class::Streamed,
+            origin: 0,
+            #[cfg(feature = "diagnostics")]
+            how: "test",
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            check: Default::default(),
+        };
+        for (a, b) in [(40, 50), (10, 20), (60, 70), (20, 41), (12, 16), (5, 10)] {
+            held.mark(&f, a, b);
+        }
+        let kept = held.lock();
+        let parts = &kept[&f.start].1;
+        assert_eq!(parts.as_slice(), &[(5, 50), (60, 70)]);
+        let mut gaps = Vec::new();
+        missing(parts, 30, 75, |a, b| gaps.push((a, b)));
+        assert_eq!(gaps, [(50, 60), (70, 75)]);
+    }
 }
 
 /// Which reader brings a host copy up to date ([`refresh`]).
@@ -759,18 +763,25 @@ pub(crate) fn refresh(
             }
             let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
             if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+                entry.0 = f.generation;
+                entry.1.clear();
             }
-            let wanted = missing(&entry.1, a, b);
+            #[cfg(feature = "diagnostics")]
+            let mut taking = 0;
+            missing(&entry.1, a, b, |x, y| {
+                upload.push((x, y, f));
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += y - x;
+                }
+            });
             #[cfg(feature = "diagnostics")]
             {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
                 if taking < b - a {
                     skipped[f.class as usize] += b - a - taking;
                     passed.push(f);
                 }
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {

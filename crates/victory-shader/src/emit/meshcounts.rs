@@ -243,7 +243,7 @@ impl Lower<'_> {
                     _ => Vec::new(),
                 })
                 .collect();
-            meshexact::dominates_all(&succ, 0, call, &self.mesh_writes)
+            meshexact::dominates_all(&succ, self.s.entry, call, &self.mesh_writes)
         });
         Some(shape)
     }
@@ -284,6 +284,7 @@ fn alike(a: &Shape, b: &Shape) -> bool {
         && b.dominated
 }
 
+// Regression coverage for hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
 #[cfg(all(test, panic = "unwind"))]
 mod worker_unwind {
     use super::{MeshExact, meshexact};

@@ -153,6 +153,7 @@ impl Block {
             return None;
         }
         let buffer = buffer?;
+        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer; mapped for its life, so the whole
         // range may be read at any time.
@@ -162,8 +163,6 @@ impl Block {
             }
             std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
         }
-        // Count only resources that were successfully mapped for readback.
-        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         add(MADE, 1);
         add(MADE_BYTES, size);
         Some(Block { buffer, data: data as usize, size })
@@ -438,6 +437,19 @@ pub(crate) fn forget(resource: usize) {
         k
     };
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+}
+
+/// Non-consuming check of the work in [`written`] for send-as-prepared
+/// (adapted from CUWF, victory #1048). Registration publishes the buffer and
+/// any first copy together under KEPT. A later registration is still picked
+/// up by [`written`], which alone drains the pending copies.
+pub(crate) fn will_copy(writes: &[usize]) -> bool {
+    let kepts = kept();
+    copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
+}
+
+fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool) -> bool {
+    owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -768,4 +780,21 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_includes_owed_copies_and_only_buffered_writes() {
+        let buffered = HashMap::from([(7, ())]);
+        // A first copy or a retry is due even with no writes in this call.
+        assert!(copies_written(&[], &buffered, true));
+        assert!(copies_written(&[2, 3], &buffered, true));
+        assert!(copies_written(&[2, 7], &buffered, false));
+        assert!(!copies_written(&[2, 3], &buffered, false));
+        assert!(!copies_written(&[], &buffered, false));
+        assert!(!copies_written(&[7], &HashMap::<usize, ()>::new(), false));
+    }
 }

@@ -95,12 +95,12 @@ card tens of milliseconds a pass (`shadow.rs:180-187`).
   the site. The outside sources are GitHub: Marvisak/VIctory issues and
   pull requests 407, 1905, 2583, 2584, 3028, 3102, 3118, 3312, 3703, and the
   READMEs and histories of fever308/victory-corgi and
-  readmet3xt-lab/foxhound.
+  upstream/upstream.
 
 ## 2. The plan's premises, checked
 
 The plan is upstream issue 3703, written against Marvisak's `main` at
-`63bcca4`. That is a different tree from this one, which stands on foxhound
+`63bcca4`. That is a different tree from this one, which stands on upstream
 (`README.md`, "The base since 2026-11-26"). Three of its premises are true
 of upstream and not of this tree.
 
@@ -1174,5 +1174,5 @@ Upstream, [Marvisak/VIctory](https://github.com/Marvisak/VIctory):
 
 Forks: [fever308/victory-corgi](https://github.com/fever308/victory-corgi)
 (`VICTORY_LAZY_BACK`, `VICTORY_REBAR`),
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (this
+[upstream/upstream](upstream) (this
 tree's base; 0.2.0-pre.5 of 2026-11-28 is newer than what is merged here).

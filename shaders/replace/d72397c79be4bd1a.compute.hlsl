@@ -76,13 +76,13 @@
 // - the targets are written as the translation types them, RWTexture2D<float4>, the word as the bits of x:
 //   that the bits reach the R16_UINT texel unchanged rests on the format of the host's view.
 
-#include "view_heap_layout.hlsli"
-
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
+static const uint NULL_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
@@ -148,8 +148,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         {
             float fy = float(y);                // 0x134
             float fx = float(x);                // 0x138
-            precise float rh = 1.0f / float(h); // 0x12c, 0x140
-            precise float rw = 1.0f / float(w); // 0x130, 0x144
+            float rh = 1.0f / float(h); // 0x12c, 0x140
+            float rw = 1.0f / float(w); // 0x130, 0x144
             uint cm = table_entry(0xc0u);       // 0x124
             ByteAddressBuffer mv = cbv_view(cm);
             uint mb = cbv_base(cm);
@@ -157,8 +157,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
             float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
             float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
-            precise float sy = fy * rh;         // 0x148
-            precise float sx = fx * rw;         // 0x14c
+            float sy = fy * rh;         // 0x148
+            float sx = fx * rw;         // 0x14c
             float v = mad(sy, -2.0f, 1.0f);     // 0x15c
             float u = mad(sx, 2.0f, -1.0f);     // 0x164
             float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);               // 0x170-0x1a4

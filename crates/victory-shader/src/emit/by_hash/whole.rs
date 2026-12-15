@@ -13,33 +13,29 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
-    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
-    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
-    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
-    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). Their wave-wide values are
-    // MiscCB's kinds: the first lane's tile word, and `s_bcnt1_i32_b64` counts of the wave's
-    // lanes: "some lane's sample is below 0" before the extra depth samples (`65de` 0x2aac /
-    // 0x4cc0, `31d7` 0x40b4 / 0x788c, `ab54` 0x4ec4, `b4b0` 0x4214 / 0x7fc8 / 0xb840 /
-    // 0xf5e0, `d7db` 0x4f84), "every lane's weights are 1.0" in the see-through ones (`31d7`
-    // 0x16bc / 0x4e94, `ab54` 0x17d0, `d7db` 0x1860), and "some lane has it set" before the
-    // first lane sets bit 14 of the tile's word (`ab54` 0x9c08, `d7db` 0x13308). Without the
-    // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
-    // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
-    // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
-    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
-    // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
-    // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
-    // one, its stripped form keeps its marks.
+
+    // These ten unreplaced tile writers have independent console waves and no guest LDS.
+    // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
+    // Preserve the guarded stripped fallback if pairing is ever refused. The six
+    // previously changed by #432 deliberately retain their separate policy.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
     (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
     (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
     (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
+    // Adapted from @frizzynero (nerofrizzy/optimizer v0.1.1).
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
+    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
+    // (64 threads, two console lanes each). Reversed via VICTORY_PAIRED_SHADOWS=0.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
@@ -58,9 +54,7 @@
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
-    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
-    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
-    // 0x7b90).
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
@@ -258,4 +252,26 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // megafist-dragon, VIctory-MA #468, via recompdev/upstream 94e3ef88; paired-lane route
+    // adapted from @frizzynero (nerofrizzy/optimizer v0.1.1), reversible via VICTORY_PAIRED_SHADOWS=0.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // RDNA port #39 (c72843e4).
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, victory PR #4059; via SousaTrashBin/victory 959b4f0).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

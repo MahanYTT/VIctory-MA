@@ -378,7 +378,9 @@ pub fn choose() {
         }
         return;
     }
-    let off = victory_core::switch::env("VICTORY_AGILITY").is_some_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let off = std::env::var("VICTORY_AGILITY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let d3d12_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12")));
     let core = d3d12_dir.as_ref().map(|d| d.join("D3D12Core.dll"));
     let mut bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
@@ -445,7 +447,8 @@ pub fn ensure_for_play() {
             }
             return;
         }
-        let off = victory_core::switch::env("VICTORY_AGILITY")
+        let off = std::env::var("VICTORY_AGILITY")
+            .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "off" | "system"));
         if off {
             return;

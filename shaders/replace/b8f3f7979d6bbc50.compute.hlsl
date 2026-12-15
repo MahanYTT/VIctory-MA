@@ -103,13 +103,13 @@
 //   the console descriptors').
 // - The bounds kept above, for want of a bound in the listing.
 
-#include "view_heap_layout.hlsli"
-
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260)
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
+static const uint NULL_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
@@ -130,8 +130,8 @@ uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 // (0x6c-0x74), the quotient (0x78) and two corrections (0x98-0xc4).
 void divide(uint n, uint d, out uint q, out uint r)
 {
-    precise float rd = 1.0f / float(d);
-    precise float rds = 4294966784.0f * rd;
+    float rd = 1.0f / float(d);
+    float rds = 4294966784.0f * rd;
     uint e = uint(rds);
     q = uint((uint64_t(n) * uint64_t(e + uint((uint64_t(e) * uint64_t((0u - d) * e)) >> 32ull))) >> 32ull);
     r = n - q * d;

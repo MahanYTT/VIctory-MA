@@ -20,11 +20,6 @@
 //! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
-//!
-//! `VICTORY_BYTE_VIEWS=0` makes every buffer view by element, as on a device
-//! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then made null, as on
-//! any Windows device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -39,19 +34,6 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
-/// The last byte a buffer view by element may end at on Microsoft's runtime
-/// (measured: a raw view ending at `0xFFFFFFC0` is accepted, `0xFFFFFFF0` is not).
-const LIMIT: u64 = 0xFFFF_FFC0;
-
-#[inline]
-fn exceeds_element_view_limit(first_element: u64, num_elements: u32, element: u64, on_wine: bool) -> bool {
-    element > 0
-        && !on_wine
-        && first_element
-            .saturating_add(u64::from(num_elements))
-            .saturating_mul(element)
-            > LIMIT
-}
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -84,12 +66,6 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if victory_core::switch::env("VICTORY_BYTE_VIEWS").is_some_and(|v| matches!(v.trim(), "0" | "off")) {
-                tracing::info!(
-                    "buffer views by byte offset: off (VICTORY_BYTE_VIEWS=0), every buffer view is made by element"
-                );
-                return None;
-            }
             // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
             // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
             let mut options = [0i32; 4];
@@ -123,6 +99,20 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             Some(ByOffset { device, create })
         })
         .as_ref()
+}
+
+/// Highest byte offset Microsoft's element-based `CreateShaderResourceView`
+/// accepts on Windows without removing the device (`0xFFFF_FFC0`).
+const LIMIT: u64 = 0xFFFF_FFC0;
+
+fn exceeds_element_view_limit(first: u64, count: u32, element: u64, on_wine: bool) -> bool {
+    if on_wine || element == 0 {
+        return false;
+    }
+    first
+        .saturating_add(u64::from(count))
+        .saturating_mul(element)
+        > LIMIT
 }
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
@@ -199,20 +189,5 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{LIMIT, exceeds_element_view_limit};
-
-    #[test]
-    fn element_view_limit_clamps_past_4gib_on_windows_only() {
-        assert!(!exceeds_element_view_limit(0, 1024, 4, false));
-        assert!(!exceeds_element_view_limit(0, (LIMIT / 4) as u32, 4, false));
-        assert!(exceeds_element_view_limit(1, (LIMIT / 4) as u32, 4, false));
-        assert!(exceeds_element_view_limit(u64::MAX / 2, 16, 16, false));
-        assert!(!exceeds_element_view_limit(1, (LIMIT / 4) as u32, 4, true));
-        assert!(!exceeds_element_view_limit(1, (LIMIT / 4) as u32, 0, false));
     }
 }

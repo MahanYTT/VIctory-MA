@@ -52,11 +52,7 @@ pub fn connected() -> bool {
 pub fn wait_for_profiler() {
     #[cfg(feature = "tracy")]
     {
-        let Some(seconds) = std::env::var("VICTORY_TRACY_WAIT")
-            .ok()
-            .or_else(|| std::env::var("VICTORY_TRACY_WAIT").ok())
-            .and_then(|v| v.parse::<f64>().ok())
-        else {
+        let Some(seconds) = std::env::var("VICTORY_TRACY_WAIT").ok().and_then(|v| v.parse::<f64>().ok()) else {
             return;
         };
         let started = std::time::Instant::now();
@@ -83,9 +79,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("VICTORY_TRACY_FINE")
-                    .or_else(|| std::env::var_os("VICTORY_TRACY_FINE"))
-                    .is_some_and(|v| v == "1");
+                let on = std::env::var_os("VICTORY_TRACY_FINE").is_some_and(|v| v == "1");
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }

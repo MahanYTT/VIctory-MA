@@ -47,9 +47,9 @@ lock a script left behind`, `weather fix: season set to <season>, as the story s
 
 - [lowbit/ps5-gta6-weather](https://github.com/lowbit/ps5-gta6-weather) (GPL-3.0): the analysis of the three
   faults, and the logic for the expired hold, the locks left behind and when a season is asked for, ported from it.
-- [VIctory-MA](https://github.com/ZiZc3/VIctory-MA) "Weather fix" by ZiZc3, TaPiOn- and idarius: the story flags and
+- [VIctory-MA](upstream) "Weather fix" by upstream, TaPiOn- and idarius: the story flags and
   the season each stands for.
-- [sov87/victory-weather-fix](https://github.com/sov87/victory-weather-fix) (GPL-3.0-or-later): the forward-only season
+- [upstream/weather-fix](upstream) (GPL-3.0-or-later): the forward-only season
   and the release through the title's own function follow it.
 - Ports to this build: boludoz (PR 4458, from lowbit's), FIocker (PR 3744: the hook, the address checks, the season
-  through the title's own function), maxdoorman (PR 3715, from sov87's).
+  through the title's own function), maxdoorman (PR 3715, from upstream's).

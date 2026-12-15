@@ -1,6 +1,7 @@
-//! Driver workarounds for two specific Radeon programs. Keep other programs
-//! and WARP on their usual control flow, including divergent-loop handle
-//! lifetimes.
+//! Driver workarounds for two specific Radeon programs. Adapted from
+//! AMD port 5414ec2 and LeagueRaINi's radeon #1026, via
+//! RDNA port 6b35050 and 1d86ea3. Keep other programs and WARP
+//! on their usual control flow, including divergent-loop handle lifetimes.
 
 use super::{Module, Op, Term, V, pred};
 
@@ -44,12 +45,13 @@ impl Module {
         changed
     }
 
+    // Adapted from hodenbaer's #1489 (44b30536). Keep the existing AMD and shader gates.
     /// RDNA 3 can take the wrong side of a repeated count test after a
-    /// record search (#1026, #1162). A record other than -1 proves the first
-    /// search ran. Fold only the repeated branch. Keeping the skip edge into
-    /// the join is important: otherwise REUSE can share a handle from inside
-    /// the divergent search loop with code after it, losing lanes on some
-    /// compilers.
+    /// record search (LeagueRaINi, radeon#1026, RDNA, victory#1162).
+    /// A record other than -1 proves the first search ran. Fold only the
+    /// repeated branch. Keeping the skip edge into the join is important:
+    /// otherwise REUSE can share a handle from inside the divergent search
+    /// loop with code after it, losing lanes on some compilers.
     pub(super) fn fold_ped_search(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;

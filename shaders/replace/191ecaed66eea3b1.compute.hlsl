@@ -21,7 +21,7 @@
 //   unified into two [loop] marches (steps 0..3 pre-barrier, steps 4..11 post-barrier).
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
 //   [numthreads(256, 1, 1)], no [WaveSize].
-// jstBRA (upstream #5603, 9e7b1c3c48) and ly05010419 (upstream #939). The tile list is R32_UINT, so
+// upstream (upstream #5603, 9e7b1c3c48) and upstream (VIctory-MA #939). The tile list is R32_UINT, so
 // its word is read as uint and bit 14 is set with InterlockedOr (the typed-UAV fix of v0.2.2), and the
 // console-wave exchange marks are atomic ORs.
 

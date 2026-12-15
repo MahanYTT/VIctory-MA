@@ -145,7 +145,7 @@ room draws the geometry untextured, and needs the reserve released.
   [proposal #777](https://github.com/fxceless/victory-fork/pull/777)
 - A VIctory-NVIDIA report on a 16 GB RAM machine found pressure on shared GPU
   memory. The author used CPU-mapped VRAM for some buffers. The launcher work
-  was later made opt-in and predates the current foxhound base.
+  was later made opt-in and predates the current upstream base.
   [Report #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6),
   [follow-up #8](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/8)
 - DexNom reports a repeatable game breakpoint after reaching the world on a

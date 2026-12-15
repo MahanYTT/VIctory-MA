@@ -45,15 +45,13 @@
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
-    // The next six tiled shadow programs have no `WHOLE` entry. Earlier lane-pair
-    // translations produced dark blocks on foliage, fences and clothes (#432).
-    // On NVIDIA wave32, `rule_for_host` makes one exception and tries lane pairs
-    // for CascadesAlphaCB (922e1d0ee1e19a85) so both halves choose the filter together.
-    // If that attempt fails, the usual fallback still applies.
-    //
-    // With the whole stall guard in `ir::without_skips`, the wave32 fallback lets
-    // each half decide independently from its own weights, lane values and depths.
-    // These entries preserve marks whenever a stripped form is taken.
+    // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
+    // host thread ran two console lanes, and the wave-wide values these programs steer their
+    // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's
+    // value", the wave's least and greatest depth ratio, "some lane's sample is below 0") came
+    // out tile by tile in dark blocks on foliage, fences and clothes, on an RTX 4080 under
+    // Proton. The stripped form keeps the 64 console lanes of a wave together and leaves them
+    // out of the skips; with it the blocks are gone (seen in game, 2026-12-05).
     0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC (without skips, scalars followed)
     0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC (without skips, scalars followed)
     0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC (without skips, scalars followed)

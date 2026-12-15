@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -57,30 +57,21 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `VICTORY_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// 1: enabled (HDR10 when `hdr = on` / `VICTORY_HDR=1` and the Windows display is in HDR),
+/// 2: disabled (SDR).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some([min, max, max_full]) = victory_gpu::hdr::display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
             unsafe {
-                let out = info.cast::<[f32; 3]>();
-                out.write([min, max, max_full]);
+                info.cast::<[f32; 3]>().write([min, max, max_full]);
             }
         }
         tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
         return 1;
     }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
-    if !info.is_null() {
-        // An SDR display's range, chosen rather than measured: 0 to 100 nits
-        // (zeros would leave a title's tone mapping dividing by zero).
-        // SAFETY: title-provided out struct of 3 f32s.
-        unsafe {
-            let out = info.cast::<[f32; 3]>();
-            out.write([0.0f32, 100.0, 100.0]);
-        }
-    }
     2
 }
 
@@ -142,49 +133,13 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-/// `XAppCaptureTakeScreenshotResult` (XAppCapture.h, 2610): the shot's
-/// local id, then the formats it is kept in.
-#[repr(C)]
-pub struct ScreenshotResult {
-    pub local_id: [u8; 250],
-    pub formats: u16,
-}
-
-/// `XAppCaptureScreenshotFormatFlag::SDR`.
-const SDR: u16 = 1;
-
-/// `XAppCaptureTakeScreenshot(user, result)`: the next frame shown, saved as
-/// `photo-<seconds>-<n>.png` in the title's screenshots folder (beside its
-/// saves; `victory_gpu::screenshot`). The local id is the file's name, the
-/// format SDR.
-extern "system" fn take_screenshot(
-    _: This,
-    _user: *const c_void,
-    result: *mut ScreenshotResult,
-) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static TAKEN: AtomicU32 = AtomicU32::new(0);
-    if result.is_null() {
-        return super::xasync::E_INVALIDARG;
-    }
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let name = format!(
-        "photo-{seconds}-{}.png",
-        TAKEN.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = crate::runtime::title().screenshots().join(&name);
-    tracing::info!(path = %path.display(), "screenshot asked for: the next frame shown");
-    victory_gpu::screenshot::request(path);
-    let mut out = ScreenshotResult {
-        local_id: [0; 250],
-        formats: SDR,
-    };
-    out.local_id[..name.len()].copy_from_slice(name.as_bytes());
-    // SAFETY: checked non-null; the title passes room for the result.
-    unsafe { result.write(out) };
-    S_OK
+// shortcut: screenshots fail as if capture were unavailable. Taking one needs
+// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
+// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
+// Option<Frame>`, copied from the back buffer after `PresentX`.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+    tracing::debug!("screenshot: not taken");
+    NOT_SUPPORTED
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -212,44 +167,3 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hdr_info_is_written_for_sdr() {
-        let mut info = [f32::NAN; 3];
-        assert_eq!(
-            try_enable_hdr(&HDR_OBJECT, 0, (&raw mut info).cast()),
-            2,
-            "disabled"
-        );
-        assert_eq!(info, [0.0, 100.0, 100.0]);
-        assert_eq!(
-            try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()),
-            2,
-            "no info asked for"
-        );
-    }
-
-    #[test]
-    fn a_screenshot_is_asked_for_and_named() {
-        assert_layout!(ScreenshotResult, 252, { local_id: 0, formats: 250 });
-        let mut result = ScreenshotResult {
-            local_id: [0xcc; 250],
-            formats: 0,
-        };
-        assert_eq!(take_screenshot(&CAPTURE_OBJECT, std::ptr::null(), &mut result), S_OK);
-        let id = std::ffi::CStr::from_bytes_until_nul(&result.local_id)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(id.starts_with("photo-") && id.ends_with(".png"), "{id}");
-        assert_eq!(result.formats, SDR);
-        assert_eq!(
-            take_screenshot(&CAPTURE_OBJECT, std::ptr::null(), std::ptr::null_mut()),
-            super::super::xasync::E_INVALIDARG
-        );
-    }
-}

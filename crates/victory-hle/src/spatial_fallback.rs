@@ -6,24 +6,12 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return, with one log line (no behavior change on working
-//! setups).
+//! Try the original initializer first. On failure, check which endpoints can
+//! enumerate spatial formats and let the title select the actual format.
+//! Retry the selected endpoint in stereo, then try other active outputs in
+//! form-factor order. A failed stereo retry restores the original flag.
 //!
-//! Failure path (`ret == 0`):
-//! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
-//!    naming the failing read-only COM step and `HRESULT` when
-//!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
-//!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
-//!    explicitly notes that failure occurred later during stream activation
-//!    (`hresult = unavailable`) when all read-only probes succeed.
-//! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
-//!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
-//!    (restoring the previous byte on failure).
-//! 3. Otherwise enumerates active render endpoints, ranks working spatial
-//!    physical endpoints (headphones/headsets, speakers, other physical outputs,
-//!    then virtual/unknown) ahead of broken/virtual ones, and retries the
-//!    title's initializer on each viable candidate until one succeeds.
+//! Adapted from upstream v1.3.0 (#3179 and #3794).
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
@@ -38,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// - `r9d`: `device_changed` flag (`0` or `1`)
 /// - `[rsp+0x28]`: `config` pointer
 /// - `eax`: `1` on success, `0` on failure
-pub type SpatialInitFn =
+type SpatialInitFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, *const c_void) -> u32;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -69,19 +57,19 @@ pub unsafe fn install(
 
 /// Summary of an active render endpoint used by the pure candidate selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateInfo {
-    /// Enumeration index in the `IMMDeviceCollection`.
-    pub index: usize,
+struct CandidateInfo {
+    /// Index in the list of successfully retrieved devices.
+    index: usize,
     /// Endpoint ID (`IMMDevice::GetId`), if readable.
-    pub id: Option<String>,
+    id: Option<String>,
     /// Friendly name (`PKEY_Device_FriendlyName`), if readable.
-    pub friendly_name: Option<String>,
+    friendly_name: Option<String>,
     /// `EndpointFormFactor` (`PKEY_AudioEndpoint_FormFactor`), if readable.
-    pub form_factor: Option<u32>,
+    form_factor: Option<u32>,
     /// Whether `Activate(ISpatialAudioClient)` and format enumeration succeeded.
-    pub spatial_ok: bool,
+    spatial_ok: bool,
     /// Number of formats returned by `IAudioFormatEnumerator::GetCount`.
-    pub format_count: u32,
+    format_count: u32,
 }
 
 /// Priority tier for Windows `EndpointFormFactor` values.
@@ -93,7 +81,7 @@ pub struct CandidateInfo {
 ///   `UnknownDigitalPassthrough` 7, `SPDIF` 8, `DigitalAudioDisplayDevice` 9)
 /// - `3`: `RemoteNetworkDevice` (0), `UnknownFormFactor` (10), unreadable, or
 ///   virtual endpoints
-pub fn form_factor_rank(form_factor: Option<u32>) -> u8 {
+fn form_factor_rank(form_factor: Option<u32>) -> u8 {
     match form_factor {
         Some(3 | 5) => 0,
         Some(1) => 1,
@@ -104,7 +92,7 @@ pub fn form_factor_rank(form_factor: Option<u32>) -> u8 {
 
 /// Maps `EndpointFormFactor` to the title's `headphones` argument (`r8d`),
 /// preserving `original_headphones` when the form factor is unknown/unreadable.
-pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones: u32) -> u32 {
+fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones: u32) -> u32 {
     match form_factor {
         Some(3 | 5) => 1,
         Some(1 | 2 | 7 | 8 | 9) => 0,
@@ -115,7 +103,7 @@ pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headph
 /// Filters and orders active render endpoint candidates for spatial fallback.
 ///
 /// Skips:
-/// - the already-failed default endpoint ID (if known)
+/// - the already-failed selected endpoint ID (if known)
 /// - any endpoint that failed `ISpatialAudioClient` activation or reported 0
 ///   supported audio object formats
 ///
@@ -124,10 +112,7 @@ pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headph
 ///    other physical outputs -> `UnknownFormFactor`/virtual)
 /// 2. Higher supported spatial format count first
 /// 3. Original enumeration index as a deterministic tie-breaker
-pub fn rank_fallback_candidates(
-    candidates: &[CandidateInfo],
-    failed_id: Option<&str>,
-) -> Vec<usize> {
+fn rank_fallback_candidates(candidates: &[CandidateInfo], failed_id: Option<&str>) -> Vec<usize> {
     let mut viable: Vec<&CandidateInfo> = candidates
         .iter()
         .filter(|c| c.spatial_ok && c.format_count > 0)
@@ -136,7 +121,13 @@ pub fn rank_fallback_candidates(
             _ => true,
         })
         .collect();
-    viable.sort_by_key(|c| (form_factor_rank(c.form_factor), Reverse(c.format_count), c.index));
+    viable.sort_by_key(|c| {
+        (
+            form_factor_rank(c.form_factor),
+            Reverse(c.format_count),
+            c.index,
+        )
+    });
     viable.into_iter().map(|c| c.index).collect()
 }
 
@@ -148,7 +139,7 @@ pub fn rank_fallback_candidates(
 ///
 /// # Safety
 /// If non-null, `force_stereo_ptr` must point to a valid, writable `u8`.
-pub unsafe fn retry_with_force_stereo<F>(force_stereo_ptr: *mut u8, call: F) -> u32
+unsafe fn retry_with_force_stereo<F>(force_stereo_ptr: *mut u8, call: F) -> u32
 where
     F: FnOnce() -> u32,
 {
@@ -185,21 +176,16 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
-    // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
-        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
-        // SAFETY: the title's own flag byte in its mapped image, or null.
-        let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
         tracing::info!(
             headphones,
             device_changed,
-            force_stereo = ?force_stereo,
-            "audio: the title set up its spatial output on the default endpoint (no fallback)"
+            "audio: the title set up its spatial output on the selected endpoint (no fallback)"
         );
         return ret;
     }
@@ -231,25 +217,20 @@ enum SpatialStep {
     EnumeratorFailed(u32),
     GetCountFailed(u32),
     EmptyFormats,
-    GetFormatFailed(u32),
-    FormatUnsupported(u32),
-    PostFormatStage { format_count: u32 },
+    FormatsAvailable { format_count: u32 },
 }
 
 impl SpatialStep {
     /// Returns `(failing_step, optional_hresult, spatial_format_count)`.
-    /// `None` for `optional_hresult` means all read-only COM probes succeeded and
-    /// failure occurred in a later unprobed stage (e.g. `ActivateSpatialAudioStream`).
+    /// A successful probe cannot identify which later step failed in the title.
     fn summary(&self) -> (&'static str, Option<u32>, u32) {
         match *self {
             Self::ActivateFailed(hr) => ("Activate(ISpatialAudioClient)", Some(hr), 0),
             Self::EnumeratorFailed(hr) => ("GetSupportedAudioObjectFormatEnumerator", Some(hr), 0),
             Self::GetCountFailed(hr) => ("IAudioFormatEnumerator::GetCount", Some(hr), 0),
             Self::EmptyFormats => ("IAudioFormatEnumerator::GetCount(0)", None, 0),
-            Self::GetFormatFailed(hr) => ("IAudioFormatEnumerator::GetFormat(0)", Some(hr), 0),
-            Self::FormatUnsupported(hr) => ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(hr), 0),
-            Self::PostFormatStage { format_count } => (
-                "ActivateSpatialAudioStream or post-format setup (exact step/HRESULT unavailable)",
+            Self::FormatsAvailable { format_count } => (
+                "spatial formats available (exact initialization failure unavailable)",
                 None,
                 format_count,
             ),
@@ -257,12 +238,12 @@ impl SpatialStep {
     }
 
     fn ready(&self) -> bool {
-        matches!(self, Self::PostFormatStage { format_count } if *format_count > 0)
+        matches!(self, Self::FormatsAvailable { format_count } if *format_count > 0)
     }
 
     fn format_count(&self) -> u32 {
         match *self {
-            Self::PostFormatStage { format_count } => format_count,
+            Self::FormatsAvailable { format_count } => format_count,
             _ => 0,
         }
     }
@@ -271,12 +252,11 @@ impl SpatialStep {
 #[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
-    use std::mem::ManuallyDrop;
     use std::sync::atomic::Ordering;
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
+        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
         MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -301,19 +281,10 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
-    struct MixFormatInfo {
-        channels: u16,
-        sample_rate: u32,
-        bits_per_sample: u16,
-        format_tag: u16,
-    }
-
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
         form_factor: Option<u32>,
-        mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
     }
 
@@ -324,8 +295,11 @@ mod win_probe {
     unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
         // SAFETY: valid COM interface; `GetId` allocates with CoTaskMemAlloc.
         let id = unsafe {
-            device.GetId().ok().map(|pwstr| {
-                let s = pwstr.to_string().unwrap_or_default();
+            device.GetId().ok().and_then(|pwstr| {
+                if pwstr.is_null() {
+                    return None;
+                }
+                let s = pwstr.to_string().ok();
                 CoTaskMemFree(Some(pwstr.0 as *const c_void));
                 s
             })
@@ -357,27 +331,8 @@ mod win_probe {
             }
         }
 
-        // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed immediately.
-        let mix_format = unsafe {
-            device
-                .Activate::<IAudioClient>(CLSCTX_ALL, None)
-                .ok()
-                .and_then(|client| client.GetMixFormat().ok())
-                .and_then(|fmt| {
-                    if fmt.is_null() {
-                        return None;
-                    }
-                    let info = MixFormatInfo {
-                        channels: (*fmt).nChannels,
-                        sample_rate: (*fmt).nSamplesPerSec,
-                        bits_per_sample: (*fmt).wBitsPerSample,
-                        format_tag: (*fmt).wFormatTag,
-                    };
-                    CoTaskMemFree(Some(fmt as *const c_void));
-                    Some(info)
-                })
-        };
-
+        // Only check that at least one format exists. The first format need
+        // not be the one the title selects, especially on a stereo retry.
         // SAFETY: probing ISpatialAudioClient on the endpoint.
         let spatial = unsafe {
             match device.Activate::<ISpatialAudioClient>(CLSCTX_ALL, None) {
@@ -387,23 +342,7 @@ mod win_probe {
                     Ok(enumerator) => match enumerator.GetCount() {
                         Err(e) => SpatialStep::GetCountFailed(e.code().0 as u32),
                         Ok(0) => SpatialStep::EmptyFormats,
-                        Ok(format_count) => match enumerator.GetFormat(0) {
-                            Err(e) => SpatialStep::GetFormatFailed(e.code().0 as u32),
-                            Ok(fmt) => {
-                                let support = if fmt.is_null() {
-                                    Err(windows::core::Error::from(
-                                        windows::Win32::Foundation::E_POINTER,
-                                    ))
-                                } else {
-                                    // `GetFormat` returns a pointer owned by `enumerator` (do not CoTaskMemFree).
-                                    client.IsAudioObjectFormatSupported(fmt)
-                                };
-                                match support {
-                                    Err(e) => SpatialStep::FormatUnsupported(e.code().0 as u32),
-                                    Ok(()) => SpatialStep::PostFormatStage { format_count },
-                                }
-                            }
-                        },
+                        Ok(format_count) => SpatialStep::FormatsAvailable { format_count },
                     },
                 },
             }
@@ -413,12 +352,11 @@ mod win_probe {
             id,
             friendly_name,
             form_factor,
-            mix_format,
             spatial,
         }
     }
 
-    /// Diagnoses the failed default endpoint and attempts recovery via
+    /// Diagnoses the failed selected endpoint and attempts recovery via
     /// force-stereo retry and active physical endpoint fallback.
     ///
     /// # Safety
@@ -434,21 +372,10 @@ mod win_probe {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
 
-        // (a) Probe the failed device without altering the title's COM refcount.
-        if !device.is_null() {
-            // SAFETY: `device` is a live `IMMDevice*` owned by the caller;
-            // `ManuallyDrop` guarantees we never call `Release` on it.
-            let borrowed: ManuallyDrop<IMMDevice> =
-                ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
-            let probe = unsafe { probe_device(&borrowed) };
+        // SAFETY: the caller owns this IMMDevice for the duration of the call.
+        if let Some(borrowed) = unsafe { IMMDevice::from_raw_borrowed(&device) } {
+            let probe = unsafe { probe_device(borrowed) };
             let (failing_step, hr, fmt_count) = probe.spatial.summary();
-            let mix_desc = match probe.mix_format {
-                Some(m) => format!(
-                    "{}ch {}Hz {}bit tag=0x{:04x}",
-                    m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
-                ),
-                None => "unavailable".to_string(),
-            };
             let hr_desc = match hr {
                 Some(code) => format!("0x{code:08x}"),
                 None => "unavailable".to_string(),
@@ -457,14 +384,13 @@ mod win_probe {
                 endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
                 endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
                 form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
                 failing_step,
                 hresult = %hr_desc,
                 spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
+                "audio: spatial init failed on selected endpoint"
             );
 
-            // (b) Same-device stereo retry if ISpatialAudioClient itself works.
+            // Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
                 let ret = unsafe {
                     retry_with_force_stereo(force_stereo_ptr, || {
@@ -474,7 +400,7 @@ mod win_probe {
                 if ret & 0xFF != 0 {
                     tracing::info!(
                         endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                        "audio: recovered spatial audio on default endpoint with force_stereo=1"
+                        "audio: recovered spatial audio on selected endpoint with force_stereo=1"
                     );
                     return ret;
                 }
@@ -485,7 +411,7 @@ mod win_probe {
             tracing::warn!("audio: spatial init failed with null IMMDevice");
         }
 
-        // (c) Enumerate active render endpoints and try viable spatial fallbacks.
+        // Enumerate active render endpoints and try viable spatial fallbacks.
         let Ok(enumerator) = (unsafe {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         }) else {
@@ -503,13 +429,15 @@ mod win_probe {
             return 0;
         }
 
-        let mut devices: Vec<Option<IMMDevice>> = Vec::with_capacity(count as usize);
+        let mut devices: Vec<IMMDevice> = Vec::with_capacity(count as usize);
         let mut candidates: Vec<CandidateInfo> = Vec::with_capacity(count as usize);
         for i in 0..count {
             let Ok(dev) = (unsafe { collection.Item(i) }) else {
-                devices.push(None);
                 continue;
             };
+            if dev.as_raw() == device {
+                continue;
+            }
             let probe = unsafe { probe_device(&dev) };
             let index = devices.len();
             candidates.push(CandidateInfo {
@@ -520,19 +448,14 @@ mod win_probe {
                 spatial_ok: probe.spatial.ready(),
                 format_count: probe.spatial.format_count(),
             });
-            devices.push(Some(dev));
+            devices.push(dev);
         }
 
         let order = rank_fallback_candidates(&candidates, failed_id.as_deref());
         for idx in order {
-            let Some(dev) = devices.get(idx).and_then(|d| d.as_ref()) else {
-                continue;
-            };
-            let Some(info) = candidates.iter().find(|c| c.index == idx) else {
-                continue;
-            };
-            let fallback_headphones =
-                headphones_flag_for_form_factor(info.form_factor, headphones);
+            let dev = &devices[idx];
+            let info = &candidates[idx];
+            let fallback_headphones = headphones_flag_for_form_factor(info.form_factor, headphones);
             let raw = dev.as_raw();
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
@@ -575,6 +498,40 @@ use win_probe::recover_spatial_init;
 mod tests {
     use super::*;
 
+    #[test]
+    fn working_endpoint_passes_through_once() {
+        unsafe extern "system" fn init(
+            this: *mut c_void,
+            device: *mut c_void,
+            headphones: u32,
+            changed: u32,
+            config: *const c_void,
+        ) -> u32 {
+            // SAFETY: the test passes its own counter for the duration of the call.
+            unsafe { *this.cast::<usize>() += 1 };
+            if device.is_null() && headphones == 1 && changed == 0 && config.is_null() {
+                0x101
+            } else {
+                1
+            }
+        }
+        let mut calls = 0usize;
+        let saved = ORIGINAL.swap(init as *const () as usize, Ordering::AcqRel);
+        // SAFETY: the test initializer accepts a counter and null opaque arguments.
+        let result = unsafe {
+            hook_spatial_init(
+                (&raw mut calls).cast(),
+                std::ptr::null_mut(),
+                1,
+                0,
+                std::ptr::null(),
+            )
+        };
+        ORIGINAL.store(saved, Ordering::Release);
+        assert_eq!(result, 0x101);
+        assert_eq!(calls, 1);
+    }
+
     fn cand(
         index: usize,
         id: &str,
@@ -597,17 +554,59 @@ mod tests {
     fn skips_failed_virtual_sonar_and_ranks_physical_endpoints_first() {
         let candidates = vec![
             // Default virtual Sonar endpoint that failed.
-            cand(0, "{sonar-game}", "SteelSeries Sonar - Gaming", Some(10), true, 4),
+            cand(
+                0,
+                "{sonar-game}",
+                "SteelSeries Sonar - Gaming",
+                Some(10),
+                true,
+                4,
+            ),
             // Broken virtual cable (no spatial support).
-            cand(1, "{vb-cable}", "CABLE Input (VB-Audio)", Some(10), false, 0),
+            cand(
+                1,
+                "{vb-cable}",
+                "CABLE Input (VB-Audio)",
+                Some(10),
+                false,
+                0,
+            ),
             // Unknown virtual endpoint that supports spatial.
-            cand(2, "{sonar-chat}", "SteelSeries Sonar - Chat", Some(10), true, 8),
+            cand(
+                2,
+                "{sonar-chat}",
+                "SteelSeries Sonar - Chat",
+                Some(10),
+                true,
+                8,
+            ),
             // HDMI monitor audio.
-            cand(3, "{hdmi}", "NVIDIA High Definition Audio", Some(9), true, 4),
+            cand(
+                3,
+                "{hdmi}",
+                "NVIDIA High Definition Audio",
+                Some(9),
+                true,
+                4,
+            ),
             // Desktop speakers.
-            cand(4, "{speakers}", "Speakers (Realtek Audio)", Some(1), true, 2),
+            cand(
+                4,
+                "{speakers}",
+                "Speakers (Realtek Audio)",
+                Some(1),
+                true,
+                2,
+            ),
             // Physical headset (highest priority).
-            cand(5, "{headset}", "Headphones (Arctis Nova Pro)", Some(3), true, 2),
+            cand(
+                5,
+                "{headset}",
+                "Headphones (Arctis Nova Pro)",
+                Some(3),
+                true,
+                2,
+            ),
             // Endpoint with 0 formats must be excluded.
             cand(6, "{empty}", "Empty Spatial", Some(5), true, 0),
         ];
@@ -643,17 +642,17 @@ mod tests {
 
         // Failed retry must restore flag back to 0.
         let r_fail = unsafe {
-            retry_with_force_stereo(&mut flag, || {
+            retry_with_force_stereo(&raw mut flag, || {
                 assert_eq!(flag, 1);
-                0
+                0x100
             })
         };
-        assert_eq!(r_fail, 0);
+        assert_eq!(r_fail, 0x100);
         assert_eq!(flag, 0);
 
         // Successful retry returns non-zero and keeps flag at 1.
         let r_ok = unsafe {
-            retry_with_force_stereo(&mut flag, || {
+            retry_with_force_stereo(&raw mut flag, || {
                 assert_eq!(flag, 1);
                 1
             })
@@ -679,28 +678,20 @@ mod tests {
     }
 
     #[test]
-    fn spatial_step_summary_never_reports_fake_zero_hresult_for_post_format_stage() {
+    fn probe_does_not_invent_a_hresult_for_a_later_failure() {
         assert_eq!(
             SpatialStep::ActivateFailed(0x8889_0008).summary(),
             ("Activate(ISpatialAudioClient)", Some(0x8889_0008), 0)
         );
         assert_eq!(
-            SpatialStep::GetFormatFailed(0x8007_0057).summary(),
-            ("IAudioFormatEnumerator::GetFormat(0)", Some(0x8007_0057), 0)
-        );
-        assert_eq!(
-            SpatialStep::FormatUnsupported(0x8889_0008).summary(),
-            ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(0x8889_0008), 0)
-        );
-        assert_eq!(
             SpatialStep::EmptyFormats.summary(),
             ("IAudioFormatEnumerator::GetCount(0)", None, 0)
         );
-        let (step, hr, count) = SpatialStep::PostFormatStage { format_count: 4 }.summary();
+        let (step, hr, count) = SpatialStep::FormatsAvailable { format_count: 4 }.summary();
         assert_eq!(hr, None);
         assert_eq!(count, 4);
         assert!(step.contains("unavailable"));
-        assert!(SpatialStep::PostFormatStage { format_count: 4 }.ready());
+        assert!(SpatialStep::FormatsAvailable { format_count: 4 }.ready());
         assert!(!SpatialStep::EmptyFormats.ready());
     }
 }

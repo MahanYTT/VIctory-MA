@@ -1,7 +1,7 @@
 //! Where the user's files live: each from its environment variable, else
-//! `victory.toml`, else the default under `%LOCALAPPDATA%\victory`.
+//! `victory.toml`, else the default under `%LOCALAPPDATA%/victory`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -10,13 +10,13 @@ use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`VICTORY_GAME_DIR` / `VICTORY_GAME_DIR`).
+    /// The user's dump of the title (`VICTORY_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`VICTORY_CACHE_DIR` / `VICTORY_CACHE_DIR`). Always outside the
+    /// Root for all derived data (`VICTORY_CACHE_DIR`). Always outside the
     /// repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep, persistent local storage
-    /// (`VICTORY_DATA_DIR` / `VICTORY_DATA_DIR`). Never inside the cache, which may be deleted at
+    /// (`VICTORY_DATA_DIR`). Never inside the cache, which may be deleted at
     /// any time.
     pub data_dir: PathBuf,
 }
@@ -31,17 +31,15 @@ struct TomlPaths {
 impl Config {
     /// Loads configuration from the environment, `victory.toml`, and defaults.
     pub fn load() -> Result<Self> {
-        let env_path = |primary: &str, fallback: &str| {
-            std::env::var_os(primary)
-                .and_then(|v| env_path_value(&v))
-                .or_else(|| std::env::var_os(fallback).and_then(|v| env_path_value(&v)))
-        };
+        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
         let toml = load_victory_toml();
-        let env_cache = env_path("VICTORY_CACHE_DIR", "VICTORY_CACHE_DIR").or(toml.cache_dir);
-        let env_data = env_path("VICTORY_DATA_DIR", "VICTORY_DATA_DIR").or(toml.data_dir);
-        let cache_dir = env_cache.map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_data.map_or_else(|| default_dir("data"), Ok)?;
-        let game_dir = env_path("VICTORY_GAME_DIR", "VICTORY_GAME_DIR").or(toml.game_dir);
+        let cache_dir = env_path("VICTORY_CACHE_DIR")
+            .or(toml.cache_dir)
+            .map_or_else(|| default_dir("cache"), Ok)?;
+        let data_dir = env_path("VICTORY_DATA_DIR")
+            .or(toml.data_dir)
+            .map_or_else(|| default_dir("data"), Ok)?;
+        let game_dir = env_path("VICTORY_GAME_DIR").or(toml.game_dir);
         Ok(Config { game_dir, cache_dir, data_dir })
     }
 
@@ -56,10 +54,19 @@ impl Config {
     }
 }
 
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
+}
+
 fn load_victory_toml() -> TomlPaths {
     let mut candidates = Vec::new();
-    if let Some(p) = std::env::var_os("VICTORY_CONFIG").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(p));
+    if let Some(p) = std::env::var_os("VICTORY_CONFIG").and_then(|v| env_path_value(&v)) {
+        candidates.push(p);
     }
     candidates.push(PathBuf::from("victory.toml"));
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
@@ -138,225 +145,112 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// What asked for a pipelines folder other than `<cache>/pipelines`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelinesFrom {
-    /// `VICTORY_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`.
-    Env,
-    /// `pipeline_cache_dir` in the title's settings file.
-    Settings,
-}
-
-/// The pipelines folder asked for and what asked: the environment's
-/// (`VICTORY_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`) before the settings file's
-/// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
-/// for none: `<cache>/pipelines` is then the folder.
-pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
-    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
-    // a value that is no Unicode is taken as it is.
-    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
-    if let Some(dir) = env.filter(|v| !v.is_empty()) {
-        return Some((PathBuf::from(dir), PipelinesFrom::Env));
-    }
-    let dir = setting
-        .map(unquoted)
-        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
-    Some((PathBuf::from(dir), PipelinesFrom::Settings))
-}
-
-fn unquoted(value: &str) -> &str {
-    value.trim().trim_matches('"').trim()
-}
-
-/// Reads environment variable `key` as a path ([`env_path_value`]): surrounding
-/// spaces and quotes trimmed, empty treated as unset.
-pub fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key).and_then(|v| env_path_value(&v))
-}
-
-/// An environment value as a path: surrounding spaces and quotes go, as cmd
-/// keeps them (`set VICTORY_CACHE_DIR="D:\my cache"`); a value that is no
-/// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
-    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
-    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
-}
-
-/// Returns `dir` as an absolute path, creating it, after checking that it is
-/// outside the source tree: a cache folder kept elsewhere than under the
-/// cache's root.
-pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
-    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
-    ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
-}
-
-/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
-/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
-/// absolute is as unset (the XDG base directory rule), so the folders are
-/// never made relative to whatever folder victory was started in.
-fn default_base(
-    local: Option<&OsStr>,
-    xdg: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    absolute(local)
-        .or_else(|| absolute(xdg))
-        .or_else(|| absolute(home).map(|h| h.join(".cache")))
-}
-
-fn user_base_dir() -> Option<PathBuf> {
-    default_base(
-        std::env::var_os("LOCALAPPDATA").as_deref(),
-        std::env::var_os("XDG_CACHE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-}
-
-/// `%LOCALAPPDATA%/victory` (or `VICTORY_HOME` when set).
+/// The user's VIctory-MA home directory (`VICTORY_HOME`, else `%LOCALAPPDATA%/victory`).
 pub fn default_home() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("VICTORY_HOME").and_then(|v| env_path_value(&v)) {
         return Ok(home);
     }
-    let base = user_base_dir()
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory"))
+    default_home_from(|key| std::env::var_os(key))
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
-pub fn default_dir(name: &str) -> Result<PathBuf> {
+/// `%LOCALAPPDATA%/victory/<name>` (or `<VICTORY_HOME>/<name>` when set).
+/// Never auto-picks a `data/` or `cache/` folder beside the executable, since
+/// dropping `victory.exe` into a title directory that already has a `data/`
+/// asset folder would silently divert saves and settings away from the user's
+/// profile directory.
+fn default_dir(name: &str) -> Result<PathBuf> {
     Ok(default_home()?.join(name))
+}
+
+fn default_home_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    // An empty base would put user data in the current working directory.
+    let var = |key| var(key).filter(|value| !value.is_empty());
+    let base = var("LOCALAPPDATA")
+        .or_else(|| var("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
+    Ok(base.join("victory"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn env(v: &str) -> Option<&OsStr> {
-        Some(OsStr::new(v))
+    fn dir(vars: &[(&str, &str)]) -> Option<PathBuf> {
+        let var = |k: &str| {
+            vars.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        default_home_from(var).ok().map(|h| h.join("cache"))
     }
 
     #[test]
-    fn neither_asks_for_no_pipelines_folder() {
-        assert_eq!(pipelines_override(None, None), None);
-    }
-
-    #[test]
-    fn the_environment_names_the_pipelines_folder() {
+    fn the_default_directory_is_the_first_base_that_is_set() {
+        let all = [
+            ("HOME", "/home/u"),
+            ("XDG_CACHE_HOME", "/xdg"),
+            ("LOCALAPPDATA", "/local"),
+        ];
         assert_eq!(
-            pipelines_override(env(r"D:\pso"), None),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+            dir(&all).unwrap(),
+            Path::new("/local").join("victory").join("cache")
         );
-    }
-
-    #[test]
-    fn the_settings_file_names_the_pipelines_folder() {
         assert_eq!(
-            pipelines_override(None, Some(r"E:\victory\pipelines")),
-            Some((PathBuf::from(r"E:\victory\pipelines"), PipelinesFrom::Settings))
+            dir(&all[..2]).unwrap(),
+            Path::new("/xdg").join("victory").join("cache")
         );
-    }
-
-    #[test]
-    fn the_environment_wins_over_the_settings_file() {
         assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some(r"E:\victory\pipelines")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+            dir(&all[..1]).unwrap(),
+            Path::new("/home/u")
+                .join(".cache")
+                .join("victory")
+                .join("cache")
         );
+        assert_eq!(dir(&[]), None);
     }
 
     #[test]
-    fn an_empty_environment_value_is_as_unset() {
-        assert_eq!(pipelines_override(env(""), None), None);
+    fn an_empty_base_is_read_as_unset() {
+        // An empty value would otherwise make the directory relative to
+        // wherever the program was started.
         assert_eq!(
-            pipelines_override(env(""), Some(r"E:\victory\pipelines")),
-            Some((PathBuf::from(r"E:\victory\pipelines"), PipelinesFrom::Settings))
+            dir(&[
+                ("LOCALAPPDATA", ""),
+                ("XDG_CACHE_HOME", ""),
+                ("HOME", "/home/u")
+            ])
+            .unwrap(),
+            Path::new("/home/u")
+                .join(".cache")
+                .join("victory")
+                .join("cache")
         );
+        assert_eq!(dir(&[("XDG_CACHE_HOME", "")]), None);
+        assert_eq!(dir(&[("HOME", "")]), None);
     }
 
     #[test]
-    fn default_or_nothing_in_the_settings_file_is_as_unset() {
-        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
-            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
-        }
+    fn parses_victory_toml_paths() {
+        let parsed = parse_victory_toml(
+            "# comment\n\
+             game_dir = 'D:\\Games\\Title'\n\
+             data_dir = \"C:\\\\Users\\\\player\\\\victory\\\\data\"\n\
+             cache_dir = 'E:\\Cache'\n",
+        );
+        assert_eq!(parsed.game_dir.as_deref(), Some(Path::new(r"D:\Games\Title")));
         assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some("default")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+            parsed.data_dir.as_deref(),
+            Some(Path::new(r"C:\Users\player\victory\data"))
         );
+        assert_eq!(parsed.cache_dir.as_deref(), Some(Path::new(r"E:\Cache")));
     }
 
     #[test]
-    fn the_settings_file_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
-            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
-        );
-    }
-
-    /// cmd keeps the quotes of `set VICTORY_PIPELINE_CACHE_DIR="D:\my pso"` and
-    /// the space before `&&`; the variable is read as the file's value is.
-    #[test]
-    fn the_environment_value_is_trimmed_and_unquoted() {
-        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
-            assert_eq!(
-                pipelines_override(env(value), None),
-                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
-                "{value:?}"
-            );
-        }
-        // Quotes alone are as unset.
-        assert_eq!(pipelines_override(env("\"\""), None), None);
-    }
-
-    /// A plain, unquoted value passes through byte-identical.
-    #[test]
-    fn a_plain_environment_value_is_taken_as_it_is() {
-        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
-    }
-
-    /// cmd keeps the quotes of `set VICTORY_CACHE_DIR="D:\my pso"`; the value is
-    /// read as `pipelines_override` reads it, and quotes alone are as unset.
-    #[test]
-    fn an_environment_path_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            env_path_value(OsStr::new("\"D:\\my pso\"")),
-            Some(PathBuf::from(r"D:\my pso"))
-        );
-        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
-    }
-
-    /// A folder of this test's own under the system's temporary folder.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("victory-core-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn a_cache_folder_elsewhere_is_created_and_absolute() {
-        let root = scratch("made");
-        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
-        assert!(made.is_absolute());
-        assert!(made.is_dir());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cache_folder_that_cannot_be_made_is_refused() {
-        let root = scratch("refused");
-        std::fs::create_dir_all(&root).expect("the scratch folder");
-        let file = root.join("a-file");
-        std::fs::write(&file, b"").expect("the scratch file");
-        assert!(cache_dir_at(&file.join("pipelines")).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cache_folder_inside_the_source_tree_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
-        assert!(cache_dir_at(&inside).is_err());
-        assert!(!inside.exists());
+    fn default_data_dir_always_stays_under_default_home() {
+        let home = default_home().unwrap();
+        assert_eq!(default_dir("data").unwrap(), home.join("data"));
+        assert_eq!(default_dir("cache").unwrap(), home.join("cache"));
     }
 }

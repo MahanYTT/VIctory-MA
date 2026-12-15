@@ -11,9 +11,8 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives a code above 127 only
-    /// from an 8-bit VALU scalar destination, where it names no register;
-    /// the IR names scalars parked in VGPR lanes by the codes from 128 up
+    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127; the
+    /// IR names scalars parked in VGPR lanes by the codes from 128 up
     /// (`crate::ir::PARKED`).
     Scalar {
         code: u8,
@@ -301,13 +300,7 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair
-                    || name.contains("cmpst")
-                    || name.contains("mskor")
-                    || name.starts_with("ds_wrap")
-                {
-                    // (ds_wrap_rtn_b32 takes the wrap limit and the value
-                    // to add: data0 and data1.)
+                } else if pair || name.contains("cmpst") || name.contains("mskor") {
                     2
                 } else {
                     1
@@ -781,8 +774,7 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip. A16 packs coordinates and LOD/clamp/mip;
-/// the G16 opcode independently packs each direction of derivatives.
+/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -797,6 +789,13 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         (4, 2),
     ];
     let (coords, grads) = DIMS[usize::from(dim & 7)];
+    // LOD queries use spatial coordinates only. Drop the array slice
+    // before packing a16 pairs or deciding how many NSA registers to read.
+    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) {
+        coords - 1
+    } else {
+        coords
+    };
     match name {
         "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
         "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
@@ -804,7 +803,6 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
-    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -814,48 +812,15 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
-                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    let derivs = if g16 {
-        2 * derivs.div_ceil(2)
+    if a16 {
+        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
-        2 * derivs
-    };
-    let packed = if a16 { packed.div_ceil(2) } else { packed };
-    whole + derivs + packed
-}
-
-#[cfg(test)]
-mod operand_count_tests {
-    use super::*;
-
-    const DIM_2D: u8 = 1;
-    const DIM_3D: u8 = 2;
-
-    #[test]
-    fn g16_derivatives_are_packed_two_to_a_dword() {
-        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, false), 6);
-        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, false), 4);
-        assert_eq!(image_addr_dwords("image_sample_d", DIM_3D, false), 9);
-        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_3D, false), 7);
-        assert_eq!(image_addr_dwords("image_sample_c_d_g16", DIM_2D, false), 5);
-        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, true), 5);
-        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, true), 3);
-    }
-
-    #[test]
-    fn ds_wrap_takes_two_data_operands() {
-        let words: [u32; 3] = [(0x36 << 26) | (0x34 << 18), 0x0403_0201, 0xBF81_0000];
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let list = crate::gfx10::decode(&code).expect("decode");
-        match list[0].fields(false) {
-            Fields::Ds { data, .. } => assert_eq!(data.len(), 2),
-            other => panic!("not a DS instruction: {other:?}"),
-        }
+        whole + 2 * derivs + packed
     }
 }

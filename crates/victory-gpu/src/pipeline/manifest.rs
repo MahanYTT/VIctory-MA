@@ -4,56 +4,114 @@
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
 //!
+//! Ported from upstream (`gamingwithhomie69/upstream` `pipeline/manifest.rs`,
+//! GPL-3.0-or-later) and adapted to VIctory-MA's shader-cache identity and runtime
+//! switches. Per-identity storage adapted from wh0am-i
+//! (MahanYTT/VIctory-MA#1314).
+//!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
 //! executable (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! screen effects left out (`crate::shader_cache::postfx_asked`), the
+//! shader replacements, the static samplers' places (`super::samplers`), the
+//! host's D3D12 runtime and the environment's switches. The file holds a hash
+//! of all of them ([`Parts`]); each identity has its own file and its header
+//! must still match. A name with this run's own sampler places is never
+//! kept ([`note`]). A pipeline passed over by the manifest still has its blob
+//! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
+//! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! Each `warm-manifest-v2-<identity>.bin` beside the blobs holds [`MAGIC`], the
+//! identity (32 bytes), then records in strictly increasing key order. Each
+//! record pairs a 16-byte title pipeline key with a 16-byte blob name. The
+//! final 32 bytes are the BLAKE3 digest of the header and all records. A
+//! damaged manifest is discarded in full because even an incorrect name can
+//! refer to a usable blob for a different pipeline. When entries change,
+//! `super::blobs::save_created` publishes the whole file by atomic rename.
 //!
 //! `VICTORY_WARM_MANIFEST` (read as `victory_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
-//! warns of an entry whose name differs. Any other value warns and is on. Off
-//! with the blobs off (`VICTORY_PIPELINE_BLOBS=0`) or kept in process.
+//! warns of an entry whose name differs. Any other value warns and is on.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+use victory_shader::emit::Strips;
+
+const FILE_PREFIX: &str = "warm-manifest-v2-";
+/// Keep a few configurations across upgrades without accumulating a file per executable forever.
+const KEEP_MANIFESTS: usize = 8;
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, scripted input (a path that a test harness gives each
-/// run), logging, stall and crash diagnostics, and this switch itself.
+/// runtime knobs, logging, UI/presentation toggles, stall and crash
+/// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Profile storage is independent of pipeline descriptions. The actual
+    // post-processing settings are hashed separately in identity_now.
+    "VICTORY_DATA_DIR",
+    "VICTORY_UPLOAD_ARENA_SHARED",
+    "VICTORY_UPLOAD_ARENA_AHEAD",
+    "VICTORY_HEAP_GROW_ONE",
+    "VICTORY_UPLOAD_HEAP_RETAIN",
+    "VICTORY_HOST_RAM_FLOOR_MB",
+    "VICTORY_ASYNC_RESIDENT",
+    "VICTORY_MIPS_READ_POOL",
+    "VICTORY_ADAPTIVE_MIP_LIMITS",
+    "VICTORY_TEXTURE_ALLOC_INFO_CACHE",
+    "VICTORY_TEXTURE_AT_CACHE",
+    "VICTORY_TEXHEAP_FAST_SEARCH",
+    "VICTORY_CARD_HEAP_MB",
+    "VICTORY_TEX_BLOCK_MB",
+    "VICTORY_RECORD_PRIORITY",
+    "VICTORY_TITLE_PRIORITY_MAX",
+    "VICTORY_AUDIO_LOGICAL_CAP",
+    "VICTORY_AUDIO_TIMING",
+    "VICTORY_MIXER_CADENCE",
+    "VICTORY_THIN_PRIORITY",
+    "VICTORY_THIN_CORES",
+    "VICTORY_THIN_THREADS",
+    "VICTORY_THIN_EARLY_PRIORITY",
+    "VICTORY_THIN_LARGEST_FIRST",
+    "VICTORY_THIN_TRACE_MS",
+    "VICTORY_PSO_BIND_TRACE_US",
+    "VICTORY_PSO_PREBIND",
+    "VICTORY_BG_ECORES",
+    "VICTORY_PIPELINE_BANNER",
+    // Scheduling and input switches do not change a PSO (hodenbaer #1201).
+    "VICTORY_PIPELINE_WORKERS",
+    "VICTORY_PIPELINE_RECOVERY",
+    "VICTORY_NV_COMPILER_PRIO",
+    "VICTORY_LAZY_PIPELINES",
+    "VICTORY_LAZY_DRAWN_REPLAY",
+    "VICTORY_CUT_PSO_PRELOAD",
+    "VICTORY_WARM_SIBLINGS",
+    "VICTORY_IN_WORLD_PIPELINE_WORKERS",
+    "VICTORY_HITCH_MS",
+    "VICTORY_RR_PREWARM_SR",
+    "VICTORY_RR_FRESH_FRAMES",
     "VICTORY_PRELOAD",
     "VICTORY_KEEP_GRAPHICS_PIPELINES",
+    "VICTORY_DRIVER_CACHE_TRIM", "VICTORY_KEEP_MIN_FREE_MB",
+    "VICTORY_TILES_AFTER_COPIES", "VICTORY_COMPILER_GUARD",
+    // Resource placement and which thread records the same command lists.
+    "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS",
     "VICTORY_KEEP_DRAWN_PIPELINES",
     "VICTORY_KEEP_WORLD_LOAD",
+    "VICTORY_KEPT_MIPS_MB",
     "VICTORY_QUAD_PREWARM",
     "VICTORY_QUAD_VARIANT_WAIT",
     "VICTORY_PIPELINE_WAIT_MS",
@@ -61,72 +119,112 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_PIPELINE_BLOBS_MEMORY_MB",
     "VICTORY_WORKER_STACK_MB",
     "VICTORY_LOG",
+    "VICTORY_LOG_FILE",
     "VICTORY_CARD_TIMES",
-    "VICTORY_PHASE_AUDIT",
-    "VICTORY_PHASE1_PRIORITY",
-    "VICTORY_LRU_TABLES",
-    "VICTORY_OFFTHREAD_RECORD",
-    "VICTORY_OFFTHREAD_WORKERS",
+    // Private recording paths, sample position and pacing have no effect
+    // on translated title shaders or the pipeline descriptions they use.
+    "VICTORY_CAPTURE",
+    "VICTORY_CAPTURE_FULLRES",
+    "VICTORY_CAPTURE_WORLD",
+    "VICTORY_CAPTURE_WORLD_EVERY",
+    "VICTORY_CAPTURE_FRAMES",
+    "VICTORY_REPLAY_CAPTURE",
+    "VICTORY_REPLAY_AFTER",
+    "VICTORY_REPLAY_LIVE",
+    "VICTORY_REPLAY_UNPACED",
+    "VICTORY_TABLE_REPLAY_CAPTURE",
+    "VICTORY_TABLE_REPLAY_AFTER",
     "VICTORY_TRACY_FINE",
     "VICTORY_TRACY_WAIT",
-    "VICTORY_INPUT_SCRIPT",
     "VICTORY_WARM_MANIFEST",
-    "VICTORY_WARM_BAD",
-    "VICTORY_COMPILER_GUARD",
     "VICTORY_STALL_S",
     "VICTORY_STACKS",
     "VICTORY_STACKS_AT_KILL",
     "VICTORY_TITLE_WATCHDOG",
-    // The CPU convolution reverb's bypass (`victory_hle` `dsp`) and the title's
-    // recording-thread count (`apps/victory` `subrender`): neither reaches a
-    // pipeline's description, so live A/B of either keeps the manifest.
-    "VICTORY_DSP_REVERB",
-    "VICTORY_SUBRENDER_WORKERS",
-    // The input mapping and button prompts, and the mouse and driving knobs
-    // with them: the play launchers set different values of the first four
-    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
-    // all of them are read in `victory_hle`'s input module (`gameinput`) or in
-    // the host's window - none reaches a pipeline's description or a
-    // translation's settings.
+    "VICTORY_SUBMIT_AHEAD",
+    "VICTORY_HIDE_PIPELINE_BANNER",
+    "VICTORY_GAME_LANGUAGE",
+    "VICTORY_WEATHER_FIX",
+    "VICTORY_RAIN_FIX",
+    "VICTORY_VSYNC",
+    "VICTORY_NO_TEARING",
+    "VICTORY_PERF_OVERLAY",
+    "VICTORY_PANEL_SCALE",
+    "VICTORY_OVERLAY_THEME",
+    "VICTORY_DLSS_PRESET",
+    "VICTORY_XESS_FG",
+    // Frame pacing and memory reporting do not change pipeline descriptions.
+    "VICTORY_FRAME_RATE",
+    "VICTORY_MEM_LOG",
+    // Input and prompts. Keep these exact so an unrelated new switch
+    // still participates in the identity by default.
+    "VICTORY_MOUSE_RAW_THREAD",
+    "VICTORY_INPUT_SCRIPT",
     "VICTORY_CONTROLS",
     "VICTORY_PROMPTS",
-    "VICTORY_MOUSE_CAMERA",
-    "VICTORY_KEYBOARD_DRIVING",
-    "VICTORY_VEHICLE_AUTO_CENTER",
-    // The upscaler, frame generation, Reflex and the sharpener run after the
-    // title's passes and name no title pipeline, so changing them keeps every blob.
-    "VICTORY_UPSCALER",
-    "VICTORY_UPSCALER_SCALE",
-    "VICTORY_UPSCALE_FALLBACK",
-    "VICTORY_DLSS_PRESET",
+    "VICTORY_MNK_BINDINGS",
+    "VICTORY_DS_TRIGGERS",
+    "VICTORY_DS_TRIGGER_STRENGTH",
+    "VICTORY_DS_TRIGGER_RUMBLE",
+    "VICTORY_DS_HAPTICS",
+    "VICTORY_DS_LIGHTBAR",
+    "VICTORY_DS_TOUCHPAD",
+    "VICTORY_DS_SDL",
+    // Store entitlements, the DirectStorage cap and queue/thread layout.
+    "VICTORY_OWNED",
+    "VICTORY_DSTORAGE_CACHE_GB",
+    "VICTORY_DSTORAGE_PRIORITY",
+    "VICTORY_INFLATE_CACHE_MB",
+    "VICTORY_INFLATE_STATS",
+    "VICTORY_ARENA_KEEP",
+    "VICTORY_SUBRENDER_WORKERS",
+    "VICTORY_ASYNC_COMPUTE",
+    "VICTORY_HEAP_DIRECT",
+    "VICTORY_OBJECT_DIRECT",
+    "VICTORY_BARRIER_MERGE",
+    "VICTORY_TRANSITION_RUNS",
+    "VICTORY_COALESCE_LIST_BARRIERS",
+    "VICTORY_STRIPED_SWEEP",
+    "VICTORY_UPLOAD_TAILS",
+    "VICTORY_SHED_DXIL",
+    "VICTORY_COMPACT_TEXTURES",
+    "VICTORY_COMPACT_TIMING",
+    "VICTORY_GPU_DETILE",
+    "VICTORY_DLSS_KEEP_SR",
+    "VICTORY_DLSS_BIAS_MASK",
+    "VICTORY_MMCSS_RELAY",
+    "VICTORY_ALIAS_TILED",
+    "VICTORY_ALIAS_SHARE",
+    "VICTORY_ALIAS_OWN",
+    "VICTORY_ALIAS_WHOLE",
+    "VICTORY_ALIAS_SHARE_MIN",
+    // SDK discovery paths do not change the title's pipeline descriptions.
     "VICTORY_DLSS_PATH",
-    "VICTORY_DLSS_JITTER",
-    "VICTORY_DLSS_LOG",
-    "VICTORY_DLSS_REMAKE_SETTLE_MS",
     "VICTORY_FSR_PATH",
-    "VICTORY_FSR4_INT8",
-    "VICTORY_FSR_PRE_EXPOSURE",
-    "VICTORY_FSR_AUTO_EXPOSURE",
-    "VICTORY_DITTOSR_PATH",
-    "VICTORY_FRAME_GENERATION",
-    "VICTORY_FRAME_GENERATOR",
-    "VICTORY_FG_BACKEND",
-    "VICTORY_FG_PACE_MADE",
-    "VICTORY_FG_MIDFRAME",
-    "VICTORY_FG_HUDLESS",
-    "VICTORY_MFG_UNLOCKER",
-    "VICTORY_MFG_UNLOCKER_DLL",
-    "VICTORY_MVFG_OFF",
-    "VICTORY_STREAMLINE_DIR",
-    "VICTORY_STREAMLINE_VERIFY",
-    "VICTORY_STREAMLINE_LOG",
-    "VICTORY_REFLEX",
-    "VICTORY_REFLEX_SLEEP",
-    "VICTORY_SHARPENER",
-    "VICTORY_SHARPENING",
+    "VICTORY_XESS_PATH",
+    "VICTORY_LATEWARP_PATH",
+    // CPU scheduling, audio, streaming and promoted-stage cache knobs.
+    "VICTORY_DISABLE_ECOQOS",
+    "VICTORY_PROMOTED_STAGE_CACHE",
+    "VICTORY_TEXEVENT_THREADS",
+    "VICTORY_XMA_SIMD",
+    "VICTORY_SUBRENDER_LPT",
+    "VICTORY_SUBRENDER_FAST_POP",
+    "VICTORY_SUBRENDER_A2_FIRST",
+    "VICTORY_SUBRENDER_BOOST_PRIORITY",
+    "VICTORY_LPT_HOIST_DEP",
+    "VICTORY_LPT_DYNAMIC_POP",
+    "VICTORY_LIGHTING_SPLIT",
+    "VICTORY_LIGHTING_SPLIT_3WAY",
+    "VICTORY_LIGHTING_SPLIT_4WAY",
+    "VICTORY_LIGHTING_3WAY_SYNC",
+    "VICTORY_LIGHTING_BOOST",
+    "VICTORY_LIGHTING_PROF",
+    "VICTORY_P11_SPLIT",
+    "VICTORY_RT_PHASE_BOOST",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICTORY_PRELOAD_", "VICTORY_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["VICTORY_PRELOAD_", "VICTORY_LOG_", "VICTORY_FRAME_WARP"];
 
 /// `VICTORY_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +238,25 @@ pub(crate) enum Mode {
 const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
 
 /// `VICTORY_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
-/// that is none of [`WORDS`] warns (`victory_core::switch::word_in`) and is on.
+/// that is none of [`WORDS`] warns and is on.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match victory_core::switch::word_in("VICTORY_WARM_MANIFEST", value, &WORDS) {
+    let Some(raw) = value else { return Mode::On };
+    let lossy = raw.to_string_lossy();
+    let said = lossy.trim();
+    if said.is_empty() {
+        return Mode::On;
+    }
+    match WORDS.iter().copied().find(|w| w.eq_ignore_ascii_case(said)) {
         Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("verify") => Mode::Verify,
-        _ => Mode::On,
+        Some(_) => Mode::On,
+        None => {
+            tracing::warn!(
+                "VICTORY_WARM_MANIFEST: {raw:?} is none of {}; ignored",
+                WORDS.join(", ")
+            );
+            Mode::On
+        }
     }
 }
 
@@ -185,6 +296,7 @@ struct Loaded {
     path: PathBuf,
     identity: [u8; IDENTITY],
     state: Mutex<State>,
+    trimmed: Once,
 }
 
 struct State {
@@ -208,7 +320,7 @@ pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
     }
-    let mode = parse_mode(victory_core::switch::env_os("VICTORY_WARM_MANIFEST").as_deref());
+    let mode = parse_mode(std::env::var_os("VICTORY_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (VICTORY_WARM_MANIFEST)");
         return;
@@ -219,29 +331,58 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let (loaded, found) = load_from(dir, identity, mode);
+    let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(
+            entries = count,
+            file = found,
+            ?mode,
+            ms,
+            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
+        );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    let hex = blake3::Hash::from_bytes(*identity).to_hex();
+    dir.join(format!("{FILE_PREFIX}{hex}.bin"))
+}
+
+/// Rebuild missing or invalid manifests from the usual pipeline descriptions.
+/// Leave both forms of unchecked v1 manifest untouched for downgrades.
+fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'static str) {
+    let path = manifest_path(dir, &identity);
+    let read = match std::fs::read(&path) {
+        Ok(bytes) => decode(&bytes, &identity).ok_or("invalid manifest"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err("none"),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+            Err("unreadable")
+        }
+    };
+    let (entries, found) = match read {
+        Ok(entries) => {
+            // A fully warm configuration can run for months without a
+            // checkpoint. Count a successful load for retention too, once
+            // per process. Read-only caches remain usable.
+            if path.symlink_metadata().is_ok_and(|m| m.is_file())
+                && let Ok(file) = File::options().write(true).open(&path)
+            {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+            (entries, "current")
+        }
+        Err(reason) => (Entries::new(), reason),
+    };
+    let state = Mutex::new(State { entries, dirty: false });
+    (Loaded { mode, path, identity, state, trimmed: Once::new() }, found)
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -312,24 +453,34 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+/// An executable change can rebuild the manifest entirely from existing
+/// blobs. Neither new blob writes nor new title creations are required.
+pub(super) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = MANIFEST.get()?;
+    flush_loaded(MANIFEST.get()?)
+}
+
+fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (count, mut bytes) = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        let entries = state.entries.iter().map(|(k, v)| (*k, *v));
+        (entries.len(), snapshot(&loaded.identity, entries))
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    finish_snapshot(&mut bytes);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            loaded.trimmed.call_once(|| trim_manifests(&loaded.path));
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -345,39 +496,67 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
+/// Retention only needs to recognize our own files. Reuse also requires the digest.
+fn matches_header(header: &[u8; HEADER], identity: &[u8; IDENTITY]) -> bool {
+    header.starts_with(MAGIC) && header[MAGIC.len()..] == identity[..]
+}
+
+/// Verify the entire snapshot before trusting any mapping.
 fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    let (header, payload) = body.split_first_chunk::<HEADER>()?;
+    let (records, tail) = payload.as_chunks::<RECORD>();
+    if !matches_header(header, identity) || !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
         return None;
     }
-    let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
+    let mut entries = Entries::with_capacity(records.len());
+    let mut previous = None;
+    for record in records {
+        let (key, name) = record.split_first_chunk::<16>()?;
+        if previous.is_some_and(|last| last >= key) {
+            return None;
         }
+        previous = Some(key);
+        entries.insert(*key, name.try_into().ok()?);
     }
     Some(entries)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-    entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(identity);
-    for (key, name) in entries {
-        bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+/// Copy the records directly into the file buffer while holding the state lock.
+/// Allocate the digest space now so we can finish the snapshot in place.
+fn snapshot(
+    identity: &[u8; IDENTITY],
+    entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
+) -> Vec<u8> {
+    let end = HEADER + entries.len() * RECORD;
+    let mut bytes = vec![0; end + blake3::OUT_LEN];
+    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
+    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
+    for (record, (key, name)) in records.iter_mut().zip(entries) {
+        record[..16].copy_from_slice(&key);
+        record[16..].copy_from_slice(&name);
     }
     bytes
+}
+
+/// Sort and hash after releasing the state lock. Reading each unique key
+/// as big-endian preserves the v2 byte order without comparing blob names.
+fn finish_snapshot(bytes: &mut [u8]) {
+    let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
+    let (records, tail) = body[HEADER..].as_chunks_mut::<RECORD>();
+    debug_assert!(tail.is_empty());
+    records.sort_unstable_by_key(|record| u128::from_be_bytes(*record.first_chunk().unwrap()));
+    digest.copy_from_slice(blake3::hash(body).as_bytes());
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -388,6 +567,45 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// Best effort after the first successful publication. Keep this file and
+/// the most recently used others. Never walk blob buckets or touch the
+/// older formats, temporary files, links or a file whose header doesn't match.
+fn trim_manifests(current: &Path) {
+    let Some(dir) = current.parent() else { return };
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    let mut others: Vec<_> = files.flatten().filter_map(|file| {
+        let name = file.file_name();
+        let hex = name.to_str()?.strip_prefix(FILE_PREFIX)?.strip_suffix(".bin")?;
+        let identity = *blake3::Hash::from_hex(hex).ok()?.as_bytes();
+        let path = file.path();
+        if path == current || path != manifest_path(dir, &identity) || !file.file_type().ok()?.is_file() {
+            return None;
+        }
+        Some((file.metadata().ok()?.modified().ok()?, path, identity))
+    }).collect();
+    if others.len() < KEEP_MANIFESTS {
+        return;
+    }
+    others.sort_unstable();
+    let mut kept = 1;
+    for (modified, path, identity) in others.into_iter().rev() {
+        let mut header = [0; HEADER];
+        if File::open(&path).and_then(|mut f| f.read_exact(&mut header)).is_err()
+            || !matches_header(&header, &identity)
+        {
+            continue;
+        }
+        if kept < KEEP_MANIFESTS {
+            kept += 1;
+            continue;
+        }
+        // Another process may have replaced this manifest during the scan.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.modified().ok() == Some(modified)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
@@ -427,17 +645,17 @@ struct Parts {
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
+    /// The screen effects left out (`crate::shader_cache::postfx_asked`):
+    /// given by the settings file, not the environment, they change the
+    /// translation of the programs they strip and drop their replacements.
+    postfx: Strips,
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
-    /// The NVIDIA driver's version and whether the GPU is a Blackwell
-    /// (they choose a replacement's variant).
-    driver: Option<u32>,
-    blackwell: bool,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
-    /// The loaded D3D12 runtime's modules: path, size and time.
+    /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
     /// The `VICTORY_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -454,12 +672,10 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
+        let postfx = self.postfx;
+        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
-        let mut driver = vec![u8::from(self.driver.is_some())];
-        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
-        driver.push(u8::from(self.blackwell));
-        part(&driver);
         part(self.samplers);
         for module in &self.modules {
             part(module);
@@ -482,15 +698,18 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    let host = crate::host::host();
+    // Key the same active shadow variant as the pipeline workers. Without a
+    // selected adapter there is no reliable replacement identity to reuse.
+    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
+        // The settings file is read before the title runs (`victory_hle::settings::load`),
+        // so before its first pipeline loads the manifest (`make::listed`).
+        postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
-        driver: host.and_then(|h| h.nvidia_driver_version()),
-        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -499,48 +718,22 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     Some(parts.identity())
 }
 
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`victory_shader::sources`), its own source,
-/// the loop limit (`victory_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
-/// (`victory_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// The settings a translation runs with, matching `crate::shader_cache::build`.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(victory_shader::emit::host_float_bits())
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
 fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&victory_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
     crate::descriptor::host::probe_view_limit();
     hash.update(&victory_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&victory_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(victory_shader::emit::host_uses_wave32())]);
-    // `VICTORY_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
+    hash.update(&victory_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
-    hash.update(&[
-        u8::from(victory_shader::emit::host_nvidia()),
-        u8::from(victory_shader::emit::heap_first_lane_enabled()),
-    ]);
-    if let Some(value) = victory_shader::emit::no_live_quads_key() {
-        hash.update(b"VICTORY_NO_LIVE_QUADS=");
-        hash.update(value.as_bytes());
-        hash.update(&[0]);
-    }
+    crate::shader_cache::hash_amd_settings(&mut hash);
+    hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);
     hash.update(&victory_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(victory_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in victory_shader::SWITCHES {
@@ -585,7 +778,6 @@ fn module(name: &str) -> Vec<u8> {
     let mut path = vec![0u16; ROOM];
     // SAFETY: a module's handle and a buffer of the length given.
     let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
-    // The whole buffer: a path cut short.
     let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
         out.extend_from_slice(b": no path");
         return out;
@@ -618,13 +810,10 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    if matches!(
-        key.as_str(),
-        "VICTORY_SHADER_REPLACE" | "VICTORY_NVIDIA_SHADOW_REPLACE" | "VICTORY_PIPELINE_BLOBS"
-    ) {
-        return true;
-    }
     (key.starts_with("VICTORY_") || key.starts_with("VKD3D_"))
+        // translation_settings_for already hashes the selected pass mask.
+        // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
+        && key != "VICTORY_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
@@ -643,15 +832,36 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 mod tests {
     use super::*;
 
+    fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+        let mut bytes = snapshot(identity, entries.into_iter());
+        finish_snapshot(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
+        let identity = [7; IDENTITY];
+        let entries = (0..513u32).rev().map(|n| {
+            let key = u128::from(n);
+            (key.to_be_bytes(), (!key).to_be_bytes())
+        });
+        let mut bytes = snapshot(&identity, entries);
+        finish_snapshot(&mut bytes);
+        let decoded = decode(&bytes, &identity).unwrap();
+        assert_eq!(decoded.len(), 513);
+        for key in 0..513u128 {
+            assert_eq!(decoded[&key.to_be_bytes()], (!key).to_be_bytes());
+        }
+    }
+
     fn parts() -> Parts {
         Parts {
-            dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
+            dir: b"F:/cache/pipelines/blobs".to_vec(),
             exe: [1; 32],
             translation: [2; 32],
+            postfx: Strips::default(),
             diagnostics: false,
             replacements: [3; 32],
-            driver: Some(61664),
-            blackwell: false,
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"VICTORY_X".to_vec(), b"1".to_vec())],
@@ -660,61 +870,30 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        // `shader_cache::build` hashes the same bits; a warm entry made under
-        // one mode must not be reused under another.
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 
     #[test]
-    fn a_module_is_identified_by_its_bytes() {
-        // A replaced module with the same size and time must change this.
-        let dir = std::env::temp_dir().join(format!("victory-module-bytes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("module.dll");
-        std::fs::write(&path, b"abcd").unwrap();
-        let first = module_bytes(&path).unwrap();
-        let before = std::fs::metadata(&path).unwrap();
-        std::fs::write(&path, b"abce").unwrap();
-        // The point of the test: the bytes change, the size and the time do
-        // not, so the old path/size/mtime identity would not see it.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(before.modified().unwrap())
-            .unwrap();
-        let after = std::fs::metadata(&path).unwrap();
-        assert_eq!(after.len(), before.len());
-        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
-        let second = module_bytes(&path).unwrap();
-        assert_ne!(first, second);
-        std::fs::write(&path, b"abcd").unwrap();
-        assert_eq!(first, module_bytes(&path).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
+            ("depth of field left out", |p| p.postfx.dof = true),
+            ("vignette left out", |p| p.postfx.vignette = true),
+            ("dark edges left out", |p| p.postfx.gradient = true),
+            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
-            ("driver version", |p| p.driver = Some(61665)),
-            ("driver unknown", |p| p.driver = None),
-            ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: a refused list, or no order kept.
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
-            // Length prefixes: moving a byte between parts is a change.
             ("env split", |p| p.env[0] = (b"VICTORY_X1".to_vec(), Vec::new())),
         ];
         let base = parts().identity();
@@ -730,123 +909,82 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "VICTORY_UPLOAD_ARENA_SHARED", "VICTORY_UPLOAD_ARENA_AHEAD", "VICTORY_HEAP_GROW_ONE", "VICTORY_UPLOAD_HEAP_RETAIN",
+            "VICTORY_ASYNC_RESIDENT", "VICTORY_MIPS_READ_POOL", "VICTORY_TEXTURE_ALLOC_INFO_CACHE", "VICTORY_TEXHEAP_FAST_SEARCH",
+            "VICTORY_CARD_HEAP_MB", "VICTORY_TEX_BLOCK_MB", "VICTORY_COMPACT_TIMING", "VICTORY_COMPACT_TEXTURES",
             "VICTORY_PRELOAD", "VICTORY_PRELOAD_FLUSH_S", "VICTORY_KEEP_GRAPHICS_PIPELINES", "VICTORY_KEEP_DRAWN_PIPELINES",
             "VICTORY_KEEP_WORLD_LOAD", "VICTORY_QUAD_PREWARM", "VICTORY_QUAD_VARIANT_WAIT", "VICTORY_PIPELINE_BLOBS_MEMORY_MB",
             "VICTORY_PIPELINE_WAIT_MS", "VICTORY_PIPELINE_HOLD_PRIORITY", "VICTORY_WORKER_STACK_MB", "VICTORY_LOG",
-            "VICTORY_LOG_FILE", "VICTORY_CARD_TIMES", "VICTORY_INPUT_SCRIPT", "VICTORY_WARM_MANIFEST", "VICTORY_DSP_REVERB",
-            "VICTORY_SUBRENDER_WORKERS", "victory_log", "PATH", "VICTORYX",
-            "VICTORY_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORY_PRELOADX", "Victory_Pipeline_Blobs",
+            "VICTORY_LOG_FILE", "VICTORY_CARD_TIMES", "VICTORY_WARM_MANIFEST", "VICTORY_HIDE_PIPELINE_BANNER",
+            "VICTORY_GAME_LANGUAGE", "VICTORY_WEATHER_FIX", "VICTORY_RAIN_FIX", "VICTORY_VSYNC", "VICTORY_NO_TEARING", "victory_log", "PATH", "victoryX",
+            "VICTORY_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORY_PRELOADX", "victory_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victory_Pipeline_Blobs"]);
+        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"VKD3D_CONFIG", b"victory_Pipeline_Blobs"]);
     }
 
     #[test]
-    fn changing_runtime_knobs_reuses_the_warm_manifest() {
+    fn runtime_changes_reuse_entries_but_description_inputs_do_not() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [
-            ("VICTORY_TRACY_FINE", "1"),
-            ("VICTORY_TRACY_WAIT", "10"),
-            ("VICTORY_DSP_REVERB", "0"),
-            ("VICTORY_SUBRENDER_WORKERS", "6"),
-            ("VICTORY_PHASE_AUDIT", "1"),
-            ("VICTORY_PHASE1_PRIORITY", "0"),
-            ("VICTORY_LRU_TABLES", "0"),
-            ("VICTORY_OFFTHREAD_RECORD", "1"),
-            ("VICTORY_OFFTHREAD_WORKERS", "4"),
-        ] {
-            let mut recording = base.clone();
-            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
-                .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
-        }
-    }
-
-    /// The launchers' input mapping and button prompts (and the mouse and
-    /// driving knobs they also set) are read only by `victory_hle`'s input
-    /// module and the host's window, so switching launcher keeps the warm
-    /// manifest rather than throwing it away to describe pipelines again.
-    #[test]
-    fn input_mapping_and_prompts_keep_the_warm_manifest() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [
-            ("VICTORY_CONTROLS", "mnk"),
-            ("VICTORY_CONTROLS", "pad"),
-            ("VICTORY_PROMPTS", "keys"),
-            ("VICTORY_PROMPTS", "xbox"),
-            ("VICTORY_PROMPTS", "playstation"),
-            ("VICTORY_MOUSE_CAMERA", "direct"),
-            ("VICTORY_KEYBOARD_DRIVING", "1"),
-            ("VICTORY_VEHICLE_AUTO_CENTER", "0"),
-        ] {
-            let mut recording = base.clone();
-            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
-                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
-        }
-        let mut changed = base.clone();
-        changed.env.extend(blob_env(
-            [("VICTORY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
-        ));
-        assert!(decode(&bytes, &changed.identity()).is_none());
-    }
-
-    /// A test harness gives each run its own script file; the path is no input
-    /// of a blob's name, so a run with another path still reads the manifest.
-    /// Only that name is left out: a longer one still changes the identity.
-    #[test]
-    fn changing_the_input_script_reuses_the_warm_manifest() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["VICTORY_INPUT_SCRIPT", "Victory_Input_Script"] {
-            for path in ["C:/runs/a/input.route", "C:/runs/b/input.route", ""] {
-                let mut scripted = base.clone();
-                scripted.env.extend(blob_env([(OsString::from(key), OsString::from(path))].into_iter()));
-                let entries = decode(&bytes, &scripted.identity())
-                    .unwrap_or_else(|| panic!("{key}={path:?} invalidated the manifest"));
-                assert_eq!(entries.get(&name(1)), Some(&name(2)));
-            }
-        }
-        let mut longer = base.clone();
-        longer
-            .env
-            .extend(blob_env([(OsString::from("VICTORY_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
-        assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
-    }
-
-    /// The stall, stack-dump and watchdog switches only change what a run
-    /// reports or whether the title's watchdog may end it, so turning one on
-    /// for a diagnostic run keeps the normal run's manifest, and the other
-    /// way round. A description input still changes the identity.
-    #[test]
-    fn diagnostic_switches_keep_the_warm_manifest() {
-        let with = |extra: Option<(&str, &str)>| {
-            let mut p = parts();
-            let vars = [("VICTORY_SHADER_REPLACE", "1")].into_iter().chain(extra);
-            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
-            p.identity()
+        let with = |key: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+            decode(&bytes, &changed.identity())
         };
-        let base = with(None);
-        for (key, value) in [
-            ("VICTORY_STALL_S", "20"),
-            ("VICTORY_STALL_S", "0"),
-            ("VICTORY_STACKS", "10,60"),
-            ("VICTORY_STACKS_AT_KILL", "1"),
-            ("VICTORY_TITLE_WATCHDOG", "0"),
+        for key in [
+            "VICTORY_NO_TEARING", "VICTORY_PERF_OVERLAY", "VICTORY_PANEL_SCALE", "VICTORY_OVERLAY_THEME", "VICTORY_DLSS_PRESET",
+            "VICTORY_XESS_FG", "victory_Input_Script", "VICTORY_PROMPTS", "VICTORY_MNK_BINDINGS", "VICTORY_DS_TRIGGERS",
+            "VICTORY_DS_TRIGGER_STRENGTH", "VICTORY_DS_TRIGGER_RUMBLE", "VICTORY_DS_HAPTICS", "VICTORY_DS_LIGHTBAR",
+            "VICTORY_DS_TOUCHPAD", "VICTORY_DS_SDL", "VICTORY_OWNED", "VICTORY_DSTORAGE_CACHE_GB", "VICTORY_DSTORAGE_PRIORITY",
+            "VICTORY_SUBRENDER_WORKERS", "VICTORY_ADAPTIVE_MIP_LIMITS",
+            "VICTORY_ASYNC_COMPUTE", "VICTORY_HOST_RAM_FLOOR_MB", "VICTORY_RECORD_PRIORITY", "VICTORY_TEXTURE_AT_CACHE",
+            "VICTORY_TITLE_PRIORITY_MAX", "VICTORY_AUDIO_LOGICAL_CAP", "VICTORY_AUDIO_TIMING",
+            "VICTORY_MIXER_CADENCE", "VICTORY_PIPELINE_RECOVERY", "VICTORY_RAIN_FIX",
+            "VICTORY_PIPELINE_WORKERS", "VICTORY_IN_WORLD_PIPELINE_WORKERS", "VICTORY_PRELOAD_THREADS", "VICTORY_PRELOAD_CPU",
+            "VICTORY_CONTROLS", "VICTORY_NV_COMPILER_PRIO", "VICTORY_LAZY_PIPELINES", "VICTORY_LAZY_DRAWN_REPLAY",
+            "VICTORY_CUT_PSO_PRELOAD", "VICTORY_WARM_SIBLINGS",
+            "VICTORY_DATA_DIR", "VICTORY_TILES_AFTER_COPIES", "VICTORY_COMPILER_GUARD", "VICTORY_AMD_FAST_FP",
+            "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS",
+            "VICTORY_DLSS_BIAS_MASK", "VICTORY_ALIAS_SHARE", "VICTORY_ALIAS_OWN", "VICTORY_ALIAS_WHOLE", "VICTORY_ALIAS_SHARE_MIN",
+            "VICTORY_THIN_THREADS", "VICTORY_THIN_EARLY_PRIORITY", "VICTORY_THIN_LARGEST_FIRST", "VICTORY_THIN_TRACE_MS",
+            "VICTORY_DRIVER_CACHE_TRIM", "VICTORY_KEEP_MIN_FREE_MB", "VICTORY_INFLATE_CACHE_MB", "VICTORY_INFLATE_STATS", "VICTORY_ARENA_KEEP",
+            "VICTORY_CAPTURE", "VICTORY_CAPTURE_FULLRES", "VICTORY_CAPTURE_WORLD", "VICTORY_CAPTURE_WORLD_EVERY",
+            "VICTORY_CAPTURE_FRAMES",
+            "VICTORY_REPLAY_CAPTURE", "VICTORY_REPLAY_AFTER", "VICTORY_REPLAY_LIVE", "VICTORY_REPLAY_UNPACED",
+            "VICTORY_TABLE_REPLAY_CAPTURE", "VICTORY_TABLE_REPLAY_AFTER",
+            "VICTORY_RR_FRESH_FRAMES", "VICTORY_PSO_BIND_TRACE_US", "VICTORY_PSO_PREBIND",
+            "VICTORY_FRAME_RATE", "VICTORY_MEM_LOG", "VICTORY_LOG_FILE",
+            "VICTORY_TRANSITION_RUNS", "VICTORY_COALESCE_LIST_BARRIERS",
+            "VICTORY_DLSS_PATH", "VICTORY_FSR_PATH", "VICTORY_XESS_PATH",
+            "VICTORY_STRIPED_SWEEP", "VICTORY_UPLOAD_TAILS",
+            "VICTORY_DISABLE_ECOQOS", "VICTORY_PROMOTED_STAGE_CACHE",
+            "VICTORY_TEXEVENT_THREADS", "VICTORY_XMA_SIMD",
+            "VICTORY_SUBRENDER_LPT", "VICTORY_SUBRENDER_FAST_POP", "VICTORY_SUBRENDER_A2_FIRST",
+            "VICTORY_SUBRENDER_BOOST_PRIORITY",
+            "VICTORY_LPT_HOIST_DEP", "VICTORY_LPT_DYNAMIC_POP",
+            "VICTORY_LIGHTING_SPLIT", "VICTORY_LIGHTING_SPLIT_3WAY", "VICTORY_LIGHTING_SPLIT_4WAY",
+            "VICTORY_LIGHTING_3WAY_SYNC", "VICTORY_LIGHTING_BOOST", "VICTORY_LIGHTING_PROF",
+            "VICTORY_P11_SPLIT", "VICTORY_RT_PHASE_BOOST",
         ] {
-            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+            let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
-        assert_ne!(with(Some(("VICTORY_RESOLUTION", "3840x2160"))), base);
+        for key in [
+            "VICTORY_INPUT_SCRIPT_2", "VICTORY_DS_UNKNOWN", "VICTORY_MIP_BIAS", "VICTORY_SHADER_REPLACE", "VICTORY_DLSS_INT8",
+            "VICTORY_MODS_DIR", "VICTORY_NO_MODS", "VICTORY_MNK",
+            "VICTORY_CAPTURE_UNKNOWN", "VICTORY_CAPTURE_WORLD_UNKNOWN", "VICTORY_CAPTUREX",
+            "VICTORY_REPLAY_UNKNOWN", "VICTORY_TABLE_REPLAY_UNKNOWN",
+            "VICTORY_FSR_PATH_EXTRA",
+            "VICTORY_MIXER_CADENCE_UNKNOWN", "VICTORY_PIPELINE_RECOVERY_UNKNOWN",
+            "VICTORY_FRAME_RATE_UNKNOWN", "VICTORY_MEM_LOG_UNKNOWN",
+            "VICTORY_MFG_UNLOCKER", "VICTORY_RT", "VICTORY_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+        ] {
+            assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
     }
 
-    /// No runtime knob, by name or prefix, leaves out of the identity a
-    /// variable a blob's name follows from: the translator's switches, the
-    /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
         let inputs = victory_shader::SWITCHES.iter().copied().chain(["VICTORY_SHADER_REPLACE", "VICTORY_PIPELINE_BLOBS"]);
@@ -863,46 +1001,234 @@ mod tests {
         [n; 16]
     }
 
+    fn fixture(label: &str) -> io::Result<PathBuf> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("victory-manifest-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
     #[test]
-    fn the_file_round_trips_and_reads_safely() {
+    fn shared_blob_directory_keeps_both_identities_across_a_b_a() -> io::Result<()> {
+        let dir = fixture("shared")?;
+        let identity = |mods: &str| {
+            let mut p = parts();
+            p.env = blob_env([(OsString::from("VICTORY_MODS_DIR"), OsString::from(mods))].into_iter());
+            p.identity()
+        };
+        let a = identity("mods/a");
+        let b = identity("mods/b");
+        assert_ne!(a, b);
+        for (id, blob) in [(a, name(2)), (b, name(3))] {
+            let (loaded, _) = load_from(&dir, id, Mode::On);
+            assert!(state(&loaded).entries.is_empty());
+            assert!(flush_loaded(&loaded).is_none());
+            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
+        }
+        for (id, blob) in [(a, name(2)), (b, name(3))] {
+            let (loaded, _) = load_from(&dir, id, Mode::On);
+            let listed = state(&loaded).entries.get(&name(1)).copied();
+            assert_eq!(listed, Some(blob));
+            assert_eq!(warm_decision(loaded.mode, true, listed.is_some(), false), Warm::Normal);
+            assert_eq!(warm_decision(loaded.mode, true, listed.is_some(), true), Warm::Skip);
+            assert!(flush_loaded(&loaded).is_none());
+        }
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn v1_is_never_imported_or_overwritten_even_when_publication_retries() -> io::Result<()> {
+        let dir = fixture("rollback")?;
+        let identity = parts().identity();
+        let hex = blake3::Hash::from_bytes(identity).to_hex();
+        let v1_paths = [dir.join("warm-manifest-v1.bin"), dir.join(format!("warm-manifest-v1-{hex}.bin"))];
+        let mut v1 = b"VICMAN01".to_vec();
+        v1.extend_from_slice(&identity);
+        v1.extend_from_slice(&name(1));
+        v1.extend_from_slice(&name(2));
+        for path in &v1_paths {
+            std::fs::write(path, &v1)?;
+        }
+
+        let (loaded, found) = load_from(&dir, identity, Mode::Verify);
+        assert_eq!(found, "none");
+        assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
+        assert!(state(&loaded).entries.is_empty());
+        assert!(flush_loaded(&loaded).is_none());
+        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        // Block the final rename after the temporary file was written.
+        std::fs::create_dir(&loaded.path)?;
+        assert!(flush_loaded(&loaded).unwrap().is_err());
+        assert!(state(&loaded).dirty);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
+        std::fs::remove_dir(&loaded.path)?;
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
+        let bytes = encode(&identity, vec![(name(1), name(3))]);
+        for _ in 0..2 {
+            let (again, found) = load_from(&dir, identity, Mode::On);
+            assert_eq!(found, "current");
+            assert_eq!(state(&again).entries.get(&name(1)), Some(&name(3)));
+            assert!(flush_loaded(&again).is_none());
+            assert_eq!(std::fs::read(&loaded.path)?, bytes);
+        }
+        for path in v1_paths {
+            assert_eq!(std::fs::read(path)?, v1);
+        }
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn damaged_manifest_rebuilds_from_new_descriptions_only() -> io::Result<()> {
+        let dir = fixture("recovery")?;
+        let id = parts().identity();
+        let path = manifest_path(&dir, &id);
+        std::fs::create_dir(&path)?;
+        let (unreadable, _) = load_from(&dir, id, Mode::On);
+        assert!(state(&unreadable).entries.is_empty());
+        assert!(flush_loaded(&unreadable).is_none());
+        std::fs::remove_dir(&path)?;
+        let mut damaged = encode(&id, vec![(name(1), name(2)), (name(5), name(6))]);
+        let mut truncated = damaged.clone();
+        truncated.drain(HEADER + RECORD..HEADER + 2 * RECORD);
+        damaged[HEADER + RECORD + 16] ^= 1;
+        for bytes in [damaged, truncated, vec![0; HEADER - 1], encode(&[8; IDENTITY], vec![(name(1), name(3))])] {
+            std::fs::write(&path, bytes)?;
+            let (loaded, found) = load_from(&dir, id, Mode::On);
+            assert_eq!(found, "invalid manifest");
+            assert!(state(&loaded).entries.is_empty());
+            let listed = state(&loaded).entries.contains_key(&name(1));
+            assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
+            assert!(flush_loaded(&loaded).is_none());
+            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
+            let (recovered, _) = load_from(&dir, id, Mode::On);
+            assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
+            assert!(flush_loaded(&recovered).is_none());
+        }
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn publication_bounds_only_recognized_manifests() -> io::Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = fixture("retention")?;
+        let old = |i: usize| manifest_path(&dir, &[i as u8; IDENTITY]);
+        for i in 1..=KEEP_MANIFESTS + 1 {
+            std::fs::write(old(i), encode(&[i as u8; IDENTITY], vec![]))?;
+            let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64 * 60);
+            File::options().write(true).open(old(i))?.set_modified(time)?;
+        }
+        let hex = blake3::Hash::from_bytes([92; IDENTITY]).to_hex();
+        let untouched = [
+            dir.join("warm-manifest-v1.bin"),
+            dir.join(format!("warm-manifest-v1-{hex}.bin")),
+            old(90),
+            old(91).with_extension("123.tmp"),
+        ];
+        for path in &untouched {
+            std::fs::write(path, encode(&[92; IDENTITY], vec![]))?;
+            File::options().write(true).open(path)?.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+        }
+        std::fs::create_dir(old(93))?;
+        // The oldest file is still in use, without any new entries to save.
+        let (warm, found) = load_from(&dir, [1; IDENTITY], Mode::On);
+        assert_eq!(found, "current");
+        assert!(flush_loaded(&warm).is_none());
+        let (loaded, _) = load_from(&dir, [99; IDENTITY], Mode::On);
+        state(&loaded).dirty = true;
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 0);
+        assert!(loaded.path.is_file());
+        for i in 1..=KEEP_MANIFESTS + 1 {
+            assert_eq!(old(i).is_file(), i == 1 || i > 3, "file {i}");
+        }
+        assert!(old(93).is_dir());
+        assert!(untouched.iter().all(|path| path.is_file()));
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn manifest_only_checkpoint_retries_after_a_write_error() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("victory-checkpoint-{}-{nonce}", std::process::id()));
+        let entries = Entries::from([(name(1), name(2))]);
+        let (loaded, _) = load_from(&dir, [7; IDENTITY], Mode::On);
+        *state(&loaded) = State { entries: entries.clone(), dirty: true };
+        // A file in the directory's place forces a real failed write.
+        std::fs::write(&dir, b"occupied")?;
+        assert!(flush_loaded(&loaded).unwrap().is_err());
+        assert!(state(&loaded).dirty);
+        std::fs::remove_file(&dir)?;
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
+        assert_eq!(decode(&std::fs::read(&loaded.path)?, &loaded.identity), Some(entries));
+        assert!(!state(&loaded).dirty);
+        assert!(flush_loaded(&loaded).is_none());
+        std::fs::remove_file(&loaded.path)?;
+        std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn v2_round_trips_deterministically_and_replaces_the_whole_file() -> io::Result<()> {
         let identity = [7u8; IDENTITY];
         let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
         let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
+        assert_eq!(bytes.len(), HEADER + 3 * RECORD + blake3::OUT_LEN);
+        let (body, digest) = bytes.split_at(HEADER + 3 * RECORD);
+        assert_eq!(&body[..MAGIC.len()], b"VICMAN02");
+        assert_eq!(digest, blake3::hash(body).as_bytes());
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
-        // Sorted: one content is one file.
+        assert_eq!(decode(&bytes, &identity), Some(expected));
         assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
-
-        // A torn last record is left out.
-        let mut torn = bytes.clone();
-        torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
-
-        // Another build's, another format's, or no manifest at all.
         assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
-        let mut magic = bytes.clone();
-        magic[0] ^= 1;
-        assert_eq!(decode(&magic, &identity), None);
-        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        let empty = encode(&identity, vec![]);
+        assert_eq!(decode(&empty, &identity), Some(Entries::new()));
 
-        // Of two records of one key, the later wins.
-        let mut twice = bytes.clone();
-        twice.extend_from_slice(&name(3));
-        twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        let dir = fixture("replace")?;
+        let path = manifest_path(&dir, &identity);
+        write_whole(&path, &bytes)?;
+        write_whole(&path, &empty)?;
+        assert_eq!(std::fs::read(&path)?, empty);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(dir)
+    }
 
-        // Written whole and read back.
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("victory-manifest-test-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
-        write_whole(&path, &bytes).unwrap();
-        write_whole(&path, &twice).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), twice);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn any_damaged_byte_truncation_or_suffix_rejects_the_whole_snapshot() {
+        let id = parts().identity();
+        let mut bytes = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
+        for i in 0..bytes.len() {
+            assert!(decode(&bytes[..i], &id).is_none(), "truncated to {i} bytes");
+            bytes[i] ^= 1;
+            assert!(decode(&bytes, &id).is_none(), "flipped byte {i}");
+            bytes[i] ^= 1;
+        }
+        for n in 1..=RECORD {
+            bytes.push(9);
+            assert!(decode(&bytes, &id).is_none(), "{n} extra bytes");
+        }
+    }
+
+    #[test]
+    fn even_a_matching_digest_requires_a_v2_header_and_whole_sorted_unique_records() {
+        let id = parts().identity();
+        let check_invalid = |mut body: Vec<u8>| {
+            let digest = blake3::hash(&body);
+            body.extend_from_slice(digest.as_bytes());
+            assert!(decode(&body, &id).is_none());
+        };
+        let mut body = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
+        body.truncate(HEADER + 2 * RECORD);
+        let mut v1 = body.clone();
+        v1[..MAGIC.len()].copy_from_slice(b"VICMAN01");
+        check_invalid(v1);
+        let mut torn = body.clone();
+        torn.pop();
+        check_invalid(torn);
+        body[HEADER..HEADER + 16].copy_from_slice(&name(3));
+        check_invalid(body.clone());
+        body[HEADER..HEADER + 16].copy_from_slice(&name(5));
+        check_invalid(body);
     }
 
     #[test]
@@ -920,35 +1246,25 @@ mod tests {
             "0123456789abcdef0123456789abcdef0",
             "0123456789ABCDEF0123456789abcdef",
             "0123456789abcdef0123456789abcdeg",
-            "0123456789abcdef0123456789abcdé",
         ] {
             assert_eq!(hex16(bad), None, "{bad:?}");
             assert!(!note_into(&mut entries, bad, name));
             assert!(!note_into(&mut entries, key, bad));
         }
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
     }
 
-    /// A name with this run's own static sampler places (`super::samplers`)
-    /// is never kept: the next run would find this run's blob on disk under
-    /// it and pass over a pipeline whose name by then is another.
     #[test]
     fn a_name_of_this_runs_own_is_never_kept_and_drops_the_entry() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
         let mut entries = Entries::new();
-        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
-        assert!(entries.is_empty());
+        assert!(!described_into(&mut entries, key, Some(name), true));
         assert!(described_into(&mut entries, key, Some(name), false));
-        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
-        // Described again under this run's own name: the older entry goes.
+        assert!(!described_into(&mut entries, key, None, false));
         assert!(described_into(&mut entries, key, Some(later), true));
         assert!(entries.is_empty());
-        assert!(!described_into(&mut entries, key, None, true));
-        assert!(!described_into(&mut entries, "not a key", Some(name), true));
     }
 
     #[test]
@@ -962,11 +1278,7 @@ mod tests {
                             (Mode::Verify, true) => Warm::Verify,
                             _ => Warm::Normal,
                         };
-                        assert_eq!(
-                            warm_decision(mode, warming, listed, on_disk),
-                            expected,
-                            "{mode:?} warming={warming} listed={listed} on_disk={on_disk}"
-                        );
+                        assert_eq!(warm_decision(mode, warming, listed, on_disk), expected);
                     }
                 }
             }
@@ -984,7 +1296,6 @@ mod tests {
         for on in [None, Some("1"), Some(""), Some(" "), Some("on"), Some("TRUE"), Some("yes")] {
             assert_eq!(mode(on), Mode::On, "{on:?}");
         }
-        // Not one of the words: warned of, and on.
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }

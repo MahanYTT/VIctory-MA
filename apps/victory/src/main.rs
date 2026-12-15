@@ -1,71 +1,53 @@
-//! `victory`: the VIctory-MA command-line front end.
+//! `victory`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-mod advisor;
 mod agility;
 mod census;
 mod copyback;
-mod fgtools;
-mod header;
+mod first_person_fov;
 mod heap_events;
 mod hooks;
-mod host_name;
-mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
-#[cfg(windows)]
-mod nvprofile;
 mod pieces;
-mod recommend;
+mod rain;
 mod run;
 mod sdks;
 mod shader;
-mod startup_report;
 mod subrender;
 mod translate;
-mod ziplogs;
+mod weather;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
-/// translation workers and the recording threads from queueing on the
-/// system heap's locks. It replaces no `malloc`: only what goes through
-/// Rust's global allocator comes from mimalloc (ours, and the blocks
-/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
-/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
-/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
-/// allocator other than its own. Its memory comes from `VirtualAlloc` with
-/// no fixed address, only a hint from 2 TiB up that falls back to an
-/// address the OS picks when that range is taken, so its blocks normally
-/// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
+/// keep the translation workers and the recording threads from queueing on
+/// the system heap's locks. Only Rust's global allocator goes through
+/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
+/// driver keep the system's heaps and `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`victory_gpu` `copystat`'s memory lines). Only this binary's own
-/// `diagnostics` feature selects it: other binaries and the tests, and a
-/// build that turns on just `victory-gpu/diagnostics` (feature unification
-/// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: victory_gpu::Counting<mimalloc::MiMalloc> = victory_gpu::Counting(mimalloc::MiMalloc);
 
-/// mimalloc v3 commit tuning: purge freed pages after 200 ms instead of v3's
-/// 1000 ms default and commit page memory on demand to reduce process commit.
-/// Enum ids of `mi_option_e` in `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49:
+/// mimalloc commit tuning, from allocator tuning `03ad2d8` (on the low-spec
+/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
+/// commit page memory on demand, part of the lower commit charge of
+/// allocator tuning's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
+/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
+/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
 /// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+/// Recheck both when bumping `libmimalloc-sys` (v2 has no
+/// `page_commit_on_demand`; its option list ends at 38).
 #[cfg(windows)]
 const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
@@ -73,11 +55,14 @@ const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
 
 #[cfg(windows)]
 unsafe extern "C" {
+    // Exported by the mimalloc library the `mimalloc` crate links (without
+    // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Applies mimalloc v3 defaults while allowing `MIMALLOC_PURGE_DELAY` and
-/// `MIMALLOC_PAGE_COMMIT_ON_DEMAND` environment overrides to win.
+/// Sets mimalloc's defaults (allocator tuning / low-spec tuning above). Defaults
+/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
+/// environment variable marks its option initialised and still wins.
 #[cfg(windows)]
 fn tune_allocator() {
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
@@ -87,22 +72,54 @@ fn tune_allocator() {
     }
 }
 
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `VICTORY-BUILD-ID:<id>;` for the release script to check and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("VICTORY-BUILD-ID:", env!("VICTORY_BUILD_ID"), ";");
+
 #[derive(Parser)]
 #[command(
     name = "victory",
-    version = option_env!("VICTORY_BUILD").unwrap_or(env!("CARGO_PKG_VERSION")),
+    version = env!("VICTORY_BUILD"),
     about = "VIctory-MA — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
-    #[arg(long, global = true, value_name = "TAG")]
-    lang: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a private descriptor table trace on the CPU with the title closed.
+    #[cfg(feature = "replay")]
+    ReplayTables {
+        /// Complete .vkt captured with VICTORY_TABLE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for the verification report and timing samples.
+        #[arg(long)]
+        out: PathBuf,
+        /// Even number of four-slot control blocks, from 2 through 64.
+        #[arg(long, default_value_t = 12)]
+        iterations: u32,
+        /// Number of worker threads across independent recorded lanes.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Replay one private HDR sharpening capture without starting the title.
+    #[cfg(feature = "replay")]
+    Replay {
+        /// A complete .vkr captured with VICTORY_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for raw samples, metadata and HLSL.
+        #[arg(long)]
+        out: PathBuf,
+        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
+        #[arg(long, default_value_t = 24)]
+        blocks: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -157,9 +174,25 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: every logical core; with --pipelines
+        /// 3/4 of them, 2 to 24, fewer on low commit headroom).
         #[arg(long)]
-        jobs: Option<std::num::NonZeroUsize>,
+        jobs: Option<usize>,
+    },
+    /// Pre-warm the gameplay disk shader cache (`VICTORY_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `victory run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Also warm host D3D12 pipelines for each translated shader (alias for full).
+        #[arg(long, conflicts_with = "prepare_mode")]
+        pipelines: bool,
+        /// Choose offline preparation. Without either flag, only translate shaders.
+        #[arg(long, value_enum)]
+        prepare_mode: Option<translate::PrepareMode>,
+        /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
+        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -173,149 +206,75 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
-        #[arg(long, value_enum)]
-        console: Option<Console>,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        /// The console model the title sees (device type, memory).
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// Target in MB for lowering texture and geometry category budgets,
+        /// relative to the console's streaming pool. The native total pool
+        /// stays available for required loads. The title drops levels to fit
+        /// the category targets.
+        #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Locate `game_scarlett_master.exe` and run it directly (also the
-    /// default when `victory.exe` is started with no subcommand).
+    /// Show the paths the environment gives (`VICTORY_GAME_DIR`,
+    /// `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`) and check them.
+    Config,
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`victory-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
+    #[command(visible_alias = "nv-profile")]
+    Nvprofile,
+    /// Launch the title with automatic game discovery and runtime setup.
     Play {
+        /// Optional path to `game_scarlett_master.exe` or the game directory.
         exe: Option<PathBuf>,
-        /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
-        #[arg(long, value_enum)]
-        console: Option<Console>,
-        /// Shorthand for `--console series-s`.
-        #[arg(long)]
-        series_s: bool,
-        /// Output resolution shorthand (`1440`, `4k`, `1080to1440`, `3440x1440`, `5120x1440`, `720`).
-        #[arg(long, value_name = "RES")]
-        res: Option<String>,
-        /// Upscaler quality mode (`quality`, `balanced`, `performance`, `ultraperformance`, `ultraquality`, `dlaa`, `off`).
-        #[arg(long, value_name = "MODE")]
-        dlss: Option<String>,
-        /// Explicit upscaler backend (`auto`, `dlss`, `fsr`, `dittosr`, `off`).
-        #[arg(long, value_name = "BACKEND")]
-        upscaler: Option<String>,
-        /// Frame generation backend (`auto`, `dlss`, `fsr`, `fsr4`, `mvfg`, `ditto`).
-        #[arg(long, value_name = "TYPE")]
-        fg_type: Option<String>,
-        /// Frame generation multiplier (`0` off, `2`..=`6`).
-        #[arg(long, value_name = "MULT")]
-        framegen: Option<u32>,
-        /// Frame-rate cap (`30`, `40`, `60`, or `1000` uncapped).
-        #[arg(long, value_name = "FPS")]
-        fps: Option<u32>,
-        /// Native 1:1 mouse aim flag (enabled by default; accepted for launcher compatibility).
-        #[arg(long)]
-        native_mouse: bool,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        /// The console model the title sees (device type, memory).
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// Target in MB for lowering texture and geometry category budgets.
+        #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
-        /// The budget of the card's memory the layer goes by, in MB, in
-        /// place of the system's where it is lower.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        /// Override VRAM budget in MB.
+        #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// Output resolution override (e.g. `2560x1440`, `3840x2160`, `1920x1080`).
+        #[arg(long)]
+        res: Option<String>,
+        /// Upscaler scale mode override (e.g. `quality`, `balanced`, `performance`, `native`).
+        #[arg(long)]
+        dlss: Option<String>,
+        /// Frame generation multiplier override (e.g. `off`, `2x`, `3x`, `4x`).
+        #[arg(long)]
+        framegen: Option<String>,
+        /// Target frame rate cap override (`30`, `40`, `60`).
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Skip automatic runtime downloads.
+        #[arg(long)]
+        no_auto_fetch: bool,
         /// Arguments for the title, after `--`.
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Translate shaders and pre-compile host pipelines for smoother first gameplay.
-    Preload {
-        paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// Warm used pipelines (accepted for launcher compatibility).
-        #[arg(long, conflicts_with = "all")]
-        used: bool,
-        /// Warm all pipelines (accepted for launcher compatibility).
-        #[arg(long, conflicts_with = "used")]
-        all: bool,
-    },
-    /// Clear compiled shader translations and host pipeline blobs from the cache.
-    ClearShaders,
-    /// Fetch NVIDIA Streamline, DLSS, and DLSS-G libraries from NVIDIA's GitHub.
-    #[cfg(windows)]
+    /// Download NVIDIA DLSS / DLSS-G / Streamline runtimes into `%LOCALAPPDATA%\victory\nvidia-sdk`.
     GetDlss,
-    /// Fetch AMD FidelityFX DX12 upscaler and frame generation libraries from AMD's GitHub.
-    #[cfg(windows)]
+    /// Download AMD FidelityFX FSR 3/4 runtimes into `%LOCALAPPDATA%\victory\amd-fidelityfx`.
     GetFsr,
-    /// Fetch Microsoft's D3D12 Agility SDK (`D3D12Core.dll`) from NuGet for Windows 10 SM 6.6.
-    #[cfg(windows)]
+    /// Download Microsoft D3D12 Agility SDK 1.620.2 beside `victory.exe`.
     GetD3d12,
-    /// Fetch MFG Unlocker (`MFGUnlocker.dll`) into `%LOCALAPPDATA%\victory\mfg-unlocker`.
-    #[cfg(windows)]
+    /// Download MFG Unlocker into `%LOCALAPPDATA%\victory\mfg-unlocker`.
     GetMfg,
-    /// Show the paths the environment gives (`VICTORY_GAME_DIR`,
-    /// `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`) and check them.
-    Config,
-    /// Show the settings that work best on this PC (card, memory, processor,
-    /// display) beside what is set now, each with its reason. Changes nothing
-    /// unless `--apply` is given.
-    Recommend {
-        /// The title's executable or folder (default: `VICTORY_GAME_DIR`).
-        exe: Option<PathBuf>,
-        /// Write the recommended lines to `settings.ini` and the menu's file.
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
-    ZipLogs,
-    /// Report startup timings from the latest play.log without starting the game.
-    StartupReport {
-        /// Use a specific log instead of looking in the usual logs folders.
-        #[arg(long, value_name = "FILE")]
-        log: Option<PathBuf>,
-    },
-    /// Inspect or configure NVIDIA's driver profile for victory: shader heap
-    /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
-    /// disk-cache size cap (`0x00AC8497`).
-    #[cfg(windows)]
-    NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
-        mb: Option<u32>,
-        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into `<cache_dir>/nv-dxcache` (requires Administrator).
-        #[arg(long, conflicts_with = "dxcache_dir")]
-        isolate_dxcache: bool,
-        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into a specific local directory (requires Administrator).
-        #[arg(long, value_name = "DIR", conflicts_with = "isolate_dxcache")]
-        dxcache_dir: Option<PathBuf>,
-        /// Set per-profile NVIDIA shader disk-cache cap (`0x00AC8497`): 4096..=1048576 MiB or `unlimited` (requires Administrator).
-        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
-        dxcache_mb: Option<u32>,
-        /// Also apply settings to an existing non-VIctory NVIDIA profile if an executable already belongs to one.
-        #[arg(long)]
-        allow_existing_profile: bool,
-        /// Remove the "VIctory (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "status", "exes"])]
-        remove: bool,
-        /// Show current NVIDIA profile and DXCache status.
-        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "remove"])]
-        status: bool,
-        /// Extra executables to check by name or full path; write options install by basename.
-        #[arg(long = "exe", value_name = "EXE")]
-        exes: Vec<String>,
-    },
+    /// Delete cached translated shaders and compiled D3D12 pipeline blobs.
+    ClearShaders,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -324,171 +283,10 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
-}
-
-const MAX_BUDGET_MB: u64 = 1_048_576;
-
-fn parse_budget_mb(value: &str) -> Result<u64, String> {
-    let mb = value
-        .parse::<u64>()
-        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
-    if (1..=MAX_BUDGET_MB).contains(&mb) {
-        Ok(mb)
-    } else {
-        Err(format!(
-            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
-        ))
-    }
-}
-
-fn run_title(
-    exe: PathBuf,
-    unimplemented: Unimplemented,
-    strict: bool,
-    execute: bool,
-    console: Option<Console>,
-    stream_budget: Option<u64>,
-    card_budget: Option<u64>,
-    title_args: Vec<String>,
-) -> Result<()> {
-    header::print(&run_options(
-        unimplemented,
-        strict,
-        execute,
-        console,
-        stream_budget,
-        card_budget,
-        title_args.len(),
-    ));
-    let exe = std::path::absolute(&exe).unwrap_or(exe);
-    if execute {
-        agility::ensure_for_play();
-    }
-    // Save the real executable path, then apply the mod alias before querying
-    // the driver. Loading `nvapi64.dll` can pull in a `winmm.dll` proxy beside
-    // `victory.exe` as its own dependency. A proxy or mod reads the process'
-    // name once, in its `DllMain`, so `VICTORY_HOST_NAME` (see `host_name::apply`)
-    // has to be in place by then, or a patch gated on that name stays off.
-    #[cfg(windows)]
-    let own_name = nvprofile::own_name();
-    #[cfg(windows)]
-    let own = nvprofile::own_path();
-    #[cfg(windows)]
-    let own_exe = own
-        .as_ref()
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok());
-    #[cfg(not(windows))]
-    let own_exe: Option<PathBuf> = None;
-    let host = execute.then(host_name::apply);
-    #[cfg(windows)]
-    let mut read = nvprofile::startup_heap(own);
-    #[cfg(windows)]
-    if execute && read.is_some_and(|(h, _)| h.is_none_or(|mb| mb < 1024)) {
-        let names = nvprofile::exe_names(Some(&own_name), &[]);
-        if let Some(installed_mb) = nvprofile::try_auto_install_if_elevated(2048, &names) {
-            read = Some((Some(installed_mb), true));
-        }
-    }
-    #[cfg(not(windows))]
-    let read: Option<(Option<u32>, bool)> = None;
-    victory_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
-    // The start options chosen in the settings menu, where the
-    // environment and the command line leave them.
-    let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-    #[cfg(windows)]
-    if execute {
-        sdks::ensure_dlss_for_play(&exe);
-    }
-    if let Some(host) = host {
-        advisor::check(
-            read.map(|(mb, _)| mb),
-            own_exe.as_deref(),
-        );
-        mods::load_all(host, exe.parent());
-    }
-    run::run(
-        &exe,
-        unimplemented,
-        strict,
-        execute,
-        console,
-        stream_budget,
-        card_budget,
-        &title_args,
-    )
-}
-
-fn locate_game_exe(
-    explicit: Option<PathBuf>,
-    cwd_exe: &std::path::Path,
-    own_dir_exe: Option<&std::path::Path>,
-    config_game_dir: Option<&std::path::Path>,
-    fallback_exe: &std::path::Path,
-) -> Result<PathBuf> {
-    if let Some(exe) = explicit {
-        return Ok(exe);
-    }
-    if let Some(p) = own_dir_exe.filter(|p| p.is_file()) {
-        return Ok(p.to_path_buf());
-    }
-    if cwd_exe.is_file() {
-        return Ok(cwd_exe.to_path_buf());
-    }
-    if let Some(p) = config_game_dir
-        .map(|d| d.join("game_scarlett_master.exe"))
-        .filter(|p| p.is_file())
-    {
-        return Ok(p);
-    }
-    if fallback_exe.is_file() {
-        return Ok(fallback_exe.to_path_buf());
-    }
-    anyhow::bail!(
-        "could not locate game_scarlett_master.exe (checked beside victory.exe, ./game_scarlett_master.exe, VICTORY_GAME_DIR, and {}); pass an explicit path or use `victory run <exe> --execute`",
-        fallback_exe.display()
-    )
-}
-
-fn default_downloads_game_exe() -> PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Downloads")
-        .join("GTA6.Xbox.v1.0.2.1-CYBERLEEK")
-        .join("game_scarlett_master.exe")
-}
-
-fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    let fallback = default_downloads_game_exe();
-    let found = if explicit.is_some() {
-        locate_game_exe(
-            explicit,
-            std::path::Path::new("game_scarlett_master.exe"),
-            None,
-            None,
-            &fallback,
-        )?
-    } else {
-        let own_dir_exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("game_scarlett_master.exe")));
-        let config_game_dir = victory_core::Config::load()?.game_dir;
-        locate_game_exe(
-            None,
-            std::path::Path::new("game_scarlett_master.exe"),
-            own_dir_exe.as_deref(),
-            config_game_dir.as_deref(),
-            &fallback,
-        )?
-    };
-    Ok(std::path::absolute(&found).unwrap_or(found))
 }
 
 fn main() -> Result<()> {
@@ -496,99 +294,99 @@ fn main() -> Result<()> {
     tune_allocator();
     agility::choose();
     victory_core::logging::init();
+    // The baseline launcher inspects this marker before starting a v3 binary
+    // on older CPUs. Leave custom builds targeting a lower baseline alone.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "f16c",
+        target_feature = "fma",
+        target_feature = "lzcnt",
+        target_feature = "movbe",
+        target_feature = "popcnt",
+        target_feature = "sse4.2",
+        target_feature = "cmpxchg16b",
+    ))]
+    std::hint::black_box("VIctory-MA-CPU:x86-64-v3;");
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "victory build");
     victory_tracy::thread_name("victory-main");
     victory_tracy::wait_for_profiler();
     let cli = Cli::parse();
-    victory_core::i18n::initialize(cli.lang.as_deref());
-    match cli.command {
-        None => {
-            let exe = find_game_exe(None)?;
-            run_title(exe, Unimplemented::Trap, false, true, None, None, None, Vec::new())
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => Command::Play {
+            exe: None,
+            console: Console::SeriesX,
+            stream_budget: None,
+            card_budget: None,
+            res: None,
+            dlss: None,
+            framegen: None,
+            fps: None,
+            no_auto_fetch: false,
+            title_args: Vec::new(),
+        },
+    };
+    match command {
+        #[cfg(feature = "replay")]
+        Command::ReplayTables { capture, out, iterations, workers } => {
+            victory_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+                .map_err(anyhow::Error::msg)
         }
-        Some(Command::Play {
-            exe,
-            console,
-            series_s,
-            res,
-            dlss,
-            upscaler,
-            fg_type,
-            framegen,
-            fps,
-            native_mouse,
-            stream_budget,
-            card_budget,
-            title_args,
-        }) => {
-            sdks::apply_legacy_play_flags(&sdks::LegacyPlayFlags {
-                res,
-                dlss,
-                upscaler,
-                fg_type,
-                framegen,
-                fps,
-                native_mouse,
-            });
-            let resolved_console = console.or_else(|| series_s.then_some(Console::SeriesS));
-            let exe = find_game_exe(exe)?;
-            run_title(
-                exe,
-                Unimplemented::Trap,
-                false,
-                true,
-                resolved_console,
-                stream_budget,
-                card_budget,
-                title_args,
-            )
+        #[cfg(feature = "replay")]
+        Command::Replay { capture, out, candidate, blocks } => {
+            victory_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
+                .map_err(anyhow::Error::msg)
         }
-        Some(Command::Preload {
-            paths,
-            jobs,
-            used: _,
-            all: _,
-        }) => sdks::preload(paths, jobs),
-        Some(Command::ClearShaders) => sdks::clear_shaders(),
-        #[cfg(windows)]
-        Some(Command::GetDlss) => sdks::get_dlss(),
-        #[cfg(windows)]
-        Some(Command::GetFsr) => sdks::get_fsr(),
-        #[cfg(windows)]
-        Some(Command::GetD3d12) => sdks::get_d3d12(),
-        #[cfg(windows)]
-        Some(Command::GetMfg) => sdks::get_mfg(),
-        Some(Command::Inspect {
+        Command::Inspect {
             file,
             imports,
             exports,
-        }) => inspect::run(&file, imports, exports),
-        Some(Command::Census {
+        } => inspect::run(&file, imports, exports),
+        Command::Census {
             paths,
             strict,
             missing,
-        }) => census::run(paths, strict, missing),
-        Some(Command::LibExports { lib, list }) => inspect::lib_exports(&lib, list),
-        Some(Command::ShaderInfo {
+        } => census::run(paths, strict, missing),
+        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
+        Command::ShaderInfo {
             paths,
             verbose,
             disasm,
-        }) => shader::run(paths, verbose || disasm, disasm),
-        Some(Command::Translate {
+        } => shader::run(paths, verbose || disasm, disasm),
+        Command::Translate {
             paths,
             validate,
             pipelines,
             list,
             jobs,
-        }) => {
+        } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            let view_limit = victory_core::switch::env("VICTORY_VIEW_LIMIT");
-            if let Some(n) = view_limit_from_env(view_limit.as_deref()) {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 victory_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            if pipelines {
+                victory_loader::report_unhandled_crashes();
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
         }
-        Some(Command::Run {
+        Command::PrepareShaders {
+            paths,
+            pipelines,
+            prepare_mode,
+            jobs,
+        } => {
+            use translate::PrepareMode;
+            // Include the faulting module in the launcher's current-run diagnostics.
+            victory_loader::report_unhandled_crashes();
+            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            translate::prepare_shaders(paths, mode, jobs)
+        }
+        Command::Run {
             exe,
             unimplemented,
             strict,
@@ -597,461 +395,84 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        }) => run_title(
+        } => {
+            // Mods load before the title is mapped and started, as upstream's do.
+            if execute {
+                victory_core::logging::start_play_log(BUILD_ID);
+                mods::start_ultrawide(exe.parent());
+                mods::load_mods();
+            }
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
+        Command::Config => show_config(),
+        Command::Nvprofile => std::process::exit(victory_hle::nvprofile::command()),
+        Command::Play {
             exe,
-            unimplemented,
-            strict,
-            execute,
             console,
             stream_budget,
             card_budget,
+            res,
+            dlss,
+            framegen,
+            fps,
+            no_auto_fetch,
             title_args,
-        ),
-        Some(Command::Recommend { exe, apply }) => {
-            #[cfg(windows)]
-            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
-            #[cfg(not(windows))]
-            let heap = None;
-            recommend::run(exe.as_deref(), apply, heap)
-        }
-        Some(Command::Config) => show_config(),
-        Some(Command::ZipLogs) => ziplogs::run(),
-        Some(Command::StartupReport { log }) => startup_report::run(log),
-        #[cfg(windows)]
-        Some(Command::NvProfile {
-            mb,
-            isolate_dxcache,
-            dxcache_dir,
-            dxcache_mb,
-            allow_existing_profile,
-            remove,
-            status: _,
-            exes,
-        }) => {
-            if remove {
-                nvprofile::remove()
-            } else if mb.is_some()
-                || isolate_dxcache
-                || dxcache_dir.is_some()
-                || dxcache_mb.is_some()
-                || allow_existing_profile
-            {
-                let dxcache_dir = if isolate_dxcache {
-                    Some(nvprofile::prepare_dxcache_dir(
-                        &nvprofile::default_dxcache_dir()?,
-                    )?)
-                } else if let Some(dir) = dxcache_dir {
-                    Some(nvprofile::prepare_dxcache_dir(&dir)?)
-                } else {
-                    None
-                };
-                let opts = nvprofile::InstallOptions {
-                    heap_mb: mb,
-                    dxcache_dir,
-                    dxcache_mb,
-                    allow_existing_profile,
-                };
-                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(&opts, &names)
-            } else {
-                nvprofile::status(&exes)
+        } => {
+            victory_core::logging::start_play_log(BUILD_ID);
+            if no_auto_fetch {
+                // SAFETY: single-threaded startup before title or worker threads spawn.
+                unsafe { std::env::set_var("VICTORY_NO_AUTO_FETCH", "1") };
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
-    use clap::Parser;
-    use std::path::PathBuf;
-
-    #[test]
-    fn budget_parser_accepts_positive_values_without_shift_overflow() {
-        assert_eq!(parse_budget_mb("1").unwrap(), 1);
-        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
-        assert!(parse_budget_mb("0").is_err());
-        assert!(parse_budget_mb("1048577").is_err());
-        assert!(parse_budget_mb("18446744073709551615").is_err());
-    }
-
-    #[test]
-    fn run_budgets_reject_zero_and_values_above_one_tib() {
-        for option in ["--stream-budget", "--card-budget"] {
-            for value in ["0", "1048577"] {
-                let parsed = Cli::try_parse_from(["victory", "run", "game.exe", option, value]);
-                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            if let Some(r) = res {
+                // SAFETY: single-threaded startup before title or worker threads spawn.
+                unsafe { std::env::set_var("VICTORY_RESOLUTION", r) };
             }
-        }
-        assert!(Cli::try_parse_from([
-            "victory",
-            "run",
-            "game.exe",
-            "--stream-budget",
-            "1048576",
-            "--card-budget",
-            "1"
-        ])
-        .is_ok());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for extra in [
-            vec!["--mb", "1024"],
-            vec!["--isolate-dxcache"],
-            vec!["--dxcache-dir", r"C:\cache\nv"],
-            vec!["--dxcache-mb", "unlimited"],
-            vec!["--allow-existing-profile"],
-            vec!["--exe", "other.exe"],
-        ] {
-            let mut argv = vec!["victory", "nv-profile", "--remove"];
-            argv.extend(extra);
-            let parsed = Cli::try_parse_from(argv);
-            assert_eq!(
-                parsed.err().unwrap().kind(),
-                clap::error::ErrorKind::ArgumentConflict
-            );
-        }
-        assert!(Cli::try_parse_from(["victory", "nv-profile", "--remove"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["victory", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
-                .is_ok()
-        );
-        assert!(Cli::try_parse_from(["victory"]).unwrap().command.is_none());
-        assert!(Cli::try_parse_from(["victory", "play"]).is_ok());
-        assert!(
-            Cli::try_parse_from([
-                "victory",
-                "play",
-                "game_scarlett_master.exe",
-                "--series-s",
-                "--res",
-                "1440",
-                "--dlss",
-                "quality",
-                "--upscaler",
-                "dlss",
-                "--fg-type",
-                "mvfg",
-                "--fps",
-                "1000",
-                "--framegen",
-                "3",
-                "--native-mouse",
-            ])
-            .is_ok()
-        );
-        assert!(Cli::try_parse_from(["victory", "preload", "C:\\Games\\GTA-VI"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "clear-shaders"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "get-dlss"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "get-fsr"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "get-d3d12"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "get-mfg"]).is_ok());
-        let names = crate::nvprofile::exe_names(None, &[]);
-        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("victory.exe")));
-        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("dxhost64.exe")));
-        assert!(Cli::try_parse_from(["victory", "nv-profile", "--status"]).is_ok());
-        assert!(Cli::try_parse_from(["victory", "nv-profile"]).is_ok());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn nv_profile_dxcache_flags_validate_combinations_and_caps() {
-        let conflict = Cli::try_parse_from([
-            "victory",
-            "nv-profile",
-            "--isolate-dxcache",
-            "--dxcache-dir",
-            r"C:\cache\nv",
-        ]);
-        assert_eq!(
-            conflict.err().unwrap().kind(),
-            clap::error::ErrorKind::ArgumentConflict
-        );
-
-        for bad_cap in ["0", "1024", "4095", "1048577"] {
-            let parsed = Cli::try_parse_from(["victory", "nv-profile", "--dxcache-mb", bad_cap]);
-            assert_eq!(
-                parsed.err().unwrap().kind(),
-                clap::error::ErrorKind::ValueValidation,
-                "cap {bad_cap} should be rejected"
-            );
-        }
-
-        for ok_argv in [
-            vec!["victory", "nv-profile", "--isolate-dxcache"],
-            vec!["victory", "nv-profile", "--dxcache-dir", r"C:\cache\nv"],
-            vec!["victory", "nv-profile", "--dxcache-mb", "unlimited"],
-            vec!["victory", "nv-profile", "--dxcache-mb", "16384"],
-            vec![
-                "victory",
-                "nv-profile",
-                "--mb",
-                "2048",
-                "--isolate-dxcache",
-                "--dxcache-mb",
-                "unlimited",
-            ],
-            vec![
-                "victory",
-                "nv-profile",
-                "--isolate-dxcache",
-                "--allow-existing-profile",
-            ],
-            vec![
-                "victory",
-                "nv-profile",
-                "--mb",
-                "2048",
-                "--allow-existing-profile",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(ok_argv.clone()).is_ok(), "{ok_argv:?}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn nv_profile_allow_existing_profile_flag_defaults_false_and_parses_opt_in() {
-        let default_cli = Cli::try_parse_from(["victory", "nv-profile", "--isolate-dxcache"]).unwrap();
-        match default_cli.command {
-            Some(super::Command::NvProfile {
-                isolate_dxcache,
-                allow_existing_profile,
-                ..
-            }) => {
-                assert!(isolate_dxcache);
-                assert!(!allow_existing_profile);
+            if let Some(d) = dlss {
+                // SAFETY: single-threaded startup before title or worker threads spawn.
+                unsafe { std::env::set_var("VICTORY_UPSCALER_SCALE", d) };
             }
-            _ => panic!("expected NvProfile command"),
-        }
-
-        let opted_in = Cli::try_parse_from([
-            "victory",
-            "nv-profile",
-            "--mb",
-            "2048",
-            "--isolate-dxcache",
-            "--allow-existing-profile",
-        ])
-        .unwrap();
-        match opted_in.command {
-            Some(super::Command::NvProfile {
-                mb,
-                isolate_dxcache,
-                allow_existing_profile,
-                ..
-            }) => {
-                assert_eq!(mb, Some(2048));
-                assert!(isolate_dxcache);
-                assert!(allow_existing_profile);
+            if let Some(fg) = framegen {
+                // SAFETY: single-threaded startup before title or worker threads spawn.
+                unsafe { std::env::set_var("VICTORY_FRAME_GENERATION", fg) };
             }
-            _ => panic!("expected NvProfile command"),
+            if let Some(f) = fps {
+                // SAFETY: single-threaded startup before title or worker threads spawn.
+                unsafe { std::env::set_var("VICTORY_FRAME_RATE", f.to_string()) };
+            }
+            let exe = sdks::find_game_exe(exe)?;
+            sdks::ensure_for_play(&exe);
+            mods::start_ultrawide(exe.parent());
+            mods::load_mods();
+            run::run(
+                &exe,
+                Unimplemented::Trap,
+                false,
+                true,
+                console,
+                stream_budget,
+                card_budget,
+                &title_args,
+            )
         }
-
-        let conflict = Cli::try_parse_from([
-            "victory",
-            "nv-profile",
-            "--remove",
-            "--allow-existing-profile",
-        ]);
-        assert_eq!(
-            conflict.err().unwrap().kind(),
-            clap::error::ErrorKind::ArgumentConflict
-        );
+        Command::GetDlss => sdks::get_dlss(),
+        Command::GetFsr => sdks::get_fsr(),
+        Command::GetD3d12 => sdks::get_d3d12(),
+        Command::GetMfg => sdks::get_mfg(),
+        Command::ClearShaders => sdks::clear_shaders(),
     }
-
-    #[test]
-    fn locate_game_exe_checks_all_candidates_in_order() {
-        let root = std::env::temp_dir().join(format!("victory-locate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let cwd = root.join("cwd");
-        let own = root.join("own");
-        let cfg = root.join("cfg");
-        let fallback = root.join("fallback");
-        for d in [&cwd, &own, &cfg, &fallback] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let cwd_exe = cwd.join("game_scarlett_master.exe");
-        let own_exe = own.join("game_scarlett_master.exe");
-        let cfg_exe = cfg.join("game_scarlett_master.exe");
-        let fallback_exe = fallback.join("game_scarlett_master.exe");
-
-        // Explicit wins even if nothing else exists.
-        assert_eq!(
-            super::locate_game_exe(Some(PathBuf::from("custom.exe")), &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).unwrap(),
-            PathBuf::from("custom.exe")
-        );
-        // None present -> error.
-        assert!(super::locate_game_exe(None, &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).is_err());
-
-        // Fallback works when only fallback exists.
-        std::fs::write(&fallback_exe, b"fb").unwrap();
-        assert_eq!(
-            super::locate_game_exe(None, &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).unwrap(),
-            fallback_exe
-        );
-        // Config game_dir beats fallback.
-        std::fs::write(&cfg_exe, b"cfg").unwrap();
-        assert_eq!(
-            super::locate_game_exe(None, &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).unwrap(),
-            cfg_exe
-        );
-        // Current directory beats config game_dir.
-        std::fs::write(&cwd_exe, b"cwd").unwrap();
-        assert_eq!(
-            super::locate_game_exe(None, &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).unwrap(),
-            cwd_exe
-        );
-        // Beside exe beats current directory, config game_dir, and fallback.
-        std::fs::write(&own_exe, b"own").unwrap();
-        assert_eq!(
-            super::locate_game_exe(None, &cwd_exe, Some(&own_exe), Some(&cfg), &fallback_exe).unwrap(),
-            own_exe
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn config_distinguishes_a_game_file_from_its_directory() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
-        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
-    }
-
-    #[test]
-    fn config_resolves_title_specific_save_and_storage_paths() {
-        let data_dir = std::path::PathBuf::from("data");
-        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
-        let (title_id, profile, saves, storage) =
-            title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
-        assert_eq!(title_id, 0x7952_987A);
-        assert_eq!(profile, data_dir.join("7952987A"));
-        assert_eq!(saves, profile.join("saves"));
-        assert_eq!(storage, profile.join("storage"));
-    }
-
-    #[test]
-    fn config_does_not_guess_save_paths_without_a_title_id() {
-        assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
-    }
-}
-
-/// `victory run`'s options in words, for the log's `launch` line: the ones
-/// given, without the title's path or its arguments' text.
-fn run_options(
-    unimplemented: Unimplemented,
-    strict: bool,
-    execute: bool,
-    console: Option<Console>,
-    stream_budget: Option<u64>,
-    card_budget: Option<u64>,
-    title_args: usize,
-) -> String {
-    let mut options = Vec::new();
-    match console {
-        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
-        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
-        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
-    }
-    if execute {
-        options.push("--execute".to_owned());
-    }
-    if strict {
-        options.push("--strict".to_owned());
-    }
-    if matches!(unimplemented, Unimplemented::Zero) {
-        options.push("--unimplemented zero".to_owned());
-    }
-    if let Some(mb) = stream_budget {
-        options.push(format!("--stream-budget {mb}"));
-    }
-    if let Some(mb) = card_budget {
-        options.push(format!("--card-budget {mb}"));
-    }
-    if title_args > 0 {
-        options.push(format!("{title_args} arguments for the title"));
-    }
-    options.join(" ")
-}
-
-#[cfg(test)]
-#[test]
-fn run_options_are_said_without_the_titles_path() {
-    assert_eq!(
-        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
-        "--console series-s --execute --card-budget 6144"
-    );
-    assert_eq!(
-        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
-        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
-    );
-}
-
-fn describe_game_dir(path: Option<&std::path::Path>) -> String {
-    match path {
-        Some(p) if p.is_dir() => p.display().to_string(),
-        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    }
-}
-
-fn title_profile_paths(
-    data_dir: &Path,
-    manifest: &str,
-) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
-    let title_id = victory_hle::runtime::Title::from_manifest(manifest).id;
-    (title_id != 0).then(|| {
-        let profile = data_dir.join(format!("{title_id:08X}"));
-        (
-            title_id,
-            profile.clone(),
-            profile.join("saves"),
-            profile.join("storage"),
-        )
-    })
 }
 
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    let game = describe_game_dir(cfg.game_dir.as_deref());
-    let tag = victory_core::i18n::language();
-    let lang_name = victory_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language          : {tag} ({lang_name})");
-    println!("VICTORY_GAME_DIR  : {game}");
-    println!("VICTORY_CACHE_DIR : {}", cfg.cache_dir.display());
-    println!("VICTORY_DATA_DIR  : {}", cfg.data_dir.display());
-    let title_paths = cfg
-        .game_dir
-        .as_deref()
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
-        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
-    if let Some((title_id, profile, saves, storage)) = title_paths {
-        println!("title_id    : {title_id:08X}");
-        println!("profile_dir : {}", profile.display());
-        println!("saves_dir   : {}", saves.display());
-        println!("storage_dir : {}", storage.display());
-    } else {
-        println!(
-            "save_paths  : (unresolved; VICTORY_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
-        );
-    }
-    // The pipeline folder as `victory run` picks it (`run::pipelines_dir`),
-    // shown without making it. Its settings file is the title's, named by
-    // the game folder's manifest.
-    let settings = cfg.game_dir.as_deref().and_then(|game| {
-        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
-        let title = victory_hle::runtime::Title::from_manifest(&manifest);
-        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
-    });
-    let setting = settings.as_deref().and_then(|s| victory_hle::settings::layer_value(s, "pipeline_cache_dir"));
-    let env = std::env::var_os("VICTORY_PIPELINE_CACHE_DIR");
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
-    println!("pipelines   : {}  ({from})", pipelines.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
+    let game = match &cfg.game_dir {
+        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    };
+    println!("game_dir    : {game}");
+    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("data_dir    : {}", cfg.data_dir.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = victory_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -1059,96 +480,38 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-/// The pipeline folder `victory run` uses and what chose it
-/// (`victory_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`).
-fn pipelines_shown(
-    cache_dir: &std::path::Path,
-    env: Option<&std::ffi::OsStr>,
-    setting: Option<&str>,
-    settings: Option<&std::path::Path>,
-) -> (std::path::PathBuf, String) {
-    use victory_core::config::{PipelinesFrom, pipelines_override};
-    match pipelines_override(env, setting) {
-        Some((dir, PipelinesFrom::Env)) => (dir, "from VICTORY_PIPELINE_CACHE_DIR".to_owned()),
-        Some((dir, PipelinesFrom::Settings)) => (
-            dir,
-            format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
-        ),
-        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn config_shows_the_pipeline_folder_run_uses() {
-    use std::ffi::OsStr;
-    use std::path::Path;
-    let cache = Path::new(r"D:\cache");
-    let ini = Path::new(r"D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
-    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from VICTORY_PIPELINE_CACHE_DIR"));
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
-    assert_eq!(dir, Path::new(r"F:\pc"));
-    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
-    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
-}
-
-#[cfg(test)]
-#[test]
-fn translate_requires_a_positive_worker_count() {
-    let zero = Cli::try_parse_from(["victory", "translate", "--jobs", "0"]);
-    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
-    assert!(Cli::try_parse_from(["victory", "translate", "--jobs", "1"]).is_ok());
-    assert!(Cli::try_parse_from(["victory", "translate"]).is_ok());
-}
-
 /// Paths given on the command line, or the game directory (`VICTORY_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    use anyhow::Context;
-
-    let paths = if paths.is_empty() {
-        vec![victory_core::Config::load()?.game_dir.context("no paths given and VICTORY_GAME_DIR is not set")?]
-    } else {
-        paths
-    };
-    for root in &paths {
-        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
+    if !paths.is_empty() {
+        return Ok(paths);
     }
-    Ok(paths)
+    let game = victory_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and VICTORY_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
 }
 
 #[cfg(test)]
-#[test]
-fn scans_report_a_missing_root_even_when_another_exists() {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let missing = file.join("missing");
-    assert!(default_paths(vec![file.clone()]).is_ok());
-    let err = default_paths(vec![file, missing.clone()]).unwrap_err();
-    assert!(err.to_string().contains(&*missing.to_string_lossy()));
-}
-
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other VIctory-MA switches do.
-fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
-
-#[cfg(test)]
-mod view_limit_tests {
-    use super::view_limit_from_env;
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
 
     #[test]
-    fn view_limit_accepts_shell_whitespace() {
-        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
-    }
-
-    #[test]
-    fn view_limit_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+    fn nvprofile_answers_to_nv_profile_too() {
+        for name in ["nvprofile", "nv-profile"] {
+            let cli = Cli::try_parse_from(["victory", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(matches!(cli.command, Some(Command::Nvprofile)), "{name}");
+            let help = Cli::try_parse_from(["victory", name, "--help"]).err().expect("subcommand help");
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
+        assert!(Cli::try_parse_from(["victory", "nv_profile"]).is_err());
+    }
+
+    #[test]
+    fn nvprofile_alias_is_visible_in_help() {
+        let help = Cli::try_parse_from(["victory", "--help"]).err().expect("top-level help");
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
+        assert!(text.contains("nv-profile"), "{text}");
     }
 }

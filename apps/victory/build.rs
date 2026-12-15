@@ -6,10 +6,6 @@
 
 use std::process::Command;
 
-/// The commit the program is built from, for the first line of its log
-/// (`src/header.rs`): `VICTORY_COMMIT` where the build sets it (a source
-/// archive has no repository), else what git says of the checkout, with
-/// `-dirty` when tracked files differ from it. "unknown" without either.
 fn source_commit() {
     println!("cargo:rerun-if-env-changed=VICTORY_COMMIT");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD");
@@ -33,8 +29,8 @@ fn source_commit() {
                 .status()
                 .is_ok_and(|s| !s.success());
             Some(if dirty { format!("{commit}-dirty") } else { commit })
-        });
-    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
     let commit: String = commit
         .trim()
         .chars()
@@ -46,25 +42,22 @@ fn source_commit() {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD_ID");
     source_commit();
     let build = std::env::var("VICTORY_BUILD_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("VICTORY_BUILD").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "v2026.12.14-ma.2".to_owned());
+        .unwrap_or_else(|| "v2026.12.15-ma.1".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
+    let id = std::env::var("VICTORY_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=VICTORY_BUILD_ID={}", id.unwrap_or(build));
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         println!("cargo:rustc-link-arg-bins=/INCLUDE:_tls_used");
         println!("cargo:rustc-link-arg-bins=/INCLUDE:victory_agility_tls_callback");
-        // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
-        // not while Windows starts the process: mods that read the host's
-        // name then see `VICTORY_HOST_NAME` / `VICTORY_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
-        // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
-        // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }

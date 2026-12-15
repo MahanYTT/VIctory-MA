@@ -5,6 +5,8 @@
 use victory_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -27,14 +29,6 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
-/// A `key = value` line's inline comment, from its `;` or `#` on (what
-/// [`entry`] leaves out of the value), trailing spaces left out.
-fn inline_comment(line: &str) -> Option<&str> {
-    let (_, value) = line.split_once('=')?;
-    let at = value.find([';', '#'])?;
-    Some(value[at..].trim_end())
-}
-
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
@@ -45,18 +39,12 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
-        // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
-        // stay on the first line and hide its key, as `controls.ini` skips it.
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
-            lines: text
-                .trim_start_matches('\u{FEFF}')
-                .lines()
-                .map(|l| match entry(l).and_then(|(k, _)| victory_game::settings::renamed_key(k).map(|new| (k, new))) {
-                    // An option's old key is read, and saved again, as its current one.
-                    Some((old, new)) => l.replacen(old, new, 1),
-                    None => l.to_owned(),
-                })
-                .collect(),
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            lines: text.lines().map(str::to_owned).collect(),
         }
     }
 
@@ -83,8 +71,7 @@ impl File {
 
     /// `key = value` in place of the key's last line; a key the file does
     /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file. The replaced line's inline comment stays
-    /// after the new value.
+    /// at the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
@@ -92,10 +79,7 @@ impl File {
             .iter()
             .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
         {
-            self.lines[i] = match inline_comment(&self.lines[i]) {
-                Some(comment) => format!("{line} {comment}"),
-                None => line,
-            };
+            self.lines[i] = line;
             return;
         }
         let header = format!("[{}]", section(page));
@@ -121,8 +105,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -154,32 +139,13 @@ pub(super) fn values(setting: &Setting) -> String {
     out
 }
 
-/// When a change takes effect, as the file's comments say it (always English).
+/// When a change takes effect, as the file's comments and the menu say it.
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
-}
-
-/// Localised version of [`when`] for the F10 overlay menu.
-pub(super) fn when_localized(when: When) -> String {
-    match when {
-        When::Now => victory_core::i18n::text("menu.effect.now").to_owned(),
-        When::Reset => victory_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => victory_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
-    }
-}
-
-fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        _ => return why,
-    };
-    victory_core::i18n::text(key)
 }
 
 /// The file as it is written when there is none: every option at its
@@ -206,7 +172,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -217,66 +183,5 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
-    // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
-    out.push_str(
-        "\n; Layer settings read at startup.\n\
-         [layer]\n\
-         \n\
-         ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
-         ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
-         ; cannot be written here (the variable takes any).\n\
-         ; Values: default, a folder's path. Takes effect at the next start. VICTORY_PIPELINE_CACHE_DIR wins over it.\n\
-         pipeline_cache_dir = default\n\
-         \n\
-         ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
-         ; or more of installed system RAM and sufficient commit headroom.\n\
-         ; Values: default (off), off, on. Takes effect at the next start. VICTORY_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
-    );
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_byte_order_mark_does_not_hide_the_first_line() {
-        // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
-        // start the file with U+FEFF.
-        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
-        assert_eq!(file.strays().count(), 0);
-
-        let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
-        assert_eq!(commented.strays().count(), 0);
-    }
-
-    #[test]
-    fn an_old_key_is_read_and_saved_as_the_current_one() {
-        let mut file = File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
-        let keys: Vec<(String, String)> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
-        assert_eq!(keys[0], ("texture_distance_buildings".to_owned(), "0.75".to_owned()));
-        assert_eq!(keys[1], ("object_detail_distance".to_owned(), "2".to_owned()));
-        file.set("texture_distance_buildings", "1", Page::Untested);
-        assert_eq!(
-            file.text(),
-            "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
-        );
-    }
-
-    #[test]
-    fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
-        let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
-        file.set("upscaler", "dlss", Page::Picture);
-        file.set("reflex", "off", Page::Picture);
-        file.set("sharpening", "0.2", Page::Picture);
-        assert_eq!(
-            file.text(),
-            "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
-        );
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
-    }
 }

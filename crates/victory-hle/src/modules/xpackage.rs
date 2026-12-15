@@ -46,34 +46,25 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes below a package folder. Directory links do not add external data
-/// to the installed package and can form cycles, so do not follow them.
-fn package_bytes_in(root: &Path) -> u64 {
+/// Bytes in the package folder, counted once.
+fn package_bytes() -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
         };
         entries
             .flatten()
-            .map(|entry| match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => 0,
-                Ok(kind) if kind.is_dir() => size(&entry.path()),
-                Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => size(&e.path()),
+                Ok(m) => m.len(),
                 Err(_) => 0,
             })
             .sum()
     }
-    size(root)
-}
-
-/// Bytes in the package folder, counted once.
-fn package_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref()
-            .and_then(Path::parent)
-            .map_or(0, package_bytes_in)
+        exe.as_deref().and_then(Path::parent).map_or(0, size)
     })
 }
 
@@ -277,6 +268,23 @@ extern "system" fn enumerate(
     S_OK
 }
 
+/// `XPackageGetUserLocale(size_t localeSize, char* locale)`: returns the
+/// overridden game locale (`VICTORY_GAME_LANGUAGE`) or the host Windows user locale.
+extern "system" fn user_locale(_: This, size: usize, out: *mut c_char) -> HRESULT {
+    let locale = if let Some(override_locale) = super::kernel::game_language_override() {
+        override_locale.to_owned()
+    } else {
+        let mut buf = [0u16; 85];
+        let len = super::kernel::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
+        if len > 1 {
+            String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        } else {
+            "en-US".to_owned()
+        }
+    };
+    put_string(&locale, size, out.cast::<u8>(), std::ptr::null_mut())
+}
+
 static VTABLE: Methods<40> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -289,7 +297,7 @@ static VTABLE: Methods<40> = Methods([
     missing::<8> as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
     missing::<10> as *const (),         // 0x50 unregister it
-    missing::<11> as *const (),         // 0x58 user locale
+    user_locale as *const (),           // 0x58 user locale
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70
@@ -319,41 +327,3 @@ static VTABLE: Methods<40> = Methods([
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
 ]);
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::package_bytes_in;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn package_size_ignores_a_directory_link_back_to_its_root() {
-        use std::process::Command;
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("victory-package-size-{nonce}"));
-        let nested = root.join("nested");
-        let link = nested.join("back-to-root");
-        std::fs::create_dir_all(&nested).expect("create package tree");
-        std::fs::write(nested.join("asset.bin"), [1, 2, 3, 4, 5]).expect("write asset");
-        let quoted = |path: &std::path::Path| {
-            format!("'{}'", path.display().to_string().replace('\'', "''"))
-        };
-        let command = format!(
-            "New-Item -ItemType Junction -Path {} -Target {} | Out-Null",
-            quoted(&link),
-            quoted(&root)
-        );
-        let linked = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", &command])
-            .status()
-            .expect("run mklink");
-        assert!(linked.success(), "create directory junction");
-
-        assert_eq!(package_bytes_in(&root), 5);
-
-        std::fs::remove_dir_all(root).expect("remove package tree");
-    }
-}

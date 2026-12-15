@@ -11,16 +11,6 @@
 //! headed by its type and the next in the chain. The loader picks, for each
 //! effect, the newest version the device has (FSR 4 on the AMD cards that
 //! have it, else FSR 3.1); [`prepare`] says which versions it offers.
-//!
-//! A second runtime of the same API is DittoSR ([`Library::Ditto`]): one
-//! DLL, `amd_fidelityfx_dx12.dll` of its build, from the folder
-//! `VICTORY_DITTOSR_PATH` names, else `dittosr\` beside `victory.exe`. It answers
-//! the upscaler itself and, with `frame_gen=1` in the `dittosr.ini` beside
-//! it, frame generation with a context of its own (prepare and dispatch
-//! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
-//! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
-//! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
-//! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -52,27 +42,39 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
-/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: selects a specific AMD FidelityFX
-/// provider by its `version_id` from [`versions`]. AMD runtime only.
-pub const OVERRIDE_VERSION: u64 = 5;
-
-/// `ffxOverrideVersion` (`ffx_api.h`): optional chained header passed to
-/// `ffxCreateContext` to pin an AMD FidelityFX provider version.
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version: u64,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<OverrideVersion>() == 24);
-};
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`). FSR historically
+/// uses the known bits. Optional inputs need a checked source layout.
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),   // pixel read
+        (1 << 4, 0x800),  // copy source
+        (1 << 5, 0x400),  // copy destination
+        (1 << 6, 0x200),  // indirect argument
+        (1 << 8, 0x4),    // render target
+        (1 << 9, 0x10),   // depth attachment
+        (1 << 0, 0),      // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// A texture may combine read states, but a write layout stands alone.
+/// Neither an unsupported bit nor an empty state means COMMON (bit 0).
+pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
+    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
+}
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -262,32 +264,20 @@ pub struct Api {
     pub dispatch: Dispatch,
 }
 
-/// The FidelityFX runtimes the layer can load: AMD's, and DittoSR's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Library {
-    Amd,
-    Ditto,
-}
-
-impl Library {
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    /// The upscaler's name in lines and the menu.
-    pub fn name(self) -> &'static str {
-        match self {
-            Library::Amd => "FSR",
-            Library::Ditto => "DittoSR",
-        }
-    }
-}
-
-static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static API: OnceLock<Api> = OnceLock::new();
 
 /// The runtime, once [`prepare`] loaded it.
-pub fn api(library: Library) -> Option<&'static Api> {
-    API[library.index()].get()
+pub fn api() -> Option<&'static Api> {
+    API.get()
+}
+
+/// Whether the host device is removed. The runtime is then not called: its
+/// frame generation makes objects of the device, which a removed device
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
@@ -311,8 +301,10 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
-pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
+    let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    // Discovery enters the provider twice. Device loss can occur between queries.
+    if device_removed() { return Vec::new() }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -323,7 +315,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 || device_removed() {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -350,8 +342,8 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
 }
 
 /// The version a made context runs, as the runtime names it.
-pub fn provider(library: Library, context: &mut Context) -> Option<String> {
-    let api = api(library)?;
+pub fn provider(context: &mut Context) -> Option<String> {
+    let api = api()?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
@@ -361,212 +353,28 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
-/// Loads a runtime once the host device is made: AMD's from
-/// `VICTORY_FSR_PATH`, DittoSR's from `VICTORY_DITTOSR_PATH` (else `dittosr\`
-/// beside `victory.exe`). Ok: the line to print, with the versions offered on
-/// this device; Err: why it is not there. A successful load is kept for the
-/// run; an earlier miss is re-checked once the DLL appears on disk.
-pub fn prepare(library: Library) -> Result<String, String> {
-    use std::sync::Mutex;
-    static ANSWER: [Mutex<Option<Result<String, String>>>; 2] = [const { Mutex::new(None) }; 2];
-    let mut slot = ANSWER[library.index()].lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Ok(line)) = slot.as_ref() {
-        return Ok(line.clone());
-    }
-    if let Some(Err(prev)) = slot.as_ref()
-        && !library_file_exists(library)
-    {
-        return Err(prev.clone());
-    }
-    let res = load(library);
-    *slot = Some(res.clone());
-    res
+/// Loads the runtime from `VICTORY_FSR_PATH` once the host device is made.
+/// Ok: the line to print, with the versions offered on this device; Err:
+/// why FSR is not there. Calling again returns the first answer.
+pub fn prepare() -> Result<String, String> {
+    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    ANSWER.get_or_init(load).clone()
 }
 
-static AUTO_FETCH_AMD: OnceLock<fn()> = OnceLock::new();
-
-/// Registers a one-shot background fetcher for the AMD FidelityFX SDK so
-/// picking FSR live in `F10` on a machine without `amd-fidelityfx\` yet
-/// fetches and activates FSR automatically without restarting.
-pub fn set_auto_fetch(fetch: fn()) {
-    let _ = AUTO_FETCH_AMD.set(fetch);
-}
-
-/// Triggers the registered background fetcher once if AMD's FidelityFX loader
-/// is not yet on disk.
-pub fn request_auto_fetch_if_missing() {
-    static FETCHED: std::sync::Once = std::sync::Once::new();
-    if amd_runtime_present() {
-        return;
-    }
-    if let Some(&fetch) = AUTO_FETCH_AMD.get() {
-        FETCHED.call_once(fetch);
-    }
-}
-
-/// Whether the runtime's loader DLL is currently present on disk.
-pub fn amd_runtime_present() -> bool {
-    library_file_exists(Library::Amd)
-}
-
-fn library_file_exists(library: Library) -> bool {
-    library_path(library).is_ok_and(|p| std::path::Path::new(&p).is_file())
-}
-
-/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `victory.exe`.
-fn beside_exe(dir_name: &str) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-    let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
-    Ok(beside.display().to_string())
-}
-
-fn env_folder(primary: &str, fallback: &str) -> Option<String> {
-    std::env::var(primary)
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .or_else(|| std::env::var(fallback).ok().filter(|p| !p.trim().is_empty()))
-}
-
-fn amd_sdk_candidates_for_roots(roots: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::with_capacity(roots.len() * 7);
-    for base in roots {
-        dirs.push(base.join("amd-fidelityfx"));
-        dirs.push(base.join(r"amd-fidelityfx\bin"));
-        dirs.push(base.join(r"amd-sdk\FidelityFX\bin"));
-        dirs.push(base.join("amd-sdk"));
-        dirs.push(base.join("fsr"));
-        dirs.push(base.join("fidelityfx"));
-        dirs.push(base.clone());
-    }
-    crate::dlss::dedup_paths(dirs)
-}
-
-fn env_dll_or_dir(raw: &str, dll: &str) -> Option<String> {
-    let mut s = raw.trim();
-    loop {
-        let next = s
-            .strip_prefix('"')
-            .and_then(|t| t.strip_suffix('"'))
-            .or_else(|| s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
-            .map(str::trim);
-        match next {
-            Some(inner) => s = inner,
-            None => break,
-        }
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let as_path = std::path::Path::new(s);
-    let is_dll = as_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-    if is_dll || as_path.is_file() {
-        Some(as_path.display().to_string())
-    } else {
-        Some(format!(r"{}\{}", s.trim_end_matches(['\\', '/']), dll))
-    }
-}
-
-/// The DLL to load for `library`, or why there is none to look for.
-fn library_path(library: Library) -> Result<String, String> {
-    let roots = crate::dlss::candidate_roots();
-    match library {
-        Library::Amd => {
-            const DLL: &str = "amd_fidelityfx_loader_dx12.dll";
-            if let Some(folder) = env_folder("VICTORY_FSR_PATH", "VICTORY_FIDELITYFX_DIR")
-                && let Some(resolved) = env_dll_or_dir(&folder, DLL)
-            {
-                return Ok(resolved);
-            }
-            if let Some(found) = amd_sdk_candidates_for_roots(&roots)
-                .into_iter()
-                .map(|d| d.join(DLL))
-                .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-            {
-                return Ok(found.display().to_string());
-            }
-            Err("VICTORY_FSR_PATH unset (and no amd-fidelityfx\\, amd-sdk\\, fsr\\, or fidelityfx\\ folder beside victory.exe, the title, or in %LOCALAPPDATA%\\victory)".to_owned())
-        }
-        Library::Ditto => {
-            const DLL: &str = "amd_fidelityfx_dx12.dll";
-            if let Some(folder) = env_folder("VICTORY_DITTOSR_PATH", "VICTORY_DITTOSR_PATH")
-                && let Some(resolved) = env_dll_or_dir(&folder, DLL)
-            {
-                return Ok(resolved);
-            }
-            let ditto_dirs = crate::dlss::dedup_paths(
-                roots
-                    .iter()
-                    .map(|r| r.join("dittosr"))
-                    .chain(amd_sdk_candidates_for_roots(&roots)),
-            );
-            if let Some(found) = ditto_dirs
-                .into_iter()
-                .map(|d| d.join(DLL))
-                .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-            {
-                return Ok(found.display().to_string());
-            }
-            let fallback = beside_exe("dittosr")?;
-            Ok(format!(r"{}\{}", fallback.trim_end_matches(['\\', '/']), DLL))
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn amd_sdk_probe_order_checks_amd_fidelityfx_amd_sdk_fsr_fidelityfx_and_home() {
-    let exe_dir = std::path::Path::new(r"C:\App\.vault\bin");
-    let cwd = std::path::Path::new(r"c:/app");
-    let title = std::path::Path::new(r"D:\XboxGame");
-    let home = std::path::Path::new(r"C:\Users\Player\AppData\Local\victory");
-    let roots = crate::dlss::candidate_roots_from(Some(exe_dir), Some(cwd), Some(title), Some(home));
-    let candidates = amd_sdk_candidates_for_roots(&roots);
-    assert_eq!(
-        &candidates[..7],
-        &[
-            exe_dir.join("amd-fidelityfx"),
-            exe_dir.join(r"amd-fidelityfx\bin"),
-            exe_dir.join(r"amd-sdk\FidelityFX\bin"),
-            exe_dir.join("amd-sdk"),
-            exe_dir.join("fsr"),
-            exe_dir.join("fidelityfx"),
-            exe_dir.to_path_buf(),
-        ]
-    );
-    assert!(
-        candidates.contains(&std::path::PathBuf::from(r"C:\App\amd-fidelityfx")),
-        "must probe grandparent of .vault\\bin"
-    );
-    assert!(
-        candidates.contains(&title.join("amd-fidelityfx")),
-        "must probe title_dir"
-    );
-    assert!(
-        candidates.contains(&home.join("amd-fidelityfx")),
-        "must discover `victory get-fsr` destination %LOCALAPPDATA%\\victory\\amd-fidelityfx"
-    );
-    assert!(
-        candidates.contains(&home.join(r".vault\amd-fidelityfx")),
-        "must probe %LOCALAPPDATA%\\victory\\.vault"
-    );
-}
-
-fn load(library: Library) -> Result<String, String> {
+fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let path = library_path(library)?;
-    if !std::path::Path::new(&path).is_file() {
-        return Err(format!("no {path}"));
-    }
+    let folder = std::env::var("VICTORY_FSR_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or("VICTORY_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
+        return Err(format!("no FidelityFX loader at {path}"));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
@@ -586,19 +394,12 @@ fn load(library: Library) -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API[library.index()].set(api);
+    let _ = API.set(api);
     let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+        let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
     let upscaler = names(CREATE_UPSCALE);
-    match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
-    }
+    let framegeneration = names(CREATE_FRAMEGENERATION);
+    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
 }

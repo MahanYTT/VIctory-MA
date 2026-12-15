@@ -26,8 +26,6 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
-#include "view_heap_layout.hlsli"
-
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
@@ -37,10 +35,11 @@ struct BindlessCBV_1_1_1
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
 // slot after the null slot that ends the title's slots) at the offset in its low 28 bits times 16; otherwise
 // the dword is the slot of a raw view that begins at them. Row `row` of them (16 bytes).
+static const uint HEAP_VIEW_SLOT = 606783u;
 float4 table_cbv(uint e, uint row)
 {
     bool placed = (e >> 31u) != 0u;
-    ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT)];
+    ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, 999999u)];
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
@@ -55,6 +54,7 @@ uint shifted(uint slot, uint off) { return shadow_rays_shift_off(shadow_rays_vie
 // the slot's structure view and only then. Any other slot is not traced (the ray misses): a texture, buffer
 // or null view read as a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node
 // address and page-faulted or hung the GPU at the world's first frames.
+static const uint TITLE_LIMIT = 606782u;
 static const uint SHIFT_STRUCTURE = 0x80u;
 bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
@@ -116,6 +116,9 @@ struct ShadowRaysHit
     uint cap;
 };
 
+// Vector loads and cached view shifts by ZerefDragnee1l (upstream #3765), via recompdev/upstream
+// 94e3ef88. The four adaptive or reduced-rate callers also use Hoernchen's pre-branch ballots
+// (upstream #3958) so DXC cannot split the allocation mask across the two branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
 uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
@@ -143,8 +146,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     {
         return 0u;
     }
-    uint _11554 = _10176;
-    uint _11555 = _10278;
     uint _11558 = _10329;
     // Registers the body writes and the walk carries between candidates; nothing reads them after it.
     uint _11559 = 0u;
@@ -173,7 +174,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 precise float _11805 = 1.0f - c.i;
                 precise float _11829 = _11805 - c.j;
                 uint2 _r12_16 = records.Load2(shadow_rays_shift_off(records_shift, (min((_11682 + 12u), 2147483584u) >> 2u) * 4));
-                uint _11832 = min(min(((_r12_16.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                uint _11832 = min(min(((_r12_16.x << 5u) >> 5u), 606782u), 999999u);
                 ByteAddressBuffer buf_11832 = ResourceDescriptorHeap[NonUniformResourceIndex(_11832)];
                 uint shift_11832 = shadow_rays_view_shift(_11832);
                 float2 _11842 = asfloat(buf_11832.Load2(shift_11832));
@@ -191,7 +192,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 uint _11923 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min((2147483644u & _11914), 2147483584u) >> 2u) * 4));
                 uint _11932 = (1u == (1u & (_11914 >> 1u))) ? (_11923 >> 16u) : (65535u & _11923);
                 bool _11933 = 1u == (1u & (records.Load<uint>(shadow_rays_shift_off(records_shift, (min((_11682 + 4u), 2147483584u) >> 2u) * 4)) >> 6u));
-                uint _11938 = min(min(((_r12_16.y << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                uint _11938 = min(min(((_r12_16.y << 5u) >> 5u), 606782u), 999999u);
                 ByteAddressBuffer buf_11938 = ResourceDescriptorHeap[NonUniformResourceIndex(_11938)];
                 uint shift_11938 = shadow_rays_view_shift(_11938);
                 uint _11944 = buf_11938.Load<uint>(shadow_rays_shift_off(shift_11938, 12u));
@@ -351,7 +352,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 // The texture's size and levels (console 0x2D60-0x2E80, a waterfall loop over the lanes'
                 // descriptors): the lane's own texture, indexed per lane.
                 uint _12242;
-                uint2 _12192 = spvTextureSize(heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _12242);
+                uint2 _12192 = spvTextureSize(heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), 606782u), 999999u))), 0u, _12242);
                 uint _12195 = _12192.x - 1u;
                 uint _12184 = ((_12195 << 30u) >> 30u) | ((((_12195 >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) << 2u);
                 uint _12229 = (((((_12192.x - 1u) >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) >> 14u) & 65535u;
@@ -368,7 +369,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float _12279 = ((asuint(_12274) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12274);
                 uint _12282 = asuint(_12271) | asuint(_12279);
                 float _12286 = ((_12282 & 2147483647u) == 0u) ? asfloat(_12282) : min(_12271, _12279);
-                float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(s0, float2(_12177, _12180), _12286);
+                float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), 606782u), 999999u))).SampleLevel(s0, float2(_12177, _12180), _12286);
                 float _12296 = _12294.w;
                 bool _12299 = _12296 >= _r84;
                 bool _12301 = 1u == (1u & (_11689 >> 18u));
@@ -532,7 +533,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                     precise float _12585 = _12584 + _12581;
                     precise float _12586 = _12402.z + _12583;
                     precise float _12587 = _12386.z + _12585;
-                    _12602 = uint(_12299 && (_12301 && (0.125f <= heap_tex2d(NonUniformResourceIndex(min(min(((palette.Load<uint>(shadow_rays_shift_off(palette_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(s0, float2(_12586, _12587), _12286).w)));
+                    _12602 = uint(_12299 && (_12301 && (0.125f <= heap_tex2d(NonUniformResourceIndex(min(min(((palette.Load<uint>(shadow_rays_shift_off(palette_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), 606782u), 999999u))).SampleLevel(s0, float2(_12586, _12587), _12286).w)));
                     _12603 = asuint(_12404);
                     _12604 = _12452;
                 }
@@ -600,6 +601,7 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   flags enter as D3D12 uses them). No opacity flag: the opaque test is live (triangle +48 bit 0 and the
 //   instance's flags, 0x2400-0x2444), so the host decides from the geometry's and the instance's flags,
 //   and only non-opaque candidates reach the body. Mask 0xD5 (instance +48 & 0xD5000000, 0x21B4).
+// - The host can skip procedural primitives because victory-gpu rt::describe accepts only triangles.
 // - The ray: [t min, t max) on the console (0x23D0, 0x23E0), [t min, t max] on the host; a candidate at
 //   exactly t max may differ. D3D12 takes no t min below 0: the host traces
 //   [max(t min, 0), t max], so a candidate in [t min, 0) is not found. A ray with a NaN, or with no

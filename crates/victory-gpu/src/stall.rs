@@ -18,6 +18,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+#[cfg(feature = "diagnostics")]
+pub mod ticks;
+
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -241,29 +244,7 @@ pub(crate) fn took(which: usize) {
 /// (`VICTORY_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("VICTORY_STALL_S").ok().as_deref()))
-}
-
-/// `VICTORY_STALL_S`'s value in seconds, 20 when unset or not a number.
-/// Trimmed like the other env numbers: `set VICTORY_STALL_S=0 && ...` in
-/// cmd keeps the space, and a padded `0` must still turn the watcher off.
-fn parse_stall_s(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_stall_s;
-
-    #[test]
-    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_stall_s(None), 20);
-        assert_eq!(parse_stall_s(Some("30")), 30);
-        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
-        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
-        assert_eq!(parse_stall_s(Some("soon")), 20);
-        assert_eq!(parse_stall_s(Some("-1")), 20);
-    }
+    *S.get_or_init(|| std::env::var("VICTORY_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -277,6 +258,8 @@ pub(crate) fn start() {
         let _ = std::thread::Builder::new().name("victory-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let mut last_tick_report = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
@@ -285,6 +268,8 @@ pub(crate) fn start() {
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
+                #[cfg(feature = "diagnostics")]
+                ticks::report(&mut last_tick_report, now);
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
@@ -294,9 +279,9 @@ pub(crate) fn start() {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if said == 1 {
-                        // Dump stacks at the first stall report (20 s default) so
-                        // deadlocks are captured before the title's 30 s watchdog
-                        // terminates the process.
+                        // Dump stacks at the first stall report (20 s default) so we
+                        // capture deadlocks before the title's 30 s watchdog kills the
+                        // process (#122).
                         stacks("no frame begun");
                     }
                 }

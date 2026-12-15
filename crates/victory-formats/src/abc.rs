@@ -23,155 +23,6 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
     }
 }
 
-fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
-    let mut value = 0u32;
-    for shift in (0..35).step_by(7) {
-        let byte = *bytes.get(*at)?;
-        *at += 1;
-        if shift == 28 && byte & 0xfc != 0 {
-            return None;
-        }
-        value |= u32::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// Rename selected package-qualified QNames in a DoABC constant pool. Only
-/// the local name changes; all other multinames, pool indices and bytecode
-/// remain intact. This frees an asset class name for a live replacement
-/// without changing unrelated classes that share the same local-name string.
-pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u8>> {
-    let mut at = 4 + body.get(4..)?.iter().position(|&b| b == 0)? + 1;
-    // ABC 46.16, used by these AS3 movies.
-    if body.get(at..at + 4)? != [16, 0, 46, 0] {
-        return None;
-    }
-    at += 4;
-    for _ in 0..2 {
-        let count = read_u30(body, &mut at)?;
-        if count as usize > body.len().saturating_sub(at) + 1 {
-            return None;
-        }
-        for _ in 1..count {
-            read_u30(body, &mut at)?;
-        }
-    }
-    let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
-    at = at.checked_add(doubles.checked_mul(8)?)?;
-    body.get(..at)?;
-    let pool_start = at;
-    let count = read_u30(body, &mut at)?;
-    if count as usize > body.len().saturating_sub(at) + 1 {
-        return None;
-    }
-    let mut strings = vec![Vec::new()];
-    for _ in 1..count {
-        let len = read_u30(body, &mut at)? as usize;
-        let end = at.checked_add(len)?;
-        strings.push(body.get(at..end)?.to_vec());
-        at = end;
-    }
-    let pool_end = at;
-    let count = read_u30(body, &mut at)?;
-    if count as usize > body.len().saturating_sub(at) + 1 {
-        return None;
-    }
-    let mut namespaces = vec![0];
-    for _ in 1..count {
-        let kind = *body.get(at)?;
-        if !matches!(kind, 0x05 | 0x08 | 0x16..=0x1a) {
-            return None;
-        }
-        at += 1;
-        namespaces.push(read_u30(body, &mut at)?);
-    }
-    let count = read_u30(body, &mut at)?;
-    if count as usize > body.len().saturating_sub(at) + 1 {
-        return None;
-    }
-    for _ in 1..count {
-        let count = read_u30(body, &mut at)?;
-        if count as usize > body.len().saturating_sub(at) {
-            return None;
-        }
-        for _ in 0..count {
-            read_u30(body, &mut at)?;
-        }
-    }
-    let multinames_start = at;
-    let count = read_u30(body, &mut at)?;
-    if count as usize > body.len().saturating_sub(at) + 1 {
-        return None;
-    }
-    let mut multinames = Vec::new();
-    put_u30(&mut multinames, count);
-    let mut changed = false;
-    for _ in 1..count {
-        let start = at;
-        let kind = *body.get(at)?;
-        at += 1;
-        if matches!(kind, 0x07 | 0x0d) {
-            let ns = read_u30(body, &mut at)?;
-            let name = read_u30(body, &mut at)?;
-            let package = strings.get(*namespaces.get(ns as usize)? as usize)?;
-            let local = strings.get(name as usize)?;
-            let selected = names.iter().any(|full| {
-                full.strip_prefix(package.as_slice())
-                    .and_then(|s| s.strip_prefix(b"."))
-                    == Some(local.as_slice())
-            });
-            multinames.push(kind);
-            put_u30(&mut multinames, ns);
-            if selected {
-                let renamed = [b"VIctoryStored_".as_slice(), local].concat();
-                let index = index_of(&mut strings, renamed) - 1;
-                put_u30(&mut multinames, index);
-                changed = true;
-            } else {
-                put_u30(&mut multinames, name);
-            }
-        } else {
-            let fields = match kind {
-                0x0f | 0x10 | 0x1b | 0x1c => 1,
-                0x09 | 0x0e => 2,
-                0x11 | 0x12 => 0,
-                0x1d => {
-                    read_u30(body, &mut at)?;
-                    let args = read_u30(body, &mut at)?;
-                    if args as usize > body.len().saturating_sub(at) {
-                        return None;
-                    }
-                    for _ in 0..args {
-                        read_u30(body, &mut at)?;
-                    }
-                    0
-                }
-                _ => return None,
-            };
-            for _ in 0..fields {
-                read_u30(body, &mut at)?;
-            }
-            multinames.extend(body.get(start..at)?);
-        }
-    }
-    if !changed {
-        return Some(body.to_vec());
-    }
-    let mut out = body.get(..pool_start)?.to_vec();
-    put_u30(&mut out, u32::try_from(strings.len()).ok()?);
-    for string in &strings[1..] {
-        put_u30(&mut out, u32::try_from(string.len()).ok()?);
-        out.extend(string);
-    }
-    out.extend(body.get(pool_end..multinames_start)?);
-    out.extend(multinames);
-    out.extend(body.get(at..)?);
-    Some(out)
-}
-
 /// A method body's instructions.
 #[derive(Default)]
 pub struct Code(pub Vec<u8>);
@@ -245,12 +96,10 @@ impl Code {
     pub fn pushstring(self, string: u32) -> Self {
         self.op_u30(0x2C, string)
     }
-    #[allow(clippy::should_implement_trait)]
     #[must_use]
     pub fn not(self) -> Self {
         self.op(0x96)
     }
-    #[allow(clippy::should_implement_trait)]
     #[must_use]
     pub fn bitand(self) -> Self {
         self.op(0xA8)
@@ -606,118 +455,7 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30, read_u30, rename_asset_classes};
-
-    // Decode the constant pools produced by this writer independently of
-    // the rewriter; the remaining ABC must stay byte-for-byte identical.
-    fn qnames(body: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, &[u8]) {
-        fn u(bytes: &[u8], at: &mut usize) -> usize {
-            let mut value = 0;
-            for shift in (0..35).step_by(7) {
-                let b = bytes[*at];
-                *at += 1;
-                value |= usize::from(b & 127) << shift;
-                if b & 128 == 0 {
-                    return value;
-                }
-            }
-            panic!("bad integer");
-        }
-        let mut at = 4 + body[4..].iter().position(|&b| b == 0).unwrap() + 1 + 4;
-        assert_eq!(&body[at..at + 3], &[0, 0, 0]);
-        at += 3;
-        let count = u(body, &mut at);
-        let mut strings = vec![Vec::new()];
-        for _ in 1..count {
-            let len = u(body, &mut at);
-            strings.push(body[at..at + len].to_vec());
-            at += len;
-        }
-        let count = u(body, &mut at);
-        let mut namespaces = vec![0];
-        for _ in 1..count {
-            assert_eq!(body[at], 0x16);
-            at += 1;
-            namespaces.push(u(body, &mut at));
-        }
-        assert_eq!(u(body, &mut at), 0);
-        let count = u(body, &mut at);
-        let mut names = Vec::new();
-        for _ in 1..count {
-            assert_eq!(body[at], 7);
-            at += 1;
-            let ns = u(body, &mut at);
-            let name = u(body, &mut at);
-            names.push((strings[namespaces[ns]].clone(), strings[name].clone()));
-        }
-        (names, &body[at..])
-    }
-
-    #[test]
-    fn replacing_an_asset_class_preserves_other_namespaces_and_the_abc_program() {
-        let mut abc = Abc::new();
-        for i in 0..150 {
-            abc.sprite_asset(format!("platform_xbsx.input_icons.Main_Button_{i}").as_bytes())
-                .unwrap();
-        }
-        abc.sprite_asset(b"unrelated.input_icons.Main_Button_30")
-            .unwrap();
-        let original = abc.do_abc().unwrap();
-        let renamed =
-            rename_asset_classes(&original, &[b"platform_xbsx.input_icons.Main_Button_30"])
-                .unwrap();
-        let (before, tail) = qnames(&original);
-        let (after, new_tail) = qnames(&renamed);
-        assert_eq!(
-            tail, new_tail,
-            "methods, class traits and bytecode keep their pool indices"
-        );
-        assert_eq!(before.len(), after.len());
-        for ((package, old), (new_package, new)) in before.iter().zip(&after) {
-            assert_eq!(package, new_package);
-            let wanted = if package == b"platform_xbsx.input_icons" && old == b"Main_Button_30" {
-                b"VIctoryStored_Main_Button_30".as_slice()
-            } else {
-                old.as_slice()
-            };
-            assert_eq!(new, wanted);
-        }
-        assert!(after.contains(&(
-            b"unrelated.input_icons".to_vec(),
-            b"Main_Button_30".to_vec()
-        )));
-        assert_eq!(
-            rename_asset_classes(&original, &[b"absent.Main_Button_30"]),
-            Some(original)
-        );
-    }
-
-    #[test]
-    fn malformed_or_unsupported_abc_pools_are_not_rewritten() {
-        for body in [
-            vec![],
-            vec![0; 8],
-            vec![0, 0, 0, 0, 0, 17, 0, 46, 0],
-            vec![0, 0, 0, 0, 0, 16, 0, 46, 0, 255, 255, 255, 255, 255],
-        ] {
-            assert!(
-                rename_asset_classes(&body, &[b"platform_xbsx.input_icons.Main_Button_30"])
-                    .is_none()
-            );
-        }
-        let mut abc = Abc::new();
-        abc.sprite_asset(b"platform_xbsx.input_icons.Main_Button_30")
-            .unwrap();
-        let good = abc.do_abc().unwrap();
-        let pool_end = good.len() - qnames(&good).1.len();
-        for end in 0..pool_end {
-            assert!(
-                rename_asset_classes(&good[..end], &[b"platform_xbsx.input_icons.Main_Button_30"])
-                    .is_none(),
-                "cut at {end}"
-            );
-        }
-    }
+    use super::{Abc, Body, Code, put_u30};
 
     #[test]
     fn u30_takes_seven_bits_a_byte_low_first() {
@@ -726,18 +464,6 @@ mod tests {
             put_u30(&mut out, value);
         }
         assert_eq!(out, [0x00, 0x7F, 0x80, 0x01, 0xFF, 0x7F, 0x80, 0x80, 0x01]);
-    }
-
-    #[test]
-    fn u30_reader_rejects_bits_above_the_30_bit_limit() {
-        let mut at = 0;
-        assert_eq!(
-            read_u30(&[0xff, 0xff, 0xff, 0xff, 0x03], &mut at),
-            Some(0x3fff_ffff)
-        );
-
-        let mut at = 0;
-        assert_eq!(read_u30(&[0xff, 0xff, 0xff, 0xff, 0x04], &mut at), None);
     }
 
     #[test]
@@ -755,7 +481,98 @@ mod tests {
         // The script: depth 1 to 9, the seven ancestors pushed and popped.
         let script = at(&[2, 1, 1, 9]).unwrap();
         let code = &body[script + 5..];
-        assert!(code.iter().filter(|&&op| op == 0x30).count() >= 8);
+        assert_eq!(code.iter().filter(|&&op| op == 0x30).count() >= 8, true);
         assert!(at(&[0x1D; 7]).is_some());
+    }
+
+    #[test]
+    fn code_takes_the_short_form_of_a_local_and_u30_operands() {
+        let code = Code::new()
+            .getlocal(3)
+            .getlocal(4)
+            .setlocal(1)
+            .setlocal(200)
+            .pushbyte(0xFF)
+            .callproperty(0x80, 2);
+
+        assert_eq!(
+            code.0,
+            [
+                0xD3, 0x62, 0x04, 0xD5, 0x63, 0xC8, 0x01, 0x24, 0xFF, 0x46, 0x80, 0x01, 0x02
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_is_pooled_once_and_a_class_name_splits_at_its_last_dot() {
+        let mut abc = Abc::new();
+
+        let name = abc.qname(b"a.b", b"C");
+
+        assert_eq!(abc.string(b"a.b"), 1);
+        assert_eq!(abc.string(b"C"), 2);
+        assert_eq!(abc.class_name(b"a.b.C"), Some(name));
+        assert_eq!(abc.qname(b"a.b", b"D"), name + 1);
+        assert_eq!(abc.class_name(b"C"), None);
+        // No ancestry, no base to extend.
+        let body = || Body {
+            parameters: 0,
+            max_stack: 0,
+            locals: 1,
+            code: Code::new().returnvoid(),
+        };
+        assert_eq!(abc.class(name, &[], body(), &[], Vec::new()), None);
+        assert_eq!(
+            abc.class(name, &[name + 1], body(), &[], Vec::new()),
+            Some(())
+        );
+    }
+
+    #[test]
+    fn a_class_with_a_slot_and_a_method_is_written_whole() {
+        let mut abc = Abc::new();
+        let name = abc.qname(b"p", b"C");
+        let base = abc.qname(b"", b"Object");
+        let slot = abc.qname(b"", b"s");
+        let method = abc.qname(b"", b"m");
+        let body = |parameters, max_stack, locals| Body {
+            parameters,
+            max_stack,
+            locals,
+            code: Code::new().returnvoid(),
+        };
+        let methods = vec![(method, body(2, 1, 3))];
+        abc.class(name, &[base], body(1, 2, 2), &[slot], methods)
+            .unwrap();
+
+        let written = abc.do_abc().unwrap();
+
+        let expected: [&[u8]; 14] = [
+            // Lazily initialised, unnamed; version 46.16; no numbers.
+            &[1, 0, 0, 0, 0, 16, 0, 46, 0, 0, 0, 0],
+            // Strings 1 to 6, the public package's empty one third.
+            b"\x07\x01p\x01C\x00\x06Object\x01s\x01m",
+            // The package namespaces `p` and public, no namespace sets, then
+            // the QNames p.C, Object, s and m.
+            &[3, 0x16, 1, 0x16, 3, 0],
+            &[5, 7, 1, 2, 7, 2, 4, 7, 2, 5, 7, 2, 6],
+            // The class initialiser, the constructor of one parameter, the
+            // method of two, the script; no metadata.
+            &[4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
+            // The sealed class C of Object, built by method 1, with the slot
+            // s and the method m as method 2; its initialiser is method 0.
+            &[1, 1, 2, 0x01, 0, 1, 2, 3, 0, 0, 0, 0, 4, 1, 0, 2, 0, 0],
+            // The script, method 3, with class 0 as C in slot 1.
+            &[1, 3, 1, 1, 4, 1, 0],
+            // The bodies: stack, locals, the scope depths, the code.
+            &[4, 0, 1, 1, 3, 4, 3, 0xD0, 0x30, 0x47, 0, 0],
+            &[1, 2, 2, 4, 5, 1, 0x47, 0, 0],
+            &[2, 1, 3, 4, 5, 1, 0x47, 0, 0],
+            &[3, 2, 1, 1, 3, 15],
+            &[0xD0, 0x30, 0x5D, 1, 0x60, 2, 0x30, 0x60, 2],
+            &[0x58, 0, 0x1D, 0x68, 1, 0x47, 0, 0],
+        ];
+        assert_eq!(written, expected.concat());
     }
 }

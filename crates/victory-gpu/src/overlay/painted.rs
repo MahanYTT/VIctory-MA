@@ -150,26 +150,9 @@ fn quality_name(scale: f32, native_word: &str) -> String {
 
 fn framegen_summary(
     screen_fps: f64,
-    streamline_live: bool,
-    streamline_n: u32,
     generator: Option<crate::dlssfg::Generator>,
     gen_each: u32,
 ) -> (&'static str, String, bool) {
-    if streamline_live {
-        return if streamline_n > 1 {
-            let lbl = match streamline_n {
-                2 => "FG 2X",
-                3 => "FG 3X",
-                4 => "FG 4X",
-                5 => "FG 5X",
-                6 => "FG 6X",
-                _ => "FG",
-            };
-            (lbl, format!("{screen_fps:.1} FPS"), true)
-        } else {
-            ("FG", "OFF".to_owned(), false)
-        };
-    }
     match generator {
         Some(g) => {
             let n = gen_each + 1;
@@ -183,13 +166,6 @@ fn framegen_summary(
                     _ => "FG",
                 },
                 crate::dlssfg::Generator::Fsr => "FSR 2X",
-                crate::dlssfg::Generator::Ditto => "DITTO 2X",
-                crate::dlssfg::Generator::Mvfg => match n {
-                    2 => "MVFG 2X",
-                    3 => "MVFG 3X",
-                    4 => "MVFG 4X",
-                    _ => "MVFG",
-                },
             };
             (lbl, format!("{screen_fps:.1} FPS"), true)
         }
@@ -211,7 +187,7 @@ fn upscaler_summary(height: u32, cached_fsr: &mut Option<String>) -> (&'static s
         }
         crate::dlss::FSR => {
             if cached_fsr.is_none() {
-                *cached_fsr = crate::fsr::version(crate::ffx::Library::Amd);
+                *cached_fsr = crate::fsr::version();
             }
             let lbl = match cached_fsr.as_deref() {
                 Some(v) if v.starts_with("4.") => "FSR 4",
@@ -220,16 +196,18 @@ fn upscaler_summary(height: u32, cached_fsr: &mut Option<String>) -> (&'static s
             };
             ("UPSCALER", format!("{lbl} {}", quality_name(scale, "NATIVE")))
         }
-        crate::dlss::DITTO => ("DITTO", quality_name(scale, "NATIVE")),
+        crate::dlss::XESS => ("XESS", quality_name(scale, "NATIVE")),
         _ => ("UPSCALER", format!("NATIVE {height}P")),
     }
 }
 
 fn latency_summary() -> (String, bool) {
+    if crate::framewarp::active() {
+        return ("REFLEX 2 WARP".to_owned(), true);
+    }
     match crate::reflex::active_mode() {
         Some(crate::reflex::Mode::Boost) => ("REFLEX ON + BOOST".to_owned(), true),
         Some(crate::reflex::Mode::On | crate::reflex::Mode::Off) => ("REFLEX ON".to_owned(), true),
-        None if crate::antilag::active() => ("ANTI-LAG 2".to_owned(), true),
         None => ("OFF".to_owned(), false),
     }
 }
@@ -292,25 +270,13 @@ impl Recorder {
             || f64::from(self.minute.iter().map(|f| f.1).fold(0.0f32, f32::max)),
             |[_, _, w]| f64::from(w),
         );
-        let streamline_live = crate::slfg::live();
-        let streamline_n = if streamline_live {
-            crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame())
-        } else {
-            0
-        };
         let generator = crate::dlssfg::running();
         let gen_each = if generator.is_some() { crate::dlssfg::generated_each() } else { 0 };
-        let fg_mult = if streamline_live && streamline_n > 1 {
-            streamline_n
-        } else if generator.is_some() {
-            gen_each + 1
-        } else {
-            0
-        };
+        let fg_mult = if generator.is_some() { gen_each + 1 } else { 0 };
         // `PRESENTS` tracks both NGX and Streamline actually presented generated frames.
         let screen_fps = if fg_mult > 1 { screen } else { title };
         let (fg_label, fg_value, fg_active) =
-            framegen_summary(screen_fps, streamline_live, streamline_n, generator, gen_each);
+            framegen_summary(screen_fps, generator, gen_each);
 
         let (width_out, height) = output();
         let _ = width_out;

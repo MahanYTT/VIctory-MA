@@ -16,8 +16,6 @@
 //   (both evaluate to exact 0.0f).
 // - Runs native [WaveSize(32)] [numthreads(4, 4, 4)] with zero i64 requirement.
 
-#include "view_heap_layout.hlsli"
-
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
@@ -28,7 +26,8 @@ SamplerState s1 : register(s1, space0);
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint NULL_VIEW_SLOT   = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 
 uint table_word(uint table_base, uint byte_off)
 {

@@ -21,8 +21,13 @@ victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
 victory-tracy = { path = "crates/victory-tracy" }
+victory-ultrawide = { path = "crates/victory-ultrawide" }
+victory-deflate = { path = "crates/victory-deflate" }
+victory-opus = { path = "crates/victory-opus" }
 
 # External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -75,6 +80,7 @@ manual_checked_ops = "allow"
 manual_contains = "allow"
 manual_flatten = "allow"
 manual_saturating_arithmetic = "allow"
+manual_unwrap_or = "allow"
 manual_unwrap_or_default = "allow"
 map_entry = "allow"
 match_ref_pats = "allow"
@@ -100,6 +106,34 @@ unwrap_or_default = "allow"
 useless_conversion = "allow"
 useless_vec = "allow"
 vec_box = "allow"
+arc_with_non_send_sync = "allow"
+assertions_on_constants = "allow"
+bool_assert_comparison = "allow"
+declare_interior_mutable_const = "allow"
+drain_collect = "allow"
+explicit_counter_loop = "allow"
+extend_with_drain = "allow"
+field_reassign_with_default = "allow"
+for_kv_map = "allow"
+identity_op = "allow"
+int_plus_one = "allow"
+join_absolute_paths = "allow"
+large_enum_variant = "allow"
+manual_c_str_literals = "allow"
+manual_inspect = "allow"
+manual_map = "allow"
+manual_range_contains = "allow"
+manual_slice_fill = "allow"
+match_like_matches_macro = "allow"
+needless_borrows_for_generic_args = "allow"
+needless_lifetimes = "allow"
+needless_option_as_deref = "allow"
+option_map_or_none = "allow"
+precedence = "allow"
+redundant_closure = "allow"
+redundant_guards = "allow"
+should_implement_trait = "allow"
+while_let_loop = "allow"
 
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
@@ -108,9 +142,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `victory-hle` and crosses into
-# `victory-gpu`, and without this nothing is inlined over that line.
+# Whole-program Fat LTO across crates (`victory-hle` <-> `victory-gpu` hot path).
 lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

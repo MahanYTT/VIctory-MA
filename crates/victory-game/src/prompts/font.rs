@@ -1,4 +1,4 @@
-//! Ported from VIctory-MA (tyr0nsur/VIctory-MA, crates/victory-game/src/prompts/font.rs, GPL-3.0-or-later).
+//! Ported from upstream (tyr0nsur/upstream, crates/upstream-game/src/prompts/font.rs, GPL-3.0-or-later).
 
 //! Glyph outlines from the host's fonts, for the key caps' labels. It reads
 //! outlines through GDI and draws nothing.

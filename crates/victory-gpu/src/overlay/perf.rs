@@ -149,6 +149,7 @@ pub(crate) fn presented_more(count: u64) {
 
 /// The presents counted so far.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }

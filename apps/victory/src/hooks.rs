@@ -14,9 +14,22 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// Installs the native fence wait on the supported retail build unless disabled via VICTORY_OPT_FENCE_WAIT=0.
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("VICTORY_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `VICTORY_OPT_FENCE_WAIT=0` (`upstream#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
-    if !victory_hle::opt_fence_wait() {
+    // The title's recursive locks also wait when GPU fence detours are off.
+    watchdog_lock::install(blake3_hex, base);
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::fence::waits::enabled();
+    if !opt_fence_wait_enabled() {
         return;
     }
     let Some(hook) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
@@ -29,11 +42,188 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     // has not started yet.
     match unsafe {
         victory_loader::detour(
-            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+/// #1889: the worker at +0x27efac enters the title's recursive lock. Its
+/// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
+/// a semaphore slot. A failed compare normally updates the caller's snapshot
+/// and the loop makes progress. An unchanged, unavailable slot can burn a
+/// whole processor until the watchdog fires. Back off only in that case.
+/// This cannot repair a stale object or replace a missing unlock.
+mod watchdog_lock {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const CALL: usize = 0xA7_C3EE;
+    const WAIT: usize = 0x6180;
+    const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
+    type Wait = unsafe extern "system" fn(usize, u32, *mut u64) -> u8;
+    static WAIT_FN: OnceLock<Wait> = OnceLock::new();
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if !std::env::var("VICTORY_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
+            return;
+        }
+        if !BUILD.eq_ignore_ascii_case(hash) {
+            tracing::warn!("hook: lock retry unavailable for this build");
+            return;
+        }
+        // SAFETY: this exact image is mapped before title execution. The
+        // caller passes the semaphore, a count of one and a stack snapshot.
+        let original = unsafe { std::mem::transmute::<usize, Wait>(base + WAIT) };
+        if WAIT_FN.set(original).is_err() {
+            return;
+        }
+        // SAFETY: the loader verifies the direct call and its destination.
+        // No other call to the semaphore helper is redirected.
+        match unsafe { victory_loader::call_site(base + CALL, &ORIGINAL, wait as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: recursive lock retry backoff enabled"),
+            Err(error) => tracing::warn!(%error, "hook: lock retry not installed"),
+        }
+    }
+
+    const LIMIT: u32 = 1024;
+
+    #[derive(Clone, Copy, Default)]
+    struct Retries {
+        semaphore: usize,
+        snapshot: u64,
+        repeats: u32,
+    }
+
+    impl Retries {
+        fn pause(&mut self, semaphore: usize, before: u64, after: u64, result: u8) -> bool {
+            // The low seven bits are the slot, 127 requests a new one.
+            if result != 0 || before != after || after & 127 == 127 {
+                self.repeats = 0;
+                return false;
+            }
+            if self.semaphore != semaphore || self.snapshot != after {
+                *self = Self { semaphore, snapshot: after, repeats: 0 };
+            }
+            self.repeats += 1;
+            if self.repeats < LIMIT {
+                return false;
+            }
+            self.repeats = 0;
+            true
+        }
+    }
+
+    unsafe extern "system" fn wait(semaphore: usize, count: u32, snapshot: *mut u64) -> u8 {
+        thread_local! { static RETRIES: Cell<Retries> = Cell::default(); }
+        let original = WAIT_FN.get().expect("published before the call site");
+        // SAFETY: the snapshot belongs to this caller's stack. Only the
+        // original function reads or modifies the shared semaphore.
+        let (before, result, after) = unsafe {
+            let before = snapshot.read();
+            let result = original(semaphore, count, snapshot);
+            (before, result, snapshot.read())
+        };
+        let mut retries = RETRIES.get();
+        let pause = retries.pause(semaphore, before, after, result);
+        RETRIES.set(retries);
+        if pause {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    slot = after & 127,
+                    balance = (after as i64) >> 32,
+                    "watchdog: recursive lock retried {LIMIT} times with unchanged semaphore"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result
+    }
+
+    #[test]
+    fn wrapper_forwards_the_count_result_and_changed_snapshot() {
+        let rel = i32::from_le_bytes(ORIGINAL[1..].try_into().unwrap());
+        assert_eq!((CALL + 5).wrapping_add_signed(rel as isize), WAIT);
+        unsafe extern "system" fn mock(semaphore: usize, count: u32, word: *mut u64) -> u8 {
+            // SAFETY: the test gives us a writable stack word.
+            unsafe { word.write(semaphore as u64) };
+            count as u8
+        }
+        assert!(WAIT_FN.set(mock).is_ok());
+        let mut word = 7;
+        // SAFETY: the mock accepts these arguments and lives through the test.
+        assert_eq!(unsafe { wait(42, 1, &mut word) }, 1);
+        assert_eq!(word, 42);
+    }
+
+    #[test]
+    fn retries_only_back_off_on_the_same_failed_wait_without_progress() {
+        let mut retries = Retries::default();
+        for _ in 1..LIMIT {
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+        assert!(retries.pause(10, 3, 3, 0));
+        for (addr, before, after, result) in [
+            (20, 3, 3, 0), (10, 4, 4, 0), (10, 3, 5, 0), (10, 3, 3, 1), (10, 127, 127, 0),
+        ] {
+            retries = Retries::default();
+            for _ in 1..LIMIT {
+                assert!(!retries.pause(10, 3, 3, 0));
+            }
+            assert!(!retries.pause(addr, before, after, result));
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`victory_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from upstream v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { victory_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Release the stream manager's lock even when the mixer has no output.
+/// This leaves endpoint selection and the nonzero-output path unchanged.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock) else {
+        tracing::debug!("hook: none for this build (audio mix unlock)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader
+    // checks the original branch bytes before changing its displacement.
+    match unsafe { victory_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: audio mix unlocks when it has no output (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: audio mix unlock at title+{:#x} not patched: {e}", p.rva),
     }
 }
 
@@ -43,10 +233,9 @@ struct FenceDesc {
     compare: usize,
 }
 
-/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
-/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
-/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
-/// wakeups on every 16-35 ms GPU-bound frame.
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (upstream #5602).
+/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
+/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
@@ -100,6 +289,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = victory_gpu::fence::waits::start_title();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -107,12 +299,16 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
                 tracing::info!(
                     fast_hits = FAST_HITS.load(Ordering::Relaxed),
                     spin_hits = SPIN_HITS.load(Ordering::Relaxed),
@@ -166,344 +362,13 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
-/// Whether the title is in its mode without an audio output, as the last
-/// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
-
-fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
-    let was = last.swap(no_output, Ordering::Relaxed);
-    was != no_output && !ending
-}
-
-/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
-unsafe extern "C" fn audio_output_mode(regs: *mut victory_loader::callhook::Regs) {
-    // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, victory_hle::modules::lifecycle::title_ending()) {
-        return;
-    }
-    if on {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
-    } else {
-        tracing::info!("audio: the title has an output again");
-    }
-}
-
-/// Points the early return of the title's audio mix, taken when it has no
-/// output stream, at the function's own exit that gives the stream
-/// manager's lock back, and says when the title runs without an output
-/// (`victory_game::hooks::AudioMixUnlock`), if it is a build we have them
-/// for. Without the first, once the title's setup of the playback device
-/// has failed the audio thread waits for the lock forever and the title
-/// breaks when an effect command buffer is full. Call before the title
-/// runs.
-pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
-    let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
-        tracing::warn!(
-            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
-        );
-        return;
-    };
-    let f = &p.no_output;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
-    // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { victory_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
-        tracing::warn!("hook: audio output mode not watched: {e}");
-    }
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`; a read of its code.
-    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
-    if tail != p.tail_bytes {
-        tracing::warn!(
-            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
-            p.tail,
-            p.tail_bytes
-        );
-        return;
-    }
-    let Some(new) = p.patched() else {
-        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
-        return;
-    };
-    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
-    // one of the same length to another exit of the same function.
-    match unsafe { victory_loader::patch(base + p.rva, &p.bytes, &new) } {
-        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
-        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
-    }
-}
-
-/// Detours the title's spatial audio endpoint initializer
-/// (`victory_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
-/// default endpoint and fall back to a working spatial render endpoint.
-/// Call before the title runs.
-pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
-    let Some(spec) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
-        tracing::debug!("hook: none for this build (spatial audio fallback)");
-        return;
-    };
-    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
-    // thread runs yet.
-    match unsafe { victory_hle::spatial_fallback::install(base, spec) } {
-        Ok(()) => tracing::debug!(
-            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
-            spec.init.rva
-        ),
-        Err(e) => tracing::warn!(
-            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
-            spec.init.rva
-        ),
-    }
-}
-
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
-}
-
-pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
-    let surface_64k = |(width, height): (u32, u32)| -> u64 {
-        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
-    };
-    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
-    total.next_multiple_of(2 << 20) as u32
-}
-
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
-/// The settings collection's copy (`0x1D70750`), which every settings store
-/// goes through (the init's apply, the runtime updates, the backups): its
-/// last store of the video block and the `vzeroupper` after it (11 bytes).
-/// The video settings start at collection `+0x450`, so the legacy UI flag is
-/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
-/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
-/// (`+0x204/+0x208`).
-const SETTINGS_COPY: u32 = 0x01d7_0b98;
-const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
-const SETTINGS_COPY_LEN: usize = 11;
-/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
-/// the mapped code.
-const SETTINGS_CAVE: u32 = 0x055f_f285;
-const SETTINGS_CAVE_LEN: usize = 59;
-
-/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
-/// then the three settings as Series S has them, with `output` as the output,
-/// and the jump back after the patched site.
-fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stage: Option<usize>) -> anyhow::Result<Vec<u8>> {
-    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
-    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
-    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
-    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
-    if let Some(stage) = stage {
-        // The same aligned pair is read by the redirected UI-size references.
-        // Keeping one source of truth permits a later frame-boundary update.
-        cave.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax, [rip + disp32]
-        let next = base + SETTINGS_CAVE as usize + cave.len() + 4;
-        let displacement = i32::try_from(stage as i64 - next as i64)?;
-        cave.extend_from_slice(&displacement.to_le_bytes());
-    } else {
-        cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
-        cave.extend_from_slice(&pair(legacy.0, legacy.1));
-    }
-    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
-    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
-    cave.extend_from_slice(&pair(output.0, output.1));
-    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
-    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
-    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
-    cave.push(0xe9); // jmp back
-    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
-    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
-    Ok(cave)
-}
-
-/// `jmp cave` and NOPs over the copy's last store.
-fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
-    let mut site = [0x90; SETTINGS_COPY_LEN];
-    site[0] = 0xe9;
-    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
-    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
-    Ok(site)
-}
-
-/// Replace the allocator's `mov ecx, immediate` with a read of a mutable
-/// size. The call stub preserves flags and has the same net stack effect.
-fn ui_pool_load_stub(address: usize) -> Vec<u8> {
-    let mut code = vec![0x48, 0xb9]; // mov rcx, address
-    code.extend_from_slice(&(address as u64).to_le_bytes());
-    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
-    code
-}
-
-/// VIctory-MA's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
-    let mode = base + 0x0615_c100;
-    let scale = base + 0x028f_1e7e;
-    let (pool, stock_pool) = if series_s {
-        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
-    } else {
-        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
-    };
-    // SAFETY: the caller holds the mapped retail image, identified above.
-    unsafe {
-        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
-        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
-            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
-        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
-        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
-        anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
-        let copy = base + SETTINGS_COPY as usize;
-        let cave = base + SETTINGS_CAVE as usize;
-        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
-        anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
-        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
-        let jump = settings_copy_bytes()?;
-        anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
-        let mut new_mode = stock_mode;
-        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
-        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
-        let mut new_pool = stock_pool;
-        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
-        victory_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
-        victory_loader::patch(copy, &stock_copy, &jump)?;
-        victory_loader::patch(mode, &stock_mode, &new_mode)?;
-        victory_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
-        if let Some(address) = crate::hud_virtual::pool_address() {
-            // A live resize may temporarily need the previous layout's pool.
-            // The title's assert assumes the pool is within 2 MiB of the
-            // exact current allocation, which is not true if it has grown.
-            let check = base + 0x0247_af2b;
-            let stock_check = [0x76, 0x01];
-            let oversized_ok = [0xeb, 0x01];
-            anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
-            // SAFETY: the aligned writable word belongs to our HUD storage;
-            // the stub is installed before title threads start.
-            (address as *mut std::sync::atomic::AtomicU32)
-                .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
-            victory_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
-            victory_loader::patch(check, &stock_check, &oversized_ok)?;
-        } else {
-            victory_loader::patch(pool, &stock_pool, &new_pool)?;
-        }
-    }
-    Ok(())
-}
-
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    if blake3_hex != RETAIL_BUILD {
-        return;
-    }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { victory_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
-        Err(e) => {
-            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
-
-    #[test]
-    fn settings_copy_reads_the_shared_hud_size() {
-        let base = 0x1_4000_0000usize;
-        let stage = base + 0x0800_0000;
-        let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
-        let load = cave.windows(3).position(|bytes| bytes == [0x48, 0x8b, 0x05]).unwrap();
-        let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
-        let next = base + SETTINGS_CAVE as usize + load + 7;
-        assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
-    }
-
-    #[test]
-    fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact VIctory-MA 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact VIctory-MA 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-        assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
-    }
-}
-
-#[cfg(test)]
-mod alias_pool_tests {
-    use super::ALIAS_PAGES;
-
-    #[test]
-    fn alias_pool_count_survives_the_titles_32_bit_shift() {
-        // The page allocation does `mov ecx, count; shl ecx, 16` and then
-        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
-        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
-        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
-        // The most bytes of aliased resources at one step seen on Series X
-        // at 3840x2160 with every quality option at ultra (#4585).
-        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
-    }
-}
-
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's:
-/// the most the title's count holds, since its page allocation turns the
-/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
-/// pages are a reserved section never committed (`victory_hle`
-/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
-/// was not enough for Series X at 3840x2160 with every quality option at
-/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
-/// `+0x2473E88` on every start (#4585).
-const ALIAS_PAGES: u32 = 0xFFFF;
+/// The alias pool's pages given to the title in place of the console's
+/// (2 GiB): the title turns the count into bytes in 32 bits.
+const ALIAS_PAGES: u32 = 0x8000;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -553,6 +418,20 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     victory_hle::title_wc_heap(base + c.wc_heap_allocator);
+    install_wc_demand(c, base);
+    let target = crate::mods::ultrawide_target();
+    // Native and oversized ini runs can write these same capacity sites.
+    // Settle those before touching any site. A rejected patch falls back
+    // to the ordinary title path, a successful one owns all three pools.
+    if target.is_some_and(|t| !t.hosted) && victory_ultrawide::settle() {
+        tracing::info!("hook: victory-ultrawide owns the render pools and back-buffer budget");
+        return;
+    }
+    let enlarged = enlarge_render_pools(c, base);
+    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+fn install_wc_demand(c: &victory_game::hooks::Capacities, base: usize) {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -584,6 +463,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             }
         }
     }
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &victory_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -609,7 +493,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -641,7 +525,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { victory_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -669,117 +553,225 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
 }
 
-/// `sub_140BC0380(this, size, slot)` as it was.
-static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-/// The allocator's recursive critical section, as the image has it: the
-/// object, the lock and the unlock.
-static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
-/// The allocator's capacity, watermark and two list heads, and whether the
-/// one-shot log of them has run.
-static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The budget of the block the title's back buffers are carved from, sized
+/// for this run's output. `tex_backbuffers_create_q`
+/// (title+0x247AD10; once, from the render thread's device init) hands a
+/// budget by console class to an allocation hook, which takes one block of
+/// that size and carves every back buffer from it; the title then breaks
+/// unless under 2 MiB of the block is left. So the budget is the use
+/// rounded up to 2 MiB, not a most: the stock Series X one (two 4K
+/// buffers) starts at no other output, and the stock Series S one (a
+/// 1080p set and the UI plane's 4K set) not at 4K, where the UI plane is
+/// off (issue: Series S with the 4K output a Series X run saved asserted
+/// at title+0x247AF2D).
+///
+/// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
+/// uses a 4K UI plane below 4K and none at 4K. With victory-ultrawide applied
+/// the UI can have its own scale, and the leftover check is disabled.
+fn backbuffer_budget(
+    c: &victory_game::hooks::Capacities,
+    base: usize,
+    enlarged: bool,
+    target: Option<crate::mods::UltrawideTarget>,
+) {
+    let sites = c.backbuffer_budget;
+    let early = budget_now(victory_hle::settings::output_size(), target.is_some())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+    // The first settings apply settles any pending resolution. Patch each
+    // site once and only certify the actual output for Series S DLAA.
+    victory_hle::settings::on_output(move |w, h| {
+        let ((w, h), ui) = backbuffer_target((w, h), target, victory_ultrawide::settle);
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+        };
+        if enlarged && ready {
+            victory_hle::dlss::render_pools_ready(w, h);
+        }
+    });
+}
 
-/// The slot ensure's arguments and result, and the lock's one argument.
-type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
-type LockFn = unsafe extern "system" fn(usize);
+/// Even a listed mode can be superseded by the Ultrawide toggle.
+fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !pending && victory_game::settings::title_lists(w, h))
+}
 
-/// Says once what the allocator's globals hold: the node array's capacity,
-/// the free-range watermark and the two reserved list heads, and whether the
-/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
-/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
-/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
-/// free-node patch's `jbe` exactly the out-of-range half rather than a
-/// guess (issue #395, S2 §2.2).
-fn range_geometry_once() {
-    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
-        return;
+fn backbuffer_target(
+    title: (u32, u32),
+    pending: Option<crate::mods::UltrawideTarget>,
+    settle: impl FnOnce() -> bool,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match pending {
+        Some(target) if settle() => (target.output, Some(target.ui)),
+        _ => (title, None),
     }
-    // SAFETY: the title's four globals in its mapped image, read as the title
-    // writes them (a u32 and three u16); this is a diagnostic of values the
-    // allocator keeps for the run.
-    let (capacity, watermark, head_a, head_b) = unsafe {
-        (
-            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
-            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
-            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
-            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
-        )
-    };
-    tracing::info!(
-        capacity,
-        watermark,
-        head_a,
-        head_b,
-        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
-        head_a.wrapping_add(1) == head_b
-    );
 }
 
-/// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
-/// free/alloc helpers are called and the tail call runs as one step under the
-/// allocator's own lock, so two workers cannot both pass the size test on one
-/// slot and overwrite a live node (issue #395: a list cycle a walker spins on,
-/// or a dangling -1 link whose merge writes 20 bytes times 0xFFFFFFFF past the
-/// array). The helpers take the same object and it is recursive (the lock at
-/// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
-unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
-    // SAFETY: all three are stored before the detour is placed and never change.
-    let (lock, unlock, original) = unsafe {
-        (
-            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
-            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
-            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
-        )
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
+        0
+    } else {
+        let (ui_w, ui_h) = ui.unwrap_or_else(|| victory_game::settings::ui_plane(w, h));
+        2 * surface(ui_w, ui_h)
     };
-    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
-    range_geometry_once();
-    // SAFETY: the allocator's own object and entry points, and the body as it
-    // was with its own arguments.
-    unsafe {
-        lock(object);
-        let out = original(this, size, slot);
-        unlock(object);
+    u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    let mut patched = 0;
+    for &(rva, opcode, stock) in sites {
+        let code = |n: u32| {
+            let mut code = [opcode; 5];
+            code[1..].copy_from_slice(&n.to_le_bytes());
+            code
+        };
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // stock bytes are compared before the write; the back buffers'
+        // creation, the only code that runs these, has not run yet.
+        match unsafe { victory_loader::patch(base + rva, &code(stock), &code(size)) } {
+            Ok(()) => patched += 1,
+            Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    patched == sites.len()
+}
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type RangeLockFn = unsafe extern "system" fn(usize);
+
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RANGE_ALLOCATOR: std::sync::OnceLock<RangeAllocatorHook> = std::sync::OnceLock::new();
+
+struct RangeAllocatorHook {
+    object: usize,
+    lock: RangeLockFn,
+    unlock: RangeLockFn,
+    capacity: usize,
+    watermark: usize,
+    head_a: usize,
+    head_b: usize,
+    logged: AtomicBool,
+}
+
+impl RangeAllocatorHook {
+    /// The four free/alloc helpers take this same owner-counted lock. Holding
+    /// it across the original call also covers the initial size reads and the
+    /// tail call that consumes the slot. As in the helpers, the title must
+    /// return normally for the matching unlock to run.
+    unsafe fn ensure(&self, original: SlotEnsureFn, this: usize, size: u32, slot: usize) -> usize {
+        // SAFETY: the caller supplies the original arguments and the mapped
+        // allocator's functions, lock object and aligned globals. Snapshot
+        // under the lock, but leave all logging until after the unlock.
+        let (out, geometry) = unsafe {
+            (self.lock)(self.object);
+            let geometry = if self.logged.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.logged.store(true, Ordering::Relaxed);
+                Some((
+                    (self.capacity as *const u32).read_volatile(),
+                    (self.watermark as *const u16).read_volatile(),
+                    (self.head_a as *const u16).read_volatile(),
+                    (self.head_b as *const u16).read_volatile(),
+                ))
+            };
+            let out = original(this, size, slot);
+            (self.unlock)(self.object);
+            (out, geometry)
+        };
+        if let Some((capacity, watermark, head_a, head_b)) = geometry {
+            if u32::from(head_a) + 2 == capacity && u32::from(head_b) + 1 == capacity {
+                tracing::info!(capacity, watermark, head_a, head_b, "hook: range allocator geometry");
+            } else {
+                tracing::warn!(capacity, watermark, head_a, head_b, "hook: unexpected range allocator list heads");
+            }
+        }
         out
     }
 }
 
-/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
-/// own lock and makes its free-node check reject the -1 link, in the image at
-/// `base`, if it is a build we have them for
-/// (`victory_game::hooks::RangeAllocator`). Without the first, two workers can
-/// both pass the slot size test and overwrite a live node: the free lists take
-/// a cycle (a walker spins for good) or a link becomes -1 (the merge scales it
-/// by the node's 20 bytes and writes far outside the array). Without the
-/// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
-/// that merge. Call before the title runs.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    let hook = RANGE_ALLOCATOR.get().expect("set before placing the slot detour");
+    // SAFETY: the loader publishes the displaced entry before enabling the
+    // detour. The caller is the title's slot ensure caller on this build.
+    unsafe {
+        let original = std::mem::transmute::<usize, SlotEnsureFn>(
+            SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
+        );
+        hook.ensure(original, this, size, slot)
+    }
+}
+
+/// Serialize slot changes and reject the -1 link in the free-node test (#344).
+/// Ported from upstream#709 by deebsy, based on lobomfz/VIctory-xmem#466
+/// by vMohammad24 (GPL-3.0-or-later). VIctory-MA ports by Kal0s-design and rinsrevenge.
 ///
-/// Ported from `crates/victory-loader/src/range_allocator.rs`
-/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
-/// the same two fixes at the same three RVAs, with `victory_loader::detour`
-/// building the relay, the copy of the displaced prologue and the jump back,
-/// so no page is written executable and writable at once and no hand-written
-/// trampoline is needed.
-pub fn range_allocator(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
-    let Some(r) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
-        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::debug!("hook: range allocator unavailable for this build");
         return;
     };
-    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
-        slot.store(base + rva, Ordering::Relaxed);
+    let f = r.slot_ensure;
+    let p = r.is_free_node_head;
+    // Check both sites and the native lock functions before enabling either
+    // change. The loader also compares the displaced bytes at each write.
+    for (rva, expected) in [
+        (f.rva, f.entry),
+        (p.rva, p.old),
+        (r.lock.rva, r.lock.entry),
+        (r.unlock.rva, r.unlock.entry),
+    ] {
+        // SAFETY: mapped code for this exact hash, before the title runs.
+        let actual =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual != expected {
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            return;
+        }
     }
-    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
-    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
-    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
-    let f = &r.slot_ensure;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
-    // the entry bytes are whole instructions with no rip-relative operand and
-    // no branch into them, and no title code runs yet.
-    match unsafe {
+    // SAFETY: verified entry points for the title's recursive lock operations.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, RangeLockFn>(base + r.lock.rva),
+            std::mem::transmute::<usize, RangeLockFn>(base + r.unlock.rva),
+        )
+    };
+    let hook = RangeAllocatorHook {
+        object: base + r.lock_object,
+        lock,
+        unlock,
+        capacity: base + r.capacity,
+        watermark: base + r.watermark,
+        head_a: base + r.head_a,
+        head_b: base + r.head_b,
+        logged: AtomicBool::new(false),
+    };
+    if RANGE_ALLOCATOR.set(hook).is_err() {
+        tracing::warn!("hook: range allocator already initialized");
+        return;
+    }
+    // SAFETY: whole instructions with no relative operands or branch targets.
+    // No title thread runs until after the detour and patch are installed.
+    if let Err(error) = unsafe {
         victory_loader::detour(
             base + f.rva,
             f.entry,
@@ -788,73 +780,13 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
             &SLOT_ENSURE_ORIGINAL,
         )
     } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{:#x}", f.rva),
-            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
-        ),
-        Err(e) => tracing::warn!(
-            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
-            f.rva
-        ),
+        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        return;
     }
-    let p = &r.is_free_node_head;
-    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    // SAFETY: same mapped image, same-length compare and conditional branch.
     match unsafe { victory_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{:#x}", p.rva),
-            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
-        ),
-        Err(e) => tracing::warn!(
-            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
-            p.rva
-        ),
-    }
-}
-
-#[cfg(test)]
-mod range_allocator_tests {
-    use super::RETAIL_BUILD;
-
-    fn range_allocator() -> victory_game::hooks::RangeAllocator {
-        victory_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
-    }
-
-    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
-    /// length, same target, so the free set only ever narrows (issue #395).
-    #[test]
-    fn the_free_node_check_rejects_the_negative_index() {
-        let p = range_allocator().is_free_node_head;
-        assert_eq!(p.old.len(), p.new.len());
-        assert_eq!(p.old[7], 0x74, "je short");
-        assert_eq!(p.new[7], 0x76, "jbe short");
-        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
-        assert_eq!(p.old[8], p.new[8], "the same target");
-        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
-    }
-
-    /// The slot ensure's prologue is whole instructions that fit a detour's
-    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
-    /// detour can move it to its copy (`victory_loader::detour`).
-    #[test]
-    fn the_slot_ensure_prologue_fits_a_detour() {
-        let f = range_allocator().slot_ensure;
-        assert_eq!(f.entry.len(), 15);
-        assert!((5..=19).contains(&f.entry.len()));
-        assert!(f.rip_relative.is_empty());
-    }
-
-    /// The allocator's globals sit where the init reads and writes them: the
-    /// capacity's dword, then the watermark and the two heads as u16s. The
-    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
-    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
-    /// what `jbe` relies on.
-    #[test]
-    fn the_allocator_geometry_is_the_one_the_init_sets() {
-        let r = range_allocator();
-        assert_eq!(r.watermark, r.capacity + 0x12);
-        assert_eq!(r.head_a, r.capacity + 0x14);
-        assert_eq!(r.head_b, r.capacity + 0x16);
-        assert_eq!(r.head_b - r.head_a, 2);
+        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
+        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
     }
 }
 
@@ -1263,8 +1195,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// image whose entries are not the code the table names, is an error that
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
-/// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`victory_gpu::pager`, `lower_budget`).
+/// `budget`: the category-scaling target the launch asked for, in bytes
+/// (`victory_gpu::pager`). The native total pool is preserved for required loads.
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
@@ -1333,69 +1265,63 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`victory_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || victory_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !victory_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let trace_or_card = victory_tracy::ON || victory_hle::cardzones::times();
-    let names = trace_or_card
-        .then(|| PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied())
-        .flatten();
+    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = victory_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = trace_or_card.then(|| victory_hle::cardzones::title_records(names.map(|n| n.0)));
-    let _boost = (id == victory_hle::phase_audit::LIGHTING_PHASE_ID)
-        .then(victory_hle::phase_audit::boost_phase1)
-        .flatten();
-    let _audit = victory_hle::phase_audit::enabled().then(|| victory_hle::phase_audit::enter_phase(id));
-    let result = original(phase);
-    if let Some(before) = before {
-        victory_hle::cardzones::title_records(before);
-    }
+    let before = victory_hle::cardzones::title_records(names.map(|n| n.0));
+    let result = record();
+    victory_hle::cardzones::title_records(before);
     result
 }
 
-/// Detours the title's call of a render phase in the image at `base` when any
-/// of Tracy zones, `VICTORY_CARD_TIMES`, `VICTORY_PHASE_AUDIT`, or
-/// `VICTORY_PHASE1_PRIORITY` is active. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    let trace_or_card = victory_tracy::ON || victory_hle::cardzones::times();
-    let audit = victory_hle::phase_audit::enabled();
-    let boost = victory_hle::phase_audit::priority_boost_enabled();
-    if !(trace_or_card || audit || boost) {
+    let priority = victory_hle::modules::placement::recording_priority_enabled();
+    if !victory_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "render phases are neither grouped, audited, nor prioritized on Phase 1";
     let Some(phases) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
-    PHASE_ID.store(phases.id, Ordering::Relaxed);
-    victory_hle::phase_audit::set_names(phases.names);
-    if trace_or_card {
-        let _ = PHASE_NAMES.set(
-            (0..256u32)
-                .map(|id| -> (&'static str, &'static str) {
-                    let text = match phases.names.iter().find(|(n, _)| *n == id) {
-                        Some((_, name)) => format!("phase {id}: {name}"),
-                        None => format!("phase {id}"),
-                    };
-                    let recorded = format!("title records {text}");
-                    (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
-                })
-                .collect(),
-        );
+    if victory_tracy::ON {
+        name_phases(phases);
     }
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
     }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: victory_game::hooks::RenderPhases) {
+    PHASE_ID.store(phases.id, Ordering::Relaxed);
+    let _ = PHASE_NAMES.set(
+        (0..256u32)
+            .map(|id| -> (&'static str, &'static str) {
+                let text = match phases.names.iter().find(|(n, _)| *n == id) {
+                    Some((_, name)) => format!("phase {id}: {name}"),
+                    None => format!("phase {id}"),
+                };
+                let recorded = format!("title records {text}");
+                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
+            })
+            .collect(),
+    );
 }
 
 /// `frame_render_phases_create` as it was.
@@ -1408,9 +1334,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    victory_hle::modules::d3d12x::wait_until_all_made();
-    result
+    victory_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        victory_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -1427,8 +1355,9 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
-            victory_hle::modules::d3d12x::render_phases_hooked();
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            victory_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
@@ -1443,8 +1372,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::ticks::entered();
     victory_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::ticks::returned();
     victory_hle::reflex::tick_end();
     result
 }
@@ -1461,9 +1396,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     victory_hle::reflex::frame_posted(token);
-    victory_hle::phase_audit::frame_token();
     victory_hle::dlss::render_frame_begins();
-    crate::hud_virtual::frame_begins();
     original(token)
 }
 
@@ -1492,6 +1425,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    victory_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     victory_hle::dlss::render_thread_hooked();
                 }
@@ -1559,9 +1496,14 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`VICTORY_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = victory_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -1981,27 +1923,15 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
-/// Maps the title's native upscaler mode pick using its capability byte and whether
-/// a PC upscaler (DLSS/FSR) is answering in this run.
-fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
-    if pc_upscaler_answers {
-        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
-    } else if picked == 7 {
-        6
-    } else {
-        picked
-    }
-}
-
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`victory_gpu::dlss` `answers`). FidelityFX is then answered by that.
-/// When no PC upscaler answers (or the settings chose the title's own),
-/// a native Series S FidelityFX pick (7) falls back to the title's own
-/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
+/// Conversely, when the title picks 7 (Series S's `FFX_FSR4`) while neither
+/// DLSS nor FSR is answering, fall back to 6 (native TAAU) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -2009,7 +1939,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = map_upscaler_mode(picked, caps, victory_hle::dlss::answers());
+    let answered = if picked == 6 && caps & 0x40 != 0 && victory_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !victory_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     victory_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2088,37 +2024,12 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
-/// The virtual HUD needs the frame boundary even when no external upscaler
-/// is available. Reuse an upscaler-installed hook if one already exists.
-pub fn frame_reset_for_hud(base: usize, mode: &victory_game::hooks::UpscalerMode) -> bool {
-    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
-        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
-        return false;
-    }
-    if RESET_SIZES.load(Ordering::Acquire) != 0 {
-        return true;
-    }
-    let f = &mode.reset_sizes;
-    // SAFETY: this verified build's function is patched before title threads start.
-    match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
-        Ok(()) => {
-            victory_hle::dlss::reset_hooked(base + mode.reset_request);
-            true
-        }
-        Err(e) => {
-            tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
-            false
-        }
-    }
-}
-
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
 /// of the upscaler is taken (`victory_gpu::dlss` `resetting`), then the function
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
     victory_hle::dlss::resetting();
-    crate::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -2128,12 +2039,12 @@ extern "system" fn reset_sizes() {
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
-/// the title's write-combined heap has no room for.
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, on the title's grid (`victory_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+/// title's own renders at (its own upscaler renders at 0.6667 of the output
+/// on both consoles, its Series S branch here too).
+/// Scaled sizes use whole 16-pixel tiles. Native DLAA uses the exact
+/// output size (see `victory_gpu::dlss::render_size`).
+/// Series S DLAA is gated on the confirmed render pools and output above.
+/// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
@@ -2147,33 +2058,6 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
-}
-
-/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
-/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
-/// when no PC upscaler is active (`VICTORY_UPSCALER=off` or none ready).
-pub fn upscaler_mode_pick_only(base: usize, mode: &victory_game::hooks::UpscalerMode) -> bool {
-    if PICK_MODE.load(Ordering::Acquire) != 0 {
-        return true;
-    }
-    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
-                f.rva
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-            false
-        }
-    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -2235,6 +2119,27 @@ pub fn upscaler_mode(base: usize, mode: &victory_game::hooks::UpscalerMode) -> b
             victory_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Detours `frame_upscaler_pick_mode` alone when neither DLSS nor FSR is
+/// active, so Series S (`FFX_FSR4`) falls back cleanly to the title's native
+/// TAAU (6).
+pub fn upscaler_fallback(base: usize, mode: &victory_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 
@@ -2352,8 +2257,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`victory_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`victory_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`victory_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2378,7 +2283,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(victory_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`victory_hle::cardmem::band_drop`).
+    band.saturating_sub(victory_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2566,85 +2473,177 @@ pub fn settings(blake3_hex: &str, base: usize) {
     victory_hle::settings::hooked(m, live);
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
-/// option asked for, in the image at `base`, if it is a build we have them
-/// for (`victory_game::hooks::LodScale`). The title's LOD start-up stores 1.0
-/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
-/// its per-frame consumer divides by it, so either would leave the setting
-/// ignored (or the distances infinite) for the rest of the session. The
-/// check runs inside the settings manager update's condition, which the
-/// title asks every frame in the world; when that is not hooked, a thread
-/// every half second instead. The metres global beside it (+0x6b520b0) is
-/// only written by the title's own settings apply and never clobbered, so
-/// the hold never writes it. Call before the title runs, after
-/// `settings`.
-pub fn lod_scale(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
-    let Some(r) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
-        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+/// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
+/// `aim_vignette` option asks (`victory_game::hooks::AimVignette`), if it is a build we have it
+/// for: the `jne rel8` ahead of each of the exposure spot meter's two blocks becomes a
+/// `jmp rel8`. Both guards are compared before either is written. Call before the title runs.
+///
+/// From upstream's vi_patch (crates/upstream-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
+/// upstream, release v2026.12.04.01), one of upstream's VI-Patch effects.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    use victory_game::settings::ScreenEffect;
+    if victory_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
         return;
     };
-    victory_hle::settings::lod_scale_at(base + r.scale);
-    if victory_hle::settings::live() {
-        return;
+    for (rva, bytes) in p.guards {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; a read of
+        // its code.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!(
+                "hook: aim and speed vignette not left out: title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"
+            );
+            return;
+        }
     }
-    tracing::info!(
-        "settings: the update's condition is not watched: object detail distance held by a thread"
-    );
-    let started = std::thread::Builder::new().name("victory-lod".to_owned()).spawn(|| loop {
-        victory_hle::settings::lod_scale_once();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        tracing::warn!(
-            "settings: object detail distance is not held, its thread did not start: {error}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod lod_scale_tests {
-    use super::RETAIL_BUILD;
-
-    /// The two globals are where T0's sweep found every write and read of
-    /// them: the scale the LOD start-up resets and the metres the apply
-    /// makes of it.
-    #[test]
-    fn the_globals_are_where_the_title_keeps_them() {
-        let r = victory_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.lod_scale)
-            .expect("the build's entry");
-        assert_eq!(r.scale, 0x0a15_e200);
-        assert_eq!(r.metres, 0x06b5_20b0);
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, both guards
+    // compared above, and no title code runs yet; each write is a whole `jne rel8` made a
+    // `jmp rel8` with the same displacement, and the second's failure puts the first back.
+    let done = unsafe {
+        victory_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
+            victory_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
+                let _ = victory_loader::patch(base + aim, &jmp(a), &jne(a));
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
     }
 }
 
-/// Installs the title's native view-state update hooks in the image at `base`,
-/// if it is a build we have them for: the `first_person` option (the settings
-/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
-/// the title's own first-person view transitions. Call before the title runs.
+/// The title's camera selector as it was, the accessor of the object that
+/// holds the view mode, and the mode's offset in it
+/// (`victory_game::hooks::FirstPerson`).
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// At the entry of the title's camera selector, on its camera thread: the
+/// view mode is held at first person or given back
+/// (`victory_hle::firstperson`).
+extern "C" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe { victory_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+    }
+}
+
+/// In place of the camera selector, whose arguments are not known: the
+/// flags and every register a caller may pass something in are kept over
+/// [`first_person_selecting`] (called with its shadow space, the stack on
+/// 16 bytes), then the selector as it was runs with them.
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+/// Detours the title's camera selector in the image at `base`, if it is a
+/// build we have it for: the `first_person` option (the settings file, the
+/// menu's row, F7) then switches the title's first-person view. Call
+/// before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
     };
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // threads run yet.
-    unsafe {
-        victory_hle::firstperson::install_view_state(base, p);
+    // code runs yet; the hook keeps the selector's registers and stack.
+    match unsafe {
+        victory_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
+        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
 
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`victory_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// From SAS CNF VICTORY LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via upstream #3362):
+/// removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`VICTORY_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if victory_core::switch::on("VICTORY_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (VICTORY_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { victory_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
+/// Mip streaming's decisions as they were. Eligibility is shared with the
+/// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
 /// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
 static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
     let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
@@ -2658,7 +2657,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use victory_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -2668,20 +2667,62 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// In place of `tex_mip_request_eligible_q(class, slot, job, target,
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "system" fn mip_eligible(class: u32, slot: u16, job: *const u32, target: u8, force: u8) -> u8 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 = unsafe { mip_original(0) };
+    let local;
+    let job = if force == 0 && let Some(scale) = victory_gpu::frame::mip_limits::scale() {
+        // SAFETY: 0x20CF700 takes one job off the free list and zeros
+        // these counters. Its owner fills it synchronously (0x1B2C36..
+        // 0x1B2C7B) before submission at 0x1B2C83. The only eligibility
+        // call (0x4F9A4C8) precedes the add-entry call (0x4F9A598) that
+        // updates the counters. The verified leaf reads just these
+        // three words and never stores the pointer (MipCounts::eligible).
+        // Only this invocation's stack copy changes. The original code
+        // still reads its own limits, and add-entry gets the real job.
+        local = unsafe { eligibility_job(job, |n| scale.count(n)) };
+        local.as_ptr()
+    } else {
+        job
+    };
     let result = original(class, slot, job, target, force);
-    victory_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    #[cfg(feature = "diagnostics")]
+    victory_hle::texevents::mips::eligible(class, slot, job as usize, target, force != 0, result != 0);
     result
+}
+
+/// # Safety
+/// The three counters of the job being filled are initialized and readable
+/// by the calling thread. No other job bytes need to be initialized.
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract, never job padding.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns all three counters for the duration of the call.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -2749,16 +2790,18 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`victory_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
+/// Install one eligibility detour for adaptive limits and/or diagnostics.
+/// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let adaptive = std::env::var("VICTORY_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    if !adaptive && !cfg!(feature = "diagnostics") {
+        return;
+    }
     let Some(m) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        tracing::warn!("hook: no mip eligibility hook for this build, keeping native limits");
         return;
     };
+    #[cfg(feature = "diagnostics")]
     victory_hle::texevents::mips::hooked(victory_hle::texevents::mips::Globals {
         slots: base + m.slots,
         classes: base + m.classes,
@@ -2774,9 +2817,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &victory_game::hooks::Function, usize); 7] = [
+    let eligible = ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize);
+    #[cfg(not(feature = "diagnostics"))]
+    let detours = [eligible];
+    #[cfg(feature = "diagnostics")]
+    let detours = [
+        eligible,
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
         ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
@@ -2787,6 +2834,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) if i == 0 && adaptive => {
+                victory_gpu::frame::mip_limits::enable();
+                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+            }
+            Err(e) if i == 0 && adaptive => {
+                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            }
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
@@ -3066,7 +3120,7 @@ fn install_population_group(
 }
 
 /// Detours the title's population density getters in the image at `base` so
-/// the crowd and traffic density sliders adjust ambient spawns live.
+/// the crowd and traffic density sliders adjust ambient spawns live (upstream #2563).
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
@@ -3115,56 +3169,135 @@ pub fn population(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
-    use std::sync::atomic::AtomicBool;
+mod range_allocator_tests {
+    use super::*;
 
     #[test]
-    fn fence_wait_uses_the_titles_wrapping_comparison() {
-        assert!(fence_reached(42, 42));
-        assert!(!fence_reached(41, 42));
-        assert!(fence_reached(1, u64::MAX - 1));
-        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
-    }
+    fn slot_lock_spans_the_original_call_and_preserves_its_arguments_and_result() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Lock(usize),
+            Ensure(usize, u32, usize),
+            Unlock(usize),
+        }
+        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn lock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Lock(object));
+        }
+        extern "system" fn original(this: usize, size: u32, slot: usize) -> usize {
+            EVENTS.lock().unwrap().push(Event::Ensure(this, size, slot));
+            usize::MAX - 1
+        }
+        extern "system" fn unlock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Unlock(object));
+        }
 
-    #[test]
-    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
-        const {
-            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
-            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        let capacity = 5603_u32;
+        let (watermark, head_a, head_b) = (2800_u16, 5601_u16, 5602_u16);
+        let hook = RangeAllocatorHook {
+            object: 0x42,
+            lock,
+            unlock,
+            capacity: std::ptr::addr_of!(capacity) as usize,
+            watermark: std::ptr::addr_of!(watermark) as usize,
+            head_a: std::ptr::addr_of!(head_a) as usize,
+            head_b: std::ptr::addr_of!(head_b) as usize,
+            logged: AtomicBool::new(false),
+        };
+        for size in [u32::MAX, 0] {
+            // SAFETY: the mock functions accept these arguments, and the four
+            // globals above remain live and aligned throughout both calls.
+            let result = unsafe { hook.ensure(original, 11, size, 22) };
+            assert_eq!(result, usize::MAX - 1);
+            assert!(hook.logged.load(Ordering::Relaxed));
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
         }
     }
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use crate::mods::UltrawideTarget;
 
     #[test]
-    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
-        let no_output = AtomicBool::new(false);
-        assert!(!should_report_audio_change(&no_output, false, false));
-        assert!(should_report_audio_change(&no_output, true, false));
-        assert!(!should_report_audio_change(&no_output, true, false));
-        assert!(should_report_audio_change(&no_output, false, false));
-        assert!(!should_report_audio_change(&no_output, true, true));
-
-        let already_silent = AtomicBool::new(true);
-        assert!(!should_report_audio_change(&already_silent, false, true));
+    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
+        // Listed: the environment's size is the run's.
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
+        // 16:10: waits for the first settings apply, which takes 2560x1440
+        // when the any-resolution patches did not go in.
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
+        assert_eq!(budget_now(Some((1920, 1080)), true), None);
+        assert_eq!(budget_now(Some((3840, 2160)), true), None);
     }
 
     #[test]
-    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
-        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
-        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
-        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
-        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+    fn budgets_match_the_title_at_every_listed_output() {
+        // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
+        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None), None);
+    }
 
-        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
-        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
-        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
-        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
-        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+    #[test]
+    fn budgets_at_16_10_hold_the_larger_ui_plane() {
+        // The output's two buffers and the UI plane's two at 3840x2400, or
+        // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
+        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+    }
 
-        // Unrelated modes remain unchanged in both directions.
-        for mode in [0, 1, 5, 8] {
-            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
-            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+    #[test]
+    fn only_applied_patches_override_the_title_and_its_dlaa_size() {
+        let title = (2560, 1440);
+        let pending = Some(UltrawideTarget { output: (3440, 1440), ui: (6450, 2700), hosted: true });
+        assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
+        assert_eq!(backbuffer_target(title, pending, || false), (title, None));
+        assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
+    }
+
+    #[test]
+    fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
+        for (w, h, expected) in [
+            (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (5160, 2160, 0x0B40_0000),
+            (3440, 1440, 0x0800_0000),
+            (5120, 1440, 0x0BC0_0000),
+            (2560, 1080, 0x06C0_0000),
+            (2560, 1600, 0x0680_0000),
+        ] {
+            let ui = victory_ultrawide::ui_size((w, h));
+            assert_eq!(ui, victory_game::settings::ui_plane(w, h));
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui)), Some(expected), "{w}x{h}");
+        }
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160))), Some(0x0800_0000));
+    }
+
+    #[test]
+    fn the_ui_plane_is_the_size_victory_ultrawide_lays_the_ui_out_at() {
+        let def = victory_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .unwrap();
+        for c in def.choices {
+            let (w, h) = victory_game::settings::size_of(c.value);
+            if !victory_game::settings::title_lists(w, h) {
+                assert_eq!(
+                    victory_game::settings::ui_plane(w, h),
+                    victory_ultrawide::ui_size((w, h)),
+                    "{}",
+                    c.text
+                );
+            }
         }
     }
 }

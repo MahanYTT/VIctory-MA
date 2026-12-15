@@ -3,48 +3,18 @@
 //!
 //! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
-//! the switch on, with a warning -- except a value that is not text at all,
-//! which reads as off with a warning rather than being lossily decoded into
-//! an unknown word (a lossy decode can only substitute U+FFFD, so it could
-//! never decode into an on word; it only flipped non-text off values on).
-//! A word variable ([`word`]) takes one of the words its reader lists. Both
-//! ignore case, and surrounding whitespace, which cmd keeps:
-//! `set VICTORY_X=0 && ...` stores `"0 "`. A switch also ignores one pair of
-//! surrounding double quotes (`set VICTORY_X="0"` stores `"0"`), as the config
-//! paths in [`crate::config`] do.
+//! the switch on, with a warning. A word variable ([`word`]) takes one of the
+//! words its reader lists. Both ignore case, and surrounding whitespace,
+//! which cmd keeps: `set VICTORY_X=0 && ...` stores `"0 "`.
 
-use std::ffi::{OsStr, OsString};
-
-/// Resolves an environment variable for a switch or word variable: for any
-/// `VICTORY_<rest>` or `VICTORY_<rest>` name, `VICTORY_<rest>` is checked first
-/// with fallback to `VICTORY_<rest>`.
-fn read_env_with(name: &str, mut get: impl FnMut(&str) -> Option<OsString>) -> Option<OsString> {
-    get(name)
-}
-
-fn read_env(name: &str) -> Option<OsString> {
-    read_env_with(name, |k| std::env::var_os(k))
-}
-
-/// Reads an environment variable (`OsString`) checking `VICTORY_<rest>` first
-/// and falling back to `VICTORY_<rest>` whenever `name` begins with either prefix.
-pub fn env_os(name: &str) -> Option<OsString> {
-    read_env(name)
-}
-
-/// Reads a UTF-8 environment variable (`String`) checking `VICTORY_<rest>`
-/// first and falling back to `VICTORY_<rest>` whenever `name` begins with either
-/// prefix.
-pub fn env(name: &str) -> Option<String> {
-    read_env(name)?.into_string().ok()
-}
+use std::ffi::OsStr;
 
 /// Read the switch `name` from the environment: off when unset or an off
 /// word, on for an on word, and on with a warning for any other value. Each
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, read_env(name).as_deref())
+    value_on(name, std::env::var_os(name).as_deref())
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
@@ -57,58 +27,7 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
             true
         }
-        Said::NonUtf8(value) => {
-            tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
-            false
-        }
     }
-}
-
-/// Read a switch whose unset value has a default of the caller's (a
-/// three-state switch): `Some(true)` for an on word, `Some(false)` for an
-/// off word, `None` when unset or empty (a value blanked to clear it), and
-/// `None` with a warning for any other value or one that is not text.
-pub fn asked(name: &str) -> Option<bool> {
-    asked_in(name, read_env(name).as_deref())
-}
-
-/// [`asked`] of a value already read; `name` is only for the warning.
-pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
-    if value
-        .and_then(OsStr::to_str)
-        .is_some_and(|v| unquoted_once(v).is_empty())
-    {
-        return None;
-    }
-    match said(value) {
-        Said::Unset => None,
-        Said::Off => Some(false),
-        Said::On => Some(true),
-        Said::Unknown(value) => {
-            tracing::warn!(
-                "{name}: {value:?} is not a switch word, its default is kept; use 1 or 0"
-            );
-            None
-        }
-        Said::NonUtf8(value) => {
-            tracing::warn!(
-                "{name}: {value:?} is not Unicode text, its default is kept; use 1 or 0"
-            );
-            None
-        }
-    }
-}
-
-/// Read an opt-in switch that is enabled only by `word`. The usual off words
-/// disable it; case and surrounding whitespace are ignored, and unknown
-/// values are ignored with a warning.
-pub fn exact_on(name: &str, word: &str) -> bool {
-    exact_on_in(name, read_env(name).as_deref(), word)
-}
-
-fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
-    let accepted = [word, "0", "off", "false", "no"];
-    word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
 }
 
 /// Read the word variable `name` from the environment: the one of `words`
@@ -116,7 +35,7 @@ fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
 /// a caller that needs a fixed answer caches it.
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
-    word_in(name, read_env(name).as_deref(), words)
+    word_in(name, std::env::var_os(name).as_deref(), words)
 }
 
 /// Read a word variable from a value already read, as [`word`] does; `name`
@@ -143,20 +62,6 @@ enum Said<'a> {
     Off,
     On,
     Unknown(&'a OsStr),
-    /// The value is not text (`to_str` failed: invalid UTF-8, or on
-    /// Windows unpaired surrogates). Kept apart from [`Said::Unknown`] so
-    /// [`value_on`] can read it as off.
-    NonUtf8(&'a OsStr),
-}
-
-/// One pair of surrounding double quotes gone, and the spaces inside them:
-/// `set VICTORY_X="0"` stores `"0"`. An unpaired quote is left alone.
-fn unquoted_once(value: &str) -> &str {
-    let value = value.trim();
-    value
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .map_or(value, str::trim)
 }
 
 /// Classify a switch's raw value (see the module docs).
@@ -164,10 +69,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    let Some(text) = value.to_str() else {
-        return Said::NonUtf8(value);
-    };
-    match unquoted_once(text).to_ascii_lowercase().as_str() {
+    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
         "" | "0" | "off" | "false" | "no" => Said::Off,
         _ => Said::Unknown(value),
@@ -176,7 +78,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, said, value_on, word_in};
+    use super::{Said, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -210,77 +112,12 @@ mod tests {
 
     #[test]
     fn other_values_are_unknown() {
-        for value in ["2", "00", "offline", "disabled", "\"0", "0\"", "\""] {
+        for value in ["2", "00", "offline", "disabled", "\"0\""] {
             assert_eq!(
                 said_str(value),
                 Said::Unknown(OsStr::new(value)),
                 "{value:?} should not be a switch word"
             );
-        }
-    }
-
-    #[test]
-    fn one_pair_of_surrounding_double_quotes_is_ignored() {
-        for value in ["\"0\"", "\"off\"", " \"0\" ", "\" 0 \"", "\"\"", "\"NO\""] {
-            assert_eq!(
-                said_str(value),
-                Said::Off,
-                "{value:?} should be an off word once its quotes are gone"
-            );
-        }
-        for value in ["\"1\"", "\"yes\"", " \"1\" "] {
-            assert_eq!(
-                said_str(value),
-                Said::On,
-                "{value:?} should be an on word once its quotes are gone"
-            );
-        }
-        assert_eq!(said_str("\"\"0\"\""), Said::Unknown(OsStr::new("\"\"0\"\"")));
-        assert_eq!(said_str("\"garbage\""), Said::Unknown(OsStr::new("\"garbage\"")));
-        assert!(
-            !value_on("VICTORY_TEST", Some(OsStr::new("\"0\""))),
-            "\"0\" (quoted) reads as off, not as an unknown word read as on"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn on_reads_a_value_that_is_not_utf8_as_off() {
-        use std::os::unix::ffi::OsStrExt;
-        for bytes in [&b"0\xFF"[..], b"\xFF", b"0\xFF1"] {
-            let value = OsStr::from_bytes(bytes);
-            assert_eq!(said(Some(value)), Said::NonUtf8(value));
-            assert!(!value_on("VICTORY_TEST", Some(value)));
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn on_reads_a_value_that_is_not_utf16_text_as_off() {
-        use std::os::windows::ffi::OsStringExt;
-        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x30, 0xD800, 0x31][..]] {
-            let value = std::ffi::OsString::from_wide(wide);
-            assert_eq!(said(Some(&value)), Said::NonUtf8(&value));
-            assert!(!value_on("VICTORY_TEST", Some(&value)));
-        }
-    }
-
-    #[test]
-    fn exact_on_only_accepts_its_word_and_trims_cmd_padding() {
-        let on = |value: Option<&str>| exact_on_in("VICTORY_TEST", value.map(OsStr::new), "1");
-        assert!(on(Some("1")));
-        assert!(on(Some(" 1 ")));
-        for value in [
-            None,
-            Some(""),
-            Some("0 "),
-            Some("off"),
-            Some("false"),
-            Some("true"),
-            Some("yes"),
-            Some("2"),
-        ] {
-            assert!(!on(value), "{value:?} must not enable an exact-word switch");
         }
     }
 
@@ -353,13 +190,5 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("VICTORY_TEST", Some(OsStr::new("fast")), &[]), None);
-    }
-
-    #[test]
-    fn victory_prefix_reads_directly() {
-        use super::read_env_with;
-        use std::ffi::OsString;
-        let env = |k: &str| (k == "VICTORY_FOO").then(|| OsString::from("1"));
-        assert_eq!(read_env_with("VICTORY_FOO", env), Some(OsString::from("1")));
     }
 }

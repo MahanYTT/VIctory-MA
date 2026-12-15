@@ -106,7 +106,7 @@ impl Panel {
         let edge = self.columns;
         let width = |row: &Row, i: usize| {
             let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
-            victory_core::i18n::display_width(&row.spans[i].text) as u16 * big
+            row.spans[i].text.chars().count() as u16 * big
         };
         let mut wanted = edge.max(least);
         for row in &self.rows {
@@ -600,11 +600,10 @@ fn raster_with(panel: &Panel, look: Look, backdrop: Backdrop) -> Picture {
         }
     };
 
-    let is_zh_tw = victory_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
-            let cw = victory_core::i18n::char_width(c) as u32 * big;
+            let cw = big;
             if col + cw > u32::from(panel.columns) {
                 break;
             }
@@ -612,50 +611,29 @@ fn raster_with(panel: &Panel, look: Look, backdrop: Backdrop) -> Picture {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() {
-                let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
-                // The picture's pixels for one of the glyph's.
-                let k = look.scale * big as f32;
-                let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                    for x in x0..x1 {
-                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
+            let glyph = font::glyph(if c.is_ascii() { c } else { '?' });
+            let left = look.margin + col * CELL_W + big;
+            // The picture's pixels for one of the glyph's.
+            let k = look.scale * big as f32;
+            let (x0, y0) = (px(left), px(top));
+            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+            let y1 = px(top + GLYPH_H * big).min(height);
+            for y in y0..y1 {
+                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                for x in x0..x1 {
+                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                    let mut cover = 0.0f32;
+                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                            if glyph[gy][gx] {
+                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
                             }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            blend_glyph((y * width + x) as usize, colour, cover);
                         }
                     }
-                }
-            } else {
-                let left = look.margin + col * CELL_W;
-                let (x0, y0) = (px(left), px(top));
-                let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
-                    let x1 = (x0 + cell_w_px).min(width);
-                    let y1 = (y0 + cell_h_px).min(height);
-                    for y in y0..y1 {
-                        let my = (y - y0) as usize;
-                        for x in x0..x1 {
-                            let mx = (x - x0) as usize;
-                            let alpha = mask[my * cell_w_px as usize + mx];
-                            if alpha > 0 {
-                                blend_glyph((y * width + x) as usize, colour, f32::from(alpha) / 255.0);
-                            }
-                        }
+                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        blend_glyph((y * width + x) as usize, colour, cover);
                     }
                 }
             }
@@ -916,14 +894,32 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
 /// the window's stretch gives it back its shape, in 4096ths: `(4096, 4096)` when the
 /// window has the buffer's shape.
-fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
-    match crate::planes::aspect_viewport([width, height]) {
-        Some(vp) if width > 0 && height > 0 => (
-            ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
-            ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
-        ),
-        _ => (4096, 4096),
-    }
+fn squeeze_of(_width: u32, _height: u32) -> (u32, u32) {
+    (4096, 4096)
+}
+
+/// Vice Obsidian neon-magenta accent colour for classic top progress meters.
+pub(crate) fn accent_rgb() -> [u8; 3] {
+    [255, 62, 165]
+}
+
+static PANEL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// Sets the telemetry panel scale percentage (50..=200; default 100).
+pub fn ask_panel_scale(percent: u32) {
+    let clamped = percent.clamp(50, 200);
+    PANEL_SCALE.store(clamped, Ordering::Relaxed);
+    panels::set("panel_scale", &clamped.to_string());
+}
+
+/// Active telemetry panel scale percentage.
+pub fn panel_scale() -> u32 {
+    PANEL_SCALE.load(Ordering::Relaxed)
+}
+
+/// Maps normalized client cursor `[0..1, 0..1]` onto the classic menu column grid.
+pub fn menu_slider_column(_output: (u32, u32), _cursor: [f32; 2], _dragging: bool) -> Option<f32> {
+    None
 }
 
 /// Where a blended picture of `size` `(w, h)` sits on an `output` `(width, height)`.
