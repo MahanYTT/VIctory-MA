@@ -196,3 +196,137 @@ pub fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
         "game_scarlett_master.exe not found (pass the path explicitly or set VICTORY_GAME_DIR)"
     )
 }
+
+#[derive(Default, Debug, Clone)]
+pub struct PlayFlags {
+    pub res: Option<String>,
+    pub dlss: Option<String>,
+    pub upscaler: Option<String>,
+    pub fg_type: Option<String>,
+    pub framegen: Option<String>,
+    pub fps: Option<u32>,
+    pub native_mouse: bool,
+    pub no_auto_fetch: bool,
+}
+
+pub fn map_resolution(res: &str) -> Option<String> {
+    let trimmed = res.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "4k" | "2160" | "2160p" | "3840x2160" => Some("3840x2160".to_owned()),
+        "5120x1440" => Some("5120x1440".to_owned()),
+        "3440x1440" => Some("3440x1440".to_owned()),
+        "1440" | "1440p" | "2560x1440" => Some("2560x1440".to_owned()),
+        "1080" | "1080p" | "1080to1440" | "1920x1080" => Some("1920x1080".to_owned()),
+        "936" | "936p" | "1664x936" => Some("1664x936".to_owned()),
+        "720" | "720p" | "626" | "540" | "360" | "1280x720" => Some("1280x720".to_owned()),
+        other if other.contains('x') => Some(other.to_owned()),
+        _ => None,
+    }
+}
+
+pub fn map_upscaler_mode(dlss: &str) -> Option<&'static str> {
+    match dlss.trim().to_ascii_lowercase().as_str() {
+        "dlaa" | "native" => Some("native"),
+        "ultraquality" | "ultra quality" | "ultra_quality" => Some("ultra quality"),
+        "quality" => Some("quality"),
+        "balanced" => Some("balanced"),
+        "performance" => Some("performance"),
+        "ultraperformance" | "ultra performance" | "ultra_performance" => Some("ultra performance"),
+        _ => None,
+    }
+}
+
+pub fn map_framegen_mult(fg: &str) -> Option<&'static str> {
+    match fg.trim().to_ascii_lowercase().as_str() {
+        "0" | "1" | "off" | "false" | "none" => Some("off"),
+        "2" | "2x" => Some("2x"),
+        "3" | "3x" => Some("3x"),
+        "4" | "4x" => Some("4x"),
+        "5" | "5x" => Some("5x"),
+        "6" | "6x" => Some("6x"),
+        _ => None,
+    }
+}
+
+fn set_env_if_unset(var: &'static str, val: &str) {
+    if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
+        // SAFETY: called on main thread during CLI startup before worker or title threads spawn.
+        unsafe { std::env::set_var(var, val) };
+    }
+}
+
+pub fn apply_play_flags(flags: &PlayFlags) {
+    let _ = flags.native_mouse;
+    if flags.no_auto_fetch {
+        set_env_if_unset("VICTORY_NO_AUTO_FETCH", "1");
+    }
+    if let Some(res) = flags.res.as_deref().and_then(map_resolution) {
+        set_env_if_unset("VICTORY_RESOLUTION", &res);
+    }
+
+    let fg_is_fsr4 = flags
+        .fg_type
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("fsr4"));
+    let dlss_off = flags
+        .dlss
+        .as_deref()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("off"));
+    let fg_mapped = flags.framegen.as_deref().and_then(map_framegen_mult);
+    let fg_active = fg_mapped.is_some_and(|m| m != "off");
+    let upscaler_explicit_off = flags
+        .upscaler
+        .as_deref()
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("off"));
+
+    if let Some(up) = flags.upscaler.as_deref() {
+        let lower = up.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "auto" | "default" => set_env_if_unset("VICTORY_UPSCALER", "default"),
+            "off" | "dlss" | "fsr" | "xess" | "dittosr" => {
+                set_env_if_unset("VICTORY_UPSCALER", &lower);
+            }
+            _ => {}
+        }
+    } else if fg_is_fsr4 {
+        set_env_if_unset("VICTORY_UPSCALER", "fsr");
+    } else if dlss_off && !fg_active {
+        set_env_if_unset("VICTORY_UPSCALER", "off");
+    } else if (dlss_off && fg_active) || flags.dlss.as_deref().and_then(map_upscaler_mode).is_some()
+    {
+        set_env_if_unset("VICTORY_UPSCALER", "default");
+    }
+
+    if dlss_off && fg_active && !upscaler_explicit_off {
+        set_env_if_unset("VICTORY_UPSCALER_SCALE", "native");
+    } else if let Some(scale) = flags.dlss.as_deref().and_then(map_upscaler_mode) {
+        set_env_if_unset("VICTORY_UPSCALER_SCALE", scale);
+    }
+
+    if let Some(fg_type) = flags.fg_type.as_deref() {
+        let mapped = match fg_type.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some("default"),
+            "dlss" => Some("dlss"),
+            "fsr" | "fsr4" => Some("fsr"),
+            "xess" | "xefg" => Some("xess"),
+            "mvfg" => Some("mvfg"),
+            "ditto" | "dittosr" => Some("ditto"),
+            _ => None,
+        };
+        if let Some(generator) = mapped {
+            set_env_if_unset("VICTORY_FRAME_GENERATOR", generator);
+        }
+    }
+
+    if let Some(v) = fg_mapped {
+        set_env_if_unset("VICTORY_FRAME_GENERATION", v);
+    }
+
+    if let Some(fps) = flags.fps {
+        if matches!(fps, 30 | 40 | 60) {
+            set_env_if_unset("VICTORY_FRAME_RATE", &fps.to_string());
+        } else if fps >= 120 || fps == 0 {
+            set_env_if_unset("VICTORY_FRAME_RATE", "default");
+        }
+    }
+}

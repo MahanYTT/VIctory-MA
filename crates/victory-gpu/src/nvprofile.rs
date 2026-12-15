@@ -47,6 +47,7 @@ const DESTROY_SESSION: u32 = 0xDAD9_CFF8;
 const LOAD_SETTINGS: u32 = 0x375D_BD6B;
 const SAVE_SETTINGS: u32 = 0xFCBC_7E14;
 const CREATE_PROFILE: u32 = 0xCC17_6068;
+const DELETE_PROFILE: u32 = 0x1709_3206;
 const FIND_PROFILE_BY_NAME: u32 = 0x7E4A_9A0B;
 const CREATE_APPLICATION: u32 = 0x4347_A9DE;
 const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
@@ -56,9 +57,12 @@ const GET_SETTING: u32 = 0x73BF_8338;
 /// The setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+const HEAP_2048_BYTES: u32 = 0x8000_0000;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "victory";
+const LEGACY_PROFILE: &str = "VIctory (shader heap)";
+const DEFAULT_EXES: [&str; 2] = ["victory.exe", "dxhost64.exe"];
 
 /// `NvAPI_Status` values with a meaning here.
 const SETTING_NOT_FOUND: i32 = -160;
@@ -127,6 +131,7 @@ struct Api {
     load_settings: unsafe extern "C" fn(Handle) -> i32,
     save_settings: unsafe extern "C" fn(Handle) -> i32,
     create_profile: unsafe extern "C" fn(Handle, *mut Profile, *mut Handle) -> i32,
+    delete_profile: unsafe extern "C" fn(Handle, Handle) -> i32,
     find_profile_by_name: unsafe extern "C" fn(Handle, *mut u16, *mut Handle) -> i32,
     create_application: unsafe extern "C" fn(Handle, Handle, *mut Application) -> i32,
     find_application_by_name: unsafe extern "C" fn(Handle, *mut u16, *mut Handle, *mut Application) -> i32,
@@ -223,6 +228,10 @@ fn load() -> Result<Api, String> {
                 *mut c_void,
                 unsafe extern "C" fn(Handle, *mut Profile, *mut Handle) -> i32,
             >(find(CREATE_PROFILE, "NvAPI_DRS_CreateProfile")?),
+            delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Handle, Handle) -> i32>(find(
+                DELETE_PROFILE,
+                "NvAPI_DRS_DeleteProfile",
+            )?),
             find_profile_by_name: std::mem::transmute::<
                 *mut c_void,
                 unsafe extern "C" fn(Handle, *mut u16, *mut Handle) -> i32,
@@ -404,6 +413,252 @@ pub(crate) fn apply() {
     }
 }
 
+fn heap_bytes_to_mib(val: u32) -> u32 {
+    if val >= HEAP_2048_BYTES {
+        2048
+    } else if val >= BIT {
+        1024
+    } else {
+        val >> 20
+    }
+}
+
+fn query_status(api: &Api, extra_exes: &[String]) -> Result<Option<u32>, Refused> {
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: out pointer for session handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: valid session handle.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::current_exe() {
+        if let Some(s) = p.to_str() {
+            names.push(s.to_owned());
+        }
+        if let Some(f) = p.file_name().and_then(|n| n.to_str()) {
+            names.push(f.to_owned());
+        }
+    }
+    for &def in &DEFAULT_EXES {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(def)) {
+            names.push(def.to_owned());
+        }
+    }
+    for ex in extra_exes {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(ex)) {
+            names.push(ex.clone());
+        }
+    }
+
+    let mut best_mib: Option<u32> = None;
+    for candidate in &names {
+        let Some(mut key) = text(candidate) else { continue };
+        let mut profile: Handle = std::ptr::null_mut();
+        let mut app = zeroed::<Application>();
+        app.version = crate::reflex::version::<Application>();
+        // SAFETY: valid session, NUL-terminated buffer, and out structs.
+        let found = unsafe { (api.find_application_by_name)(session.handle, key.as_mut_ptr(), &mut profile, &mut *app) };
+        if found != 0 {
+            continue;
+        }
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        // SAFETY: valid session, profile handle, and out struct.
+        let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
+        if st == 0 && setting.kind == 0 {
+            let mib = heap_bytes_to_mib(setting.current.dword);
+            if mib >= 512 {
+                best_mib = Some(best_mib.map_or(mib, |cur| cur.max(mib)));
+            }
+        }
+    }
+    Ok(best_mib)
+}
+
+fn write_target(api: &Api, target_mb: u32, extra_exes: &[String]) -> Result<(), Refused> {
+    let target_dword = if target_mb >= 2048 { HEAP_2048_BYTES } else { BIT };
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: out pointer for session handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: valid session handle.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+
+    let mut exes: Vec<String> = DEFAULT_EXES.iter().map(|&s| s.to_owned()).collect();
+    if let Ok(p) = std::env::current_exe()
+        && let Some(f) = p.file_name().and_then(|n| n.to_str())
+        && !exes.iter().any(|e| e.eq_ignore_ascii_case(f))
+    {
+        exes.push(f.to_owned());
+    }
+    for ex in extra_exes {
+        if !exes.iter().any(|e| e.eq_ignore_ascii_case(ex)) {
+            exes.push(ex.clone());
+        }
+    }
+
+    let mut our_profile: Handle = std::ptr::null_mut();
+    let ensure_ours = |our_profile: &mut Handle| -> Result<Handle, Refused> {
+        if !our_profile.is_null() {
+            return Ok(*our_profile);
+        }
+        let mut ours = text(PROFILE).expect("short profile name");
+        // SAFETY: valid session and NUL-terminated buffer.
+        let st = unsafe { (api.find_profile_by_name)(session.handle, ours.as_mut_ptr(), our_profile) };
+        if st == PROFILE_NOT_FOUND {
+            let mut made = zeroed::<Profile>();
+            made.version = crate::reflex::version::<Profile>();
+            made.name = *ours;
+            // SAFETY: valid session and profile struct.
+            ok(unsafe { (api.create_profile)(session.handle, &mut *made, our_profile) }, "NvAPI_DRS_CreateProfile")?;
+        } else {
+            ok(st, "NvAPI_DRS_FindProfileByName")?;
+        }
+        Ok(*our_profile)
+    };
+
+    let mut changed = false;
+    for exe in &exes {
+        let mut key = text(exe).ok_or("executable name does not fit an NVAPI string")?;
+        let mut profile: Handle = std::ptr::null_mut();
+        let mut app = zeroed::<Application>();
+        app.version = crate::reflex::version::<Application>();
+        // SAFETY: valid session, NUL-terminated buffer, and out pointers.
+        let found = unsafe { (api.find_application_by_name)(session.handle, key.as_mut_ptr(), &mut profile, &mut *app) };
+        if found == EXECUTABLE_NOT_FOUND {
+            profile = ensure_ours(&mut our_profile)?;
+            let mut new_app = zeroed::<Application>();
+            new_app.version = crate::reflex::version::<Application>();
+            new_app.name = *key;
+            // SAFETY: valid session, profile handle, and application struct.
+            ok(unsafe { (api.create_application)(session.handle, profile, &mut *new_app) }, "NvAPI_DRS_CreateApplication")?;
+            changed = true;
+        } else {
+            ok(found, "NvAPI_DRS_FindApplicationByName")?;
+        }
+
+        let mut cur = zeroed::<Setting>();
+        cur.version = crate::reflex::version::<Setting>();
+        // SAFETY: valid session, profile handle, and out struct.
+        let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *cur) };
+        let before = match st {
+            0 if cur.kind == 0 => cur.current.dword,
+            SETTING_NOT_FOUND => 0,
+            _ => 0,
+        };
+        if before != target_dword {
+            let mut set = zeroed::<Setting>();
+            set.version = crate::reflex::version::<Setting>();
+            set.id = SETTING;
+            set.current.dword = target_dword;
+            // SAFETY: valid session, profile handle, and setting struct.
+            ok(unsafe { (api.set_setting)(session.handle, profile, &mut *set) }, "NvAPI_DRS_SetSetting")?;
+            changed = true;
+        }
+    }
+
+    if changed {
+        // SAFETY: valid session handle.
+        ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
+    }
+    Ok(())
+}
+
+fn remove_profiles(api: &Api) -> Result<bool, Refused> {
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: out pointer for session handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: valid session handle.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+
+    let mut removed = false;
+    for pname in [PROFILE, LEGACY_PROFILE] {
+        let Some(mut key) = text(pname) else { continue };
+        let mut profile: Handle = std::ptr::null_mut();
+        // SAFETY: valid session and NUL-terminated buffer.
+        let st = unsafe { (api.find_profile_by_name)(session.handle, key.as_mut_ptr(), &mut profile) };
+        if st == 0 && !profile.is_null() {
+            // SAFETY: valid session and profile handle.
+            ok(unsafe { (api.delete_profile)(session.handle, profile) }, "NvAPI_DRS_DeleteProfile")?;
+            removed = true;
+        } else if st != PROFILE_NOT_FOUND {
+            ok(st, "NvAPI_DRS_FindProfileByName")?;
+        }
+    }
+    if removed {
+        // SAFETY: valid session handle.
+        ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
+    }
+    Ok(removed)
+}
+
+/// `victory nvprofile` / `victory nv-profile` with launcher CLI options
+/// (`--status`, `--mb 1024|2048`, `--remove`, `--exe <EXE>`).
+pub fn command_with_options(status_only: bool, mb: Option<u32>, remove: bool, exes: &[String]) -> i32 {
+    if crate::host::on_wine() {
+        println!("NVIDIA driver profile: not set (under Wine)");
+        return if status_only { 0 } else { 3 };
+    }
+    let api = match load() {
+        Ok(api) => api,
+        Err(why) => {
+            println!("NVIDIA driver profile: not set ({why})");
+            return if status_only { 0 } else { 3 };
+        }
+    };
+    if status_only {
+        match query_status(&api, exes) {
+            Ok(Some(found_mb)) => {
+                println!("NVIDIA driver profile: shader heap is {found_mb} MiB");
+                0
+            }
+            Ok(None) => {
+                println!("NVIDIA driver profile: shader heap is not set (default)");
+                0
+            }
+            Err(Refused { why, .. }) => {
+                println!("NVIDIA driver profile: status query failed ({why})");
+                1
+            }
+        }
+    } else if remove {
+        match remove_profiles(&api) {
+            Ok(true) => {
+                println!("NVIDIA driver profile: removed shader heap profile");
+                0
+            }
+            Ok(false) => {
+                println!("NVIDIA driver profile: no profile to remove");
+                0
+            }
+            Err(Refused { why, status }) => {
+                println!("NVIDIA driver profile: remove failed ({why})");
+                if status == INVALID_USER_PRIVILEGE { 2 } else { 1 }
+            }
+        }
+    } else if let Some(target_mb) = mb {
+        match write_target(&api, target_mb, exes) {
+            Ok(()) => {
+                println!("NVIDIA driver profile: shader heap set to {target_mb} MiB");
+                0
+            }
+            Err(Refused { why, status }) => {
+                if status == INVALID_USER_PRIVILEGE {
+                    println!("NVIDIA driver profile: writing {target_mb} MiB needs administrator rights ({why})");
+                    2
+                } else {
+                    println!("NVIDIA driver profile: writing {target_mb} MiB failed ({why})");
+                    1
+                }
+            }
+        }
+    } else {
+        command()
+    }
+}
+
 /// `victory nvprofile`: [`ensure`], said in one line on standard output. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
@@ -416,13 +671,15 @@ pub fn command() -> i32 {
             3
         }
         Outcome::Set(now) => {
-            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
+            let mib = heap_bytes_to_mib(now);
+            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({mib} MiB, {SETTING:#010x} = {now:#010x})");
             0
         }
         Outcome::Written(Done { added, before, now }) => {
+            let mib = heap_bytes_to_mib(now);
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
-                "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
+                "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({mib} MiB, {SETTING:#010x}: \
                  {before:#010x} -> {now:#010x})"
             );
             0

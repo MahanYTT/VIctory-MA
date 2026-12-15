@@ -232,38 +232,88 @@ enum Command {
     /// (`victory-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     #[command(visible_alias = "nv-profile")]
-    Nvprofile,
+    Nvprofile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Accepted for launcher compatibility.
+        #[arg(long)]
+        isolate_dxcache: bool,
+        /// Accepted for launcher compatibility.
+        #[arg(long, value_name = "DIR")]
+        dxcache_dir: Option<PathBuf>,
+        /// Accepted for launcher compatibility.
+        #[arg(long, value_name = "MB|unlimited")]
+        dxcache_mb: Option<String>,
+        /// Accepted for launcher compatibility.
+        #[arg(long)]
+        allow_existing_profile: bool,
+        /// Remove the shader heap profile (requires Administrator).
+        #[arg(long)]
+        remove: bool,
+        /// Show current NVIDIA shader heap status without writing.
+        #[arg(long)]
+        status: bool,
+        /// Extra executables to check or register by name or path.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
     /// Launch the title with automatic game discovery and runtime setup.
     Play {
         /// Optional path to `game_scarlett_master.exe` or the game directory.
         exe: Option<PathBuf>,
         /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// Shorthand for `--console series-s`.
+        #[arg(long)]
+        series_s: bool,
         /// Target in MB for lowering texture and geometry category budgets.
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// Override VRAM budget in MB.
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
-        /// Output resolution override (e.g. `2560x1440`, `3840x2160`, `1920x1080`).
-        #[arg(long)]
+        /// Output resolution override (`1440`, `4k`, `1080to1440`, `2560x1440`, `3840x2160`, `3440x1440`, `5120x1440`, `720`).
+        #[arg(long, value_name = "RES")]
         res: Option<String>,
-        /// Upscaler scale mode override (e.g. `quality`, `balanced`, `performance`, `native`).
-        #[arg(long)]
+        /// Upscaler quality mode (`quality`, `balanced`, `performance`, `ultraperformance`, `ultraquality`, `dlaa`, `native`, `off`).
+        #[arg(long, value_name = "MODE")]
         dlss: Option<String>,
-        /// Frame generation multiplier override (e.g. `off`, `2x`, `3x`, `4x`).
-        #[arg(long)]
+        /// Explicit upscaler backend (`auto`, `dlss`, `fsr`, `xess`, `dittosr`, `off`).
+        #[arg(long, value_name = "BACKEND")]
+        upscaler: Option<String>,
+        /// Frame generation backend (`auto`, `dlss`, `fsr`, `fsr4`, `xess`, `mvfg`, `ditto`).
+        #[arg(long, value_name = "TYPE")]
+        fg_type: Option<String>,
+        /// Frame generation multiplier (`0`..=`6`, `off`, `2x`..=`6x`).
+        #[arg(long, value_name = "MULT")]
         framegen: Option<String>,
-        /// Target frame rate cap override (`30`, `40`, `60`).
-        #[arg(long)]
+        /// Target frame rate cap (`30`, `40`, `60`, or `1000` uncapped).
+        #[arg(long, value_name = "FPS")]
         fps: Option<u32>,
+        /// Native 1:1 mouse aim flag (enabled by default; accepted for launcher compatibility).
+        #[arg(long)]
+        native_mouse: bool,
         /// Skip automatic runtime downloads.
         #[arg(long)]
         no_auto_fetch: bool,
         /// Arguments for the title, after `--`.
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// Translate shaders and pre-warm the gameplay shader cache (launcher compatibility alias for `prepare-shaders`).
+    Preload {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Warm used pipelines (accepted for launcher compatibility).
+        #[arg(long, conflicts_with = "all")]
+        used: bool,
+        /// Warm all pipelines (accepted for launcher compatibility).
+        #[arg(long, conflicts_with = "used")]
+        all: bool,
     },
     /// Download NVIDIA DLSS / DLSS-G / Streamline runtimes into `%LOCALAPPDATA%\victory\nvidia-sdk`.
     GetDlss,
@@ -319,13 +369,17 @@ fn main() -> Result<()> {
         Some(cmd) => cmd,
         None => Command::Play {
             exe: None,
-            console: Console::SeriesX,
+            console: None,
+            series_s: false,
             stream_budget: None,
             card_budget: None,
             res: None,
             dlss: None,
+            upscaler: None,
+            fg_type: None,
             framegen: None,
             fps: None,
+            native_mouse: false,
             no_auto_fetch: false,
             title_args: Vec::new(),
         },
@@ -405,40 +459,50 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(victory_hle::nvprofile::command()),
+        Command::Nvprofile {
+            mb,
+            isolate_dxcache: _,
+            dxcache_dir: _,
+            dxcache_mb: _,
+            allow_existing_profile: _,
+            remove,
+            status,
+            exes,
+        } => std::process::exit(victory_hle::nvprofile::command_with_options(
+            status, mb, remove, &exes,
+        )),
         Command::Play {
             exe,
             console,
+            series_s,
             stream_budget,
             card_budget,
             res,
             dlss,
+            upscaler,
+            fg_type,
             framegen,
             fps,
+            native_mouse,
             no_auto_fetch,
             title_args,
         } => {
             victory_core::logging::start_play_log(BUILD_ID);
-            if no_auto_fetch {
-                // SAFETY: single-threaded startup before title or worker threads spawn.
-                unsafe { std::env::set_var("VICTORY_NO_AUTO_FETCH", "1") };
-            }
-            if let Some(r) = res {
-                // SAFETY: single-threaded startup before title or worker threads spawn.
-                unsafe { std::env::set_var("VICTORY_RESOLUTION", r) };
-            }
-            if let Some(d) = dlss {
-                // SAFETY: single-threaded startup before title or worker threads spawn.
-                unsafe { std::env::set_var("VICTORY_UPSCALER_SCALE", d) };
-            }
-            if let Some(fg) = framegen {
-                // SAFETY: single-threaded startup before title or worker threads spawn.
-                unsafe { std::env::set_var("VICTORY_FRAME_GENERATION", fg) };
-            }
-            if let Some(f) = fps {
-                // SAFETY: single-threaded startup before title or worker threads spawn.
-                unsafe { std::env::set_var("VICTORY_FRAME_RATE", f.to_string()) };
-            }
+            sdks::apply_play_flags(&sdks::PlayFlags {
+                res,
+                dlss,
+                upscaler,
+                fg_type,
+                framegen,
+                fps,
+                native_mouse,
+                no_auto_fetch,
+            });
+            let resolved_console = console.unwrap_or(if series_s {
+                Console::SeriesS
+            } else {
+                Console::SeriesX
+            });
             let exe = sdks::find_game_exe(exe)?;
             sdks::ensure_for_play(&exe);
             mods::start_ultrawide(exe.parent());
@@ -448,11 +512,22 @@ fn main() -> Result<()> {
                 Unimplemented::Trap,
                 false,
                 true,
-                console,
+                resolved_console,
                 stream_budget,
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Preload {
+            paths,
+            jobs,
+            used: _,
+            all,
+        } => {
+            use translate::PrepareMode;
+            victory_loader::report_unhandled_crashes();
+            let mode = if all { PrepareMode::Full } else { PrepareMode::Fast };
+            translate::prepare_shaders(paths, mode, jobs)
         }
         Command::GetDlss => sdks::get_dlss(),
         Command::GetFsr => sdks::get_fsr(),
@@ -499,11 +574,48 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["victory", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Some(Command::Nvprofile)), "{name}");
+            assert!(matches!(cli.command, Some(Command::Nvprofile { .. })), "{name}");
+            let status = Cli::try_parse_from(["victory", name, "--status"]).unwrap();
+            assert!(matches!(status.command, Some(Command::Nvprofile { status: true, .. })));
+            let mb = Cli::try_parse_from(["victory", name, "--mb", "2048"]).unwrap();
+            assert!(matches!(mb.command, Some(Command::Nvprofile { mb: Some(2048), .. })));
             let help = Cli::try_parse_from(["victory", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
         assert!(Cli::try_parse_from(["victory", "nv_profile"]).is_err());
+    }
+
+    #[test]
+    fn play_accepts_all_ma_launcher_arguments() {
+        let cli = Cli::try_parse_from([
+            "dxhost64.exe",
+            "play",
+            r"D:\Games\GTA6\game_scarlett_master.exe",
+            "--res",
+            "1440",
+            "--dlss",
+            "quality",
+            "--fg-type",
+            "dlss",
+            "--fps",
+            "1000",
+            "--framegen",
+            "3",
+            "--upscaler",
+            "dlss",
+            "--stream-budget",
+            "4000",
+            "--card-budget",
+            "12288",
+            "--native-mouse",
+        ])
+        .expect("launcher play CLI must parse cleanly");
+        assert!(matches!(cli.command, Some(Command::Play { .. })));
+        assert_eq!(sdks::map_resolution("1440").as_deref(), Some("2560x1440"));
+        assert_eq!(sdks::map_resolution("4k").as_deref(), Some("3840x2160"));
+        assert_eq!(sdks::map_upscaler_mode("dlaa"), Some("native"));
+        assert_eq!(sdks::map_framegen_mult("3"), Some("3x"));
+        assert_eq!(sdks::map_framegen_mult("0"), Some("off"));
     }
 
     #[test]
