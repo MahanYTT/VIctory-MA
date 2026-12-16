@@ -4,10 +4,17 @@
 
 **Native x86-64 Xbox Series X|S Compatibility Layer for Windows — Built for AMD & NVIDIA GPUs**
 
-[[https://img.shields.io/github/downloads/MahanYTT/VIctory-MA/total?style=for-the-badge&color=16a34a]](https://github.com/MahanYTT/VIctory-MA/releases)
-[[https://img.shields.io/github/v/release/MahanYTT/VIctory-MA?style=for-the-badge&color=2563eb]](https://github.com/MahanYTT/VIctory-MA/releases/latest)
-[[https://img.shields.io/github/actions/workflow/status/MahanYTT/VIctory-MA/ci.yml?branch=main&style=for-the-badge&label=CI]](https://github.com/MahanYTT/VIctory-MA/actions/workflows/ci.yml)
-[[https://img.shields.io/badge/License-GPL--3.0--or--later-orange?style=for-the-badge]](LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/MahanYTT/VIctory-MA/total?style=for-the-badge&color=16a34a)](https://github.com/MahanYTT/VIctory-MA/releases)
+
+[![Latest Release](https://img.shields.io/github/v/release/MahanYTT/VIctory-MA?style=for-the-badge&color=2563eb)](https://github.com/MahanYTT/VIctory-MA/releases/latest)
+
+[![CI](https://img.shields.io/github/actions/workflow/status/MahanYTT/VIctory-MA/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/MahanYTT/VIctory-MA/actions/workflows/ci.yml)
+
+[![GPUs](https://img.shields.io/badge/GPUs-AMD%20%26%20NVIDIA%20DX12%20SM%206.6-76b900?style=for-the-badge)](https://github.com/MahanYTT/VIctory-MA)
+
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=for-the-badge)](https://github.com/MahanYTT/VIctory-MA)
+
+[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-orange?style=for-the-badge)](LICENSE)
 
 *Maintained by [MahanYTT](https://github.com/MahanYTT) · Full native support for **AMD Radeon (RX 6000 / 7000 / 9000)** and **NVIDIA GeForce (RTX 20 / 30 / 40 / 50)***
 
