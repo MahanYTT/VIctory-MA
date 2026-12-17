@@ -64,6 +64,13 @@ jobs:
           }
 
           if ($env:EVENT_NAME -ne 'workflow_dispatch') {
+            $mainTip = (git rev-parse origin/main).Trim()
+            if ($mainTip -and $mainTip -ne $sha) {
+              Write-Host "Commit $sha is no longer origin/main tip ($mainTip); skipping stale automatic release."
+              "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
+            }
+
             $commitMsg = (git log -1 --pretty=%B $sha) -join "`n"
             if ($commitMsg -match '\[(skip|no)[ -]release\]') {
               Write-Host "Commit $sha carries [skip release]; skipping automatic release."
@@ -74,10 +81,19 @@ jobs:
             foreach ($rel in $nonDraft) {
               $tag = [string]$rel.tag_name
               $tagSha = (git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null)
-              if ($LASTEXITCODE -eq 0 -and $tagSha -and $tagSha.Trim() -eq $sha) {
-                Write-Host "Commit $sha already has GitHub Release '$tag'; skipping duplicate release."
-                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-                exit 0
+              if ($LASTEXITCODE -eq 0 -and $tagSha) {
+                $tagSha = $tagSha.Trim()
+                if ($tagSha -eq $sha) {
+                  Write-Host "Commit $sha already has GitHub Release '$tag'; skipping duplicate release."
+                  "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                  exit 0
+                }
+                git merge-base --is-ancestor $sha $tagSha 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                  Write-Host "Commit $sha is an ancestor of existing release '$tag' ($tagSha); skipping stale release."
+                  "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                  exit 0
+                }
               }
               if ([string]$rel.target_commitish -eq $sha) {
                 Write-Host "Commit $sha already has GitHub Release '$tag'; skipping duplicate release."
@@ -90,7 +106,7 @@ jobs:
               $prevCommit = (git rev-parse -q --verify "refs/tags/$prevTag^{commit}" 2>$null)
               if ($LASTEXITCODE -eq 0 -and $prevCommit) {
                 $prevCommit = $prevCommit.Trim()
-                git diff --quiet "$prevCommit..$sha" -- apps crates Cargo.toml Cargo.lock scripts
+                git diff --quiet "$prevCommit..$sha" -- apps crates shaders Cargo.toml Cargo.lock
                 if ($LASTEXITCODE -eq 0) {
                   Write-Host "No runtime/code changes since release '$prevTag' ($prevCommit..$sha); skipping automatic release."
                   "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -134,7 +150,8 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         env:
           VICTORY_BUILD_NAME: ${{ steps.plan.outputs.version }}
-        run: cargo build --release --locked -p victory
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: cargo build --release --target x86_64-pc-windows-msvc --locked -p victory
 
       - name: Create GitHub Release
         if: steps.plan.outputs.skip != 'true'
@@ -151,8 +168,14 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY
           $sha = (git rev-parse $env:TARGET_SHA).Trim()
 
-          # Re-check right before publishing in case another release landed while building.
+          # Re-check right before publishing in case another commit or release landed while building.
           if ($env:EVENT_NAME -ne 'workflow_dispatch') {
+            git fetch origin main --tags --quiet
+            $mainTip = (git rev-parse origin/main).Trim()
+            if ($mainTip -and $mainTip -ne $sha) {
+              Write-Host "Commit $sha was superseded on origin/main ($mainTip) while building; skipping stale release."
+              exit 0
+            }
             $relJson = gh api "repos/$repo/releases?per_page=15" | ConvertFrom-Json
             if ($LASTEXITCODE -eq 0 -and $relJson) {
               foreach ($rel in @($relJson | Where-Object { -not $_.draft })) {
@@ -161,11 +184,19 @@ jobs:
                   Write-Host "Commit $sha was released as '$tag' while building; skipping."
                   exit 0
                 }
+                $tagSha = (git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $tagSha) {
+                  git merge-base --is-ancestor $sha $tagSha.Trim() 2>$null
+                  if ($LASTEXITCODE -eq 0) {
+                    Write-Host "Commit $sha is now behind release '$tag' ($($tagSha.Trim())); skipping stale release."
+                    exit 0
+                  }
+                }
               }
             }
           }
 
-          $exe = Join-Path $PWD 'target\release\victory.exe'
+          $exe = Join-Path $PWD 'target\x86_64-pc-windows-msvc\release\victory.exe'
           if (-not (Test-Path -LiteralPath $exe)) {
             throw "Release binary missing: $exe"
           }
