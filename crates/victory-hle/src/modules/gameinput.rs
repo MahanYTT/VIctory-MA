@@ -1848,13 +1848,13 @@ impl Hub {
             keys.retain(|k| {
                 !matches!(
                     k.virtual_key,
-                    0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2D | 0x73 | 0x76 | 0x7A | 0xBF
+                    0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2D | 0x60..=0x6A | 0x73 | 0x76 | 0x7A | 0xBF
                 )
             });
         }
         if has_mod_input_capture() {
-            // Never leak a mod menu's F4 toggle key into the title's keyboard reading.
-            keys.retain(|k| k.virtual_key != 0x73);
+            // Never leak a mod menu's Insert / F4 toggle key into the title's keyboard reading.
+            keys.retain(|k| k.virtual_key != 0x2D && k.virtual_key != 0x73);
         }
         keys.retain(|k| k.virtual_key != 0x70 && k.virtual_key != 0x79);
         let events = self.state().poll(&self.devices, pad, keys);

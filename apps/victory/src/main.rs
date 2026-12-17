@@ -19,6 +19,7 @@ mod sdks;
 mod shader;
 mod subrender;
 mod translate;
+mod vise;
 mod weather;
 
 use std::path::PathBuf;
@@ -298,6 +299,9 @@ enum Command {
         /// Skip automatic runtime downloads.
         #[arg(long)]
         no_auto_fetch: bool,
+        /// Disable VISE script extender for this launch (equivalent to `VICTORY_VISE=0`).
+        #[arg(long)]
+        no_vise: bool,
         /// Arguments for the title, after `--`.
         #[arg(last = true)]
         title_args: Vec<String>,
@@ -323,6 +327,13 @@ enum Command {
     GetD3d12,
     /// Download MFG Unlocker into `%LOCALAPPDATA%\victory\mfg-unlocker`.
     GetMfg,
+    /// Download and verify VISE v0.7.1 into `%LOCALAPPDATA%\victory\vise`.
+    GetVise,
+    /// Manage the integrated VISE v0.7.1 script extender (status, plugins, Luau scripts, enable/disable).
+    Vise {
+        #[command(subcommand)]
+        action: vise::ViseAction,
+    },
     /// Delete cached translated shaders and compiled D3D12 pipeline blobs.
     ClearShaders,
 }
@@ -385,6 +396,7 @@ fn main() -> Result<()> {
             fps: None,
             native_mouse: false,
             no_auto_fetch: false,
+            no_vise: false,
             title_args: Vec::new(),
         },
     };
@@ -489,6 +501,7 @@ fn main() -> Result<()> {
             fps,
             native_mouse,
             no_auto_fetch,
+            no_vise,
             title_args,
         } => {
             victory_core::logging::start_play_log(BUILD_ID);
@@ -501,6 +514,7 @@ fn main() -> Result<()> {
                 fps,
                 native_mouse,
                 no_auto_fetch,
+                no_vise,
             });
             let resolved_console = play_console(console, series_s);
             let exe = sdks::find_game_exe(exe)?;
@@ -533,6 +547,8 @@ fn main() -> Result<()> {
         Command::GetFsr => sdks::get_fsr(),
         Command::GetD3d12 => sdks::get_d3d12(),
         Command::GetMfg => sdks::get_mfg(),
+        Command::GetVise => sdks::get_vise(),
+        Command::Vise { action } => vise::run_command(action),
         Command::ClearShaders => sdks::clear_shaders(),
     }
 }
@@ -636,5 +652,17 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn vise_cli_commands_parse() {
+        let get = Cli::try_parse_from(["victory", "get-vise"]).unwrap();
+        assert!(matches!(get.command, Some(Command::GetVise)));
+        let st = Cli::try_parse_from(["victory", "vise", "status"]).unwrap();
+        assert!(matches!(st.command, Some(Command::Vise { action: vise::ViseAction::Status })));
+        let tog = Cli::try_parse_from(["victory", "vise", "toggle-plugin", "vise-console"]).unwrap();
+        assert!(matches!(tog.command, Some(Command::Vise { action: vise::ViseAction::TogglePlugin { .. } })));
+        let play = Cli::try_parse_from(["victory", "play", "--no-vise"]).unwrap();
+        assert!(matches!(play.command, Some(Command::Play { no_vise: true, .. })));
     }
 }

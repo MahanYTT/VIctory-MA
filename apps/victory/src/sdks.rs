@@ -1,5 +1,5 @@
-//! Embedded runtime/SDK fetchers (`get-dlss`, `get-fsr`, `get-d3d12`, `get-mfg`),
-//! automatic runtime path discovery (`%LOCALAPPDATA%\victory\{D3D12,nvidia-sdk,amd-fidelityfx}`),
+//! Embedded runtime/SDK fetchers (`get-dlss`, `get-fsr`, `get-d3d12`, `get-mfg`, `get-vise`),
+//! automatic runtime path discovery (`%LOCALAPPDATA%\victory\{D3D12,nvidia-sdk,amd-fidelityfx,vise}`),
 //! `clear-shaders`, and `victory play` helpers.
 
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ const GET_NVIDIA_SDKS_PS1: &str = include_str!("sdks/get-nvidia-sdks.ps1");
 const GET_AMD_FSR_PS1: &str = include_str!("sdks/get-amd-fsr.ps1");
 const GET_D3D12_PS1: &str = include_str!("sdks/get-d3d12.ps1");
 const GET_MFG_UNLOCKER_PS1: &str = include_str!("sdks/get-mfg-unlocker.ps1");
+const GET_VISE_PS1: &str = include_str!("sdks/get-vise.ps1");
 
 fn auto_fetch_disabled() -> bool {
     crate::agility::on_wine()
@@ -40,19 +41,19 @@ pub fn get_dlss() -> Result<()> {
     let home = victory_core::config::default_home()?;
     let dest = home.join("nvidia-sdk");
     let dest_s = dest.to_string_lossy().into_owned();
-    run_embedded_ps1("get-nvidia-sdks", GET_NVIDIA_SDKS_PS1, &[("-Dest", &dest_s)])
+    run_embedded_ps1("get-nvidia-sdks", GET_NVIDIA_SDKS_PS1, &[("-To", &dest_s)])
 }
 
 pub fn get_fsr() -> Result<()> {
     let home = victory_core::config::default_home()?;
     let dest = home.join("amd-fidelityfx");
     let dest_s = dest.to_string_lossy().into_owned();
-    run_embedded_ps1("get-amd-fsr", GET_AMD_FSR_PS1, &[("-Dest", &dest_s)])
+    run_embedded_ps1("get-amd-fsr", GET_AMD_FSR_PS1, &[("-To", &dest_s)])
 }
 
 pub fn get_d3d12_to(to: &Path) -> Result<()> {
     let dest_s = to.to_string_lossy().into_owned();
-    run_embedded_ps1("get-d3d12", GET_D3D12_PS1, &[("-Dest", &dest_s)])
+    run_embedded_ps1("get-d3d12", GET_D3D12_PS1, &[("-To", &dest_s)])
 }
 
 pub fn get_d3d12() -> Result<()> {
@@ -68,7 +69,17 @@ pub fn get_mfg() -> Result<()> {
     let home = victory_core::config::default_home()?;
     let dest = home.join("mfg-unlocker");
     let dest_s = dest.to_string_lossy().into_owned();
-    run_embedded_ps1("get-mfg-unlocker", GET_MFG_UNLOCKER_PS1, &[("-Dest", &dest_s)])
+    run_embedded_ps1("get-mfg-unlocker", GET_MFG_UNLOCKER_PS1, &[("-To", &dest_s)])
+}
+
+pub fn get_vise_to(to: &Path) -> Result<()> {
+    let dest_s = to.to_string_lossy().into_owned();
+    run_embedded_ps1("get-vise", GET_VISE_PS1, &[("-To", &dest_s)])
+}
+
+pub fn get_vise() -> Result<()> {
+    let dest = crate::vise::managed_dir()?;
+    get_vise_to(&dest)
 }
 
 pub fn clear_shaders() -> Result<()> {
@@ -157,6 +168,7 @@ pub fn ensure_for_play(title_exe: &Path) {
         let _ = get_fsr();
         auto_wire_runtime_paths(title_dir);
     }
+    crate::vise::ensure_for_play(title_dir);
 }
 
 /// Locates `game_scarlett_master.exe` from an explicit path, `VICTORY_GAME_DIR`,
@@ -207,6 +219,7 @@ pub struct PlayFlags {
     pub fps: Option<u32>,
     pub native_mouse: bool,
     pub no_auto_fetch: bool,
+    pub no_vise: bool,
 }
 
 pub fn map_resolution(res: &str) -> Option<String> {
@@ -251,6 +264,9 @@ pub fn apply_play_flags(flags: &PlayFlags) {
     let _ = flags.native_mouse;
     if flags.no_auto_fetch {
         set_env_if_unset("VICTORY_NO_AUTO_FETCH", "1");
+    }
+    if flags.no_vise {
+        set_env_if_unset("VICTORY_VISE", "0");
     }
     if let Some(res) = flags.res.as_deref().and_then(map_resolution) {
         set_env_if_unset("VICTORY_RESOLUTION", &res);
