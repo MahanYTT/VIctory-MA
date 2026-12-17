@@ -8,6 +8,14 @@
 //! not. Its memory grows with what is recorded and is reused, not given
 //! back, at its reset.
 //!
+//! Under Wine, vkd3d-proton retains command buffers across resets. RADV
+//! can keep each buffer's peak allocation in VRAM. Over a long session,
+//! heavy lists eventually grow every allocator in the pool. Release an
+//! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
+//! at most once per frame. Native Windows keeps allocators indefinitely.
+//! `VICTORY_ALLOCATOR_RESETS` overrides either default, with zero disabling
+//! retirement.
+//!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
 //! presents) it is taken in, and every list that thread opens in that frame
 //! records from it while no other list is recording from it (a second list
@@ -22,193 +30,12 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
-
-// Optional wall-time attribution of a host list reset, on that calling
-// thread only. The open/selection spans include the allocator calls below;
-// those spans are not additive. No records are emitted from the pool.
-#[derive(Clone, Copy)]
-pub(crate) enum ResetPhase {
-    PendingClose,
-    Clear,
-    Open,
-    LeaseReturn,
-    SelectAllocator,
-    AllocatorResetLease,
-    AllocatorResetTaken,
-    AllocatorCreate,
-    ListReset,
-}
-
-#[derive(Clone, Copy, Default)]
-struct PhaseTime {
-    total_us: u64,
-    max_us: u64,
-    calls: u64,
-}
-
-impl PhaseTime {
-    fn add(&mut self, us: u64) {
-        self.total_us = self.total_us.saturating_add(us);
-        self.max_us = self.max_us.max(us);
-        self.calls = self.calls.saturating_add(1);
-    }
-}
-
-type ResetPhases = [PhaseTime; ResetPhase::ListReset as usize + 1];
-
-thread_local! {
-    static RESET_PHASES: RefCell<Option<ResetPhases>> = const { RefCell::new(None) };
-}
-
-#[inline]
-fn reset_timing_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RESET_PHASE_TIMING").as_deref() == Ok("1"))
-}
-
-#[inline]
-pub(crate) fn reset_phase<T>(phase: ResetPhase, f: impl FnOnce() -> T) -> T {
-    let active = reset_timing_enabled()
-        && RESET_PHASES
-            .try_with(|phases| phases.borrow().is_some())
-            .unwrap_or(false);
-    if !active {
-        return f();
-    }
-
-    let start = Instant::now();
-    let result = f();
-    let us = start.elapsed().as_micros() as u64;
-    let _ = RESET_PHASES.try_with(|phases| {
-        if let Some(phases) = phases.borrow_mut().as_mut() {
-            phases[phase as usize].add(us);
-        }
-    });
-    result
-}
-
-struct ResetTrace {
-    previous: Option<ResetPhases>,
-    started: Instant,
-}
-
-impl Drop for ResetTrace {
-    fn drop(&mut self) {
-        let us = self.started.elapsed().as_micros() as u64;
-        let phases = RESET_PHASES
-            .try_with(|phases| phases.replace(self.previous.take()))
-            .ok()
-            .flatten();
-        if let Some(phases) = phases.filter(|_| !std::thread::panicking()) {
-            report_reset(us, phases);
-        }
-    }
-}
-
-/// Runs the normal or timed version of the same host reset on this thread.
-/// Restore an enclosing sample if a callback resets another list.
-pub(crate) fn trace_list_reset(f: impl FnOnce(bool)) {
-    if !reset_timing_enabled() {
-        return f(false);
-    }
-    let Ok(previous) = RESET_PHASES.try_with(|phases| phases.replace(Some(ResetPhases::default())))
-    else {
-        return f(false);
-    };
-    let _trace = ResetTrace {
-        previous,
-        started: Instant::now(),
-    };
-    f(true);
-}
-
-fn reset_report_rate(us: u64) -> Option<(usize, u64)> {
-    match us {
-        ..5_000 => None,
-        5_000..20_000 => Some((0, 3_000)),
-        20_000..60_000 => Some((1, 1_000)),
-        _ => Some((2, 250)),
-    }
-}
-
-// Renewable limits by severity: a modest reset cannot hide a severe one.
-fn claim_reset_report(last: &AtomicU64, now_ms: u64, interval_ms: u64) -> bool {
-    let stamp = now_ms.saturating_add(1);
-    last.fetch_update(Relaxed, Relaxed, |old| {
-        (old == 0 || stamp.saturating_sub(old) >= interval_ms).then_some(stamp)
-    })
-    .is_ok()
-}
-
-fn report_reset(total_us: u64, phases: ResetPhases) {
-    static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let Some((tier, interval_ms)) = reset_report_rate(total_us) else {
-        return;
-    };
-    if !claim_reset_report(&LAST[tier], crate::host::now_ms(), interval_ms) {
-        return;
-    }
-
-    let phase = |p: ResetPhase| phases[p as usize];
-    let lease_reset = phase(ResetPhase::AllocatorResetLease);
-    let taken_reset = phase(ResetPhase::AllocatorResetTaken);
-    tracing::info!(
-        tid = crate::host::thread_id(),
-        total_us,
-        pending_close_us = phase(ResetPhase::PendingClose).total_us,
-        clear_us = phase(ResetPhase::Clear).total_us,
-        open_us = phase(ResetPhase::Open).total_us,
-        lease_return_us = phase(ResetPhase::LeaseReturn).total_us,
-        select_allocator_us = phase(ResetPhase::SelectAllocator).total_us,
-        allocator_reset_lease_us = lease_reset.total_us,
-        allocator_reset_taken_us = taken_reset.total_us,
-        allocator_reset_max_us = lease_reset.max_us.max(taken_reset.max_us),
-        allocator_reset_calls = lease_reset.calls.saturating_add(taken_reset.calls),
-        allocator_create_us = phase(ResetPhase::AllocatorCreate).total_us,
-        native_list_reset_us = phase(ResetPhase::ListReset).total_us,
-        "host list reset phases (allocator phases are nested)"
-    );
-}
-
-#[cfg(test)]
-mod reset_timing_tests {
-    use super::*;
-
-    #[test]
-    fn reset_report_limits_renew_by_severity() {
-        let last = [const { AtomicU64::new(0) }; 3];
-        let report = |us, now| {
-            reset_report_rate(us)
-                .is_some_and(|(tier, gap)| claim_reset_report(&last[tier], now, gap))
-        };
-        assert!(!report(4_999, 0));
-        assert!(report(5_000, 0));
-        assert!(!report(19_999, 2_999));
-        assert!(report(20_000, 2_999));
-        assert!(report(60_000, 2_999));
-        assert!(!report(80_000, 3_248));
-        assert!(report(80_000, 3_249));
-        assert!(report(5_000, 3_249));
-        assert!(!report(80_000, 3_000));
-        assert!(report(20_000, 3_999));
-    }
-
-    #[test]
-    fn reset_phase_times_count_each_native_call_and_keep_the_maximum() {
-        let mut resets = PhaseTime::default();
-        for us in [15, 0, 31] {
-            resets.add(us);
-        }
-        assert_eq!((resets.total_us, resets.max_us, resets.calls), (46, 31, 3));
-    }
-}
 
 /// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
 pub(crate) const DIRECT: usize = 0;
@@ -227,6 +54,8 @@ struct Pooled {
     /// An exclusive native recording. Check busy allocators without
     /// acquiring their lease-state locks.
     recording: AtomicBool,
+    /// Its resets since it was made ([`retire_after`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -281,7 +110,7 @@ impl Drop for Lease {
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(self.pooled.clone(), ResetPhase::AllocatorResetLease);
+            free(self.pooled.clone());
         }
     }
 }
@@ -293,12 +122,69 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// About fifteen seconds for an allocator reset every frame at 40 FPS.
+const RETIRE_AFTER_WINE: u32 = 600;
+
+fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+}
+
+/// A zero limit disables retirement.
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("VICTORY_ALLOCATOR_RESETS").ok();
+        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
+                 gives back the command buffers it keeps for it (VICTORY_ALLOCATOR_RESETS; 0 keeps them for good)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last retired in: one a frame at most, so the
+/// release of its command buffers is no hitch.
+static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
+    // A delayed thread with an older frame must not reopen the current one.
+    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+}
+
+/// Whether `pooled`, with no lease and no thread, is to be released now
+/// rather than reset and kept.
+fn retires(pooled: &Pooled) -> bool {
+    let after = retire_after();
+    if after == 0 {
+        return false;
+    }
+    // Only free() can reach this allocator here. A due allocator that
+    // misses this frame's slot stays due without growing the counter.
+    let resets = pooled.resets.load(Relaxed);
+    if resets < after {
+        pooled.resets.store(resets + 1, Relaxed);
+        return false;
+    }
+    claim_retirement(&RETIRED_AT, crate::queue::presented())
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or lets it go where it is due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>, phase: ResetPhase) {
+fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
+        // Every list recorded from it has landed (no lease is out), which is
+        // all D3D12 asks before an allocator's release. The last reference
+        // goes with `pooled` here or with the lease that called.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
-    if let Err(e) = reset_phase(phase, || unsafe { pooled.allocator.Reset() }) {
+    if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -320,7 +206,27 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::*;
+
+    #[test]
+    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 0);
+        assert_eq!(retirement_limit(None, true), 600);
+        assert_eq!(retirement_limit(Some(" 0 "), true), 0);
+        assert_eq!(retirement_limit(Some("12"), false), 12);
+        assert_eq!(retirement_limit(Some("invalid"), true), 600);
+    }
+
+    #[test]
+    fn retirement_allows_one_release_per_frame_even_with_late_callers() {
+        let last = AtomicU64::new(u64::MAX);
+        assert!(claim_retirement(&last, 0));
+        assert!(!claim_retirement(&last, 0));
+        assert!(claim_retirement(&last, 2));
+        assert!(!claim_retirement(&last, 1));
+        assert!(!claim_retirement(&last, 2));
+        assert!(claim_retirement(&last, 3));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -349,7 +255,7 @@ impl Taken {
                 state.taken = false;
                 if state.leases == 0 {
                     drop(state);
-                    free(pooled, ResetPhase::AllocatorResetTaken);
+                    free(pooled);
                 }
             });
         }
@@ -374,36 +280,30 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = reset_phase(ResetPhase::SelectAllocator, || {
-        TAKEN
-            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-                let mut taken = taken.borrow_mut();
-                if taken.frame != frame {
-                    taken.let_go();
-                    taken.frame = frame;
+    let pooled = TAKEN
+        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+            let mut taken = taken.borrow_mut();
+            if taken.frame != frame {
+                taken.let_go();
+                taken.frame = frame;
+            }
+            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
+            match found {
+                Some(p) => Ok(p),
+                None => {
+                    let p = take(kind, true)?;
+                    claim(&p, frame);
+                    taken.by_kind[kind].push(p.clone());
+                    Ok(p)
                 }
-                let found = taken.by_kind[kind]
-                    .iter()
-                    .rev()
-                    .find(|p| claim(p, frame))
-                    .cloned();
-                match found {
-                    Some(p) => Ok(p),
-                    None => {
-                        let p = take(kind, true)?;
-                        claim(&p, frame);
-                        taken.by_kind[kind].push(p.clone());
-                        Ok(p)
-                    }
-                }
-            })
-            .unwrap_or_else(|_| {
-                // The thread is ending: one allocator for this list alone.
-                let p = take(kind, false)?;
-                claim(&p, frame);
-                Ok(p)
-            })
-    })?;
+            }
+        })
+        .unwrap_or_else(|_| {
+            // The thread is ending: one allocator for this list alone.
+            let p = take(kind, false)?;
+            claim(&p, frame);
+            Ok(p)
+        })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
@@ -436,11 +336,15 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = reset_phase(ResetPhase::AllocatorCreate, || unsafe {
-                host.device.CreateCommandAllocator(KINDS[kind])
-            })?;
+            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                resets: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -453,12 +357,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| {
-        reset_phase(ResetPhase::ListReset, || unsafe {
-            list.Reset(allocator, None)
-        })
-    })
-    .map(|(lease, ())| lease)
+    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -481,11 +380,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and, since the start, allocators
+/// released for their age ([`retires`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -520,12 +421,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        COUNTS[RETIRED].load(Relaxed),
         skipped as f64 / frames,
     );
 }

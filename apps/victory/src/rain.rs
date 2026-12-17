@@ -1,9 +1,5 @@
 //! Restore missing free-roam rain on build 1.0.2.1.
 //!
-//! Adapted from @kGierek's rebase (#2326, originally #1652) of Enlil's
-//! rain fix (GPL-3.0-or-later), based on upstream's Victory Universal Rain Fix
-//! (MIT, <upstream>).
-//!
 //! Only the two records being blended can affect this update. Re-read both
 //! after every dynamic update, including the first one after a save load.
 //! This avoids keeping a table of stale pointers or hooking save loading.
@@ -153,7 +149,6 @@ impl Default for MappedCache {
     }
 }
 
-// Regression coverage adapted from upstream bc03b222 (2026-12-15).
 // Count even probes that bypass the cache, without counting parallel tests.
 #[cfg(test)]
 thread_local! {

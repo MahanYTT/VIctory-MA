@@ -7,6 +7,21 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
+#[cfg(feature = "pgo-flush")]
+fn start_pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+            let rc = unsafe { __llvm_profile_write_file() };
+            tracing::info!(rc, "pgo: flushed llvm profile data");
+        }
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -17,6 +32,8 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -141,6 +158,7 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    victory_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
     victory_hle::modules::xmem::reserve_low4g_cushion();
@@ -324,6 +342,7 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -353,7 +372,9 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     victory_hle::modules::lifecycle::drain_saves();
+    victory_gpu::dlss::nr::clean_exit(code);
     drop(_vise_guard);
+    victory_core::logging::shutdown();
     println!("title exited with {code}");
     Ok(())
 }

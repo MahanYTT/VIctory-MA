@@ -1,7 +1,7 @@
 //! Optional VICTORY_THIN_TRACE_MS diagnostics. Only the last recording to finish
 //! is summarized. Its lifetime can begin well before the submission.
 
-use super::{Recording, held, opcode};
+use super::{Recording, held};
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
@@ -73,7 +73,6 @@ pub(super) struct RecordingTrace {
     history: SmallVec<[Chunk; CAPACITY]>,
     overflow: usize,
     dropped_until: Option<Instant>,
-    opcodes: opcode::Samples,
 }
 
 pub(super) fn last_done(slots: &[Option<Arc<Recording>>], submit: Instant) -> Option<Arc<RecordingTrace>> {
@@ -89,10 +88,6 @@ impl RecordingTrace {
         if let Some(queued) = self.queued.take() {
             self.queue_us += now.saturating_duration_since(queued).as_micros() as u64;
         }
-    }
-
-    pub(super) fn opcodes(&mut self, chunk: Chunk, samples: opcode::Samples) {
-        self.opcodes.extend(samples, chunk.tid, chunk.worker);
     }
 
     pub(super) fn chunk(&mut self, sample: Chunk) {
@@ -186,7 +181,6 @@ impl RecordingTrace {
             timeline = %Timeline(self, submit),
             "deferred lists: last recording during submission (start_ns,duration_ns,calls,close,tid,worker,whole_chunk_cycles)"
         );
-        self.opcodes.report(submit, finished);
     }
 }
 

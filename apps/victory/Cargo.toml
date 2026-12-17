@@ -48,6 +48,8 @@ tracy = ["victory-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`victory-gpu` `aftermath.rs`, `VICTORY_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["victory-hle/aftermath"]
+# Periodically flush LLVM PGO counters during -Cprofile-generate training runs.
+pgo-flush = []
 
 [lints]
 workspace = true

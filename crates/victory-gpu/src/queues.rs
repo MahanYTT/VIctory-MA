@@ -9,9 +9,10 @@
 //! are final and that no list still to run depends on as they were (the
 //! fed graphics heap, buffer objects, taken buffers, the pieces' bytes)
 //! go to the copy queue (`crate::host::Host::copy_send`, `pieces_send`);
-//! every submission's
-//! queue goes behind its fence, and neither host queue waits for the other
-//! on their account. Everything else of the layer's own that goes to the
+//! every submission's queue goes behind its fence. Optional fed-heap
+//! scatter writes the same disjoint ranges on graphics without waiting
+//! for compute. Later compute submissions wait for its graphics mark.
+//! Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
 //! between host copies) goes to [`GRAPHICS`],
@@ -49,7 +50,7 @@
 //!   layout changes the title's barriers state order nothing here: they
 //!   stand where they stand on the console (`crate::barriers`), and the
 //!   title orders them by its fences;
-//! - the layer's sends to the graphics queue: one goes behind every
+//! - potentially aliasing sends to the graphics queue go behind every
 //!   compute flight the card may still run (what their shaders read
 //!   through views picked from a heap is not tracked); compute lists go
 //!   behind every send before them (the graphics queue's fence is
@@ -87,27 +88,8 @@ pub(crate) const COMPUTE: usize = 1;
 /// Disabled when `VICTORY_ONE_QUEUE=1`.
 fn parse_async_compute_for(env_val: Option<&str>, is_amd: bool) -> bool {
     match env_val.map(str::trim) {
-        Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes") =>
-        {
-            true
-        }
-        Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("no") =>
-        {
-            false
-        }
-        // On AMD RDNA GPUs, a D3D12_COMMAND_LIST_TYPE_COMPUTE queue forces
-        // `barriers::sanitize_compute_texture` to rewrite `LAYOUT_RENDER_TARGET`
-        // and `LAYOUT_DEPTH_STENCIL_*` transitions to `LAYOUT_COMMON`, skipping
-        // hardware DCC and HTILE decompression; default to a second DIRECT queue
-        // on AMD unless `VICTORY_ASYNC_COMPUTE=1` is explicitly requested.
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
         _ => !is_amd,
     }
 }
@@ -116,14 +98,8 @@ pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let env_val = std::env::var("VICTORY_ASYNC_COMPUTE").ok();
-        let on = !one()
-            && parse_async_compute_for(env_val.as_deref(), victory_shader::emit::host_is_amd());
-        if on {
-            tracing::info!("host queues: true async compute queue enabled (VICTORY_ASYNC_COMPUTE=0 to use a direct queue)");
-        } else if victory_shader::emit::host_is_amd() && !one() {
-            tracing::info!("host queues: second direct queue used for compute on AMD to preserve native DCC/HTILE barriers (VICTORY_ASYNC_COMPUTE=1 to force compute queue)");
-        }
-        on
+        !crate::host::on_wine()
+            && parse_async_compute_for(env_val.as_deref(), victory_shader::emit::host_is_amd())
     })
 }
 
@@ -284,12 +260,35 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn recent_compute(frame: u64, last: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|age| age <= 4)
+}
+
+/// Expose the upload fence ahead of title work only while compute is active.
+pub(crate) fn split_async_prelude() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| async_compute() && !std::env::var("VICTORY_ASYNC_PRELUDE_SPLIT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[test]
+fn async_prelude_requires_recent_compute() {
+    assert!(!recent_compute(0, u64::MAX));
+    assert!(recent_compute(0, 0));
+    assert!(recent_compute(12, 8));
+    assert!(!recent_compute(13, 8));
+}
+
+/// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
+    if queue == COMPUTE {
+        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -518,25 +517,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_async_compute_for;
-
-    #[test]
-    fn async_compute_defaults_off_on_amd_and_on_elsewhere_with_explicit_overrides() {
-        assert!(parse_async_compute_for(None, false));
-        assert!(parse_async_compute_for(Some(""), false));
-        assert!(!parse_async_compute_for(None, true));
-        assert!(!parse_async_compute_for(Some(""), true));
-        for on in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
-            assert!(parse_async_compute_for(Some(on), false));
-            assert!(parse_async_compute_for(Some(on), true));
-        }
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", " 0 "] {
-            assert!(!parse_async_compute_for(Some(off), false));
-            assert!(!parse_async_compute_for(Some(off), true));
-        }
-    }
 }

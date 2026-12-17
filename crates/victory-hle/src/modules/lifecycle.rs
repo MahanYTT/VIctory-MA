@@ -322,6 +322,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     victory_gpu::pipeline::save_pipeline_cache();
+    victory_gpu::dlss::nr::clean_exit(0);
+    victory_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

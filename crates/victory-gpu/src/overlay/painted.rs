@@ -178,15 +178,8 @@ fn upscaler_summary(height: u32, cached_fsr: &mut Option<String>) -> (&'static s
     let scale = crate::dlss::current_scale();
     match up {
         crate::dlss::DLSS => {
-            let Some(frame) = crate::dlss::evaluated_overlay_state() else {
-                return ("DLSS", "WAITING".to_owned());
-            };
-            let q = if frame.dlaa {
-                "DLAA".to_owned()
-            } else {
-                quality_name(frame.scale, "QUALITY")
-            };
-            let val = match frame.preset_hint() {
+            let q = quality_name(scale, "DLAA");
+            let val = match crate::dlss::current_preset_label() {
                 Some(p) => format!("{q} ({p})"),
                 None => q,
             };

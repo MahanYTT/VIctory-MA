@@ -290,6 +290,155 @@ extern "C" fn vise_menu_input_capture() -> u32 {
     if unsafe { is_open() } != 0 { 1 } else { 0 }
 }
 
+#[cfg(any(windows, test))]
+fn is_victory_sandbox_module_name(name: &[u16]) -> bool {
+    const PREFIX: &[u16] = &[
+        b'v' as u16, b'i' as u16, b'c' as u16, b't' as u16, b'o' as u16, b'r' as u16,
+        b'y' as u16, b's' as u16, b'a' as u16, b'n' as u16, b'd' as u16, b'b' as u16,
+        b'o' as u16, b'x' as u16, b'.' as u16,
+    ];
+    const SUFFIX: &[u16] = &[b'.' as u16, b'a' as u16, b's' as u16, b'i' as u16];
+    if name.len() < PREFIX.len() + SUFFIX.len() - 1 {
+        return false;
+    }
+    let fold = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+    name[..PREFIX.len()].iter().copied().map(fold).eq(PREFIX.iter().copied())
+        && name[name.len() - SUFFIX.len()..].iter().copied().map(fold).eq(SUFFIX.iter().copied())
+}
+
+/// Callback registered with `victory_hle::modules::gameinput::register_mod_input_capture`
+/// whenever VISE is active. Queries `VictorySandbox.asi!VictoryModInputCapture()` so VISE's
+/// `plugins\VictorySandbox.asi` gets the same native GameInput filtering (`1` = menu open,
+/// `2` = text typing) as mods loaded from `mods\`.
+#[cfg(windows)]
+extern "C" fn victory_sandbox_input_capture() -> u32 {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+        fn GetTickCount64() -> u64;
+        fn K32EnumProcessModules(
+            process: *mut c_void,
+            modules: *mut *mut c_void,
+            cb: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn K32GetModuleBaseNameW(
+            process: *mut c_void,
+            module: *mut c_void,
+            base_name: *mut u16,
+            size: u32,
+        ) -> u32;
+    }
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    static CACHED_MOD: AtomicUsize = AtomicUsize::new(0);
+    static CACHED_FN: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+
+    const SANDBOX_ASI: &[u16] = &[
+        b'V' as u16, b'i' as u16, b'c' as u16, b't' as u16, b'o' as u16, b'r' as u16,
+        b'y' as u16, b'S' as u16, b'a' as u16, b'n' as u16, b'd' as u16, b'b' as u16,
+        b'o' as u16, b'x' as u16, b'.' as u16, b'a' as u16, b's' as u16, b'i' as u16,
+        0,
+    ];
+
+    // Fast path: direct basename lookup when `enable_plugin_watch = false` (default).
+    // SAFETY: `SANDBOX_ASI` is NUL-terminated UTF-16; returns null if not loaded directly.
+    let mut module = unsafe { GetModuleHandleW(SANDBOX_ASI.as_ptr()) };
+    if module.is_null() {
+        let cached_mod = CACHED_MOD.load(Ordering::Acquire);
+        let cached_fn = CACHED_FN.load(Ordering::Relaxed);
+        if cached_mod != 0 && cached_fn != 0 {
+            let mut live_mod: *mut c_void = std::ptr::null_mut();
+            // SAFETY: probes whether the cached `.vise-hot` module address is still mapped.
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    cached_fn as *const u16,
+                    &mut live_mod,
+                )
+            };
+            if ok != 0 && live_mod as usize == cached_mod {
+                module = live_mod;
+            } else {
+                CACHED_MOD.store(0, Ordering::Relaxed);
+                CACHED_FN.store(0, Ordering::Relaxed);
+            }
+        }
+        if module.is_null() {
+            // SAFETY: plain tick-count read.
+            let now_ms = unsafe { GetTickCount64() };
+            let next_ms = NEXT_SCAN_MS.load(Ordering::Relaxed);
+            if now_ms >= next_ms {
+                NEXT_SCAN_MS.store(now_ms.saturating_add(1000), Ordering::Relaxed);
+                let mut mods = [std::ptr::null_mut::<c_void>(); 512];
+                let mut needed: u32 = 0;
+                // SAFETY: valid process handle and module buffer.
+                if unsafe {
+                    K32EnumProcessModules(
+                        GetCurrentProcess(),
+                        mods.as_mut_ptr(),
+                        std::mem::size_of_val(&mods) as u32,
+                        &mut needed,
+                    )
+                } != 0
+                {
+                    let count = (needed as usize / std::mem::size_of::<*mut c_void>()).min(mods.len());
+                    let mut name_buf = [0u16; 128];
+                    for &m in &mods[..count] {
+                        if m.is_null() {
+                            continue;
+                        }
+                        // SAFETY: valid live module handle and buffer.
+                        let len = unsafe {
+                            K32GetModuleBaseNameW(
+                                GetCurrentProcess(),
+                                m,
+                                name_buf.as_mut_ptr(),
+                                name_buf.len() as u32,
+                            )
+                        } as usize;
+                        if len > 0
+                            && len < name_buf.len()
+                            && is_victory_sandbox_module_name(&name_buf[..len])
+                        {
+                            module = m;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if module.is_null() {
+        return 0;
+    }
+
+    let mod_addr = module as usize;
+    let cap_fn_addr = if CACHED_MOD.load(Ordering::Acquire) == mod_addr {
+        CACHED_FN.load(Ordering::Relaxed)
+    } else {
+        // SAFETY: `module` is a live `HMODULE`; symbol name is NUL-terminated ASCII.
+        let cap_ptr = unsafe { GetProcAddress(module, b"VictoryModInputCapture\0".as_ptr()) };
+        let resolved = if cap_ptr.is_null() { 0 } else { cap_ptr as usize };
+        CACHED_FN.store(resolved, Ordering::Relaxed);
+        CACHED_MOD.store(mod_addr, Ordering::Release);
+        resolved
+    };
+    if cap_fn_addr == 0 {
+        return 0;
+    }
+    // SAFETY: `cap_fn_addr` is `VictoryModInputCapture`, signature `extern "C" fn() -> u32`.
+    let cap_fn: extern "C" fn() -> u32 = unsafe { std::mem::transmute(cap_fn_addr) };
+    cap_fn().min(2)
+}
+
 /// Bootstraps `vise_core.dll` in-process right before `spawn_main` once the title
 /// image is mapped and VIctory-MA's own device/hooks are ready.
 #[cfg(windows)]
@@ -417,6 +566,7 @@ pub fn start_for_title(title_dir: &Path) -> ViseGuard {
     }
 
     victory_hle::modules::gameinput::register_mod_input_capture(vise_menu_input_capture);
+    victory_hle::modules::gameinput::register_mod_input_capture(victory_sandbox_input_capture);
 
     let ver = root_dir
         .as_deref()
@@ -805,5 +955,17 @@ mod tests {
         assert!(!is_disabled_on_disk(&root));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn matches_direct_and_shadow_victory_sandbox_module_names() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_victory_sandbox_module_name(&wide("VictorySandbox.asi")));
+        assert!(is_victory_sandbox_module_name(&wide("victorysandbox.ASI")));
+        assert!(is_victory_sandbox_module_name(&wide("VictorySandbox.3.19752.asi")));
+        assert!(!is_victory_sandbox_module_name(&wide("vise-menu.asi")));
+        assert!(!is_victory_sandbox_module_name(&wide("VictorySandbox.dll")));
+        assert!(!is_victory_sandbox_module_name(&wide("VictorySandbox.xasi")));
+        assert!(!is_victory_sandbox_module_name(&wide("VictorySandbox_old.asi")));
     }
 }

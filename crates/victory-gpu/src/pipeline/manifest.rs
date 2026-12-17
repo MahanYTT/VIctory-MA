@@ -7,7 +7,7 @@
 //! Ported from upstream (`gamingwithhomie69/upstream` `pipeline/manifest.rs`,
 //! GPL-3.0-or-later) and adapted to VIctory-MA's shader-cache identity and runtime
 //! switches. Per-identity storage adapted from wh0am-i
-//! (MahanYTT/VIctory-MA#1314).
+//! (upstream/victory#1314).
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
@@ -63,6 +63,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "VICTORY_DATA_DIR",
+    "VICTORY_LOADED_DETILE",
+    "VICTORY_SDL",
     "VICTORY_UPLOAD_ARENA_SHARED",
     "VICTORY_UPLOAD_ARENA_AHEAD",
     "VICTORY_HEAP_GROW_ONE",
@@ -78,7 +80,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_TEX_BLOCK_MB",
     "VICTORY_RECORD_PRIORITY",
     "VICTORY_TITLE_PRIORITY_MAX",
+    "VICTORY_CORES",
+    "VICTORY_AUDIO_CORES",
     "VICTORY_AUDIO_LOGICAL_CAP",
+    "VICTORY_AUDIO_MMCSS",
     "VICTORY_AUDIO_TIMING",
     "VICTORY_MIXER_CADENCE",
     "VICTORY_THIN_PRIORITY",
@@ -86,6 +91,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_THIN_THREADS",
     "VICTORY_THIN_EARLY_PRIORITY",
     "VICTORY_THIN_LARGEST_FIRST",
+    "VICTORY_THIN_STREAM_YIELD",
     "VICTORY_THIN_TRACE_MS",
     "VICTORY_PSO_BIND_TRACE_US",
     "VICTORY_PSO_PREBIND",
@@ -94,6 +100,14 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "VICTORY_PIPELINE_WORKERS",
     "VICTORY_PIPELINE_RECOVERY",
+    // How a submission is split for the queue (`host::sendprep`).
+    "VICTORY_SEND_AS_PREPARED",
+    "VICTORY_SEND_AS_PREPARED_PARTS",
+    "VICTORY_SEND_AS_PREPARED_MIN_WEIGHT",
+    "VICTORY_SEND_AS_PREPARED_MAX_INFLIGHT",
+    "VICTORY_DEFER_CLOSE",
+    "VICTORY_BATCH_DETILE",
+    "VICTORY_SYNC_LOG",
     "VICTORY_NV_COMPILER_PRIO",
     "VICTORY_LAZY_PIPELINES",
     "VICTORY_LAZY_DRAWN_REPLAY",
@@ -108,7 +122,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_DRIVER_CACHE_TRIM", "VICTORY_KEEP_MIN_FREE_MB",
     "VICTORY_TILES_AFTER_COPIES", "VICTORY_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
-    "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS",
+    "VICTORY_PLACE_MOVE", "VICTORY_COPY_ADMIT_RESERVE_MB", "VICTORY_COPY_SLAB_BUDGET", "VICTORY_COPY_SLAB_BINS", "VICTORY_COPY_SLAB_REUSE",
+    "VICTORY_BIND_SPARE_TRIM", "VICTORY_IDLE_INDIRECT_CAP_MB",
+    "VICTORY_ASYNC_CLOSE", "VICTORY_CBV_SCRATCH_REUSE", "VICTORY_SECONDARY_MIP_BIAS",
+    "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS", "VICTORY_ALLOCATOR_RESETS",
     "VICTORY_KEEP_DRAWN_PIPELINES",
     "VICTORY_KEEP_WORLD_LOAD",
     "VICTORY_KEPT_MIPS_MB",
@@ -150,12 +167,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_NO_TEARING",
     "VICTORY_PERF_OVERLAY",
     "VICTORY_PANEL_SCALE",
+    "VICTORY_HDR_PAPER_WHITE",
+    "VICTORY_HDR_MAX_NITS",
+    "VICTORY_HDR_REFRESH",
     "VICTORY_OVERLAY_THEME",
     "VICTORY_DLSS_PRESET",
     "VICTORY_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "VICTORY_FRAME_RATE",
     "VICTORY_MEM_LOG",
+    "VICTORY_INSTANCE_LIST_GUARD",
+    "VICTORY_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "VICTORY_MOUSE_RAW_THREAD",
@@ -179,12 +201,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_ARENA_KEEP",
     "VICTORY_SUBRENDER_WORKERS",
     "VICTORY_ASYNC_COMPUTE",
+    "VICTORY_ASYNC_PRELUDE_SPLIT",
+    "VICTORY_CARD_CLOCK",
     "VICTORY_HEAP_DIRECT",
+    "VICTORY_HEAP_SCATTER",
+    "VICTORY_HEAP_GAP",
+    "VICTORY_DSTORAGE_STORE_ZLIB",
+    "VICTORY_DSTORAGE_ZLIB_CAP_MB",
+    "VICTORY_INFLATE",
+    "VICTORY_DSTORAGE_CACHE_CHECK",
+    "VICTORY_STAGED_MEMO",
+    "VICTORY_TRANSIENT_TABLE_CACHE",
+    "VICTORY_BUNDLE_RECORD_CACHE",
+    "VICTORY_DSP_SIMD",
     "VICTORY_OBJECT_DIRECT",
     "VICTORY_BARRIER_MERGE",
     "VICTORY_TRANSITION_RUNS",
     "VICTORY_COALESCE_LIST_BARRIERS",
+    "VICTORY_COALESCE_MIXED_BARRIERS",
     "VICTORY_STRIPED_SWEEP",
+    "VICTORY_VIEW_STRIPES",
     "VICTORY_UPLOAD_TAILS",
     "VICTORY_SHED_DXIL",
     "VICTORY_COMPACT_TEXTURES",
@@ -206,6 +242,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "VICTORY_DISABLE_ECOQOS",
     "VICTORY_PROMOTED_STAGE_CACHE",
+    "VICTORY_HEAP_PASS_DEFER_WAIT",
+    "VICTORY_ENTRY_BUSY_DIRECT",
     "VICTORY_TEXEVENT_THREADS",
     "VICTORY_XMA_SIMD",
     "VICTORY_SUBRENDER_LPT",
@@ -222,6 +260,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_LIGHTING_PROF",
     "VICTORY_P11_SPLIT",
     "VICTORY_RT_PHASE_BOOST",
+    "VICTORY_RT_COMPACT_PREBUILT",
+    "VICTORY_RT_COMPACT_MOST",
+    "VICTORY_RT_SLAB_HEAPS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["VICTORY_PRELOAD_", "VICTORY_LOG_", "VICTORY_FRAME_WARP"];
@@ -909,6 +950,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "VICTORY_LOADED_DETILE", "VICTORY_SDL", "VICTORY_HDR_PAPER_WHITE", "VICTORY_HDR_MAX_NITS",
             "VICTORY_UPLOAD_ARENA_SHARED", "VICTORY_UPLOAD_ARENA_AHEAD", "VICTORY_HEAP_GROW_ONE", "VICTORY_UPLOAD_HEAP_RETAIN",
             "VICTORY_ASYNC_RESIDENT", "VICTORY_MIPS_READ_POOL", "VICTORY_TEXTURE_ALLOC_INFO_CACHE", "VICTORY_TEXHEAP_FAST_SEARCH",
             "VICTORY_CARD_HEAP_MB", "VICTORY_TEX_BLOCK_MB", "VICTORY_COMPACT_TIMING", "VICTORY_COMPACT_TEXTURES",
@@ -916,12 +958,27 @@ mod tests {
             "VICTORY_KEEP_WORLD_LOAD", "VICTORY_QUAD_PREWARM", "VICTORY_QUAD_VARIANT_WAIT", "VICTORY_PIPELINE_BLOBS_MEMORY_MB",
             "VICTORY_PIPELINE_WAIT_MS", "VICTORY_PIPELINE_HOLD_PRIORITY", "VICTORY_WORKER_STACK_MB", "VICTORY_LOG",
             "VICTORY_LOG_FILE", "VICTORY_CARD_TIMES", "VICTORY_WARM_MANIFEST", "VICTORY_HIDE_PIPELINE_BANNER",
-            "VICTORY_GAME_LANGUAGE", "VICTORY_WEATHER_FIX", "VICTORY_RAIN_FIX", "VICTORY_VSYNC", "VICTORY_NO_TEARING", "victory_log", "PATH", "victoryX",
-            "VICTORY_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORY_PRELOADX", "victory_Pipeline_Blobs",
+            "VICTORY_GAME_LANGUAGE", "VICTORY_WEATHER_FIX", "VICTORY_RAIN_FIX", "VICTORY_VSYNC", "VICTORY_NO_TEARING", "victory_log", "PATH", "VICTORYX",
+            "VICTORY_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORY_PRELOADX", "Victory_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"VKD3D_CONFIG", b"victory_Pipeline_Blobs"]);
+        assert_eq!(names, [&b"VICTORY_PRELOADX"[..], b"VICTORY_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victory_Pipeline_Blobs"]);
+    }
+
+    #[test]
+    fn view_stripes_only_changes_runtime_locking() {
+        let base = parts();
+        let with = |key: &str, value: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            changed.identity()
+        };
+        let absent = base.identity();
+        assert_eq!(with("VICTORY_VIEW_STRIPES", "0"), absent);
+        assert_eq!(with("VICTORY_VIEW_STRIPES", "1"), absent);
+        assert_eq!(with("Victory_View_Stripes", "1"), absent);
+        assert_ne!(with("VICTORY_VIEW_STRIPES_EXTRA", "1"), absent);
     }
 
     #[test]
@@ -934,21 +991,23 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
+            "VICTORY_LOADED_DETILE", "VICTORY_SDL", "VICTORY_HDR_PAPER_WHITE", "VICTORY_HDR_MAX_NITS", "VICTORY_HDR_REFRESH",
             "VICTORY_NO_TEARING", "VICTORY_PERF_OVERLAY", "VICTORY_PANEL_SCALE", "VICTORY_OVERLAY_THEME", "VICTORY_DLSS_PRESET",
-            "VICTORY_XESS_FG", "victory_Input_Script", "VICTORY_PROMPTS", "VICTORY_MNK_BINDINGS", "VICTORY_DS_TRIGGERS",
+            "VICTORY_XESS_FG", "Victory_Input_Script", "VICTORY_PROMPTS", "VICTORY_MNK_BINDINGS", "VICTORY_DS_TRIGGERS",
             "VICTORY_DS_TRIGGER_STRENGTH", "VICTORY_DS_TRIGGER_RUMBLE", "VICTORY_DS_HAPTICS", "VICTORY_DS_LIGHTBAR",
             "VICTORY_DS_TOUCHPAD", "VICTORY_DS_SDL", "VICTORY_OWNED", "VICTORY_DSTORAGE_CACHE_GB", "VICTORY_DSTORAGE_PRIORITY",
             "VICTORY_SUBRENDER_WORKERS", "VICTORY_ADAPTIVE_MIP_LIMITS",
             "VICTORY_ASYNC_COMPUTE", "VICTORY_HOST_RAM_FLOOR_MB", "VICTORY_RECORD_PRIORITY", "VICTORY_TEXTURE_AT_CACHE",
-            "VICTORY_TITLE_PRIORITY_MAX", "VICTORY_AUDIO_LOGICAL_CAP", "VICTORY_AUDIO_TIMING",
+            "VICTORY_TITLE_PRIORITY_MAX", "VICTORY_CORES", "VICTORY_AUDIO_CORES", "VICTORY_AUDIO_LOGICAL_CAP",
+            "VICTORY_AUDIO_MMCSS", "VICTORY_AUDIO_TIMING",
             "VICTORY_MIXER_CADENCE", "VICTORY_PIPELINE_RECOVERY", "VICTORY_RAIN_FIX",
             "VICTORY_PIPELINE_WORKERS", "VICTORY_IN_WORLD_PIPELINE_WORKERS", "VICTORY_PRELOAD_THREADS", "VICTORY_PRELOAD_CPU",
             "VICTORY_CONTROLS", "VICTORY_NV_COMPILER_PRIO", "VICTORY_LAZY_PIPELINES", "VICTORY_LAZY_DRAWN_REPLAY",
             "VICTORY_CUT_PSO_PRELOAD", "VICTORY_WARM_SIBLINGS",
             "VICTORY_DATA_DIR", "VICTORY_TILES_AFTER_COPIES", "VICTORY_COMPILER_GUARD", "VICTORY_AMD_FAST_FP",
-            "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS",
+            "VICTORY_SHADOW_SLABS", "VICTORY_COPY_SLAB", "VICTORY_DEFER_LISTS", "VICTORY_ALLOCATOR_RESETS",
             "VICTORY_DLSS_BIAS_MASK", "VICTORY_ALIAS_SHARE", "VICTORY_ALIAS_OWN", "VICTORY_ALIAS_WHOLE", "VICTORY_ALIAS_SHARE_MIN",
-            "VICTORY_THIN_THREADS", "VICTORY_THIN_EARLY_PRIORITY", "VICTORY_THIN_LARGEST_FIRST", "VICTORY_THIN_TRACE_MS",
+            "VICTORY_THIN_STREAM_YIELD", "VICTORY_THIN_THREADS", "VICTORY_THIN_EARLY_PRIORITY", "VICTORY_THIN_LARGEST_FIRST", "VICTORY_THIN_TRACE_MS",
             "VICTORY_DRIVER_CACHE_TRIM", "VICTORY_KEEP_MIN_FREE_MB", "VICTORY_INFLATE_CACHE_MB", "VICTORY_INFLATE_STATS", "VICTORY_ARENA_KEEP",
             "VICTORY_CAPTURE", "VICTORY_CAPTURE_FULLRES", "VICTORY_CAPTURE_WORLD", "VICTORY_CAPTURE_WORLD_EVERY",
             "VICTORY_CAPTURE_FRAMES",
@@ -967,6 +1026,7 @@ mod tests {
             "VICTORY_LIGHTING_SPLIT", "VICTORY_LIGHTING_SPLIT_3WAY", "VICTORY_LIGHTING_SPLIT_4WAY",
             "VICTORY_LIGHTING_3WAY_SYNC", "VICTORY_LIGHTING_BOOST", "VICTORY_LIGHTING_PROF",
             "VICTORY_P11_SPLIT", "VICTORY_RT_PHASE_BOOST",
+            "VICTORY_SEND_AS_PREPARED", "VICTORY_SEND_AS_PREPARED_PARTS", "VICTORY_SEND_AS_PREPARED_MIN_WEIGHT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -979,9 +1039,69 @@ mod tests {
             "VICTORY_FSR_PATH_EXTRA",
             "VICTORY_MIXER_CADENCE_UNKNOWN", "VICTORY_PIPELINE_RECOVERY_UNKNOWN",
             "VICTORY_FRAME_RATE_UNKNOWN", "VICTORY_MEM_LOG_UNKNOWN",
+            "VICTORY_SEND_AS_PREPARED_UNKNOWN",
             "VICTORY_MFG_UNLOCKER", "VICTORY_RT", "VICTORY_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn runtime_guards_and_splits_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "VICTORY_INSTANCE_LIST_GUARD", "VICTORY_NR_DIRECT_LEGACY",
+            "VICTORY_LIGHTING_SPLIT", "VICTORY_P11_SPLIT",
+        ] {
+            for spelling in [key.to_owned(), key.replace("VICTORY_", "Victory_")] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
+                for value in ["0", "1"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+        assert!(affects_blobs(OsStr::new("VICTORY_MFG_UNLOCKER")));
+    }
+
+    #[test]
+    fn nonrt_vram_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "VICTORY_PLACE_MOVE", "VICTORY_COPY_ADMIT_RESERVE_MB", "VICTORY_COPY_SLAB_BUDGET", "VICTORY_COPY_SLAB_BINS",
+            "VICTORY_BIND_SPARE_TRIM", "VICTORY_IDLE_INDIRECT_CAP_MB",
+            "VICTORY_ASYNC_CLOSE", "VICTORY_CBV_SCRATCH_REUSE", "VICTORY_SECONDARY_MIP_BIAS",
+        ] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                for value in ["0", "1", "auto", "dry", "16", "768"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rt_memory_settings_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["VICTORY_RT_COMPACT_PREBUILT", "VICTORY_RT_COMPACT_MOST", "VICTORY_RT_SLAB_HEAPS"] {
+            assert!(!affects_blobs(OsStr::new(key)));
+            for value in ["0", "1", "256"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
         }
     }
 

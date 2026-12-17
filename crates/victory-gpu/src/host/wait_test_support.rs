@@ -151,7 +151,7 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
     assert!(hardware_adapter(&desc), "requires a hardware adapter");
     let setting = std::env::var("VICTORY_TILES_AFTER_COPIES").ok();
     let ordered = match setting.as_deref().map(str::trim) {
-        None => desc.VendorId == 0x1002,
+        None => crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Amd,
         Some("0") => false,
         Some("1") => true,
         _ => panic!("unset VICTORY_TILES_AFTER_COPIES or use 0 or 1"),

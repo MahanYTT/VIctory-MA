@@ -360,7 +360,7 @@ fn ours(target: Target, value: Option<f64>) {
             victory_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => victory_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => victory_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => victory_gpu::dlss::ask_scale(value),
         Target::Sharpening => victory_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => victory_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => victory_gpu::rr::ask(value.map(|v| v != 0.0)),

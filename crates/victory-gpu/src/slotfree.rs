@@ -155,7 +155,7 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Adapted from lemonteaau's AMD port#209 via radeon-port
+/// Adapted from lemonteaau's upstream00/victory-amd#209 via victory-rdna
 /// 1d86ea3. A Radeon draw can still read the descriptor and its stride
 /// after the title has cleared the record. Keep a separate index because
 /// registration must precede that clear, before the slot enters QUEUE.
@@ -192,7 +192,7 @@ impl Holds {
 static WAITING: std::sync::LazyLock<Holds> = std::sync::LazyLock::new(Holds::default);
 
 fn track_holds() -> bool {
-    cfg!(feature = "diagnostics") || victory_shader::emit::host_is_amd()
+    cfg!(feature = "diagnostics") || crate::vendor::policy().radeon_descriptor_holds
 }
 
 /// The title pool detour owns the eventual return of every freed slot.

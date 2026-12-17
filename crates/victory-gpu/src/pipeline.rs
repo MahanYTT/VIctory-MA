@@ -110,7 +110,7 @@ pub(crate) fn kept() -> [u64; 4] {
 }
 
 /// Whether translated DXIL blobs are shed once warmup finishes (default on;
-/// `VICTORY_SHED_DXIL=0` disables). Ported from allocator tuning `03ad2d8`.
+/// `VICTORY_SHED_DXIL=0` disables). Ported from upstream `03ad2d8`.
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -133,30 +133,14 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
         }
     }
 }
-fn begin_shed_sweep(sweep: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
-    match sweep.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
-}
-
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
 /// Only sheds a slot when the disk entry contains the held bytes.
-/// Returns false if disabled or a sweep is already running.
-pub(crate) fn shed_dxil() -> bool {
+pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
-        return false;
+        return;
     }
-    // The last pipeline worker and the phase waiter can both observe an
-    // empty queue. Coalesce only overlapping sweeps, not later cleanups.
-    // The sweep lock is never taken by shader translation or drawing.
-    static SWEEP: Mutex<()> = Mutex::new(());
-    let Some(_sweep) = begin_shed_sweep(&SWEEP) else {
-        return false;
-    };
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -178,7 +162,6 @@ pub(crate) fn shed_dxil() -> bool {
     if count > 0 {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
-    true
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -492,27 +475,18 @@ impl Shader {
         if self.container.is_empty() {
             return self.translated();
         }
-        self.unpromoted_static(quad)
-    }
-
-    /// The binding metadata in a real shader's shared, process-lifetime
-    /// translation slot. Synthetic stages instead use their own translation.
-    fn unpromoted_static(&self, quad: bool) -> Option<&'static Translated> {
-        debug_assert!(!self.container.is_empty());
-        let slot = self.unpromoted_slot(quad);
+        static UNPROMOTED: std::sync::LazyLock<
+            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+        let slot: &'static OnceLock<Option<Translated>> = {
+            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (self.hash.clone(), self.stage, quad);
+            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+        };
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
         self.unpromoted_translated_slow(slot, quad)
-    }
-
-    fn unpromoted_slot(&self, quad: bool) -> &'static OnceLock<Option<Translated>> {
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (self.hash.clone(), self.stage, quad);
-        *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
     }
 
     #[cold]
@@ -1334,6 +1308,32 @@ mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
 
+/// App-owned crash reporting. Only the request key identifies work at queue
+/// admission. Blob name, descriptor kind and load/make belong to one attempt.
+pub struct PsoObserver {
+    pub defer: fn(u128) -> bool,
+    pub attempt: fn(u128, bool, &str, &str, &str, &mut dyn FnMut()),
+    pub drained: fn(),
+}
+
+static PSO_OBSERVER: OnceLock<PsoObserver> = OnceLock::new();
+
+pub fn install_pso_observer(observer: PsoObserver) {
+    let _ = PSO_OBSERVER.set(observer);
+}
+
+fn pso_observer() -> Option<&'static PsoObserver> {
+    PSO_OBSERVER.get().filter(|_| crate::vendor::policy().journal_startup_psos && make::lazy_pipelines())
+}
+
+/// Called only after require_gameplay_device selected and published the host.
+pub fn startup_journal_adapter() -> Option<u64> {
+    pso_observer()?;
+    // SAFETY: the initialized gameplay host owns the device.
+    let luid = unsafe { crate::host::host()?.device.GetAdapterLuid() };
+    Some((luid.HighPart as u64) << 32 | u64::from(luid.LowPart))
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
@@ -1479,8 +1479,6 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     needed
 }
 
-pub(crate) use make::set_glass_safe_device;
-
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
 /// under the same AMD driver policy used during live pipeline creation.
 pub fn left_out_on_amd(hash: &str) -> bool {
@@ -1607,8 +1605,8 @@ mod shed_tests {
     // Keep the store/shed/cleanup sequences from overlapping the counter assertions.
     static DXIL_FIXTURES: Mutex<()> = Mutex::new(());
 
-    // Ported from allocator tuning 03ad2d8 (VICTORY_SHED_DXIL).
-    pub(super) fn host_shader(dxil: Vec<u8>) -> victory_shader::emit::HostShader {
+    // Ported from upstream 03ad2d8 (VICTORY_SHED_DXIL).
+    fn host_shader(dxil: Vec<u8>) -> victory_shader::emit::HostShader {
         victory_shader::emit::HostShader {
             stage: victory_shader::HwStage::Ps,
             dxil,
@@ -1652,29 +1650,6 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    #[test]
-    fn overlapping_shed_sweep_does_not_repeat_probes_and_later_sweep_can_run() {
-        use std::{sync::mpsc, time::Duration};
-
-        let sweep = Mutex::new(());
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let others_skipped = std::thread::scope(|scope| {
-            let first = &sweep;
-            scope.spawn(move || {
-                let _active = begin_shed_sweep(first).unwrap();
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let skipped = begin_shed_sweep(&sweep).is_none();
-            release_tx.send(()).unwrap();
-            skipped
-        });
-        assert!(others_skipped);
-        assert!(begin_shed_sweep(&sweep).is_some());
-    }
-
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));

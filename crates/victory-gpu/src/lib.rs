@@ -138,6 +138,7 @@ mod stall;
 pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -145,6 +146,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,

@@ -3,16 +3,26 @@
 //! The look latch and pad polls publish coherent watermarks. At presentation,
 //! estimate only the motion newer than the rendered view, with a radial angle
 //! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
-//! Uses an online axis calibrator and trust gate, mirrored margins, stick
-//! velocity predictor (`cam_rate`, `stick_mean`), mouse slow-pan smoother,
-//! analytic bidirectional field, fence-leased margin and tag-failure policy,
-//! clearing predictor state on resets and missed presents.
+//!
+//! Attribution:
+//! - The online axis calibrator and trust gate are ported from
+//!   `upstream/reflex2-framewarp-reshade`.
+//! - The camera tuning controls, mirrored margins and field experiment adapt
+//!   `upstream/victory-fw` v0.7.0-fw4 (`02792df`, GPL-3.0-or-later).
+//! - The stick velocity predictor (`cam_rate`, `stick_mean`), the mouse
+//!   slow-pan smoother (`mouse_rate`, exact/rate blend), warp timing
+//!   normalization (`span`), `slow_fade`, the eased calibrator weight and the
+//!   enabled-mode defaults are adapted from `upstream/victory-fw` Build 21
+//!   (commit `0ede3b2`, `patches/victory-v0.7.3-framewarp.patch`,
+//!   GPL-3.0-or-later) by upstream (`upstream#1371` on upstream). VIctory-MA keeps its
+//!   own analytic field, fence-leased margin and tag-failure policy, and
+//!   clears every predictor state on resets and missed presents.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -64,7 +74,7 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static ENV_INIT: OnceLock<CameraTuning> = OnceLock::new();
 
-// Adapted from Frame Warp v0.7.0-fw4 (02792df) with the Build 21
+// Adapted from upstream/victory-fw v0.7.0-fw4 (02792df) with the Build 21
 // defaults (0ede3b2), both GPL-3.0-or-later.
 // Both controls apply to prediction only. Keep training on the full observed motion.
 // Both default to 0: moving the eye around the pivot uncovers a strip beside
@@ -183,7 +193,7 @@ impl WarpState {
 }
 
 static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
-/// NGX allocation, feature creation or evaluation failed on the main path.
+/// NGX allocation failed, or feature creation/evaluation failed on the main path.
 static NGX_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
@@ -203,13 +213,20 @@ pub(crate) fn clear_field_refused() {
     );
 }
 
+fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
+    if !dll_present {
+        Some(WarpState::MissingDll)
+    } else if failed {
+        Some(WarpState::NgxFailed)
+    } else {
+        None
+    }
+}
+
 /// The reason with the conditions that hold regardless of the last frame.
 fn current_state() -> WarpState {
-    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
-        return WarpState::MissingDll;
-    }
-    if NGX_FAILED.load(Ordering::Relaxed) {
-        return WarpState::NgxFailed;
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        return reason;
     }
     if crate::xefg::presents() {
         return WarpState::BlockedByFg;
@@ -237,11 +254,10 @@ fn look_locked() -> bool {
 }
 
 /// Live telemetry counters (lock-free reads for expanded F9 overlay & F10 status).
+static TIMING_PUBLICATION: Mutex<()> = Mutex::new(());
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
 static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
 static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
-/// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
-static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
 static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -287,6 +303,7 @@ fn camera_tuning() -> &'static CameraTuning {
 /// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
     init_from_env();
+    let _publication = TIMING_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -294,7 +311,6 @@ pub fn set_mode(mode: Mode) {
         // Each frame states its own reason again; sticky failures stay.
         STATE.store(WarpState::Ready as u8, Ordering::Relaxed);
         if mode == Mode::Off {
-            ACTIVE_BACKEND.store(0, Ordering::Relaxed);
             WARPED_FRAMES.store(0, Ordering::Relaxed);
             SKIPPED_FRAMES.store(0, Ordering::Relaxed);
             LAST_GPU_US.store(0, Ordering::Relaxed);
@@ -320,7 +336,7 @@ pub fn active() -> bool {
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active()
+    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -412,7 +428,7 @@ impl OverlayStats {
     /// The F10 status line.
     fn status(&self) -> String {
         match self.state {
-            WarpState::MissingDll => "nvngx_latewarp.dll missing (place in dlss/ or run victory get-dlss)".to_owned(),
+            WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and VICTORY_FRAME_WARP_WITH_FG=0".to_owned()
@@ -449,9 +465,8 @@ pub fn status() -> String {
 /// Fixed-point scale for integrated controller stick units (`sx * dt`, 1e-6 precision).
 const STICK_SCALE: f64 = 1_000_000.0;
 
-/// Monotonic cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`).
-static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
+/// The longest interval over which one poll can stand for the held stick.
+const STICK_FRESH_NS: u64 = 50_000_000;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -466,6 +481,8 @@ fn now_ns() -> u64 {
 pub(crate) struct ConsumedInput {
     mouse_ts: u64,
     stick_ts: u64,
+    /// Changes when a poll seeds a new continuous run of stick reports.
+    stick_epoch: u64,
     scale: [f64; 2],
     generation: u64,
     first: bool,
@@ -550,12 +567,11 @@ pub fn record_stick(rx: f32, ry: f32) {
     if !active() || look_locked() {
         return;
     }
-    let ts = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (sx, sy) = tracker.integrate_stick(ts, rx, ry);
-    tracker.consumed.stick_x = sx;
-    tracker.consumed.stick_y = sy;
-    tracker.consumed.stick_ts = ts;
+    if active() && !look_locked() {
+        let generation = GENERATION.load(Ordering::Acquire);
+        tracker.integrate_stick(now_ns(), generation, rx, ry);
+    }
 }
 
 /// Radial deadzone + gentle quadratic curve for analog stick input.
@@ -574,7 +590,7 @@ fn stick_curve(rx: f32, ry: f32) -> (f64, f64) {
 }
 
 /// Median-window online axis calibrator with trust gate (ported from
-/// `upstream`).
+/// `upstream/reflex2-framewarp-reshade`).
 const CAL_WINDOW: usize = 15;
 const CAL_MIN_SAMPLES: usize = 8;
 const TRUST_MOST: i32 = 24;
@@ -592,7 +608,7 @@ pub(crate) struct AxisCalibrator {
     trust: i32,
     /// The weight the scale is used at (0 to 1): the trust's smoothstep, eased
     /// so trust won and lost a frame at a time does not shake the prediction
-    /// (Frame Warp Build 21).
+    /// (upstream/victory-fw Build 21).
     eased: f64,
     min_delta: f64,
     max_delta: f64,
@@ -723,7 +739,7 @@ struct PoseTracker {
     latest: Option<(View, ConsumedInput)>,
     budget: f64,
     mouse_history: VecDeque<MouseSample>,
-    stick_last_ts_ns: u64,
+    stick_generation: u64,
     stick_rx: f32,
     stick_ry: f32,
     /// Online calibrators for raw mouse counts (yaw from dx, pitch from dy).
@@ -732,7 +748,7 @@ struct PoseTracker {
     /// The title's own camera turn rate (radians/s, right and up), smoothed
     /// the more the slower it turns, and when it was last measured. The stick
     /// is predicted from it: the title eases and accelerates its stick camera
-    /// in ways no fixed stick gain follows (Frame Warp Build 21).
+    /// in ways no fixed stick gain follows (upstream/victory-fw Build 21).
     cam_rate: [f64; 2],
     cam_rate_ns: u64,
     /// Smoothed time between rendered frames (seconds, 0 before the first).
@@ -762,7 +778,7 @@ impl PoseTracker {
             latest: None,
             budget: 0.7,
             mouse_history: VecDeque::with_capacity(512),
-            stick_last_ts_ns: 0,
+            stick_generation: 0,
             stick_rx: 0.0,
             stick_ry: 0.0,
             mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
@@ -797,38 +813,31 @@ impl PoseTracker {
             .map_or((base.mouse_x, base.mouse_y), |s| (s.x, s.y))
     }
 
-    fn integrate_stick(&mut self, ts_ns: u64, rx: f32, ry: f32) -> (i64, i64) {
-        let prev_ts = self.stick_last_ts_ns;
-        self.stick_last_ts_ns = ts_ns;
-        let prev_rx = self.stick_rx;
-        let prev_ry = self.stick_ry;
+    /// The previous report holds until this poll. POSE owns the timestamp,
+    /// direction and both cumulative totals, so a snapshot sees them together.
+    fn integrate_stick(&mut self, ts_ns: u64, generation: u64, rx: f32, ry: f32) {
+        let prev_ts = self.consumed.stick_ts;
+        if ts_ns == 0 || ts_ns < prev_ts {
+            return;
+        }
+        let elapsed = ts_ns - prev_ts;
+        if prev_ts == 0 || generation != self.stick_generation || elapsed > STICK_FRESH_NS {
+            // Never charge the old direction across a pause or a look lock.
+            self.consumed.stick_epoch = self.consumed.stick_epoch.wrapping_add(1);
+        } else if elapsed != 0 {
+            let dt = elapsed as f64 * 1e-9;
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            self.consumed.stick_x += (sx * dt * STICK_SCALE).round() as i64;
+            self.consumed.stick_y += (sy * dt * STICK_SCALE).round() as i64;
+        }
+        self.consumed.stick_ts = ts_ns;
+        self.stick_generation = generation;
         self.stick_rx = rx;
         self.stick_ry = ry;
-        if prev_ts == 0 || ts_ns <= prev_ts {
-            return (
-                LIVE_STICK_X.load(Ordering::Acquire),
-                LIVE_STICK_Y.load(Ordering::Acquire),
-            );
-        }
-        let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
-        let (sx, sy) = stick_curve(prev_rx, prev_ry);
-        let dx = (sx * dt * STICK_SCALE).round() as i64;
-        let dy = (sy * dt * STICK_SCALE).round() as i64;
-        let nx = if dx != 0 {
-            LIVE_STICK_X.fetch_add(dx, Ordering::AcqRel) + dx
-        } else {
-            LIVE_STICK_X.load(Ordering::Acquire)
-        };
-        let ny = if dy != 0 {
-            LIVE_STICK_Y.fetch_add(dy, Ordering::AcqRel) + dy
-        } else {
-            LIVE_STICK_Y.load(Ordering::Acquire)
-        };
-        (nx, ny)
     }
 
     /// Forgets everything learned from the camera's recent motion. Unlike
-    /// framewarp's build, this also clears the stick velocity, frame time and
+    /// upstream's build, this also clears the stick velocity, frame time and
     /// warp timing estimates, so a missed present or camera cut never lets a
     /// stale rate lead the next frame.
     fn reset_prediction(&mut self) {
@@ -849,7 +858,7 @@ impl PoseTracker {
     /// The mouse's turn rate (radians/s) from its last reports up to `cutoff`:
     /// over as many as make 16 counts and at least 8 ms, back to 150 ms, so a
     /// slow pan (a count every few milliseconds) reads as evenly as a fast one.
-    /// `None` once the reports have stopped (adapted from Frame Warp Build 21).
+    /// `None` once the reports have stopped (adapted from upstream/victory-fw Build 21).
     fn mouse_rate(&self, cutoff: u64) -> Option<[f64; 2]> {
         let mut iter = self.mouse_history.iter().rev().skip_while(|s| s.ts_ns > cutoff);
         let last = iter.next()?;
@@ -896,8 +905,8 @@ impl PoseTracker {
     /// one pushed further predicts up to 25% more. A stick report older than
     /// 50 ms or a camera rate older than 150 ms predicts nothing.
     fn stick_rate(&self, now: u64) -> [f64; 2] {
-        if self.stick_last_ts_ns == 0
-            || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000
+        if self.consumed.stick_ts == 0
+            || now.saturating_sub(self.consumed.stick_ts) >= STICK_FRESH_NS
             || self.cam_rate_ns == 0
             || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
         {
@@ -957,13 +966,31 @@ impl PoseTracker {
         let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
         let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
         let prev_stick_mean = self.stick_mean;
-        let new_stick_mean = [stick[0] / seconds, stick[1] / seconds];
+        // A frame can span two polls one time and three the next. Only the
+        // mean uses report time. Camera motion still uses the frame interval.
+        let continuous = c.stick_epoch == p.stick_epoch && p.stick_ts != 0;
+        let sampled = continuous && c.stick_ts > p.stick_ts;
+        let unchanged = continuous && c.stick_ts == p.stick_ts && stick == [0.0; 2]
+            && now.saturating_sub(c.stick_ts) < STICK_FRESH_NS;
+        let new_stick_mean = if sampled {
+            let stick_s = (c.stick_ts - p.stick_ts) as f64 * 1e-9;
+            stick.map(|axis| axis / stick_s)
+        } else if unchanged {
+            // No new integral is not a release. Keep the last direction for
+            // reversal suppression, but do not extrapolate it again below.
+            prev_stick_mean
+        } else if p.stick_ts == 0 && c.stick_ts == 0 {
+            stick.map(|axis| axis / seconds)
+        } else {
+            // First poll, regressed clock, stale report or a broken span.
+            [0.0; 2]
+        };
         for i in 0..2 {
             let stick_reversed = prev_stick_mean[i] * new_stick_mean[i] < 0.0;
             if self.suppressed_cam_sign[i] != 0.0 {
                 if new_stick_mean[i].abs() < 0.02 || stick_reversed {
                     self.suppressed_cam_sign[i] = 0.0;
-                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 {
+                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 || (unchanged && seen[i] == 0.0) {
                     // Camera inertia is still turning in the old pre-reversal
                     // direction; keep velocity suppressed across consecutive frames.
                     self.cam_rate[i] = 0.0;
@@ -1017,8 +1044,8 @@ impl PoseTracker {
         // stick still drives the camera, not how far it turns it.
         let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
                        (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
-        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
-        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+        let elapsed = now.saturating_sub(self.consumed.stick_ts);
+        if self.consumed.stick_ts != 0 && elapsed < STICK_FRESH_NS {
             let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
             let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
             pad[0] += sx * seconds;
@@ -1059,7 +1086,7 @@ impl PoseTracker {
                 });
                 let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
                 turn.map(|t| t * part)
-            } else if pad != [0.0; 2] {
+            } else if pad != [0.0; 2] && sampled && self.consumed.stick_epoch == c.stick_epoch {
                 self.stick_rate(now).map(|r| r * reach)
             } else {
                 [0.0; 2]
@@ -1107,6 +1134,10 @@ impl ConsumedInput {
     }
 }
 
+pub(crate) fn clear_view() {
+    POSE.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
+}
+
 pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
     tracker.latest = view.map(|v| (v, c));
@@ -1134,7 +1165,7 @@ struct Prediction {
 
 /// The part of a predicted turn that is made, by its speed (radians/s): none
 /// under 1 deg/s, all of it from 4 deg/s, smoothstep between. A lead that small
-/// cannot be seen, and its unevenness can (Frame Warp Build 21).
+/// cannot be seen, and its unevenness can (upstream/victory-fw Build 21).
 fn slow_fade(speed: f64) -> f64 {
     let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -1348,6 +1379,10 @@ fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
 
 /// Searches standard VIctory-MA and NVIDIA NGX folders for `nvngx_latewarp.dll`.
 pub fn latewarp_dll_path() -> Option<PathBuf> {
+    latewarp_dll().map(Path::to_path_buf)
+}
+
+fn latewarp_dll() -> Option<&'static Path> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
@@ -1379,7 +1414,7 @@ pub fn latewarp_dll_path() -> Option<PathBuf> {
             }
             None
         })
-        .clone()
+        .as_deref()
 }
 
 fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1424,11 +1459,26 @@ struct NgxLatewarpState {
 // SAFETY: Accessed strictly under `ENGINE` mutex and `dlss::lock()`.
 unsafe impl Send for NgxLatewarpState {}
 
+// Both paths allocate the same NGX parameters. Distinguish allocation
+// failure from unsupported margin layouts before considering a fallback.
+fn init_backend<T>(
+    dll: Option<&Path>,
+    failed: &AtomicBool,
+    allocate: impl FnOnce(&Path) -> Option<T>,
+) -> Option<T> {
+    let state = allocate(dll?);
+    if state.is_none() {
+        failed.store(true, Ordering::Relaxed);
+    }
+    state
+}
+
 impl NgxLatewarpState {
     fn new() -> Option<Self> {
-        if latewarp_dll_path().is_none() {
-            return None;
-        }
+        init_backend(latewarp_dll(), &NGX_FAILED, Self::allocate)
+    }
+
+    fn allocate(dll: &Path) -> Option<Self> {
         let ngx = crate::dlss::ngx()?;
         let _guard = crate::dlss::lock();
         let mut params = std::ptr::null_mut();
@@ -1442,7 +1492,7 @@ impl NgxLatewarpState {
             return None;
         }
         tracing::info!(
-            dll = %latewarp_dll_path().unwrap_or_default().display(),
+            dll = %dll.display(),
             "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)"
         );
         Some(Self {
@@ -1631,16 +1681,84 @@ impl Drop for NgxLatewarpState {
 // 4. GPU Timestamp Timer & Frame Warp Engine
 // ============================================================================
 
+// Exactly one query pair can be in flight. The list holds a unique ticket
+// and the engine owns the slot. Dropping a list never locks the engine.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate<F> {
+    Reserved,
+    Private { owner: F, sent: u64 },
+    Direct { before: u64 },
+    Sealed(u64),
+    Quarantined,
+}
+
+impl<F: PartialEq> Gate<F> {
+    fn private_ready(&self, fence: &F, finished: u64) -> bool {
+        matches!(self, Self::Private { owner, sent }
+            if owner == fence && finished != u64::MAX && finished >= *sent)
+    }
+
+    fn direct_ready(&mut self, live: bool, started: u64, finished: u64) -> bool {
+        if let Self::Direct { before } = *self {
+            // This is the next serialized host present. Its predecessor
+            // unconditionally submitted the copy after recording the warp.
+            *self = if live && started > before && started != u64::MAX {
+                Self::Sealed(started)
+            } else {
+                // Drop/reset alone proves nothing. Only resize settlement
+                // may release an unproven direct recording.
+                Self::Quarantined
+            };
+        }
+        matches!(*self, Self::Sealed(bound) if finished != u64::MAX && finished >= bound)
+    }
+}
+
+struct Ticket {
+    serial: u64,
+    _heap: ID3D12QueryHeap,
+    _readback: ID3D12Resource,
+}
+
+struct Sample<T, F> {
+    ticket: Weak<T>,
+    serial: u64,
+    generation: u64,
+    publish: bool,
+    gate: Gate<F>,
+}
+
+impl<T, F: PartialEq> Sample<T, F> {
+    fn abandoned(&self) -> bool {
+        self.gate == Gate::Reserved && self.ticket.upgrade().is_none()
+    }
+
+    fn matches(&self, ticket: &Arc<T>, serial: u64) -> bool {
+        self.serial == serial && self.ticket.as_ptr() == Arc::as_ptr(ticket) && self.gate == Gate::Reserved
+    }
+
+    fn read(self, generation: u64, read: impl FnOnce() -> Option<[u64; 2]>, freq: u64) -> Option<u32> {
+        if !self.publish || self.generation != generation {
+            return None;
+        }
+        sample_us(read()?, freq)
+    }
+}
+
 struct GpuTimer {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
-    ptr: *const u64,
     freq: u64,
-    has_sample: bool,
+    pending: Option<Sample<Ticket, ID3D12Fence>>,
 }
 
-// SAFETY: accessed strictly under `ENGINE` mutex.
-unsafe impl Send for GpuTimer {}
+fn sample_us([start, end]: [u64; 2], freq: u64) -> Option<u32> {
+    if freq == 0 || end <= start {
+        return None;
+    }
+    let us = ((end - start) as f64 * 1_000_000.0 / freq as f64).round() as u32;
+    (us <= 50_000).then_some(us)
+}
 
 impl GpuTimer {
     fn new(host: &Host) -> Option<Self> {
@@ -1654,62 +1772,61 @@ impl GpuTimer {
         // SAFETY: valid device & query heap desc.
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
-        let rheap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let rdesc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 256,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut readback: Option<ID3D12Resource> = None;
-        // SAFETY: plain readback buffer creation & persistent map.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &rheap,
-                D3D12_HEAP_FLAG_NONE,
-                &rdesc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut readback,
-            )
-        }
-        .ok()?;
-        let readback = readback?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: 16 };
-        // SAFETY: persistent readback mapping.
-        unsafe { readback.Map(0, Some(&range), Some(&mut ptr)) }.ok()?;
-        Some(Self {
-            heap,
-            readback,
-            ptr: ptr.cast::<u64>(),
-            freq,
-            has_sample: false,
-        })
+        let readback = host.read_back_buffer(crate::hostmem::Pool::FrameGen, 16)?;
+        Some(Self { heap, readback, freq, pending: None })
     }
 
-    fn read_last_us(&self) -> Option<u32> {
-        if !self.has_sample || self.freq == 0 {
-            return None;
+    fn reserve(&mut self, serial: u64, path: WarpPath, generation: u64) -> Option<Arc<Ticket>> {
+        if let Some(sample) = &self.pending {
+            if !sample.abandoned() {
+                return None;
+            }
+            // A private recording abandoned before submission.
+            self.pending = None;
         }
-        // SAFETY: mapped readback buffer holds 2 u64 timestamps.
-        let (t0, t1) = unsafe { (*self.ptr, *self.ptr.add(1)) };
-        if t1 > t0 {
-            let us = ((t1 - t0) as f64 * 1_000_000.0 / self.freq as f64).round() as u32;
-            (us <= 50_000).then_some(us)
-        } else {
-            None
+        let ticket = Arc::new(Ticket {
+            serial,
+            _heap: self.heap.clone(),
+            _readback: self.readback.clone(),
+        });
+        self.pending = Some(Sample {
+            ticket: Arc::downgrade(&ticket),
+            serial,
+            generation,
+            publish: false,
+            gate: if path == WarpPath::Direct {
+                Gate::Direct { before: crate::host::started() }
+            } else {
+                Gate::Reserved
+            },
+        });
+        Some(ticket)
+    }
+
+    // Called exactly once after the matching completion proof, before the
+    // private work hold is dropped. Failure consumes the sample too.
+    fn harvest(&mut self) {
+        let Some(sample) = self.pending.take() else { return };
+        let generation = GENERATION.load(Ordering::Acquire);
+        if let Some(us) = sample.read(generation, || self.read_ticks(), self.freq) {
+            let _publication = TIMING_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+            if active() && generation == GENERATION.load(Ordering::Acquire) {
+                LAST_GPU_US.store(us, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn read_ticks(&self) -> Option<[u64; 2]> {
+        let range = D3D12_RANGE { Begin: 0, End: 16 };
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: completed resolve into a buffer of two timestamps.
+        unsafe {
+            if self.readback.Map(0, Some(&range), Some(&mut ptr)).is_err() {
+                return None;
+            }
+            let data = (!ptr.is_null()).then(|| ptr.cast::<[u64; 2]>().read_unaligned());
+            self.readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            data
         }
     }
 
@@ -1731,7 +1848,6 @@ impl GpuTimer {
                 0,
             );
         }
-        self.has_sample = true;
     }
 }
 
@@ -1750,12 +1866,62 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
+    ticket: Option<Arc<Ticket>>,
+}
+
+impl WarpWork {
+    pub(crate) fn bind_private(&self, fence: &ID3D12Fence, sent: u64, ran: bool) {
+        let Some(ticket) = &self.ticket else { return };
+        with_timer(|timer| {
+            let Some(sample) = timer.pending.as_mut() else { return };
+            if sample.matches(ticket, ticket.serial) {
+                if ran {
+                    sample.gate = Gate::Private { owner: fence.clone(), sent };
+                } else {
+                    timer.pending = None;
+                }
+            }
+        });
+    }
+}
+
+fn with_timer(f: impl FnOnce(&mut GpuTimer)) {
+    if let Some(engine) = ENGINE.get() {
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(timer) = &mut engine.timer {
+            f(timer);
+        }
+    }
+}
+
+pub(crate) fn finish_private(fence: &ID3D12Fence, finished: u64) {
+    with_timer(|timer| {
+        if timer.pending.as_ref().is_some_and(|s| s.gate.private_ready(fence, finished)) {
+            timer.harvest();
+        }
+    });
+}
+
+pub(crate) fn finish_direct(host: &Host) {
+    with_timer(|timer| {
+        let Some(sample) = &mut timer.pending else { return };
+        if sample.gate.direct_ready(sample.ticket.upgrade().is_some(), crate::host::started(), crate::host::finished()) {
+            // SAFETY: a host flight number does not encode device removal.
+            if let Err(error) = unsafe { host.device.GetDeviceRemovedReason() } {
+                crate::host::fail(format_args!("frame warp direct timestamp: device removed ({error})"));
+            }
+            timer.harvest();
+        }
+    });
+}
+
+pub(crate) fn discard_timing() {
+    with_timer(|timer| timer.pending = None);
 }
 
 struct FrameWarpEngine {
     margin: margin::Margin,
     ngx: Option<NgxLatewarpState>,
-    ngx_tried: bool,
     output: Option<ID3D12Resource>,
     out_size: [u32; 2],
     out_fmt: DXGI_FORMAT,
@@ -1767,12 +1933,19 @@ struct FrameWarpEngine {
 // SAFETY: Accessed strictly under `ENGINE` mutex.
 unsafe impl Send for FrameWarpEngine {}
 
+/// Compare with a live previous owner. A cloned hold or cache hit incurs
+/// no new charge. Host memory accounting follows the final COM release.
+pub(crate) fn tag_new<T: PartialEq>(previous: Option<&T>, current: Option<&T>, tag: impl FnOnce(&T)) {
+    if let Some(texture) = current && previous != Some(texture) {
+        tag(texture);
+    }
+}
+
 impl FrameWarpEngine {
     fn new() -> Self {
         Self {
             margin: margin::Margin::default(),
             ngx: None,
-            ngx_tried: false,
             output: None,
             out_size: [0, 0],
             out_fmt: DXGI_FORMAT_UNKNOWN,
@@ -1823,7 +1996,11 @@ impl FrameWarpEngine {
         {
             return false;
         }
-        self.output = out;
+        let Some(texture) = out else { return false };
+        tag_new(None, Some(&texture), |t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)
+        });
+        self.output = Some(texture);
         self.out_size = size;
         self.out_fmt = fmt;
         true
@@ -1874,6 +2051,35 @@ fn transition(
             }),
         },
     }
+}
+
+/// A recorded margin pass owns the list even on failure. Only a pass that
+/// recorded nothing can fall back this frame. Keep the main handle lazy.
+fn evaluate_with_fallback<T>(
+    padded: Option<bool>,
+    main: &mut Option<T>,
+    failed: &AtomicBool,
+    init: impl FnOnce() -> Option<T>,
+    evaluate: impl FnOnce(&mut T) -> bool,
+) -> bool {
+    if let Some(ok) = padded {
+        return ok;
+    }
+    if failed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let main = match main {
+        Some(state) => state,
+        None => {
+            let Some(state) = init() else { return false };
+            main.insert(state)
+        }
+    };
+    let ok = evaluate(main);
+    if !ok {
+        failed.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 /// Records NVIDIA Reflex 2 Frame Warp on `list`, warping the HUDless 3D scene
@@ -1938,17 +2144,8 @@ pub(crate) fn record_warp(
     }
 
     let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
-    if !eng.ngx_tried {
-        eng.ngx_tried = true;
-        eng.ngx = NgxLatewarpState::new();
-    }
-    if eng.ngx.is_none() {
-        if latewarp_dll_path().is_some() {
-            NGX_FAILED.store(true, Ordering::Relaxed);
-            note(WarpState::NgxFailed);
-        } else {
-            note(WarpState::MissingDll);
-        }
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        note(reason);
         return None;
     }
     if !eng.ensure_output(&host.device, out_size, color_fmt) {
@@ -1963,12 +2160,11 @@ pub(crate) fn record_warp(
     if eng.timer.is_none() {
         eng.timer = GpuTimer::new(host);
     }
-    if let Some(ref timer) = eng.timer
-        && let Some(us) = timer.read_last_us()
-    {
-        LAST_GPU_US.store(us, Ordering::Relaxed);
+    let serial = eng.frame_counter;
+    if serial % 8 == 1 && let Some(timer) = &mut eng.timer {
+        work.ticket = timer.reserve(serial, path, c.generation);
     }
-    let time_this = eng.frame_counter % 8 == 1 && eng.timer.is_some();
+    let time_this = work.ticket.is_some();
 
     let hudless_tex = &shown.texture;
     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -1992,11 +2188,16 @@ pub(crate) fn record_warp(
     } else {
         eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
     };
-    let ok = if let Some((ok, hold)) = padded {
+    let padded = padded.map(|(ok, hold)| {
         work.margin = Some(hold);
         ok
-    } else if let Some(ngx) = eng.ngx.as_mut() {
-        ngx.evaluate(
+    });
+    let ok = evaluate_with_fallback(
+        padded,
+        &mut eng.ngx,
+        &NGX_FAILED,
+        NgxLatewarpState::new,
+        |ngx| ngx.evaluate(
             list,
             hudless_tex,
             &inputs.depth,
@@ -2006,15 +2207,16 @@ pub(crate) fn record_warp(
             inputs.depth_inverted,
             &target_view,
             &inputs.view,
-        )
-    } else {
-        false
-    };
+        ),
+    );
 
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
         if time_this && let Some(ref mut timer) = eng.timer {
             timer.end(list);
+            if let Some(sample) = &mut timer.pending {
+                sample.publish = ok;
+            }
         }
         list.ResourceBarrier(&[transition(
             &output,
@@ -2026,16 +2228,12 @@ pub(crate) fn record_warp(
 
     if !ok {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
-        // A failed margin pass falls back to the main path next frame. A
-        // failed main path stays failed for the session.
-        if eng.ngx.as_ref().is_some_and(|n| n.failed) {
-            NGX_FAILED.store(true, Ordering::Relaxed);
+        if NGX_FAILED.load(Ordering::Relaxed) {
             note(WarpState::NgxFailed);
         }
         return None;
     }
 
-    ACTIVE_BACKEND.store(1, Ordering::Relaxed);
     note(WarpState::Active);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let should_log = eng
@@ -2062,6 +2260,94 @@ mod camera_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tickets_cancel_only_unsubmitted_work_and_harvest_once() {
+        let ticket = Arc::new(());
+        let sample = |publish, gate: Gate<u64>| Sample {
+            ticket: Arc::downgrade(&ticket), serial: 1, generation: 3, publish, gate,
+        };
+        let reserved = sample(false, Gate::Reserved);
+        assert!(!reserved.abandoned());
+        assert!(reserved.matches(&ticket, 1));
+        assert!(!reserved.matches(&ticket, 9));
+        assert!(!reserved.matches(&Arc::new(()), 1));
+        let submitted = || Gate::Private { owner: 1, sent: 7 };
+        assert_eq!(sample(false, submitted()).read(3, || panic!(), 1), None);
+        assert_eq!(sample(true, submitted()).read(4, || panic!(), 1), None);
+        assert_eq!(sample(true, submitted()).read(3, || None, 1), None);
+        let mut pending = Some(sample(true, submitted()));
+        drop(ticket);
+        assert!(reserved.abandoned());
+        assert!(!pending.as_ref().unwrap().abandoned());
+        let mut reads = 0;
+        for done in [6, 7, 8] {
+            if pending.as_ref().is_some_and(|s| s.gate.private_ready(&1, done)) {
+                let us = pending.take().unwrap().read(3, || { reads += 1; Some([1, 11]) }, 1_000_000);
+                assert_eq!(us, Some(10));
+            }
+        }
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn allocation_tags_follow_new_identities_and_last_holds() {
+        let first = Arc::new(1);
+        let held = first.clone();
+        let weak = Arc::downgrade(&first);
+        let second = Arc::new(2);
+        let mut charges = Vec::new();
+        let mut charge = |t: &Arc<u32>| charges.push(**t);
+        tag_new(None, Some(&first), &mut charge);
+        tag_new(Some(&first), Some(&held), &mut charge);
+        tag_new(Some(&first), None, &mut charge);
+        tag_new(Some(&first), Some(&second), &mut charge);
+        assert_eq!(charges, [1, 2]);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(held);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn direct_timer_seals_one_conservative_bound_or_quarantines() {
+        let mut direct = Gate::<u64>::Direct { before: 6 };
+        assert!(!direct.direct_ready(true, 9, 7));
+        assert_eq!(direct, Gate::Sealed(9));
+        assert!(!direct.direct_ready(false, 12, 8));
+        assert!(direct.direct_ready(false, 15, 9));
+        assert!(!direct.direct_ready(false, 15, u64::MAX));
+        let mut sync = Gate::<u64>::Direct { before: 6 };
+        assert!(sync.direct_ready(true, 7, 7));
+        for (live, started) in [(false, 7), (true, 6), (true, u64::MAX)] {
+            let mut abandoned = Gate::<u64>::Direct { before: 6 };
+            assert!(!abandoned.direct_ready(live, started, 7));
+            assert_eq!(abandoned, Gate::Quarantined);
+            assert!(!abandoned.direct_ready(true, 20, 20));
+        }
+    }
+
+    #[test]
+    fn private_timer_requires_matching_owner_and_valid_fence() {
+        let mut gate = Gate::Private { owner: 1, sent: 7 };
+        assert!(!gate.direct_ready(true, 8, 8));
+        assert!(!gate.private_ready(&2, 7));
+        assert!(!gate.private_ready(&1, 6));
+        assert!(!gate.private_ready(&1, u64::MAX));
+        assert!(gate.private_ready(&1, 7));
+        assert!(gate.private_ready(&1, 8));
+        assert!(!Gate::Reserved.private_ready(&1, 8));
+    }
+
+    #[test]
+    fn invalid_or_implausible_timestamp_pairs_are_suppressed() {
+        assert_eq!(sample_us([10, 10], 1), None);
+        assert_eq!(sample_us([10, 9], 1), None);
+        assert_eq!(sample_us([10, 20], 0), None);
+        assert_eq!(sample_us([10, 20], 1_000_000), Some(10));
+        assert_eq!(sample_us([10, 50_010], 1_000_000), Some(50_000));
+        assert_eq!(sample_us([10, 50_011], 1_000_000), None);
+    }
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {

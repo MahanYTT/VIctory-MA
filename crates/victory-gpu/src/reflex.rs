@@ -144,13 +144,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
 pub(crate) fn active_mode() -> Option<Mode> {
-    if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !ACTIVE.load(Relaxed) {
         return None;
     }
-    match WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+    match WANTED.load(Relaxed) {
         2 => Some(Mode::Boost),
         1 => Some(Mode::On),
-        _ => Some(Mode::Off),
+        _ => None,
     }
 }
 
@@ -161,9 +161,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        return if wanted != Mode::Off as u8 {
+    let (wanted, paused) = effective_now();
+    if paused {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
@@ -202,24 +202,24 @@ enum Backend {
 ///   mismatched DXGI present counts (#224).
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
-fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        if wanted != Mode::Off as u8 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::info!(
-                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set VICTORY_REFLEX_WITH_XEFG=1 to force both)"
-                );
-            }
-        }
-        return Mode::Off as u8;
-    }
-    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
-        Mode::On as u8
+fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) {
+    if reserved && !force {
+        (Mode::Off as u8, true)
+    } else if wanted == Mode::Off as u8 && dlss {
+        (Mode::On as u8, false)
     } else {
-        wanted
+        (wanted, false)
     }
+}
+
+fn effective_now() -> (u8, bool) {
+    let wanted = WANTED.load(Relaxed);
+    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(),
+        wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted())
+}
+
+fn wanted_now() -> u8 {
+    effective_now().0
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -355,7 +355,7 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if !victory_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("Reflex requires an NVIDIA adapter".to_owned());
     }
     let query = interface()?;
@@ -423,62 +423,14 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
 /// that carried a tick's number and those that carried their own; built
 /// frames the render thread did not begin and posted ones the submit thread
 /// did not; calls NVAPI refused.
-static SLEEP_COUNTS: SleepCounts = SleepCounts::new();
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static SLEPT_US: AtomicU64 = AtomicU64::new(0);
+static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
 static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-
-/// Calls above this take more than one 25 Hz tick period. This is a logging
-/// threshold, not a sleep limit or a deduction from the title's frame time.
-const LONG_SLEEP_US: u64 = 40_000;
-
-struct SleepCounts {
-    calls: AtomicU64,
-    elapsed_us: AtomicU64,
-    longest_us: AtomicU64,
-    long_calls: AtomicU64,
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-struct SleepSample {
-    calls: u64,
-    elapsed_us: u64,
-    longest_us: u64,
-    long_calls: u64,
-}
-
-impl SleepCounts {
-    const fn new() -> Self {
-        Self {
-            calls: AtomicU64::new(0),
-            elapsed_us: AtomicU64::new(0),
-            longest_us: AtomicU64::new(0),
-            long_calls: AtomicU64::new(0),
-        }
-    }
-
-    fn record(&self, elapsed_us: u64) {
-        self.calls.fetch_add(1, Relaxed);
-        self.elapsed_us.fetch_add(elapsed_us, Relaxed);
-        self.longest_us.fetch_max(elapsed_us, Relaxed);
-        if elapsed_us >= LONG_SLEEP_US {
-            self.long_calls.fetch_add(1, Relaxed);
-        }
-    }
-
-    fn drain(&self) -> SleepSample {
-        // A call finishing concurrently can straddle these counter swaps.
-        // These are observations between log lines, not per-present attribution.
-        SleepSample {
-            calls: self.calls.swap(0, Relaxed),
-            elapsed_us: self.elapsed_us.swap(0, Relaxed),
-            longest_us: self.longest_us.swap(0, Relaxed),
-            long_calls: self.long_calls.swap(0, Relaxed),
-        }
-    }
-}
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
@@ -513,7 +465,9 @@ pub fn tick_begin() {
         }
         let slept = before.elapsed().as_micros() as u64;
         crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
-        SLEEP_COUNTS.record(slept);
+        SLEEPS.fetch_add(1, Relaxed);
+        SLEPT_US.fetch_add(slept, Relaxed);
+        LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -598,52 +552,40 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
-/// The counters since the last host log interval, whether or not its debug
-/// line is visible.
+/// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
-    let SleepSample { calls, elapsed_us, longest_us, long_calls } = SLEEP_COUNTS.drain();
-    let ticked = OF_A_TICK.swap(0, Relaxed);
-    let unticked = OF_THEIR_OWN.swap(0, Relaxed);
-    let unbegun = NOT_BEGUN.swap(0, Relaxed);
-    let unrun = NOT_RUN.swap(0, Relaxed);
-    let refused = REFUSED.swap(0, Relaxed);
-    if longest_us >= LONG_SLEEP_US || long_calls != 0 || refused != 0 {
-        let mode_at_report = [Mode::Off, Mode::On, Mode::Boost].get(usize::from(GIVEN.load(Relaxed)));
-        tracing::info!(
-            ?mode_at_report,
-            backend_at_report = if crate::streamline::active() { "Streamline" } else { "NVAPI" },
-            calls, elapsed_us, longest_us, long_calls,
-            long_threshold_us = LONG_SLEEP_US,
-            refused_sleep_or_marker_calls = refused,
-            "Reflex update-call timing (includes Streamline token lookup; can overlap presents)"
-        );
+    if !ACTIVE.load(Relaxed) {
+        return;
     }
-    if ACTIVE.load(Relaxed) {
-        tracing::debug!(
-            "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
-            calls,
-            elapsed_us as f64 / 1e3 / calls.max(1) as f64,
-            longest_us as f64 / 1e3,
-            ticked, unticked, unbegun, unrun, refused,
-        );
-    }
+    let sleeps = SLEEPS.swap(0, Relaxed);
+    let slept = SLEPT_US.swap(0, Relaxed);
+    tracing::debug!(
+        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
+        sleeps,
+        slept as f64 / 1e3 / sleeps.max(1) as f64,
+        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        OF_A_TICK.swap(0, Relaxed),
+        OF_THEIR_OWN.swap(0, Relaxed),
+        NOT_BEGUN.swap(0, Relaxed),
+        NOT_RUN.swap(0, Relaxed),
+        REFUSED.swap(0, Relaxed),
+    );
 }
 
-#[test]
-fn reflex_sleep_summary_counts_individual_calls_and_starts_a_new_window() {
-    let counts = SleepCounts::new();
-    assert_eq!(counts.drain(), SleepSample::default());
-    for elapsed in [800, 39_999, 40_000, 55_000] {
-        counts.record(elapsed);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_applies_latest_request_and_keeps_streamline_promotion() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(effective(wanted, true, false, false), (Mode::Off as u8, true));
+            assert_eq!(effective(wanted, true, true, false), (wanted, false));
+            for force in [false, true] {
+                assert_eq!(effective(wanted, false, force, false), (wanted, false));
+                assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
+            }
+        }
     }
-    assert_eq!(
-        counts.drain(),
-        SleepSample { calls: 4, elapsed_us: 135_799, longest_us: 55_000, long_calls: 2 }
-    );
-    counts.record(1_200);
-    assert_eq!(
-        counts.drain(),
-        SleepSample { calls: 1, elapsed_us: 1_200, longest_us: 1_200, long_calls: 0 }
-    );
-    assert_eq!(counts.drain(), SleepSample::default());
 }

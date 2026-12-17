@@ -400,7 +400,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// Adapted from @frizzynero's optimizer v0.1.2. Runtime recording only.
+/// Runtime recording only.
 /// Keep the experiment outside the pipeline manifest's VICTORY_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -729,153 +729,6 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
-const COPY_SEARCH_AT: usize = 128;
-const MAX_COPY_INDEX: usize = MOST_GROUPS as usize * MOST_RECORDS as usize;
-const KEEP_COPY_INDEX: usize = MOST_RECORDS as usize;
-
-/// Index only large calls. The vector remains the sole owner, preserving its
-/// first-seen order and the actual Arc lifetimes; this map holds no references.
-#[derive(Default)]
-struct CopyLookup {
-    at: std::collections::HashMap<usize, usize>,
-    disabled: bool,
-}
-
-impl CopyLookup {
-    fn clear(&mut self) {
-        self.disabled = false;
-        if self.at.capacity() > KEEP_COPY_INDEX {
-            self.at = Default::default();
-        } else {
-            self.at.clear();
-        }
-    }
-
-    fn disable(&mut self) {
-        self.at = Default::default();
-        self.disabled = true;
-    }
-
-    fn find_or_hold<T>(
-        &mut self,
-        copies: &mut Vec<std::sync::Arc<T>>,
-        copy: std::sync::Arc<T>,
-    ) -> usize {
-        use std::{collections::hash_map::Entry, sync::Arc};
-        if !self.disabled && copies.len() >= COPY_SEARCH_AT {
-            if self.at.is_empty() {
-                if let Some(needed) = copies.len().checked_add(1).filter(|&n| n <= MAX_COPY_INDEX)
-                    && self.at.try_reserve(needed).is_ok()
-                {
-                    for (i, c) in copies.iter().enumerate() {
-                        self.at.entry(Arc::as_ptr(c) as usize).or_insert(i);
-                    }
-                } else {
-                    self.disable();
-                }
-            }
-            if !self.disabled {
-                let key = Arc::as_ptr(&copy) as usize;
-                if self.at.len() == self.at.capacity() || self.at.len() >= MAX_COPY_INDEX {
-                    // A hit needs no new storage, even if the table is full.
-                    if let Some(&at) = self.at.get(&key) {
-                        return at;
-                    }
-                    if self.at.len() >= MAX_COPY_INDEX || self.at.try_reserve(1).is_err() {
-                        self.disable();
-                    }
-                }
-                if !self.disabled {
-                    return match self.at.entry(key) {
-                        Entry::Occupied(e) => *e.get(),
-                        Entry::Vacant(e) => {
-                            let at = copies.len();
-                            copies.push(copy);
-                            e.insert(at);
-                            at
-                        }
-                    };
-                }
-            }
-        }
-
-        if let Some(at) = copies.iter().position(|c| Arc::ptr_eq(c, &copy)) {
-            return at;
-        }
-        let at = copies.len();
-        copies.push(copy);
-        at
-    }
-}
-
-#[cfg(test)]
-mod copy_lookup_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    fn legacy<T>(copies: &mut Vec<Arc<T>>, copy: Arc<T>) -> usize {
-        if let Some(at) = copies.iter().position(|c| Arc::ptr_eq(c, &copy)) {
-            return at;
-        }
-        let at = copies.len();
-        copies.push(copy);
-        at
-    }
-
-    #[test]
-    fn copy_lookup_matches_first_arc_identity_across_crossover_and_duplicates() {
-        // Several distinct owners carry exactly the same payload.
-        let objects: Vec<_> = (0..256).map(|i| Arc::new(i % 5)).collect();
-        for n in [0, 1, COPY_SEARCH_AT - 1, COPY_SEARCH_AT, COPY_SEARCH_AT + 1, 256] {
-            let mut lookup = CopyLookup::default();
-            let (mut indexed, mut baseline) = (Vec::new(), Vec::new());
-            for i in (0..n).rev().chain((0..n).cycle().take(n * 7)) {
-                let x = Arc::strong_count(&objects[i]);
-                let got = lookup.find_or_hold(&mut indexed, Arc::clone(&objects[i]));
-                let expected = legacy(&mut baseline, Arc::clone(&objects[i]));
-                assert_eq!(got, expected);
-                assert_eq!(Arc::strong_count(&objects[i]), if x == 1 { 3 } else { x });
-            }
-            assert_eq!(indexed.len(), n);
-            assert_eq!(lookup.at.is_empty(), n < COPY_SEARCH_AT);
-            assert!(indexed.iter().zip(&baseline).all(|(a, b)| Arc::ptr_eq(a, b)));
-
-            lookup.clear();
-            indexed.clear();
-            baseline.clear();
-            assert!(objects.iter().all(|o| Arc::strong_count(o) == 1));
-            if let Some(o) = objects.get(n.saturating_sub(1)) {
-                assert_eq!(lookup.find_or_hold(&mut indexed, Arc::clone(o)), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn copy_lookup_drops_large_scratch_and_fallback_uses_original_order() {
-        let objects: Vec<_> = (0..KEEP_COPY_INDEX * 2).map(Arc::new).collect();
-        let mut lookup = CopyLookup::default();
-        let mut copies = Vec::new();
-        for (i, o) in objects.iter().enumerate() {
-            assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(o)), i);
-        }
-        assert!(lookup.at.capacity() > KEEP_COPY_INDEX);
-        lookup.disable(); // Same state as a failed or out-of-bound reservation.
-        for (i, o) in objects.iter().enumerate().rev() {
-            assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(o)), i);
-        }
-        assert_eq!(copies.len(), objects.len());
-
-        // Rebuild an exceptional index to cover trimming during ordinary clear.
-        lookup.disabled = false;
-        assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(&objects[0])), 0);
-        assert!(lookup.at.capacity() > KEEP_COPY_INDEX);
-        lookup.clear();
-        assert_eq!(lookup.at.capacity(), 0);
-        assert!(!lookup.disabled);
-        assert_eq!(Arc::strong_count(&objects[0]), 2);
-    }
-}
-
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -895,7 +748,6 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    copy_lookup: CopyLookup,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -934,7 +786,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
-    read.copy_lookup.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -1299,7 +1150,13 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
-        let at = self.copy_lookup.find_or_hold(&mut self.copies, copy);
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+            Some(at) => at,
+            None => {
+                self.copies.push(copy);
+                self.copies.len() - 1
+            }
+        };
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1575,7 +1432,7 @@ fn card_copy_barriers_before(
     // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
     // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
+    // prior copies), never SYNC_ALL / ACCESS_COMMON, which drains graphics
     // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
     let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
     let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
@@ -1867,7 +1724,7 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
-// Adapted from optimizer v0.1.1. Join consecutive rectangles along just
+// Adapted from upstream v0.1.1. Join consecutive rectangles along just
 // one axis. Flat indices (including WHOLE) need the resource shape and
 // must never be interpreted as mip ranges.
 fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
@@ -1922,12 +1779,32 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
 /// Only compact the ranges of identical finalized tuples. The original
 /// per-entry layouts and write intent have already been published by Read.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    record_ordered(globals, textures, 0, |groups| {
+        // SAFETY: an open list, and the caller holds all texture resources.
+        unsafe { list7.Barrier(groups) };
+    });
+}
+
+/// D3D12 Enhanced Barriers, "Barrier Ordering": group indices are part of
+/// queue order. Keep a texture prefix *before* a subsequent global, even
+/// when both calls can share one Barrier. Compact each texture run alone.
+fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit: impl FnOnce(&[D3D12_BARRIER_GROUP])) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("VICTORY_TRANSITION_RUNS"));
-    let runs = transition_runs(textures, enabled);
-    let textures = runs.as_ref();
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    let (before, after) = textures.split_at(prefix);
+    let before = transition_runs(before, enabled);
+    let after = transition_runs(after, enabled);
+    let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: run.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: run.as_ptr().cast() },
+    };
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
     let mut count = 0;
+    if !before.is_empty() {
+        groups[count] = texture_group(&before);
+        count += 1;
+    }
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -1936,18 +1813,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    if !textures.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
-        };
+    if !after.is_empty() {
+        groups[count] = texture_group(&after);
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    // Global and Texture have the native layouts. Both runs live through emit.
+    emit(&groups[..count]);
 }
 
 /// Finalized barriers from one or more consecutive title calls.
@@ -1955,6 +1826,8 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 pub(crate) struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// Number of textures queued before the single contiguous global group.
+    prefix: usize,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -1976,50 +1849,37 @@ fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     !valid(a) || !valid(b) || [0, 2, 4].into_iter().all(|i| a[i] < b[i] + b[i + 1] && b[i] < a[i] + a[i + 1])
 }
 
-/// Only the overlap decision is indexed. The pending and incoming lists
-/// remain in their exact recorded order, including conservative checks for
-/// flattened and malformed subresource ranges.
-fn texture_barrier_conflict(pending: &[Texture], incoming: &[Texture]) -> bool {
-    if pending.len().min(incoming.len()) <= 8 || pending.len().saturating_mul(incoming.len()) <= 4096 {
-        return texture_barrier_conflict_linear(pending, incoming);
-    }
-
-    // Most incompatible large batches fail on the first repeated texture.
-    // Avoid allocating an index in that common early-exit case.
-    if texture_barrier_conflict_linear(pending, &incoming[..1]) {
-        return true;
-    }
-    let incoming = &incoming[1..];
-    let (index, probe) = if pending.len() <= incoming.len() { (pending, incoming) } else { (incoming, pending) };
-    // Indexing cannot narrow an all-one-resource set, for example disjoint
-    // ranges of a large array texture. Retain the original scan in that case.
-    if index.iter().all(|t| t.resource == index[0].resource) {
-        return texture_barrier_conflict_linear(pending, incoming);
-    }
-    let mut by_resource: Vec<_> = index.iter().collect();
-    by_resource.sort_unstable_by_key(|t| t.resource.addr());
-
-    probe.iter().any(|entry| {
-        let start = by_resource.partition_point(|t| t.resource.addr() < entry.resource.addr());
-        by_resource[start..]
-            .iter()
-            .take_while(|t| t.resource == entry.resource)
-            .any(|t| subresources_overlap(t.sub, entry.sub))
-    })
-}
-
-fn texture_barrier_conflict_linear(pending: &[Texture], incoming: &[Texture]) -> bool {
-    incoming.iter().any(|b| pending.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub)))
-}
-
 fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
     globals.iter().any(|&g| g == FULL || has_split(g) || g.access.contains(&ACCESS_NO_ACCESS))
         || textures.iter().any(Texture::ordering_boundary)
 }
 
+fn mixed_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("VICTORY_COALESCE_MIXED_BARRIERS"))
+}
+
+/// A global names no resource. Unless it is buffer-only, keep a separate
+/// call for any possible read/write or write/write handoff when coalescing
+/// a texture prefix ahead of a global barrier. COMMON can include writes,
+/// and unrecognized masks do not prove independence. No sync or access mask
+/// is rewritten by this test.
+fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
+    const BUFFER_ONLY: u32 = 0x1 | ACCESS_CONSTANT_BUFFER | 0x4 | ACCESS_INDIRECT_ARGUMENT;
+    const READS: u32 = BUFFER_ONLY | ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE
+        | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE | 0x10000;
+    let read = |access: u32| access != ACCESS_COMMON && access & !READS == 0;
+    globals.iter().any(|g| {
+        if g.access.iter().all(|&a| a != ACCESS_COMMON && a & !BUFFER_ONLY == 0) {
+            return false;
+        }
+        !read(g.access[0]) || textures.iter().any(|t| !read(t.access[1]))
+    })
+}
+
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec() }
+        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2029,6 +1889,7 @@ impl Batch {
     pub(crate) fn clear(&mut self) {
         self.globals.clear();
         self.textures.clear();
+        self.prefix = 0;
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
@@ -2040,9 +1901,12 @@ impl Batch {
     }
 
     /// A failed merge leaves both sides intact. The caller must record and
-    /// clear this batch before accepting the new one. Never move a global
-    /// wait ahead of a texture transition (record emits the global group first).
+    /// clear this batch before accepting the new one.
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
+        self.try_merge_with(globals, textures, mixed_barriers_enabled())
+    }
+
+    fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
@@ -2050,12 +1914,23 @@ impl Batch {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
             }
-            if (!self.textures.is_empty() && !globals.is_empty())
-                || ordering_boundary(&self.globals, &self.textures)
+            if ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
-                || texture_barrier_conflict(&self.textures, textures)
+                || textures.iter().any(|b| {
+                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+                })
             {
                 return false;
+            }
+            if !self.textures.is_empty() && !globals.is_empty() {
+                // G,T,G needs two distinct global groups. Never deduplicate
+                // globals across intervening transitions.
+                if !mixed || (!self.globals.is_empty() && self.prefix != self.textures.len())
+                    || mixed_hazard(&self.textures, globals)
+                {
+                    return false;
+                }
+                self.prefix = self.textures.len();
             }
         }
         if !globals.is_empty() {
@@ -2075,7 +1950,10 @@ impl Batch {
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         if !self.is_empty() {
-            record(list, &self.globals, &self.textures);
+            record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
+                // SAFETY: open list, textures held by the originating host list.
+                unsafe { list.Barrier(groups) };
+            });
         }
     }
 }
@@ -2091,7 +1969,14 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
     }
     let mut pending = Batch::default();
     for batch in batches.iter().filter(|b| !b.is_empty()) {
-        if !pending.try_merge(&batch.globals, &batch.textures) {
+        // An already coalesced input cannot be flattened back into G,T.
+        if batch.prefix != 0 {
+            if !pending.is_empty() {
+                emit(&pending);
+                pending.clear();
+            }
+            emit(batch);
+        } else if !pending.try_merge(&batch.globals, &batch.textures) {
             emit(&pending);
             pending.clear();
             pending.try_merge(&batch.globals, &batch.textures);
@@ -2188,7 +2073,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
-        read.copy_lookup.clear();
         read.copies.clear();
         read.twins.clear();
         read.twin_waits.clear();
@@ -2857,71 +2741,6 @@ mod tests {
         assert!(subresources_overlap([0; 6], [u32::MAX, 0, 0, 1, 0, 1]));
     }
 
-    fn indexed_test_texture(resource: usize, sub: [u32; 6]) -> Texture {
-        Texture { resource: std::ptr::without_provenance_mut(resource), sub, ..transition(0, 0) }
-    }
-
-    #[test]
-    fn indexed_texture_overlap_matches_linear_checks() {
-        let patterns = [
-            [0; 6],
-            [2, 0, 0, 0, 0, 0],
-            WHOLE,
-            [1, 4, 1, 2, 0, 1],
-            [7, 1, 2, 1, 1, 1],
-            [u32::MAX - 1, 4, 3, 1, 0, 1],
-            [2, 3, 1, 0, 0, 1],
-        ];
-        let mut state = 0x85e2_4413u32;
-        let mut sample = |len, resource_base| {
-            (0..len)
-                .map(|_| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    let resource = resource_base + ((state >> 9) as usize & 255);
-                    let sub = patterns[((state as usize) >> 3) % patterns.len()];
-                    indexed_test_texture(resource, sub)
-                })
-                .collect::<Vec<_>>()
-        };
-        for (na, nb) in [(0, 0), (1, 2048), (8, 1024), (64, 64), (65, 65), (127, 296), (1024, 17)] {
-            for i in 0..120 {
-                let pending = sample(na, 400);
-                let mut incoming = sample(nb, if i % 3 == 0 { 900 } else { 360 });
-                if i % 3 == 1 && na != 0 && nb > 1 {
-                    incoming[nb - 1] = pending[na - 1];
-                }
-                assert_eq!(
-                    texture_barrier_conflict(&pending, &incoming),
-                    texture_barrier_conflict_linear(&pending, &incoming),
-                );
-            }
-        }
-        // Large batches on the same resource need the old flattened/boxed
-        // overlap rule, not a shortcut from pointer equality alone.
-        let pending: Vec<_> = (0..128).map(|i| indexed_test_texture(1, [i, 1, 0, 1, 0, 1])).collect();
-        let mut incoming: Vec<_> = (128..256).map(|i| indexed_test_texture(1, [i, 1, 0, 1, 0, 1])).collect();
-        assert!(!texture_barrier_conflict(&pending, &incoming));
-        incoming[127].sub = WHOLE;
-        assert!(texture_barrier_conflict(&pending, &incoming));
-    }
-
-    #[test]
-    fn indexed_coalescing_preserves_emitted_entries_and_leaves_conflicts_intact() {
-        let a: Vec<_> = (100..700).rev().map(|r| indexed_test_texture(r, [0, 1, 0, 1, 0, 1])).collect();
-        let b: Vec<_> = (700..900).rev().map(|r| indexed_test_texture(r, [2, 1, 0, 1, 0, 1])).collect();
-        let key = |t: &Texture| (t.resource.addr(), t.sub, t.layout, t.access, t.sync, t.flags);
-        let mut batch = Batch::new(&[], &a);
-        assert!(batch.try_merge(&[], &b));
-        let wanted = a.iter().chain(&b).map(key).collect::<Vec<_>>();
-        assert_eq!(batch.textures.iter().map(key).collect::<Vec<_>>(), wanted);
-        let mut another: Vec<_> = (700..900).rev().map(|r| indexed_test_texture(r, [6, 1, 0, 1, 0, 1])).collect();
-        assert!(!texture_barrier_conflict_linear(&batch.textures, &another));
-        another[199].sub = WHOLE;
-        assert!(texture_barrier_conflict_linear(&batch.textures, &another));
-        assert!(!batch.try_merge(&[], &another));
-        assert_eq!(batch.textures.iter().map(key).collect::<Vec<_>>(), wanted);
-    }
-
     #[test]
     fn coalescing_deduplicates_globals_without_subsuming_common() {
         let common = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_COMMON; 2] };
@@ -2955,13 +2774,126 @@ mod tests {
         ] {
             assert_eq!(folded(&[plain.clone(), fence, plain.clone()], true).len(), 3);
         }
-        // A later global cannot be reordered before an earlier texture.
+        // A UAV write scope can conflict with the transition to a shader read.
         let mut pending = plain;
         assert!(!pending.try_merge(&[global], &[b]));
         assert!(pending.globals.is_empty());
         assert_eq!(pending.textures.len(), 1);
         pending.clear();
         assert!(pending.try_merge(&[global], &[b]));
+    }
+
+    #[test]
+    fn mixed_groups_keep_native_order_masks_and_transition_run_boundaries() {
+        let a = transition(0, 0);
+        let b = transition(1, 0);
+        let g = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let mut pending = Batch::new(&[], &[a]);
+        assert!(!pending.try_merge_with(&[g], &[], false));
+        assert!(pending.try_merge_with(&[g], &[], true));
+        assert!(pending.try_merge_with(&[g], &[], true));
+        assert_eq!(pending.globals, [g]);
+        assert_eq!(pending.prefix, 1);
+        record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_TEXTURE);
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+        });
+
+        pending.clear();
+        assert_eq!(pending.prefix, 0);
+        assert!(pending.try_merge_with(&[], &[a], true));
+        assert!(pending.try_merge_with(&[g], &[b], true));
+        assert!(!pending.try_merge_with(&[g], &[], true), "cannot fold across a second transition");
+        record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
+            assert_eq!(groups.len(), 3);
+            assert!(groups.iter().all(|group| group.NumBarriers == 1));
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+            // SAFETY: record_ordered borrows these native-layout arrays for the callback.
+            assert_eq!(unsafe { *groups[1].Anonymous.pGlobalBarriers.cast::<Global>() }, g);
+            for (group, expected) in [(&groups[0], a), (&groups[2], b)] {
+                assert_eq!(group.Type, D3D12_BARRIER_TYPE_TEXTURE);
+                // SAFETY: each texture group has exactly one live Texture.
+                let entry = unsafe { *group.Anonymous.pTextureBarriers.cast::<Texture>() };
+                assert_eq!((entry.sync, entry.access, entry.layout, entry.sub),
+                    (expected.sync, expected.access, expected.layout, expected.sub));
+            }
+        });
+        let read_first = Texture { access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], layout: [21, 20], ..a };
+        let mut reverse = Batch::new(&[g], &[]);
+        assert!(reverse.try_merge_with(&[], &[read_first], true));
+        record_ordered(&reverse.globals, &reverse.textures, reverse.prefix, |groups| {
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_GLOBAL);
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_TEXTURE);
+        });
+        assert!(!reverse.try_merge_with(&[g], &[], true));
+        let input = [Batch::new(&[], &[a]), Batch::new(&[g], &[])];
+        assert_eq!(folded(&input, true).len(), if mixed_barriers_enabled() { 1 } else { 2 });
+        assert_eq!(folded(&input, false).len(), 2);
+    }
+
+    #[test]
+    fn mixed_groups_reject_raw_war_waw_and_unknown_access_in_texture_first_and_preserve_g_then_t() {
+        let read = ACCESS_SHADER_RESOURCE;
+        let write = ACCESS_UNORDERED_ACCESS;
+        for first in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+            for second in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+                let mut t = transition(0, 0);
+                let mut g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [read; 2] };
+                t.access[1] = first;
+                g.access[0] = second;
+                let mut pending = Batch::new(&[], &[t]);
+                let merged = pending.try_merge_with(&[g], &[], true);
+                assert_eq!(merged, first == read && second == read, "T->G {first:x} {second:x}");
+                if !merged {
+                    assert_eq!(pending.prefix, 0);
+                    assert!(pending.globals.is_empty());
+                    assert!(!pending.textures.is_empty());
+                }
+            }
+        }
+        // Baseline G-then-T (e.g. UAV flush followed by RT->SRV transition)
+        // must keep coalescing both when mixed=false (A/B parity) and mixed=true.
+        for mixed in [false, true] {
+            let g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [write, read] };
+            let mut t = transition(0, 0);
+            t.access = [write, read];
+            let mut pending = Batch::new(&[g], &[]);
+            assert!(pending.try_merge_with(&[], &[t], mixed), "G->T parity mixed={mixed}");
+            assert_eq!(pending.prefix, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_groups_respect_splits_discard_full_and_overlapping_layouts() {
+        let a = transition(0, 0);
+        let g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_CONSTANT_BUFFER; 2] };
+        for side in 0..2 {
+            let mut split = g;
+            split.sync[side] = SYNC_SPLIT;
+            let mut no_access = g;
+            no_access.access[side] = ACCESS_NO_ACCESS;
+            for fence in [FULL, split, no_access] {
+                assert!(!Batch::new(&[], &[a]).try_merge_with(&[fence], &[], true));
+                assert!(!Batch::new(&[fence], &[]).try_merge_with(&[], &[a], true));
+            }
+            let mut undefined = a;
+            undefined.layout[side] = LAYOUT_UNDEFINED;
+            let mut inactive = a;
+            inactive.access[side] = ACCESS_NO_ACCESS;
+            for fence in [undefined, inactive, Texture { sync: split.sync, ..a }, Texture { flags: BARRIER_FLAG_DISCARD, ..a }] {
+                assert!(!Batch::new(&[], &[fence]).try_merge_with(&[g], &[], true));
+                assert!(!Batch::new(&[g], &[]).try_merge_with(&[], &[fence], true));
+            }
+        }
+        let mut pending = Batch::new(&[], &[a]);
+        for sub in [a.sub, WHOLE, [0, 2, 0, 1, 0, 1]] {
+            assert!(!pending.try_merge_with(&[g], &[Texture { sub, layout: [21, 20], ..a }], true));
+            assert!(pending.globals.is_empty() && pending.prefix == 0);
+        }
+        assert!(pending.try_merge_with(&[g], &[], true));
+        assert!(!pending.try_merge_with(&[], &[a], true));
     }
 
     #[test]
@@ -3611,19 +3543,64 @@ mod copy_source_layout_tests {
     }
 
     #[test]
-    fn card_copy_barriers_synchronize_source_and_slab_for_direct_and_compute_lists() {
+    fn card_copy_never_drains_all_stages_or_flushes_common_access() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_SYNC_ALL};
         let src = 0x1000usize as *mut core::ffi::c_void;
         let dst = 0x2000usize as *mut core::ffi::c_void;
-        let readable = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
-        let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+        for compute in [false, true] {
+            for source in [None, Some(src)] {
+                for (buffers, count) in [
+                    card_copy_barriers_before(compute, source, dst, false),
+                    card_copy_barriers_before(compute, source, dst, true),
+                    card_copy_barriers_after(compute, source, dst),
+                ] {
+                    for barrier in &buffers[..count] {
+                        for side in 0..2 {
+                            assert_eq!(barrier.sync[side] & D3D12_BARRIER_SYNC_ALL.0 as u32, 0);
+                            // COMMON is zero, not a flag that can be masked off.
+                            assert_ne!(barrier.access[side], D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_card_copies_bracket_every_copy_with_scoped_barriers() {
+        let host = include_str!("host.rs");
+        for name in ["card_constants_at", "card_srv_padded"] {
+            let (_, tail) = host.split_once(&format!("fn {name}(")).unwrap();
+            let (body, _) = tail.split_once("\n    }").unwrap();
+            let (before, rest) = body.split_once("crate::barriers::card_copy_before(").unwrap();
+            let (copies, after) = rest.split_once("crate::barriers::card_copy_after(").unwrap();
+            assert!(copies.contains("CopyBufferRegion("), "{name}");
+            assert!(!before.contains("CopyBufferRegion(") && !after.contains("CopyBufferRegion("), "{name}");
+            for legacy in ["ResourceBarrier(", "uav_barrier_for", "order_uav_inputs", "SYNC_ALL"] {
+                assert!(!body.contains(legacy), "{name} uses {legacy}");
+            }
+        }
+    }
+
+    #[test]
+    fn card_copy_barriers_synchronize_source_and_slab_for_direct_and_compute_lists() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        let readable = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32;
+        // Anchor the 4-byte UAV counter and DATA_STATIC_WHILE_SET_AT_EXECUTE
+        // descriptor scopes to the SDK independently of the local bit constants.
+        let writer_access = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST).0 as u32;
+        let shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+        let dispatch = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        assert_eq!(SYNC_COPY, D3D12_BARRIER_SYNC_COPY.0 as u32);
+        assert_eq!(ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
 
         for (compute, expected_shader_sync, expected_dst_read_sync) in [
-            (false, SYNC_ALL_SHADING, SYNC_DRAW | SYNC_ALL_SHADING),
-            (true, SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING),
+            (false, shading, D3D12_BARRIER_SYNC_DRAW.0 as u32 | shading),
+            (true, dispatch, dispatch),
         ] {
-            let expected_writer_sync = expected_shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-            assert_eq!(expected_writer_sync & SYNC_ALL, 0);
-            assert_eq!(expected_dst_read_sync & SYNC_ALL, 0);
+            let expected_writer_sync = expected_shader_sync | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32 | SYNC_COPY;
 
             // Fresh slab + GPU shadow source: scoped buffer-writer -> COPY/COPY_SOURCE (no SYNC_ALL).
             let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
@@ -3647,6 +3624,8 @@ mod copy_source_layout_tests {
             let (before, n) = card_copy_barriers_before(compute, None, dst, true);
             assert_eq!(n, 1);
             assert_eq!(before[0].resource, dst);
+            assert_eq!(before[0].sync, [expected_dst_read_sync, SYNC_COPY]);
+            assert_eq!(before[0].access, [readable, ACCESS_COPY_DEST]);
 
             // After copy with shadow source: dst becomes readable and src gets WAR barrier for GPU buffer writers only.
             let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
@@ -3662,6 +3641,8 @@ mod copy_source_layout_tests {
             let (after, n) = card_copy_barriers_after(compute, None, dst);
             assert_eq!(n, 1);
             assert_eq!(after[0].resource, dst);
+            assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
+            assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
     }
 }

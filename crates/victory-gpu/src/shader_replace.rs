@@ -366,6 +366,7 @@ fn structured_shadow(bytes: &[u8]) -> bool {
 }
 
 /// Called with the selected DXGI adapter, before preparation or gameplay workers start.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
     if vendor != 0x10de || wine {
         return false;
