@@ -7,7 +7,7 @@
 //! `VICTORY_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! built-in ultrawide (built-in ultrawide module, crate
 //! `victory-ultrawide`), its options in `ultrawide\uw-options.ini`. Choosing 3440x1440
-//! or a 16:10 preset through `VICTORY_RESOLUTION` starts only the resolution,
+//! or a 16:10 preset in the settings or through `VICTORY_RESOLUTION` starts only the resolution,
 //! aspect and UI patches at the requested size.
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
@@ -212,7 +212,15 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// `game_dir` is the title's folder (its version check).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("VICTORY_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let settings = game_dir.and_then(|dir| {
+        let cfg = victory_core::Config::load().ok()?;
+        let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).unwrap_or_default();
+        let mut title = victory_hle::runtime::Title::from_manifest(&manifest);
+        title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
+        Some(title.settings_file())
+    });
+    let custom = victory_hle::settings::prepare_startup_output(settings.as_deref())
+        .filter(|&(w, h)| !victory_game::settings::title_lists(w, h));
     if !toggled && custom.is_none() {
         return;
     }
@@ -241,16 +249,6 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
             started.ini.display()
         ),
     }
-}
-
-/// The Resolution option's size (`VICTORY_RESOLUTION`) when the title's own
-/// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
-/// [`victory_ultrawide`]'s any-resolution patches, which this then starts
-/// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("VICTORY_RESOLUTION").ok()?;
-    let (w, h) = victory_game::settings::output_choice(&text)?;
-    (!victory_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless

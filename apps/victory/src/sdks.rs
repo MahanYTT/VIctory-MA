@@ -225,15 +225,7 @@ pub fn map_resolution(res: &str) -> Option<String> {
 }
 
 pub fn map_upscaler_mode(dlss: &str) -> Option<&'static str> {
-    match dlss.trim().to_ascii_lowercase().as_str() {
-        "dlaa" | "native" => Some("native"),
-        "ultraquality" | "ultra quality" | "ultra_quality" => Some("ultra quality"),
-        "quality" => Some("quality"),
-        "balanced" => Some("balanced"),
-        "performance" => Some("performance"),
-        "ultraperformance" | "ultra performance" | "ultra_performance" => Some("ultra performance"),
-        _ => None,
-    }
+    victory_game::settings::named_upscaler_mode(dlss).map(|choice| choice.text)
 }
 
 pub fn map_framegen_mult(fg: &str) -> Option<&'static str> {

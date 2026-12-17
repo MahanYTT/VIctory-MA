@@ -12,7 +12,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
-    console: Console,
+    console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -93,10 +93,17 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
+    // Resolve the choice for this title before any module uses the console
+    // memory profile. Changing it in F10 only writes the next-launch choice.
+    let explicit_console = console.map(|c| match c {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
+    let console = victory_hle::settings::console_choice::resolve(
+        &victory_hle::runtime::title().settings_file(),
+        explicit_console,
+    );
+    victory_hle::console::set(console);
     println!("console        {}", victory_hle::console::current().name());
     victory_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;

@@ -250,6 +250,7 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    copy_producer: Option<Box<copy_producer_trace::Trace>>,
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -438,6 +439,7 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
     }
 }
 
+mod copy_producer_trace;
 mod copy_stream;
 
 /// One upload's surviving destination bytes, `[from, to)`.
@@ -2446,6 +2448,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_producer: copy_producer_trace::Trace::from_env(),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -4231,10 +4234,13 @@ impl HeapScatter {
             return;
         }
         // SAFETY: the signal is already on graphics before this wait.
-        if unsafe { self.fence.GetCompletedValue() } < value
-            && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
-        {
-            fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
+        if unsafe { self.fence.GetCompletedValue() } < value {
+            if let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) } {
+                fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
+            }
+            if let Some(trace) = &host.copy_producer {
+                trace.prerequisite(host.copy_sent.load(Ordering::Relaxed) + 1, false);
+            }
         }
         self.waited.store(value, Ordering::Relaxed);
     }
@@ -8441,7 +8447,7 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
-        crate::heapfeed::send(number, |copies| {
+        crate::heapfeed::send(number, |copies, writer_after_spin_us| {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
@@ -8453,7 +8459,7 @@ impl Host {
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
-            self.copy_send(number, copies);
+            self.copy_send_with_heap_timing(number, copies, Some(writer_after_spin_us));
         });
     }
 
@@ -8630,12 +8636,25 @@ impl Host {
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
     pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(&self, number: u64, copies: &[CopyUp<R>]) {
+        self.copy_send_with_heap_timing(number, copies, None);
+    }
+
+    fn copy_send_with_heap_timing<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        heap_writer_after_spin_us: Option<u64>,
+    ) {
         let _zone = victory_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
         }
+        let trace = self.copy_producer.as_ref().and_then(|trace| {
+            trace.ready(self.copy_sent.load(Ordering::Relaxed) + 1)
+        });
         let upload = |index: usize| copies[index].upload();
         let plan = copy_stream::prepare(copies.len(), upload);
+        let planned = trace.as_ref().map(copy_producer_trace::Ready::now);
         if plan.is_empty() {
             return;
         }
@@ -8661,6 +8680,10 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("copies could not be sent on the copy queue ({e})"));
         }
+        if let (Some(trace), Some(planned)) = (trace, planned) {
+            let fallback = matches!(&plan, copy_stream::Plan::Spans(_));
+            trace.sent(planned, copies.len(), fallback, counts, heap_writer_after_spin_us);
+        }
         keep_copy(number, (lease, list));
         for (counter, count) in COPY_COUNTS.iter().zip(counts) {
             if count != 0 {
@@ -8683,6 +8706,9 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            if let Some(trace) = &self.copy_producer {
+                trace.signal(value);
+            }
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -8706,7 +8732,11 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        if let Some(trace) = &self.copy_producer {
+            trace.probe(queue, value, completed);
+        }
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -9175,15 +9205,7 @@ impl Host {
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
         // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
-        for hold in gpu_holds {
+        for hold in dedup_buffers_by_key(gpu_holds, |(buffer, _)| buffer.as_raw() as usize) {
             retire(hold);
         }
         drop(seen);
@@ -10921,6 +10943,9 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        if let Some(trace) = &self.copy_producer {
+            trace.prerequisite(self.copy_sent.load(Ordering::Relaxed) + 1, true);
+        }
         crate::pieces::copies_waited();
     }
 
@@ -12617,9 +12642,18 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
-        self.open();
+        use crate::allocators::{ResetPhase, reset_phase, trace_list_reset};
+        trace_list_reset(|timed| {
+            if timed {
+                reset_phase(ResetPhase::PendingClose, || self.finish_pending_close());
+                reset_phase(ResetPhase::Clear, || self.clear());
+                reset_phase(ResetPhase::Open, || self.open());
+            } else {
+                self.finish_pending_close();
+                self.clear();
+                self.open();
+            }
+        });
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -12657,7 +12691,9 @@ impl HostList {
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases[side] = None;
+        crate::allocators::reset_phase(crate::allocators::ResetPhase::LeaseReturn, || {
+            leases[side] = None;
+        });
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
@@ -15881,6 +15917,9 @@ impl Meter {
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
+        if let Some(trace) = HOST.get().and_then(|host| host.as_ref().ok()).and_then(|host| host.copy_producer.as_deref()) {
+            trace.report();
+        }
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -19429,41 +19468,27 @@ mod borderless_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (upstream#5399).
+/// Keeps the first upload buffer or scratch hold for each key, in input
+/// order (upstream#5399).
 fn dedup_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
+) -> Vec<T> {
     let mut seen = FastSet::default();
     let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
     for buffer in buffers {
         if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
             unique.push(buffer);
         }
     }
-    (unique, total_bytes)
+    unique
 }
 
 /// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
-/// uploads share arena buffers, and retiring the same buffer twice would
-/// count its `GetDesc().Width` twice for the reaper budget and drop it
-/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
-/// one retirement each counts each unique buffer's width once. `retire`
-/// itself is unchanged (upstream#5399).
+/// uploads share arena buffers. Leave resource accounting to the normal
+/// retirement path (upstream#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, _bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
-    for buffer in unique {
+    for buffer in dedup_buffers_by_key(buffers, |b| b.as_raw() as usize) {
         retire(buffer);
     }
 }
@@ -19506,26 +19531,52 @@ mod mips_retire_batch_tests {
     use super::dedup_buffers_by_key;
 
     #[test]
-    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Buf {
-            ptr: usize,
-            bytes: usize,
+    fn keeps_first_upload_holds_in_order_and_drops_duplicates() {
+        use std::cell::RefCell;
+
+        struct Hold<'a> {
+            key: usize,
+            label: &'static str,
+            drops: &'a RefCell<Vec<&'static str>>,
         }
 
-        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
-        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
-        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+        impl Drop for Hold<'_> {
+            fn drop(&mut self) {
+                self.drops.borrow_mut().push(self.label);
+            }
+        }
 
-        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+        let drops = RefCell::new(Vec::new());
+        let make = |key, label| Hold {
+            key,
+            label,
+            drops: &drops,
+        };
+        let input = [
+            make(1, "arena a"),
+            make(1, "duplicate a1"),
+            make(2, "large buffer"),
+            make(1, "duplicate a2"),
+            make(3, "arena b"),
+            make(2, "duplicate b"),
+        ];
+        let unique = dedup_buffers_by_key(input, |hold| hold.key);
+        assert_eq!(
+            *drops.borrow(),
+            ["duplicate a1", "duplicate a2", "duplicate b"]
+        );
+        assert!(
+            unique
+                .iter()
+                .map(|hold| hold.label)
+                .eq(["arena a", "large buffer", "arena b"])
+        );
 
-        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
-
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
-        assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
+        for hold in unique {
+            drop(hold);
+        }
+        assert_eq!(&drops.borrow()[3..], ["arena a", "large buffer", "arena b"]);
+        assert!(dedup_buffers_by_key(std::iter::empty::<usize>(), |key| *key).is_empty());
     }
 }
 

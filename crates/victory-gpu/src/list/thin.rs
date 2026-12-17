@@ -95,6 +95,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod opcode;
 mod trace;
 use trace::RecordingTrace;
 
@@ -176,6 +177,61 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+// A bounded hint, not an owning table: collision evictions can only cause an
+// extra pin, and never release existing pins. All pins live until this exact
+// recording closes or is abandoned, even across a command-chunk handoff.
+const RECENT_PINS: usize = 8;
+const FRONT_PINS_MOST: usize = 128;
+
+#[derive(Default)]
+struct PinHints {
+    last: usize,
+    recent: [usize; RECENT_PINS],
+}
+
+impl PinHints {
+    #[inline]
+    fn bucket(addr: usize) -> usize {
+        ((addr >> 4) ^ (addr >> 9) ^ (addr >> 14)) & (RECENT_PINS - 1)
+    }
+
+    #[inline]
+    fn covers(&mut self, addr: usize, recent: bool) -> bool {
+        if self.last == addr {
+            return true;
+        }
+        if recent && self.recent[Self::bucket(addr)] == addr {
+            self.last = addr;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn pinned(&mut self, addr: usize, recent: bool) {
+        self.last = addr;
+        if recent {
+            self.recent[Self::bucket(addr)] = addr;
+        }
+    }
+}
+
+fn handoff_pins(front: &mut Vec<usize>, retained: &mut Vec<usize>, finishing: bool, reuse: bool) {
+    if front.is_empty() {
+        return;
+    }
+    if reuse && !finishing && front.capacity() <= FRONT_PINS_MOST {
+        retained.append(front);
+    } else {
+        retained.extend(std::mem::take(front));
+    }
+}
+
+fn reuse_pins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("VICTORY_THIN_PIN_REUSE"))
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -186,9 +242,10 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Exact pointer hints for this recording only. The vectors own the
+    /// AddRefs; the hints never extend lifetime or change an opcode.
+    pin_hints: PinHints,
+    reuse_pins: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -212,13 +269,13 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.pin_hints.covers(addr, self.reuse_pins) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.pin_hints.pinned(addr, self.reuse_pins);
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -238,7 +295,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.pin_hints = PinHints::default();
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -256,6 +313,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.reuse_pins = reuse_pins();
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -308,15 +366,12 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            handoff_pins(&mut self.refs, &mut inner.refs, self.closed, self.reuse_pins);
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
@@ -356,6 +411,10 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+        if self.reuse_pins && self.refs.is_empty() {
+            // CLOSE itself can fill the previous chunk and hand it off.
+            self.refs = Vec::new();
+        }
     }
 }
 
@@ -1119,13 +1178,18 @@ impl Recording {
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
+        let mut trace_opcodes = false;
         let mut timing = None;
+        let mut op_timing = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done, need_back) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
+                        if let Some(ops) = op_timing.take() {
+                            t.opcodes(sample, ops);
+                        }
                         t.chunk(sample);
                     }
                     let done_words = done_chunk.len() as u64;
@@ -1200,6 +1264,7 @@ impl Recording {
                     };
                     if let Some(t) = inner.trace_mut() {
                         tracing = true;
+                        trace_opcodes = opcode::enabled();
                         t.resume(std::time::Instant::now());
                     }
                     let existing_back = inner.back;
@@ -1231,7 +1296,14 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = if trace_opcodes {
+                let mut ops = opcode::Samples::default();
+                let result = translate_stream::<true>(back, &chunk, &self.abandoned, Some(&mut ops));
+                op_timing = Some(ops);
+                result
+            } else {
+                translate(back, &chunk, &self.abandoned)
+            };
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1475,6 +1547,119 @@ fn largest_first() -> bool {
     })
 }
 
+fn promotion_opt_in(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| ["1", "on", "true"].iter().any(|flag| v.trim().eq_ignore_ascii_case(flag)))
+}
+
+fn batched_promotion() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| promotion_opt_in(std::env::var("VICTORY_THIN_BATCH_PROMOTION").ok().as_deref()))
+}
+
+fn promotion_metrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| promotion_opt_in(std::env::var("VICTORY_THIN_PROMOTION_STATS").ok().as_deref()))
+}
+
+// Leave small and unusual huge batches on the old path. Try the batched
+// path only where repeated queue walks could outweigh its temporary map.
+const BATCH_PROMOTION_PENDING: std::ops::RangeInclusive<usize> = 64..=4096;
+const BATCH_PROMOTION_READY: std::ops::RangeInclusive<usize> = 256..=16384;
+
+fn eligible_for_batched_promotion(pending: usize, ready: usize) -> bool {
+    BATCH_PROMOTION_PENDING.contains(&pending) && BATCH_PROMOTION_READY.contains(&ready)
+}
+
+struct Promotion {
+    first: Option<Arc<Recording>>,
+    hits: usize,
+    wake: usize,
+}
+
+impl Promotion {
+    fn finish(
+        ready: &mut ReadyQueue,
+        mut matched: impl DoubleEndedIterator<Item = Arc<Recording>>,
+        hits: usize,
+    ) -> Self {
+        let first = matched.next();
+        for r in matched.rev() {
+            ready.queue.push_front(r);
+        }
+        Self { first, hits, wake: hits.saturating_sub(1).min(ready.idle) }
+    }
+}
+
+fn promote_ready_legacy(ready: &mut ReadyQueue, pending: &[Arc<Recording>]) -> Promotion {
+    let mut matched = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    if !ready.queue.is_empty() {
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                matched.push(r);
+            }
+        }
+    }
+    let hits = matched.len();
+    Promotion::finish(ready, matched.into_iter(), hits)
+}
+
+fn promote_ready_batched(ready: &mut ReadyQueue, pending: &[Arc<Recording>]) -> Promotion {
+    struct Rank {
+        next: Option<usize>,
+        found: Option<Arc<Recording>>,
+    }
+
+    // Pending was already stably ranked (or left in submission order).
+    // Link repeated IDs in that order. A queued copy consumes exactly one
+    // rank, including if either input names the same pointer more than once.
+    let mut ranks: Vec<_> = (0..pending.len()).map(|_| Rank { next: None, found: None }).collect();
+    let mut heads = crate::host::FastMap::default();
+    for (i, rec) in pending.iter().enumerate().rev() {
+        if !rec.done() {
+            ranks[i].next = heads.insert(Arc::as_ptr(rec), i);
+        }
+    }
+
+    // Process only the original deque entries. Unmatched entries go back
+    // at its tail in the same relative order, without cloning a recording.
+    // The READY lock ensures this matches only queued work: a recording
+    // may publish done only after its translator has taken it out of READY.
+    let mut hits = 0;
+    for _ in 0..ready.queue.len() {
+        let rec = ready.queue.pop_front().expect("scanning the original ready entries");
+        let key = Arc::as_ptr(&rec);
+        let Some(&rank) = heads.get(&key) else {
+            ready.queue.push_back(rec);
+            continue;
+        };
+        if let Some(next) = ranks[rank].next {
+            heads.insert(key, next);
+        } else {
+            heads.remove(&key);
+        }
+        ranks[rank].found = Some(rec);
+        hits += 1;
+    }
+    Promotion::finish(ready, ranks.into_iter().filter_map(|rank| rank.found), hits)
+}
+
+// At most 48 samples per bucket in a run. No clock reads unless enabled,
+// no logging while holding READY. Times include acquiring the queue lock.
+fn report_promotion(time: std::time::Duration, pending: usize, ready: usize, hits: usize, eligible: bool, batched: bool) {
+    static SAMPLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let sample = SAMPLES[usize::from(eligible)].fetch_add(1, Relaxed);
+    if sample < 16 || (sample < 8192 && sample.is_multiple_of(256)) {
+        tracing::info!(
+            pending, ready, hits, eligible, batched,
+            elapsed_us = time.as_micros() as u64,
+            "deferred lists: READY promotion sample"
+        );
+    }
+}
+
 // Adapted from upstream v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1482,31 +1667,40 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
+    promote_pending_with(pending, queue, by_size, batched_promotion(), promotion_metrics())
+}
+
+fn promote_pending_with(
+    pending: &mut [Arc<Recording>],
+    queue: &Mutex<ReadyQueue>,
+    by_size: bool,
+    try_batch: bool,
+    measure: bool,
+) -> (Option<Arc<Recording>>, usize) {
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let start = measure.then(std::time::Instant::now);
     let mut ready = held(queue);
-    if ready.queue.is_empty() {
-        return (None, 0);
+    let ready_count = ready.queue.len();
+    let eligible = (try_batch || measure) && eligible_for_batched_promotion(pending.len(), ready_count);
+    let batched = try_batch && eligible;
+    let promotion = if batched {
+        promote_ready_batched(&mut ready, pending)
+    } else {
+        promote_ready_legacy(&mut ready, pending)
+    };
+    drop(ready);
+    if let Some(start) = start {
+        report_promotion(start.elapsed(), pending.len(), ready_count, promotion.hits, eligible, batched);
     }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
-        }
-    }
-    let mut ordered = promoted.into_iter();
-    let first = ordered.next();
-    let remaining = ordered.len();
-    for r in ordered.rev() {
-        ready.queue.push_front(r);
-    }
-    let wake = remaining.min(ready.idle);
-    (first, wake)
+    (promotion.first, promotion.wake)
 }
+
+/// Short submissions need no separate heap allocations for the translation
+/// slots or pending recordings. Larger batches spill without changing order.
+const SUBMISSION_INLINE: usize = 8;
+type SubmissionBuffer<T> = smallvec::SmallVec<[T; SUBMISSION_INLINE]>;
 
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
@@ -1528,8 +1722,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = SubmissionBuffer::<Option<Arc<Recording>>>::with_capacity(lists.len());
+    let mut pending = SubmissionBuffer::<Arc<Recording>>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1841,6 +2035,12 @@ macro_rules! plain {
             $(Word::retain($a, f);)*
             f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
+        fn plain_opcode_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
+        }
         /// Whether `op` was one of them; made on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
@@ -2318,10 +2518,53 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+/// Opcode labels only. Raw-address writes, waits, and copies aren't traced;
+/// neither addresses nor operands are read or logged by this instrumentation.
+fn trace_opcode_name(op: u64) -> Option<&'static str> {
+    Some(match op {
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        TABLE => "TABLE",
+        ROOT_VIEW => "ROOT_VIEW",
+        n if n == Plain::COPY_MEMORY as u64
+            || n == Plain::WRITE32 as u64
+            || n == Plain::WRITE64 as u64
+            || n == Plain::WAIT_VALUE as u64
+            || n == Plain::WAIT_VALUE64 as u64 => return None,
+        n => return plain_opcode_name(n),
+    })
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_stream::<false>(list, stream, abandoned, None)
+}
+
+/// The normal specialization has no opcode timing, name lookup or counters
+/// beyond the pre-existing translation accounting.
+fn translate_stream<const TRACE_OPCODES: bool>(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    mut ops: Option<&mut opcode::Samples>,
+) -> (u64, bool) {
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
@@ -2336,6 +2579,15 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
+        let _opcode_timing = if TRACE_OPCODES
+            && (!skip || matches!(op, UPLOAD | RESET | CLOSE))
+            && let Some(samples) = ops.as_deref_mut()
+            && let Some(name) = trace_opcode_name(op)
+        {
+            Some(samples.start(name, calls, op == CLOSE))
+        } else {
+            None
+        };
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -2758,11 +3010,31 @@ mod scheduler_tests {
         let mut translated = finished(back_ptr);
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
-        assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
-            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
-        );
+        let input = [gap, direct_ptr, front, gap, std::ptr::null(), front];
+        let expected = [direct_ptr, back_ptr, std::ptr::null(), back_ptr];
+        assert_eq!(submitted(&input), expected);
+        // Keep the same compaction and duplicate ordering on heap spill.
+        assert_eq!(submitted(&input.repeat(2)), expected.repeat(2));
         assert!(submitted(&[gap]).is_empty());
+    }
+
+    #[test]
+    fn submission_scratch_stays_inline_for_up_to_eight_slots_or_jobs() {
+        let rec = job(false);
+        let mut slots = SubmissionBuffer::<Option<Arc<Recording>>>::with_capacity(SUBMISSION_INLINE);
+        let mut pending = SubmissionBuffer::<Arc<Recording>>::new();
+        for _ in 0..SUBMISSION_INLINE {
+            slots.push(None);
+            pending.push(rec.clone());
+        }
+        assert!(!slots.spilled());
+        assert!(!pending.spilled());
+        slots.push(Some(rec.clone()));
+        pending.push(rec);
+        assert!(slots.spilled());
+        assert!(pending.spilled());
+        assert_eq!(slots.len(), SUBMISSION_INLINE + 1);
+        assert_eq!(pending.len(), SUBMISSION_INLINE + 1);
     }
 
     #[test]
@@ -2817,6 +3089,122 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    fn promotion_identity(recording: &Arc<Recording>) -> usize {
+        Arc::as_ptr(recording) as usize
+    }
+
+    #[test]
+    fn batched_ready_requires_an_explicit_opt_in_and_large_work() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("maybe")] {
+            assert!(!promotion_opt_in(raw));
+        }
+        for raw in [Some("1"), Some(" on "), Some("TRUE")] {
+            assert!(promotion_opt_in(raw));
+        }
+        assert!(!eligible_for_batched_promotion(63, 256));
+        assert!(!eligible_for_batched_promotion(64, 255));
+        assert!(eligible_for_batched_promotion(64, 256));
+        assert!(!eligible_for_batched_promotion(4097, 256));
+        assert!(!eligible_for_batched_promotion(64, 16385));
+    }
+
+    #[test]
+    fn batched_ready_matches_legacy_through_duplicates_and_requeue() {
+        let [first, second, already_required, absent, done, abandoned, background] =
+            std::array::from_fn(|_| job(false));
+        first.handed_words.store(512, Relaxed);
+        second.handed_words.store(512, Relaxed);
+        already_required.required.store(true, Release);
+        done.done.store(true, Release);
+        abandoned.abandoned.store(true, Release);
+
+        let pending = [second.clone(), first.clone(), absent, first.clone(), done.clone(), abandoned.clone()];
+        let originals = [first.clone(), already_required.clone(), done, abandoned.clone(), second.clone(), first.clone()];
+        let make_queue = || ReadyQueue { queue: originals.clone().into(), idle: 2 };
+        let mut old = make_queue();
+        let mut new = make_queue();
+        let old_promotion = promote_ready_legacy(&mut old, &pending);
+        let new_promotion = promote_ready_batched(&mut new, &pending);
+        assert!(Arc::ptr_eq(new_promotion.first.as_ref().unwrap(), &second));
+        assert_eq!(old_promotion.first.as_ref().map(promotion_identity), new_promotion.first.as_ref().map(promotion_identity));
+        assert_eq!((old_promotion.hits, old_promotion.wake), (new_promotion.hits, new_promotion.wake));
+        assert_eq!((new_promotion.hits, new_promotion.wake), (4, 2));
+        let queued = |q: &ReadyQueue| q.queue.iter().map(promotion_identity).collect::<Vec<_>>();
+        assert_eq!(queued(&old), queued(&new));
+
+        // A pre-existing required item was not in pending. It stays
+        // required and the worker's existing handoff can still choose it.
+        assert!(!abandoned.required.load(Acquire));
+        assert!(already_required.required.load(Acquire));
+        let old_handoff = handoff(&mut old.queue, &background, true).unwrap();
+        let new_handoff = handoff(&mut new.queue, &background, true).unwrap();
+        assert!(Arc::ptr_eq(&old_handoff, &already_required));
+        assert!(Arc::ptr_eq(&new_handoff, &already_required));
+        assert_eq!(queued(&old), queued(&new));
+        assert!(Arc::ptr_eq(new.queue.back().unwrap(), &background));
+    }
+
+    #[test]
+    fn batched_ready_matches_legacy_on_mixed_batches() {
+        let jobs: Vec<_> = (0..120).map(|i| {
+            let r = job(i % 7 == 0);
+            r.handed_words.store((i % 5 + 1) * 32, Relaxed);
+            r.done.store(i % 13 == 0, Relaxed);
+            r
+        }).collect();
+        let mut seed = 0u64;
+        let mut random = |bound: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) as usize) % bound
+        };
+        for i in 0..480 {
+            let pending = (0..i % 49).map(|_| jobs[random(jobs.len())].clone()).collect::<Vec<_>>();
+            let ready = (0..i % 97).map(|_| jobs[random(jobs.len())].clone()).collect::<VecDeque<_>>();
+            for (p, q) in [(pending.clone(), ready.clone()), (
+                pending.iter().rev().cloned().collect(), ready.iter().rev().cloned().collect(),
+            )] {
+                let mut old = ReadyQueue { queue: q.clone(), idle: i % 9 };
+                let mut new = ReadyQueue { queue: q, idle: i % 9 };
+                let lhs = promote_ready_legacy(&mut old, &p);
+                let rhs = promote_ready_batched(&mut new, &p);
+                assert_eq!(lhs.first.as_ref().map(promotion_identity), rhs.first.as_ref().map(promotion_identity));
+                assert_eq!((lhs.hits, lhs.wake), (rhs.hits, rhs.wake));
+                assert_eq!(old.queue.iter().map(promotion_identity).collect::<Vec<_>>(),
+                           new.queue.iter().map(promotion_identity).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn opt_in_dispatch_preserves_sorted_ties_and_submission_slots() {
+        let original: Vec<_> = (0..64).map(|_| job(false)).collect();
+        for (i, rec) in original.iter().enumerate() {
+            rec.handed_words.store((i % 8) as u64, Relaxed);
+        }
+        let title_order: Vec<_> = original.iter().map(promotion_identity).collect();
+        let mut recording_order = original.iter().rev().cloned().collect::<VecDeque<_>>();
+        recording_order.extend((0..192).map(|_| job(false)));
+        assert!(eligible_for_batched_promotion(original.len(), recording_order.len()));
+        // In the worst case the old search visits all 256 entries for each
+        // pending rank; the new extractor visits each ready entry once.
+        let make = || Mutex::new(ReadyQueue { queue: recording_order.clone(), idle: 3 });
+        for by_size in [false, true] {
+            let mut legacy_pending = original.clone();
+            let legacy = make();
+            let candidate = make();
+            let mut candidate_pending = original.clone();
+            let lhs = promote_pending_with(&mut legacy_pending, &legacy, by_size, false, false);
+            let rhs = promote_pending_with(&mut candidate_pending, &candidate, by_size, true, false);
+            assert_eq!(lhs.0.as_ref().map(promotion_identity), rhs.0.as_ref().map(promotion_identity));
+            assert_eq!(lhs.1, rhs.1);
+            let want_first = if by_size { 7 } else { 0 };
+            assert!(Arc::ptr_eq(rhs.0.as_ref().unwrap(), &original[want_first]));
+            assert_eq!(held(&legacy).queue.iter().map(promotion_identity).collect::<Vec<_>>(),
+                       held(&candidate).queue.iter().map(promotion_identity).collect::<Vec<_>>());
+        }
+        assert_eq!(original.iter().map(promotion_identity).collect::<Vec<_>>(), title_order);
     }
 
     #[test]
@@ -3293,6 +3681,54 @@ mod table_tests {
 }
 
 #[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn exact_pin_hints_keep_other_interface_addresses_and_collisions_distinct() {
+        let a = 0x1040;
+        let other_bucket = (0x1050..0x2000).step_by(16).find(|&v| PinHints::bucket(v) != PinHints::bucket(a)).unwrap();
+        let same_bucket = (0x1050..0x2000).step_by(16).find(|&v| PinHints::bucket(v) == PinHints::bucket(a)).unwrap();
+        let mut h = PinHints::default();
+        for v in [a, other_bucket] {
+            assert!(!h.covers(v, true));
+            h.pinned(v, true);
+        }
+        assert!(h.covers(a, true), "a recent non-consecutive pin still covers the exact interface");
+        assert!(!h.covers(same_bucket, true), "a different pointer is never covered by a collision");
+        h.pinned(same_bucket, true);
+        assert!(!h.covers(a, true), "an eviction can require another pin");
+        assert!(h.covers(other_bucket, true));
+        let mut rollback = PinHints::default();
+        rollback.pinned(a, false);
+        assert!(rollback.covers(a, false), "legacy consecutive hit remains");
+        rollback.pinned(other_bucket, false);
+        assert!(!rollback.covers(a, false));
+    }
+
+    #[test]
+    fn deferred_pin_handoff_keeps_order_and_bounds_unused_scratch() {
+        let mut front = Vec::with_capacity(16);
+        let mut retained = vec![900];
+        let ptr = front.as_ptr();
+        front.extend([1, 2, 1, 3]);
+        handoff_pins(&mut front, &mut retained, false, true);
+        assert_eq!(retained, [900, 1, 2, 1, 3]);
+        assert!(front.is_empty());
+        assert_eq!(front.as_ptr(), ptr);
+        front.extend([4, 5]);
+        handoff_pins(&mut front, &mut retained, true, true);
+        assert_eq!(retained, [900, 1, 2, 1, 3, 4, 5]);
+        assert_eq!(front.capacity(), 0);
+        let mut burst = Vec::with_capacity(FRONT_PINS_MOST + 1);
+        burst.extend([6, 7]);
+        handoff_pins(&mut burst, &mut retained, false, true);
+        assert_eq!(&retained[7..], [6, 7]);
+        assert_eq!(burst.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
 mod chunk_tests {
     use super::*;
 
@@ -3557,6 +3993,81 @@ mod upload_tests {
     }
 
     #[test]
+    fn deferred_pins_survive_handoffs_and_abandon_with_identical_command_tapes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[repr(C)]
+        struct PinProbe {
+            object: Object,
+            dropped: *const AtomicU32,
+        }
+        impl Drop for PinProbe {
+            fn drop(&mut self) {
+                // SAFETY: the test's counter outlives all of its probes.
+                unsafe { (*self.dropped).fetch_add(1, Ordering::SeqCst) };
+            }
+        }
+        extern "system" fn release_probe(this: This) -> u32 {
+            object::release_boxed::<PinProbe>(this)
+        }
+        static PROBE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[2] = release_probe as *const ();
+            Table(f)
+        };
+
+        let dropped = AtomicU32::new(0);
+        let make = || {
+            let ptr = Box::into_raw(Box::new(PinProbe { object: Object::new(&PROBE), dropped: &dropped }))
+                .cast_const()
+                .cast::<Object>();
+            object::add_ref(ptr);
+            ptr
+        };
+        let (a, b) = (make(), make());
+        let seq = [a, b, a, b, a];
+        let record = |reuse| {
+            let mut f = super::Front::default();
+            f.begin(0, std::ptr::null());
+            f.reuse_pins = reuse;
+            let recording = f.recording.clone().unwrap();
+            super::held(&recording.inner).scheduled = true; // do not run any GPU/worker here
+            for batch in [&seq[..2], &seq[2..]] {
+                for &ptr in batch {
+                    f.retain(ptr);
+                    f.put(super::Plain::SET_PIPELINE as u64, &[ptr as u64]);
+                }
+                f.hand_over();
+            }
+            let tape = {
+                let inner = super::held(&recording.inner);
+                assert!(inner.refs.contains(&(a as usize)) && inner.refs.contains(&(b as usize)));
+                let expected = if reuse && super::PinHints::bucket(a as usize) != super::PinHints::bucket(b as usize) {
+                    2
+                } else {
+                    5
+                };
+                assert_eq!(inner.refs.len(), expected);
+                inner.chunks.iter().flatten().copied().collect::<Vec<_>>()
+            };
+            f.leave();
+            assert!(recording.abandoned.load(Ordering::Acquire));
+            assert_eq!(f.pin_hints.last, 0);
+            assert!(f.pin_hints.recent.iter().all(|&v| v == 0));
+            (recording, tape)
+        };
+        let (legacy, old) = record(false);
+        let (cached, new) = record(true);
+        assert_eq!(old, new);
+        assert!(release_probe(a) > 0 && release_probe(b) > 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(legacy);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "the newer recording still owns the pins");
+        drop(cached);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn backs_cache_is_tightly_bounded_well_below_optimizer() {
         // Direct + compute back-list cache stays <= 96 total (NOT optimizer's 512)
         // so idle back-lists cannot hoard Bind/upload VRAM.
@@ -3659,6 +4170,41 @@ mod upload_tests {
         let (draws, dispatches) = super::super::take_counts();
         assert!(draws >= 12, "expected at least 12 sharded draws across 4 threads, got {draws}");
         assert!(dispatches >= 8, "expected at least 8 sharded dispatches across 4 threads, got {dispatches}");
+    }
+
+    #[test]
+    fn opcode_trace_and_uninstrumented_replay_dispatch_the_same_tape() {
+        use super::{CLOSE, Plain, RESET, opcode::Samples, translate_stream};
+        let tape = [
+            RESET | (1 << 16), 0,
+            Plain::TOPOLOGY as u64 | (1 << 16), 4,
+            Plain::GRAPHICS_CONSTANT as u64 | (3 << 16), 0, 0x7f, 0,
+            CLOSE,
+        ];
+        for abandoned in [false, true] {
+            let abandoned = std::sync::atomic::AtomicBool::new(abandoned);
+            let run = |back: &mut List| (&raw mut *back).cast_const().cast();
+            let mut plain_back = closed_list();
+            let mut traced_back = closed_list();
+            let mut plain = Samples::measuring_everything();
+            let mut traced = Samples::measuring_everything();
+            let expected = translate_stream::<false>(
+                run(&mut plain_back), &tape, &abandoned, Some(&mut plain),
+            );
+            let actual = translate_stream::<true>(
+                run(&mut traced_back), &tape, &abandoned, Some(&mut traced),
+            );
+            assert_eq!(expected, (4, true));
+            assert_eq!(actual, expected);
+            assert!(plain.is_empty());
+            let mut ops = traced.names_in_execution_order();
+            assert_eq!(ops.pop(), Some("CLOSE"));
+            if abandoned.load(std::sync::atomic::Ordering::Relaxed) {
+                assert_eq!(ops, ["RESET"]);
+            } else {
+                assert_eq!(ops, ["RESET", "TOPOLOGY", "GRAPHICS_CONSTANT"]);
+            }
+        }
     }
 
     #[test]

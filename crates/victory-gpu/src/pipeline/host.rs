@@ -603,15 +603,7 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
-    /// The stage fell back to the unreplaced translation after D3D12 refused
-    /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
-    pub(crate) fallback: bool,
-    /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
-    /// guard or a pipeline layout fallback.
-    pub(crate) lean: bool,
+    translation: StageTranslation,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -795,18 +787,45 @@ impl Plan {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StageTranslation {
+    Base,
+    Quad,
+    Unreplaced,
+    /// Published once in the process-wide unpromoted side table. Keep the
+    /// resolved metadata so binding never locks that table or clones a hash.
+    Lean(&'static Translated),
+}
+
+impl StageTranslation {
+    fn select(shader: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<Self> {
+        if lean && !shader.container.is_empty() {
+            shader.unpromoted_static(quad).map(Self::Lean)
+        } else if lean {
+            // Generated quad-mask pixel shaders have no source container.
+            Some(Self::Base)
+        } else if quad {
+            Some(Self::Quad)
+        } else if fallback && shader.translated().is_some_and(|t| t.replaced) {
+            Some(Self::Unreplaced)
+        } else {
+            Some(Self::Base)
+        }
+    }
+
+    fn get(self, shader: &Shader) -> Option<&Translated> {
+        match self {
+            Self::Base => shader.translated(),
+            Self::Quad => shader.quad_translated(),
+            Self::Unreplaced => shader.unreplaced_translated(),
+            Self::Lean(translation) => Some(translation),
+        }
+    }
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            self.shader.unpromoted_translated(self.quad)
-        } else if self.quad {
-            self.shader.quad_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
-        } else {
-            self.shader.translated()
-        }
-        .expect("host pipelines are made from translated shaders")
+        self.translation.get(&self.shader).expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -866,6 +885,32 @@ impl BindTrace {
     }
 }
 
+/// Immutable metadata used to prepare a bind's shared heap and epochs
+/// before visiting the individual stages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BindingNeeds {
+    pub(crate) lists: bool,
+    pub(crate) promoted_srvs: bool,
+    pub(crate) promoted_views: bool,
+    pub(crate) promoted_cbvs: bool,
+}
+
+impl BindingNeeds {
+    fn from_stages(stages: &[Stage]) -> Self {
+        let mut needs = Self::default();
+        for s in stages {
+            needs.lists |= s.plan.lists;
+            needs.promoted_srvs |= !s.promoted_srvs.is_empty();
+            needs.promoted_views |= !s.promoted_table_srvs.is_empty()
+                || s.promoted_bundle.is_some()
+                || !s.promoted_table_uavs.is_empty()
+                || s.promoted_uav_bundle.is_some();
+            needs.promoted_cbvs |= !s.promoted_cbvs.is_empty();
+        }
+        needs
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
@@ -879,6 +924,7 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    pub(crate) binding_needs: BindingNeeds,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -908,13 +954,15 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
 }
 
+/// Cross-vendor eligibility adapted from upstream 12805481, PR #2571 (ripsnortntear, 2026-12-15).
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO. Shader hashes are
-/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings across GPU vendors (#2206, #2436, #2516). Select
+/// the unpromoted translation before building both the binding plan and the
+/// PSO. Shader hashes are stored as lowercase BLAKE3 prefixes by
+/// `shared_shader`.
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -939,11 +987,11 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, victory_shader::emit::host_nvidia());
+        let lean = sun_tile_lean_compute_guard(shaders);
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, false, lean)
@@ -1005,15 +1053,7 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
-            if lean {
-                s.unpromoted_translated(quad)
-            } else if quad {
-                s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
-                s.unreplaced_translated()
-            } else {
-                s.translated()
-            }
+            StageTranslation::select(s, quad, fallback, lean)?.get(s)
         }
         let can_fallback = !fallback
             && !lean
@@ -1097,10 +1137,10 @@ impl HostPipeline {
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback, lean)?;
+            let translation = StageTranslation::select(shader, quad, fallback, lean)?;
+            let translated = translation.get(shader)?;
             let t = &translated.host;
-            let stage_fallback =
-                fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
+            let stage_fallback = matches!(translation, StageTranslation::Unreplaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1119,9 +1159,7 @@ impl HostPipeline {
                 heap_structures: !stage_fallback
                     && !lean
                     && crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                fallback: stage_fallback,
-                lean,
+                translation,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -1588,6 +1626,8 @@ impl HostPipeline {
                 },
             )
         };
+        // Use the finished binding plans, including any lean, replacement, or quad variant.
+        let binding_needs = BindingNeeds::from_stages(&bound);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1632,6 +1672,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                binding_needs,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1699,6 +1740,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                binding_needs,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1847,6 +1889,7 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
+            binding_needs,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
@@ -2337,24 +2380,138 @@ mod tests {
         })
     }
 
+    fn unbound_stage(kind: &'static str) -> Stage {
+        Stage {
+            shader: guard_shader(kind, "0000000000000000"),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: None,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            promoted_uav_bundle: None,
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            translation: StageTranslation::Base,
+            plan: Arc::new(Plan {
+                lists: false,
+                memory: false,
+                structures: false,
+                biased: [0; 4],
+                structure_user: [None; victory_shader::emit::sites::RTAS_VIEWS as usize],
+                table_used: Vec::new(),
+                tables: Vec::new(),
+            }),
+        }
+    }
+
     #[test]
-    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+    fn lean_stage_reuses_the_precise_published_translation() {
+        let mock = |replaced| Translated {
+            host: super::super::shed_tests::host_shader(Vec::new()),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+            dxil: std::sync::Mutex::new(None),
+            plan: OnceLock::new(),
+        };
+        let mut stage = unbound_stage("pixel");
+        let shader = Arc::get_mut(&mut stage.shader).unwrap();
+        shader.hash = "6a21c17e1ea00001".to_owned();
+        shader.container.push(1);
+        assert!(shader.translated.set(Some(mock(true))).is_ok());
+        assert!(shader.unreplaced.set(Some(mock(false))).is_ok());
+        assert!(shader.quad.set(Some(mock(false))).is_ok());
+
+        let regular = shader.unpromoted_slot(false);
+        let quad = shader.unpromoted_slot(true);
+        assert!(!std::ptr::eq(regular, quad));
+        assert!(regular.set(Some(mock(false))).is_ok());
+        assert!(quad.set(Some(mock(false))).is_ok());
+
+        // Both real lean variants preserve the precise metadata pointer.
+        for masked in [false, true] {
+            stage.translation = StageTranslation::select(&stage.shader, masked, true, true).unwrap();
+            let expected = stage.shader.unpromoted_translated(masked).unwrap();
+            assert!(matches!(stage.translation, StageTranslation::Lean(t) if std::ptr::eq(t, expected)));
+            assert!(std::ptr::eq(stage.translated(), expected));
+        }
+        // Ordinary variants keep their previous priority and source.
+        let shader = &stage.shader;
+        for (masked, fallback, expected) in [
+            (false, false, shader.translated().unwrap()),
+            (false, true, shader.unreplaced_translated().unwrap()),
+            (true, true, shader.quad_translated().unwrap()),
+        ] {
+            let translation = StageTranslation::select(shader, masked, fallback, false).unwrap();
+            assert!(std::ptr::eq(translation.get(shader).unwrap(), expected));
+        }
+
+        // A generated pixel stage uses its own base translation in lean mode.
+        let mut synthetic = unbound_stage("pixel");
+        let shader = Arc::get_mut(&mut synthetic.shader).unwrap();
+        assert!(shader.translated.set(Some(mock(false))).is_ok());
+        let translation = StageTranslation::select(shader, true, true, true).unwrap();
+        assert!(matches!(translation, StageTranslation::Base));
+        assert!(std::ptr::eq(translation.get(shader).unwrap(), shader.translated().unwrap()));
+    }
+
+    #[test]
+    fn cached_pipeline_binding_needs_match_the_final_stages() {
+        let none = BindingNeeds::default();
+        assert_eq!(BindingNeeds::from_stages(&[]), none);
+
+        // Each way to bind a promoted view alone requires the shared heap.
+        for kind in 0..4 {
+            let mut s = unbound_stage("compute");
+            let bundle = || BundlePlan { param: 0, count: 2, entries: Vec::new() };
+            match kind {
+                0 => s.promoted_table_srvs.push((0, 0, 0, 0, 0)),
+                1 => s.promoted_bundle = Some(bundle()),
+                2 => s.promoted_table_uavs.push((0, 0, 0, 0, 0)),
+                3 => s.promoted_uav_bundle = Some(bundle()),
+                _ => unreachable!(),
+            }
+            assert_eq!(BindingNeeds::from_stages(&[s]), BindingNeeds { promoted_views: true, ..none });
+        }
+
+        let mut vs = unbound_stage("vertex");
+        vs.promoted_samplers.push((0, 0, 1, 0));
+        assert_eq!(BindingNeeds::from_stages(std::slice::from_ref(&vs)), none);
+        vs.promoted_cbvs.push((0, 0, 0));
+        assert_eq!(BindingNeeds::from_stages(std::slice::from_ref(&vs)), BindingNeeds { promoted_cbvs: true, ..none });
+
+        let mut ps = unbound_stage("pixel");
+        Arc::get_mut(&mut ps.plan).unwrap().lists = true;
+        ps.promoted_srvs.push((0, 0, 0, 0, 0));
+        assert_eq!(
+            BindingNeeds::from_stages(&[vs, ps]),
+            BindingNeeds { lists: true, promoted_srvs: true, promoted_views: false, promoted_cbvs: true }
+        );
+    }
+
+    #[test]
+    fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders));
         }
     }
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
-        for nvidia in [false, true] {
-            let other = [guard_shader("compute", "2f03a2df10503cee")];
-            assert!(!nvidia_lean_compute_guard(&other, nvidia));
-            for stage in ["vertex", "pixel", "mesh"] {
-                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
-                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
-                }
+        let other = [guard_shader("compute", "2f03a2df10503cee")];
+        assert!(!sun_tile_lean_compute_guard(&other));
+        for stage in ["vertex", "pixel", "mesh"] {
+            for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
     }

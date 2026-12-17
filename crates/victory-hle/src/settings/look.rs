@@ -21,7 +21,8 @@ use crate::modules::gameinput::mnk;
 use super::menu::{
     self, BACK, CONFIRM, ControlRow, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP,
 };
-use super::{PointerEvent, State};
+use super::{PointerEvent, State, console_choice};
+use crate::console::{self, Console};
 
 const RESET_CONTROLS_AGAIN: &str = "Press again to reset all controls to defaults.";
 
@@ -45,6 +46,8 @@ pub(super) struct Place {
     pub(super) see_idx: usize,
     /// Menu text scale index into [`TEXTS`].
     pub(super) text_idx: usize,
+    /// Saved console for a later launch. Never changes the running model.
+    next_console: Option<Console>,
 }
 
 /// Interactive element hit by the mouse pointer in reference `1920 x 1080` space.
@@ -64,6 +67,7 @@ pub(super) enum HitTarget {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
     Opt(usize),
+    ConsoleModel,
     Style,
     See,
     Text,
@@ -104,6 +108,7 @@ fn menu_style_path(s: &State) -> std::path::PathBuf {
 /// Loads persisted Vice Obsidian UI preferences (`menu_style.ini` beside `settings.ini`),
 /// leaving any explicit `VICTORY_PERF_OVERLAY` / `VICTORY_PANEL_*` environment overrides intact.
 pub(super) fn load_menu_style(s: &mut State) {
+    s.menu.look.next_console = console_choice::choice(&s.path);
     let path = menu_style_path(s);
     let Ok(raw) = std::fs::read(&path) else {
         return;
@@ -215,7 +220,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Output", &["display_mode", "resolution", "frame_rate", "sync_interval", "gamma", "hdr"]),
+            ("Output", &["display_mode", "resolution", "*console_model", "frame_rate", "sync_interval", "gamma", "hdr"]),
             ("Atmosphere & Effects", &["rain_fix", "vignette", "aim_vignette", "dark_edges", "depth_of_field", "heat_haze"]),
             ("Telemetry Overlay (F3 / F9)", &["*panel_size", "*panel_corner", "*panel_color", "*panel_opacity", "*panel_small_detail", "panel_scale"]),
             ("Menu", &["*see", "*text", "*style"]),
@@ -271,7 +276,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| {
         s.opts
             .iter()
-            .position(|o| o.def.key == key && !o.def.at_launch() && !o.def.ini_only())
+            .position(|o| o.def.key == key && !o.def.ini_only())
     };
     let mut placed = vec![false; s.opts.len()];
     let mut out: Vec<Tab> = LAYOUT
@@ -285,6 +290,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| match k {
+                            "*console_model" => Some(Item::ConsoleModel),
                             "*style" => Some(Item::Style),
                             "*see" => Some(Item::See),
                             "*text" => Some(Item::Text),
@@ -309,7 +315,7 @@ fn tabs(s: &State) -> Vec<Tab> {
 
     let mut extra_pic: Vec<Item> = Vec::new();
     for (i, o) in s.opts.iter().enumerate() {
-        if !placed[i] && o.def.page == Page::Picture && !o.def.at_launch() && !o.def.ini_only() {
+        if !placed[i] && o.def.page == Page::Picture && !o.def.ini_only() {
             placed[i] = true;
             extra_pic.push(Item::Opt(i));
         }
@@ -342,7 +348,7 @@ fn tabs(s: &State) -> Vec<Tab> {
 
     let mut buckets: [Vec<Item>; 4] = Default::default();
     for (i, o) in s.opts.iter().enumerate() {
-        if !placed[i] && !o.def.at_launch() && !o.def.ini_only() {
+        if !placed[i] && !o.def.ini_only() {
             buckets[untested_tab(o.def.key)].push(Item::Opt(i));
         }
     }
@@ -364,7 +370,7 @@ fn items_of(tab: &Tab) -> Vec<Item> {
 fn choice_count(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].def.choices.len() + 1,
-        Item::Style => 2,
+        Item::ConsoleModel | Item::Style => 2,
         Item::See => SEE_STEPS.len(),
         Item::Text => TEXTS.len(),
         Item::PanelSize => 3,
@@ -379,6 +385,9 @@ fn choice_count(s: &State, item: Item) -> usize {
 fn current_choice(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].wanted.map_or(0, |i| i + 1),
+        Item::ConsoleModel => usize::from(
+            s.menu.look.next_console.unwrap_or_else(console::current) == Console::SeriesS,
+        ),
         Item::Style => usize::from(s.menu.classic),
         Item::See => s.menu.look.see_idx % SEE_STEPS.len(),
         Item::Text => s.menu.look.text_idx % TEXTS.len(),
@@ -407,6 +416,7 @@ fn current_choice(s: &State, item: Item) -> usize {
 fn choice_text(s: &State, item: Item, idx: usize) -> String {
     match item {
         Item::Opt(o) => s.opts[o].text(idx.checked_sub(1)),
+        Item::ConsoleModel => (if idx == 0 { Console::SeriesX } else { Console::SeriesS }).name().to_owned(),
         Item::Style => if idx == 0 { "Vice Obsidian (Painted)" } else { "Classic Text" }.to_owned(),
         Item::See => format!("{}%", SEE_STEPS[idx % SEE_STEPS.len()]),
         Item::Text => TEXTS[idx % TEXTS.len()].0.to_owned(),
@@ -440,6 +450,23 @@ fn apply_choice(s: &mut State, item: Item, idx: usize) {
             }
             if !menu::hidden(s.opts[o].def, idx) {
                 menu::change(s, o, idx.checked_sub(1));
+            }
+        }
+        Item::ConsoleModel => {
+            if console_choice::command_line_override() {
+                s.menu.note = Some("Fixed by this launch's console argument.".to_owned());
+                return;
+            }
+            let next = if idx == 0 { Console::SeriesX } else { Console::SeriesS };
+            match console_choice::save(&s.path, next) {
+                Ok(()) => {
+                    s.menu.look.next_console = Some(next);
+                    s.menu.note = Some(format!("{} saved for next launch.", next.name()));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "settings: console model not saved");
+                    s.menu.note = Some("Could not save Console Model. Check file access and try again.".to_owned());
+                }
             }
         }
         Item::Style => {
@@ -495,6 +522,7 @@ fn visible_choices(s: &State, item: Item) -> Vec<usize> {
     let n = choice_count(s, item);
     match item {
         Item::Opt(o) => (0..n).filter(|&i| !menu::hidden(s.opts[o].def, i)).collect(),
+        Item::ConsoleModel if console_choice::command_line_override() => Vec::new(),
         _ => (0..n).collect(),
     }
 }
@@ -509,6 +537,7 @@ fn reset_item(s: &mut State, item: Item) {
                 s.menu.note = Some(format!("Reset {} to default.", s.opts[o].def.label));
             }
         }
+        Item::ConsoleModel => apply_choice(s, item, 0),
         Item::Style => {
             s.menu.classic = false;
             save_menu_style_key(s, "style", "new");
@@ -973,6 +1002,35 @@ fn item_meta(s: &State, item: Item) -> (String, String, String, Control, bool, b
                 }
             }
             (label, value, about, control, dim, pending, choices, notes)
+        }
+        Item::ConsoleModel => {
+            let running = console::current();
+            let fixed = console_choice::command_line_override();
+            let next = s.menu.look.next_console.unwrap_or(running);
+            let current = if fixed { running } else { next };
+            let choices = if fixed {
+                Vec::new()
+            } else {
+                [Console::SeriesX, Console::SeriesS]
+                    .into_iter()
+                    .map(|mode| (mode.name().to_owned(), mode == next))
+                    .collect()
+            };
+            let note = if fixed {
+                "Fixed by this launch's console argument.".to_owned()
+            } else {
+                format!("Takes effect at next launch. Running {}.", running.name())
+            };
+            (
+                "Console Model".to_owned(),
+                current.name().to_owned(),
+                "The console the game sees, including its memory budgets and defaults.".to_owned(),
+                Control::Choice,
+                fixed,
+                !fixed && next != running,
+                choices,
+                vec![note],
+            )
         }
         Item::Style => (
             "Menu Style".to_owned(),
@@ -2724,6 +2782,34 @@ mod tests {
             live: false,
             applied: false,
         }
+    }
+
+    #[test]
+    fn display_shows_console_and_resolution_saves_for_restart_only() {
+        let mut s = test_state();
+        let display = &tabs(&s)[0];
+        let output = display.sections.iter().find(|section| section.title == "Output").unwrap();
+        assert!(output.items.contains(&Item::ConsoleModel));
+        let index = s.opts.iter().position(|opt| opt.def.key == "resolution").unwrap();
+        let item = Item::Opt(index);
+        assert!(output.items.contains(&item));
+        let expected = s.opts[index].def.choices.iter().position(|choice| choice.text == "3440x1440").unwrap();
+        apply_choice(&mut s, item, expected + 1);
+        assert_eq!(s.opts[index].wanted, Some(expected));
+        assert_eq!(s.opts[index].running, None);
+        assert!(s.opts[index].queued.is_none());
+        assert!(s.file.text().contains("resolution = 3440x1440"));
+        let (label, _, _, _, _, pending, _, notes) = item_meta(&s, item);
+        assert_eq!(label, "Resolution");
+        assert!(pending);
+        assert!(notes.iter().any(|note| note.contains("next start")));
+
+        s.opts[index].env = Some(("1920x1080".to_owned(), victory_game::settings::size(1920, 1080)));
+        let (_, text, _, _, dim, _, _, _) = item_meta(&s, item);
+        assert_eq!(text, "1920x1080");
+        assert!(dim);
+        apply_choice(&mut s, item, 0);
+        assert_eq!(s.opts[index].wanted, Some(expected));
     }
 
     #[test]

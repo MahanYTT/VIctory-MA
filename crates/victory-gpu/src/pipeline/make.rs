@@ -2022,17 +2022,24 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
+    let queue_started = Instant::now();
     while phases_pending(&LISTING, &WAITING) {
         std::thread::sleep(Duration::from_millis(50));
     }
+    let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
-    super::shed_dxil();
+    let shed_started = Instant::now();
+    let dxil_sweep = super::shed_dxil();
+    let dxil_sweep_ms = shed_started.elapsed().as_millis() as u64;
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
         queued_at_its_start = waiting,
         ms = held_ms,
+        queue_wait_ms,
+        dxil_sweep,
+        dxil_sweep_ms,
         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),

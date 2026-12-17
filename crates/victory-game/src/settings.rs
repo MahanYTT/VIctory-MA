@@ -254,8 +254,7 @@ pub enum When {
     /// The change goes to the same set as one that takes
     /// effect at once.
     Reset,
-    /// At the next start, for the reason given. Only [`Setting::at_launch`]
-    /// options are excluded from the file and menu.
+    /// At the next start, for the reason given.
     Start(&'static str),
 }
 
@@ -278,8 +277,7 @@ pub struct Choice {
     pub value: f64,
 }
 
-/// One option: of the file and the menu, or given at the launch alone
-/// ([`Setting::at_launch`]).
+/// One option in the settings file and menu.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
     /// The file's key (ours, not the title's); the option's name in the log.
@@ -302,24 +300,7 @@ impl Setting {
     pub const fn ini_only(&self) -> bool {
         false
     }
-
-
-    /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `VICTORY_RESOLUTION` instead of writing into `settings.ini`.
-    pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
-    }
 }
-
-/// An option given at the launch alone has a variable to be given by.
-const _: () = {
-    let mut i = 0;
-    while i < SETTINGS.len() {
-        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
-        i += 1;
-    }
-};
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
@@ -387,6 +368,54 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
+/// Advanced settings renamed in the Obsidian rewrite. These pairs retain
+/// the same native field, units and choices; do not map changed settings
+/// like `draw_distance` (which does not mean the same thing as `draw_scale`).
+const LEGACY_KEYS: &[(&str, &str)] = &[
+    ("object_detail_distance", "lod_scale"),
+    ("texture_distance_all", "tex_lod_scale_global"),
+    ("texture_distance_high_mat", "tex_lod_scale_mat_high"),
+    ("texture_distance_medium_mat", "tex_lod_scale_mat_med"),
+    ("texture_distance_low_mat", "tex_lod_scale_mat_low"),
+    ("texture_distance_buildings", "tex_lod_scale_buildings"),
+    ("texture_distance_objects", "tex_lod_scale_objects"),
+    ("texture_distance_hd_models", "tex_lod_scale_hd"),
+    ("texture_distance_lone_hd", "tex_lod_scale_orphan_hd"),
+    ("texture_distance_distant", "tex_lod_scale_lod"),
+    ("texture_distance_far_1", "tex_lod_scale_slod1"),
+    ("texture_distance_far_2", "tex_lod_scale_slod2"),
+    ("texture_distance_far_3", "tex_lod_scale_slod3"),
+    ("texture_distance_far_4", "tex_lod_scale_slod4"),
+    ("texture_upgrades_a_frame", "max_tex_upgrades_per_frame"),
+    ("decoration_texture_shift", "decoration_resolution_shift"),
+    ("texture_level_bias", "manual_mip_bias"),
+    ("people_texture_limit", "ped_max_texture_quality"),
+    ("people_props_texture_limit", "ped_prop_max_texture_quality"),
+    ("vehicle_texture_limit", "vehicle_max_texture_quality"),
+    ("weapon_texture_limit", "weapon_max_texture_quality"),
+];
+
+/// The current spelling of a historically supported settings.ini key.
+pub fn canonical_key(key: &str) -> Option<&'static str> {
+    LEGACY_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
+}
+
+/// A named upscale preset shared by the launcher and the settings reader.
+/// Numeric overrides are handled separately by the target's parser.
+pub fn named_upscaler_mode(text: &str) -> Option<&'static Choice> {
+    let name = text.trim().to_ascii_lowercase();
+    let canonical = match name.as_str() {
+        "dlaa" => "native",
+        "ultraquality" | "ultra_quality" => "ultra quality",
+        "ultraperformance" | "ultra_performance" => "ultra performance",
+        other => other,
+    };
+    SETTINGS.iter()
+        .find(|s| s.target == Target::UpscalerScale)?
+        .choices.iter()
+        .find(|c| c.text == canonical)
+}
+
 /// Every option: those of the file and the menu in their order there, and
 /// the one given at the launch alone. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -398,7 +427,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size for the window and back buffers. Takes effect on the next launch.",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list ([`TITLE_SIZES`]; one not in it
@@ -473,7 +502,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "Native is 100% (DLAA with DLSS). Ultra Quality is 77%; Quality is 1280x720 at 1920x1080. Series S up to 2560x1440 (experimental).",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -718,7 +747,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The game's internal size without a replacement upscaler. When DLSS, FSR or XeSS is active, Upscaler mode controls it instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -911,7 +940,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1.5", -1.5), c("-1", -1.0), c("-0.75", -0.75), c("-0.5", -0.5), c("-0.25", -0.25), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
 #[cfg(test)]
@@ -967,12 +996,24 @@ mod tests {
     #[test]
     fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
-        assert!(def.at_launch());
+        assert!(matches!(def.when, When::Start(_)));
         assert_eq!(def.env, Some("VICTORY_RESOLUTION"));
         let (w, h) = output_choice(" 3440X1440 ").unwrap();
         assert_eq!((w, h), (3440, 1440));
         assert!(!title_lists(w, h));
         assert_eq!(ui_plane(w, h), (5160, 2160));
+    }
+
+    #[test]
+    fn legacy_advanced_keys_point_to_current_native_options() {
+        for (old, new) in LEGACY_KEYS {
+            assert_ne!(old, new);
+            assert!(!SETTINGS.iter().any(|s| s.key == *old));
+            assert_eq!(canonical_key(old), Some(*new));
+            let def = SETTINGS.iter().find(|s| s.key == *new).unwrap();
+            assert!(matches!(def.target, Target::Field { .. }));
+        }
+        assert_eq!(canonical_key("draw_distance"), None);
     }
 
     #[test]
@@ -1005,7 +1046,7 @@ mod tests {
         assert_eq!(def.choices, SWITCH);
         assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
         assert_eq!(def.target.layer_default(), Some("launcher"));
-        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(!def.target.in_block() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }
 
@@ -1015,7 +1056,7 @@ mod tests {
         assert_eq!(def.page, Page::Picture);
         assert_eq!(def.target, Target::PanelScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
-        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(!def.target.in_block() && !def.ini_only());
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("VICTORY_PANEL_SCALE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
@@ -1032,7 +1073,7 @@ mod tests {
         assert_eq!(warp.page, Page::Picture);
         assert_eq!(warp.target.layer_default(), Some("off"));
         assert_eq!(warp.when, When::Now);
-        assert!(!warp.target.in_block() && !warp.at_launch() && !warp.ini_only());
+        assert!(!warp.target.in_block() && !warp.ini_only());
         // F10 draws the value at column 34 and two 74-column rows of help.
         assert!(warp.label.len() < 32 && lines(warp.about, 74) <= 2, "{}", warp.about);
         assert!(warp.about.starts_with("Experimental"));
@@ -1045,7 +1086,7 @@ mod tests {
         assert_eq!(reach.target.layer_default(), Some("1.9"));
         assert_eq!(reach.when, When::Now);
         assert_eq!(reach.env, Some("VICTORY_FRAME_WARP_MAX_DEG"));
-        assert!(!reach.target.in_block() && !reach.at_launch() && !reach.ini_only());
+        assert!(!reach.target.in_block() && !reach.ini_only());
         assert!(reach.label.len() < 32 && lines(reach.about, 74) <= 2, "{}", reach.about);
         let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
         assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
@@ -1075,7 +1116,6 @@ mod tests {
             assert_eq!(s.choices, SWITCH, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
-            assert!(!s.at_launch(), "{key}");
             assert!(matches!(s.when, When::Start(_)), "{key}");
             assert_eq!(s.env, Some(format!("VICTORY_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");

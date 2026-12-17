@@ -1972,8 +1972,9 @@ impl WriterWaiters {
 }
 
 /// With the locks released: waits until every writer of `generation` has
-/// finished copying its bytes into upload memory.
-fn writers_done(generation: usize) {
+/// finished copying its bytes into upload memory. Returns the existing
+/// diagnostic duration after the initial spin, or zero when it wasn't timed.
+fn writers_done(generation: usize) -> u64 {
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
     let mut spins = 0u32;
     let busy = || {
@@ -2001,8 +2002,12 @@ fn writers_done(generation: usize) {
     }
     if let Some(since) = since {
         let elapsed = since.elapsed();
-        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
+        let us = elapsed.as_micros() as u64;
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, us);
         waited_long(elapsed);
+        us
+    } else {
+        0
     }
 }
 
@@ -3525,8 +3530,9 @@ fn take_queued_pieces<T>(
 }
 
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
-/// remain alive until that submission finishes on its own queue.
-pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+/// remain alive until that submission finishes on its own queue. The final
+/// callback argument is the existing post-spin writer wait for this drain, in microseconds.
+pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>], u64)) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -3688,7 +3694,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     drop(sc);
     drop(made);
-    writers_done(generation);
+    let writer_after_spin_us = writers_done(generation);
     if queued.is_empty() {
         SPARE.set(queued);
         return;
@@ -3715,7 +3721,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let copies = unsafe {
             std::slice::from_raw_parts(stack.as_ptr().cast::<CopyUp<&ID3D12Resource>>(), queued.len())
         };
-        send(copies);
+        send(copies, writer_after_spin_us);
     } else {
         let copies: Vec<_> = queued
             .iter()
@@ -3728,7 +3734,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 len: q.len,
             })
             .collect();
-        send(&copies);
+        send(&copies, writer_after_spin_us);
     }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

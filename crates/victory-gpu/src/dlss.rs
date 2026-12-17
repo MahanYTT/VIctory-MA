@@ -54,6 +54,9 @@ use crate::object::This;
 
 mod bias_mask;
 pub mod nr;
+mod phase_timing;
+
+use phase_timing::{Phase, Timing, finish, mark, measure};
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -316,8 +319,8 @@ pub(crate) fn current_scale() -> f32 {
     f32::from_bits(ASKED_SCALE.load(Relaxed))
 }
 
-pub(crate) fn current_preset_label() -> Option<String> {
-    Some(preset_name(preset()))
+pub(crate) fn evaluated_overlay_state() -> Option<EvaluatedOverlayState> {
+    EVALUATED_OVERLAY.snapshot()
 }
 
 fn selection() -> u64 {
@@ -344,6 +347,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    EVALUATED_OVERLAY.reset();
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
@@ -989,6 +993,7 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    phase_created: Option<std::time::Instant>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1010,8 +1015,75 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// One snapshot so the overlay never mixes two dispatches during a resize.
+/// One size snapshot for dispatch diagnostics.
 static SIZES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EvaluatedOverlayState {
+    pub(crate) scale: f32,
+    pub(crate) dlaa: bool,
+    ray_reconstruction: bool,
+}
+
+impl EvaluatedOverlayState {
+    /// The preset hint passed at feature creation, not a driver model query.
+    pub(crate) fn preset_hint(self) -> Option<String> {
+        if self.ray_reconstruction {
+            Some(format!("RR {}", preset_name(crate::rr::preset())))
+        } else {
+            Some(preset_name(NGX.get()?.preset))
+        }
+    }
+}
+
+static EVALUATED_OVERLAY: EvaluatedOverlayMeter = EvaluatedOverlayMeter(AtomicU64::new(0));
+
+/// One snapshot, so the HUD doesn't pair one render size with another path.
+/// Reset bumps its generation and discards any evaluation still in flight.
+struct EvaluatedOverlayMeter(AtomicU64);
+
+impl EvaluatedOverlayMeter {
+    const RR: u64 = 1 << 32;
+    const DLAA: u64 = 1 << 33;
+    const GENERATION: u64 = 1 << 34;
+
+    fn epoch(&self) -> u64 {
+        Self::generation(self.0.load(Relaxed))
+    }
+
+    fn generation(bits: u64) -> u64 {
+        bits & !(Self::GENERATION - 1)
+    }
+
+    fn reset(&self) {
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |old| {
+            Some(Self::generation(old).wrapping_add(Self::GENERATION))
+        });
+    }
+
+    fn publish(&self, epoch: u64, mode: Option<EvaluatedOverlayState>) {
+        let payload = mode.map_or(0, |mode| {
+            u64::from(mode.scale.to_bits())
+                | if mode.ray_reconstruction { Self::RR } else { 0 }
+                | if mode.dlaa { Self::DLAA } else { 0 }
+        });
+        let next = epoch | payload;
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |old| {
+            // The common case is a steady mode: no locked write to the snapshot.
+            (old != next && Self::generation(old) == epoch).then_some(next)
+        });
+    }
+
+    fn snapshot(&self) -> Option<EvaluatedOverlayState> {
+        let bits = self.0.load(Relaxed);
+        let scale = f32::from_bits(bits as u32);
+        (scale > 0.0).then_some(EvaluatedOverlayState {
+            scale,
+            ray_reconstruction: bits & Self::RR != 0,
+            dlaa: bits & Self::DLAA != 0,
+        })
+    }
+}
 
 fn pack_sizes(sizes: [u32; 4]) -> u64 {
     if sizes.iter().any(|&side| side == 0 || side > u16::MAX as u32) {
@@ -1143,6 +1215,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        phase_created: if upscaler == DLSS { phase_timing::context_created() } else { None },
         fsr,
         xess,
     };
@@ -1172,9 +1245,14 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    let began = phase_timing::destruction_started(ctx.phase_created);
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    if let Some(destroy_us) = phase_timing::slow_destruction(began) {
+        tracing::info!(destroy_us, "DLSS phase timing: context destroyed");
+    }
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }
@@ -1308,13 +1386,16 @@ fn make_feature(
     ctx: &Context,
     list: *mut c_void,
     request: FeatureRequest,
+    timing: Option<&Timing>,
 ) -> Option<Feature> {
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
     let _zone = victory_tracy::zone!("upscaler: make the feature");
+    let setup = mark(timing);
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
+        finish(timing, Phase::CreateSetup, setup);
         once_failed("allocating a parameter map", result);
         return None;
     }
@@ -1379,6 +1460,7 @@ fn make_feature(
         map.set_u32(hint, preset_val);
     }
     let mut handle = std::ptr::null_mut();
+    finish(timing, Phase::CreateSetup, setup);
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -1386,17 +1468,23 @@ fn make_feature(
             host.log_video_memory(when);
         }
     };
-    memory(if packed.is_some() {
-        "right before the DLSS Ray Reconstruction feature is made"
-    } else {
-        "right before the DLSS feature is made"
+    measure(timing, Phase::MemoryProbe, || {
+        memory(if packed.is_some() {
+            "right before the DLSS Ray Reconstruction feature is made"
+        } else {
+            "right before the DLSS feature is made"
+        });
     });
-    // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
-    memory(if packed.is_some() {
-        "right after the DLSS Ray Reconstruction feature is made"
-    } else {
-        "right after the DLSS feature is made"
+    let result = measure(timing, Phase::Create, || {
+        // SAFETY: an open host list, a map of the core's and its out pointer.
+        unsafe { (ngx.create)(list, feature_id, params, &mut handle) }
+    });
+    measure(timing, Phase::MemoryProbe, || {
+        memory(if packed.is_some() {
+            "right after the DLSS Ray Reconstruction feature is made"
+        } else {
+            "right after the DLSS feature is made"
+        });
     });
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1482,6 +1570,7 @@ fn ensure_feature(
     raw: *mut c_void,
     render: [u32; 2],
     request: FeatureRequest,
+    timing: Option<&Timing>,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
     if slot.feature.as_ref().is_some_and(|f| {
@@ -1500,14 +1589,14 @@ fn ensure_feature(
         return (None, false);
     }
     let feature = {
-        let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
+        let _held = measure(timing, Phase::NgxLock, lock);
+        make_feature(ngx, ctx, raw, request, timing).map(Arc::new)
     };
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
     // Dropping the last share calls NGX and takes its lock.
     drop(slot);
-    drop(old);
+    measure(timing, Phase::Release, || drop(old));
     (feature, true)
 }
 
@@ -1729,6 +1818,7 @@ fn reactive_input<T, F: Fn(u32, u32)>(
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = victory_tracy::zone!("upscaler: evaluate");
+    let overlay_epoch = EVALUATED_OVERLAY.epoch();
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -1743,6 +1833,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    let timing = Timing::start(ctx.phase_created);
+    let timing = timing.as_ref();
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -1865,7 +1957,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let mut evaluated_reset = None;
+    let mut evaluated = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
@@ -1921,9 +2013,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let guides = measure(timing, Phase::Guides, || crate::rr::gather(list, render, ctx.flags, color_res.as_ref()));
+        if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request, timing);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
@@ -1932,8 +2025,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let result = {
-                    let _held = lock();
+                    let _held = measure(timing, Phase::NgxLock, lock);
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                        let setup = mark(timing);
                         set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
@@ -1944,24 +2038,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                         map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                        // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                        finish(timing, Phase::EvaluateSetup, setup);
+                        measure(timing, Phase::Evaluate, || {
+                            // SAFETY: open host list, live RR feature, guide textures and parameter map.
+                            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                        })
                     })
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
-                if evaluated_reset.is_some() {
+                evaluated = result
+                    .map_err(crate::rr::eval_failed)
+                    .ok()
+                    .map(|reset| (reset, true));
+                if evaluated.is_some() {
                     if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
+                        measure(timing, Phase::Release, || release_idle(&ctx.feature));
                     } else if made && crate::enabled_by_default("VICTORY_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
                             && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
                         {
+                            let warm_started = mark(timing);
                             let standby = {
-                                let _held = lock();
-                                make_feature(ngx, ctx, raw, sr).map(Arc::new)
+                                let _held = measure(timing, Phase::NgxLock, lock);
+                                make_feature(ngx, ctx, raw, sr, timing).map(Arc::new)
                             };
                             // A speculative failure must not poison a real SR request.
                             slot.install_standby(&standby);
@@ -1970,6 +2071,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             if let Some(feature) = standby {
                                 list.hold(Box::new(feature));
                             }
+                            finish(timing, Phase::StandbySr, warm_started);
                         }
                     }
                     crate::rr::took(true);
@@ -1983,11 +2085,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
+        if evaluated.is_none() {
+            if !crate::rr::ready() && measure(timing, Phase::Release, || release_idle(&ctx.rr_feature)) {
                 crate::rr::release_guides();
             }
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
+            let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request, timing);
             let Some(feature) = feature else {
                 if made {
                     state.after_foreign(list);
@@ -1999,24 +2101,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let sr_reset = reset || crate::rr::switching(false);
             let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
             let result = {
-                let _held = lock();
+                let _held = measure(timing, Phase::NgxLock, lock);
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
+                    let setup = mark(timing);
                     set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
-                    // SAFETY: an open host list, a live feature and its map.
-                    unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                    finish(timing, Phase::EvaluateSetup, setup);
+                    measure(timing, Phase::Evaluate, || {
+                        // SAFETY: an open host list, a live feature and its map.
+                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                    })
                 })
             };
             state.after_foreign(list);
             list.hold(Box::new(feature));
-            evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
-            if evaluated_reset.is_some() {
+            evaluated = result
+                .map_err(|result| once_failed("evaluating", result))
+                .ok()
+                .map(|reset| (reset, false));
+            if evaluated.is_some() {
                 crate::rr::took(false);
             }
         }
 
         drop(restore_mask);
-        if let Some(reset) = evaluated_reset {
+        if let Some((reset, ray_reconstruction)) = evaluated {
+            let overlay = EvaluatedOverlayState {
+                scale: render[0] as f32 / upscale[0].max(1) as f32,
+                dlaa: request.quality == 5,
+                ray_reconstruction,
+            };
+            EVALUATED_OVERLAY.publish(overlay_epoch, Some(overlay));
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             if dispatch == 1 {
@@ -2024,6 +2139,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     input = format_args!("{}x{}", render[0], render[1]),
                     output = format_args!("{}x{}", upscale[0], upscale[1]),
                     perf_quality = request.quality,
+                    ray_reconstruction,
+                    preset_hint = ?overlay.preset_hint(),
                     "DLSS: first frame evaluated"
                 );
             }
@@ -2063,9 +2180,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
-    if evaluated_reset.is_some() {
+    if let Some(report) = timing.and_then(|t| t.report(dispatch == 1)) {
+        tracing::info!(
+            dispatch,
+            input = format_args!("{}x{}", render[0], render[1]),
+            output = format_args!("{}x{}", upscale[0], upscale[1]),
+            ran,
+            evaluated = evaluated.is_some(),
+            ray_reconstruction = evaluated.map(|(_, rr)| rr),
+            context_to_first_dispatch_us = report.context_to_dispatch_us,
+            dispatch_us = report.total_us,
+            guides_us = report.us(Phase::Guides),
+            ngx_lock_wait_us = report.us(Phase::NgxLock),
+            ngx_create_setup_us = report.us(Phase::CreateSetup),
+            ngx_create_us = report.us(Phase::Create),
+            memory_probe_us = report.us(Phase::MemoryProbe),
+            ngx_evaluate_setup_us = report.us(Phase::EvaluateSetup),
+            ngx_evaluate_us = report.us(Phase::Evaluate),
+            // Inclusive of standby's lock wait, creation, and list bookkeeping.
+            standby_sr_total_us = report.us(Phase::StandbySr),
+            feature_release_us = report.us(Phase::Release),
+            "DLSS phase timing: dispatch"
+        );
+    }
+    if evaluated.is_some() {
         FFX_OK
     } else {
+        EVALUATED_OVERLAY.publish(overlay_epoch, None);
         crate::dlssfg::missed_upscale(ran.then_some(title_list));
         FFX_ERROR
     }
@@ -2121,6 +2262,41 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn evaluated_overlay_follows_fallback_and_invalidates_after_reset() {
+        use super::{AtomicU64, EvaluatedOverlayMeter, EvaluatedOverlayState};
+        let meter = EvaluatedOverlayMeter(AtomicU64::new(0));
+        let epoch = meter.epoch();
+        let rr = EvaluatedOverlayState {
+            scale: 1968.0 / 2560.0,
+            dlaa: false,
+            ray_reconstruction: true,
+        };
+        let sr = EvaluatedOverlayState {
+            ray_reconstruction: false,
+            ..rr
+        };
+        assert_eq!(meter.snapshot(), None);
+        meter.publish(epoch, Some(rr));
+        assert_eq!(meter.snapshot(), Some(rr));
+        meter.publish(epoch, Some(sr));
+        assert_eq!(meter.snapshot(), Some(sr));
+        meter.publish(epoch, None);
+        assert_eq!(meter.snapshot(), None);
+        meter.publish(epoch, Some(rr));
+        meter.reset();
+        meter.publish(epoch, Some(rr));
+        assert_eq!(meter.snapshot(), None);
+        let native = EvaluatedOverlayState {
+            scale: 1.0,
+            dlaa: true,
+            ..sr
+        };
+        meter.publish(meter.epoch(), Some(native));
+        meter.publish(epoch, None);
+        assert_eq!(meter.snapshot(), Some(native));
+    }
 
     #[test]
     fn unavailable_reports_only_the_selected_runtime_error() {
@@ -2292,6 +2468,7 @@ mod tests {
     fn scaled_reflection_buffers_have_no_partial_tiles() {
         assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
         assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
+        assert_eq!(scaled_size(2560, 1440, 0.77, DLSS), (1968, 1104));
         assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2064, 864));
         for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
             for scale in [0.77, QUALITY, 0.58, 0.5, 1.0 / 3.0] {

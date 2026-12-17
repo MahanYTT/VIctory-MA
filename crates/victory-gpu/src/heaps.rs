@@ -233,6 +233,26 @@ impl<H> Heap<H> {
     }
 }
 
+/// Choose the fullest heap with a contiguous fit, in pool order on ties.
+fn fullest_fit<H>(
+    heaps: &[Option<Heap<H>>],
+    mut first_fit: impl FnMut(&Heap<H>) -> Option<(u64, u64)>,
+) -> Option<(usize, u64, u64)> {
+    let mut best: Option<(u64, usize, u64, u64)> = None;
+    for (i, heap) in heaps.iter().enumerate() {
+        let Some(heap) = heap else { continue };
+        // Once a contiguous fit is known, this heap cannot win if it has
+        // at least as much free space, even before inspecting its free map.
+        if best.is_some_and(|(free, ..)| heap.free_bytes >= free) {
+            continue;
+        }
+        if let Some((at, span)) = first_fit(heap) {
+            best = Some((heap.free_bytes, i, at, span));
+        }
+    }
+    best.map(|(_, i, at, span)| (i, at, span))
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
@@ -511,17 +531,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pool = pool(kind);
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.first_fit(len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let fullest = fullest_fit(&pool.heaps, |heap| heap.first_fit(len));
+        if let Some((i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.cut(at, n, len);
@@ -741,6 +752,108 @@ pub(crate) fn trim_idle_card_spare() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn heap_with_free(spans: &[(u64, u64)]) -> Heap<()> {
+        Heap {
+            heap: (),
+            size: 64 * STEP,
+            free: spans.iter().copied().collect(),
+            free_bytes: spans.iter().map(|&(_, span)| span).sum(),
+            empty_since: None,
+        }
+    }
+
+    fn reference_fit<H>(
+        heaps: &[Option<Heap<H>>],
+        mut first_fit: impl FnMut(&Heap<H>) -> Option<(u64, u64)>,
+    ) -> Option<(usize, u64, u64)> {
+        heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, heap)| {
+                let heap = heap.as_ref()?;
+                let (at, span) = first_fit(heap)?;
+                Some((heap.free_bytes, i, at, span))
+            })
+            .min_by_key(|&(free, ..)| free)
+            .map(|(_, i, at, span)| (i, at, span))
+    }
+
+    #[test]
+    fn fullest_fit_preserves_fragmented_ties_and_first_offset() {
+        let heaps = [
+            None,
+            Some(heap_with_free(&[(0, 2 * STEP), (4 * STEP, 2 * STEP)])),
+            Some(heap_with_free(&[(8 * STEP, 5 * STEP)])),
+            Some(heap_with_free(&[(2 * STEP, 2 * STEP), (6 * STEP, 3 * STEP)])),
+            Some(heap_with_free(&[(9 * STEP, 4 * STEP)])),
+            Some(heap_with_free(&[(12 * STEP, 4 * STEP)])),
+        ];
+        for (len, expected) in [
+            (2 * STEP, Some((1, 0, 2 * STEP))),
+            (3 * STEP, Some((4, 9 * STEP, 4 * STEP))),
+            (5 * STEP, Some((2, 8 * STEP, 5 * STEP))),
+            (6 * STEP, None),
+        ] {
+            assert_eq!(reference_fit(&heaps, |heap| heap.first_fit(len)), expected);
+            assert_eq!(fullest_fit(&heaps, |heap| heap.first_fit(len)), expected);
+        }
+    }
+
+    #[test]
+    fn fullest_fit_skips_twenty_two_free_map_scans_in_a_fragmented_pool() {
+        let mut heaps = vec![
+            Some(heap_with_free(&[(0, 2 * STEP), (4 * STEP, 2 * STEP)])),
+            Some(heap_with_free(&[(STEP, STEP), (4 * STEP, 3 * STEP)])),
+        ];
+        for i in 2..24 {
+            let heap = if i % 2 == 0 {
+                heap_with_free(&[(8 * STEP, 4 * STEP)])
+            } else {
+                heap_with_free(&[(0, 2 * STEP), (4 * STEP, 2 * STEP), (8 * STEP, 2 * STEP)])
+            };
+            heaps.push(Some(heap));
+        }
+        let len = 3 * STEP;
+        let mut original_scans = 0;
+        let original = reference_fit(&heaps, |heap| {
+            assert!(heap.free_bytes >= len);
+            original_scans += 1;
+            heap.first_fit(len)
+        });
+        let mut pruned_scans = 0;
+        let selected = fullest_fit(&heaps, |heap| {
+            assert!(heap.free_bytes >= len);
+            pruned_scans += 1;
+            heap.first_fit(len)
+        });
+        assert_eq!(original, Some((1, 4 * STEP, 3 * STEP)));
+        assert_eq!(selected, original);
+        assert_eq!((original_scans, pruned_scans), (24, 2));
+    }
+
+    #[test]
+    fn fullest_fit_matches_original_through_allocations_and_returns() {
+        let mut rng = 43_u64;
+        let mut heaps: Vec<_> = (0..8)
+            .map(|i| (i != 3).then(|| heap_with_free(&[(0, 64 * STEP)])))
+            .collect();
+        let mut live = Vec::new();
+        for _ in 0..4_096 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let len = (1 + (rng >> 33) % 21) * STEP;
+            let selected = fullest_fit(&heaps, |heap| heap.first_fit(len));
+            assert_eq!(selected, reference_fit(&heaps, |heap| heap.first_fit(len)));
+            if let Some((i, at, span)) = selected.filter(|_| live.is_empty() || rng & 7 >= 3) {
+                heaps[i].as_mut().unwrap().cut(at, span, len);
+                live.push((i, at, len));
+            } else if !live.is_empty() {
+                let live_index = (rng >> 32) as usize % live.len();
+                let (i, at, len) = live.swap_remove(live_index);
+                heaps[i].as_mut().unwrap().give_back(at, len);
+            }
+        }
+    }
 
     #[test]
     fn kinds_lock_independently_and_pieces_coalesce_on_return() {

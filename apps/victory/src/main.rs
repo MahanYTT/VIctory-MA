@@ -206,9 +206,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// Override the saved console model (defaults to Series X if not saved).
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Target in MB for lowering texture and geometry category budgets,
         /// relative to the console's streaming pool. The native total pool
         /// stays available for required loads. The title drops levels to fit
@@ -262,7 +262,7 @@ enum Command {
     Play {
         /// Optional path to `game_scarlett_master.exe` or the game directory.
         exe: Option<PathBuf>,
-        /// The console model the title sees (device type, memory).
+        /// Override the saved console model (defaults to Series X if not saved).
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// Shorthand for `--console series-s`.
@@ -333,10 +333,14 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
+}
+
+fn play_console(console: Option<Console>, series_s: bool) -> Option<Console> {
+    console.or_else(|| series_s.then_some(Console::SeriesS))
 }
 
 fn main() -> Result<()> {
@@ -498,11 +502,7 @@ fn main() -> Result<()> {
                 native_mouse,
                 no_auto_fetch,
             });
-            let resolved_console = console.unwrap_or(if series_s {
-                Console::SeriesS
-            } else {
-                Console::SeriesX
-            });
+            let resolved_console = play_console(console, series_s);
             let exe = sdks::find_game_exe(exe)?;
             sdks::ensure_for_play(&exe);
             mods::start_ultrawide(exe.parent());
@@ -569,6 +569,17 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn console_cli_preserves_saved_choice_unless_explicit() {
+        let run = Cli::try_parse_from(["victory", "run", "fixture.exe"]).unwrap();
+        assert!(matches!(run.command, Some(Command::Run { console: None, .. })));
+        let run = Cli::try_parse_from(["victory", "run", "fixture.exe", "--console", "series-s"]).unwrap();
+        assert!(matches!(run.command, Some(Command::Run { console: Some(Console::SeriesS), .. })));
+        assert_eq!(play_console(None, false), None);
+        assert_eq!(play_console(None, true), Some(Console::SeriesS));
+        assert_eq!(play_console(Some(Console::SeriesX), true), Some(Console::SeriesX));
+    }
 
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {

@@ -24,7 +24,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::{HostPipeline, RectMode};
+use crate::pipeline::host::{BindingNeeds, HostPipeline, RectMode};
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
@@ -3729,52 +3729,72 @@ enum Arg {
     Constants,
 }
 
-const HAD_INLINE_WORDS: usize = 32;
+/// One bind point's arguments. Pipeline construction rejects >64 DWORDs;
+/// each parameter consumes at least one. Keep the table/view values together
+/// and reset a single cache line of kinds, rather than touching a constants
+/// block (previously a 168-byte stride) per parameter on every signature.
+/// Only constants need variable-size storage, kept through resets by slot.
+const ROOT_SLOTS: usize = victory_shader::emit::ROOT_SIGNATURE_DWORDS as usize;
 
-/// One root parameter's argument as the host list has it.
-struct Had {
-    /// 0 while not known, else the [`Arg`].
-    kind: u8,
-    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
-    inline_len: u8,
-    /// A view's address or a table's handle.
-    value: u64,
-    /// Inline block of constants (covers all normal `<= 32` dword root constant
-    /// parameters without a heap pointer chase).
-    inline: [u32; HAD_INLINE_WORDS],
-    /// Overflow storage for unusually large root constant blocks (`> 32` dwords).
-    overflow: Vec<u32>,
+#[repr(C, align(64))]
+struct RootBank {
+    kinds: [u8; ROOT_SLOTS],
+    values: [u64; ROOT_SLOTS],
+    words: Vec<Vec<u32>>,
 }
 
-impl Default for Had {
+impl Default for RootBank {
     fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+        Self { kinds: [0; ROOT_SLOTS], values: [0; ROOT_SLOTS], words: Vec::new() }
     }
 }
 
-impl Had {
+impl RootBank {
     #[inline]
-    fn words(&self) -> &[u32] {
-        let n = usize::from(self.inline_len);
-        if n <= HAD_INLINE_WORDS { &self.inline[..n] } else { &self.overflow }
-    }
-
-    #[inline]
-    fn words_mut(&mut self) -> &mut [u32] {
-        let n = usize::from(self.inline_len);
-        if n <= HAD_INLINE_WORDS { &mut self.inline[..n] } else { &mut self.overflow }
-    }
-
-    #[inline]
-    fn set_words(&mut self, values: &[u32]) {
-        if values.len() <= HAD_INLINE_WORDS {
-            self.inline[..values.len()].copy_from_slice(values);
-            self.inline_len = values.len() as u8;
-        } else {
-            self.inline_len = u8::MAX;
-            self.overflow.clear();
-            self.overflow.extend_from_slice(values);
+    fn changed(&mut self, param: u32, kind: Arg, value: u64) -> bool {
+        let i = param as usize;
+        if i >= ROOT_SLOTS {
+            return true;
         }
+        if (self.kinds[i], self.values[i]) == (kind as u8, value) {
+            return false;
+        }
+        self.kinds[i] = kind as u8;
+        self.values[i] = value;
+        true
+    }
+
+    /// The span to send, retaining all words in host order. Unknown slots
+    /// take the whole block, including after a scalar overwrite (forget).
+    #[inline]
+    fn update(&mut self, param: u32, words: &[u32]) -> Option<std::ops::Range<usize>> {
+        let i = param as usize;
+        if i >= ROOT_SLOTS {
+            return Some(0..words.len());
+        }
+        if i >= self.words.len() {
+            self.words.resize_with(i + 1, Vec::new);
+        }
+        let prev = &mut self.words[i];
+        if self.kinds[i] == Arg::Constants as u8 && prev.len() == words.len() {
+            let mut lo = 0;
+            while lo < words.len() && prev[lo] == words[lo] {
+                lo += 1;
+            }
+            if lo == words.len() {
+                return None;
+            }
+            let mut hi = words.len();
+            while hi > lo && prev[hi - 1] == words[hi - 1] {
+                hi -= 1;
+            }
+            prev[lo..hi].copy_from_slice(&words[lo..hi]);
+            return Some(lo..hi);
+        }
+        self.kinds[i] = Arg::Constants as u8;
+        prev.clear();
+        prev.extend_from_slice(words);
+        Some(0..words.len())
     }
 }
 
@@ -3795,29 +3815,29 @@ impl Had {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
-    had: [Vec<Had>; 2],
+    // Allocated on the first argument per bind point; these lists are
+    // pooled; avoid enlarging their frequently moved State by 1 KiB.
+    banks: [Option<Box<RootBank>>; 2],
 }
 
 impl Sent {
-    /// A root signature was set at the bind point: none of its arguments is
-    /// known.
+    #[inline]
+    fn bank(&mut self, compute: bool) -> &mut RootBank {
+        self.banks[usize::from(compute)].get_or_insert_with(Box::default)
+    }
+
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        if let Some(bank) = &mut self.banks[usize::from(compute)] {
+            bank.kinds.fill(0);
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
-            h.kind = 0;
+        if let Some(bank) = &mut self.banks[usize::from(compute)]
+            && let Some(k) = bank.kinds.get_mut(param as usize)
+        {
+            *k = 0;
         }
-    }
-
-    #[inline]
-    fn at(&mut self, compute: bool, param: u32) -> &mut Had {
-        let had = &mut self.had[usize::from(compute)];
-        if had.len() <= param as usize {
-            had.resize_with(param as usize + 1, Had::default);
-        }
-        &mut had[param as usize]
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -3831,12 +3851,10 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        if !self.bank(compute).changed(param, kind, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -3864,47 +3882,131 @@ impl Sent {
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 {
-            let prev = had.words();
-            if prev.len() == values.len() {
-                let mut lo = 0usize;
-                while lo < values.len() && prev[lo] == values[lo] {
-                    lo += 1;
-                }
-                if lo == values.len() {
-                    add(N::RootConstantsSame, 1);
-                    return;
-                }
-                let mut hi = values.len() - 1;
-                while hi > lo && prev[hi] == values[hi] {
-                    hi -= 1;
-                }
-                let span = (hi - lo + 1) as u32;
-                had.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
-                add(N::RootConstants, 1);
-                let l = &list.list;
-                // SAFETY: the caller's; `lo..=hi` lies within `values`.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    }
-                }
-                return;
-            }
-        }
-        had.kind = Arg::Constants as u8;
-        had.set_words(values);
+        let Some(span) = self.bank(compute).update(param, values) else {
+            add(N::RootConstantsSame, 1);
+            return;
+        };
         add(N::RootConstants, 1);
+        let offset = span.start as u32;
+        let values = &values[span];
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), offset);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), offset);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_argument_cache {
+    use super::{Arg, ROOT_SLOTS, Sent};
+
+    #[test]
+    fn signatures_reset_only_the_selected_bank_and_forget_only_one_slot() {
+        let mut sent = Sent::default();
+        sent.begin(false);
+        sent.forget(true, 0);
+        assert!(sent.banks.iter().all(Option::is_none));
+        for compute in [false, true] {
+            for i in 0..ROOT_SLOTS as u32 {
+                assert!(sent.bank(compute).changed(i, Arg::Table, 0));
+                assert!(!sent.bank(compute).changed(i, Arg::Table, 0));
+            }
+        }
+        let last = ROOT_SLOTS as u32 - 1;
+        sent.begin(false);
+        sent.forget(true, last);
+        for i in 0..=last {
+            assert!(sent.bank(false).changed(i, Arg::Table, 0));
+            assert_eq!(sent.bank(true).changed(i, Arg::Table, 0), i == last);
+        }
+        for kind in [Arg::Srv, Arg::Cbv, Arg::Uav, Arg::Table] {
+            assert!(sent.bank(true).changed(last, kind, 0));
+            assert!(!sent.bank(true).changed(last, kind, 0));
+            assert!(sent.bank(true).changed(last, kind, 1 << 60));
+            assert!(sent.bank(true).changed(last, kind, 0));
+        }
+    }
+
+    #[test]
+    fn constants_send_the_exact_span_and_rebind_after_scalar_or_kind_changes() {
+        let mut sent = Sent::default();
+        for n in [0, 1, 32, 33, 64, 65, 129, 2, 0] {
+            let mut words = vec![0u32; n];
+            assert_eq!(sent.bank(true).update(0, &words), Some(0..n));
+            assert_eq!(sent.bank(true).update(0, &words), None);
+            if n > 0 {
+                let (lo, hi) = (n / 4, n - 1 - n / 4);
+                words[lo] = u32::MAX;
+                words[hi] = 123;
+                assert_eq!(sent.bank(true).update(0, &words), Some(lo..hi + 1));
+                assert_eq!(sent.bank(true).update(0, &words), None);
+            }
+            sent.forget(true, 0);
+            assert_eq!(sent.bank(true).update(0, &words), Some(0..n));
+            assert!(sent.bank(true).changed(0, Arg::Srv, 0));
+            assert_eq!(sent.bank(true).update(0, &words), Some(0..n));
+            sent.begin(true);
+            assert_eq!(sent.bank(true).update(0, &words), Some(0..n));
+        }
+    }
+
+    #[test]
+    fn seeded_writes_match_independent_full_state_and_minimal_span() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Value {
+            Address(Arg, u64),
+            Words(Vec<u32>),
+        }
+        let mut reference = vec![vec![None; ROOT_SLOTS]; 2];
+        let mut sent = Sent::default();
+        let mut seed = 0x5bad_f00d_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..60_000 {
+            let compute = next() & 1 == 1;
+            let index = (next() as usize) % ROOT_SLOTS;
+            let param = index as u32;
+            let slots = &mut reference[usize::from(compute)];
+            match next() % 100 {
+                0 => {
+                    slots.fill(None);
+                    sent.begin(compute);
+                }
+                1..=4 => {
+                    slots[index] = None;
+                    sent.forget(compute, param);
+                }
+                5..=30 => {
+                    let len = (next() as usize) % 66;
+                    let data = (0..len).map(|_| next() % 3).collect::<Vec<_>>();
+                    let expected = match &slots[index] {
+                        Some(Value::Words(prev)) if prev.len() == data.len() => {
+                            let mut changed = (0..len).filter(|&i| prev[i] != data[i]);
+                            changed.next().map(|lo| lo..changed.next_back().unwrap_or(lo) + 1)
+                        }
+                        _ => Some(0..len),
+                    };
+                    assert_eq!(sent.bank(compute).update(param, &data), expected);
+                    assert_eq!(sent.bank(compute).update(param, &data), None);
+                    slots[index] = Some(Value::Words(data));
+                }
+                _ => {
+                    let kind = [Arg::Srv, Arg::Table, Arg::Cbv, Arg::Uav][next() as usize % 4];
+                    let address = u64::from(next() % 4) << 48;
+                    let value = Some(Value::Address(kind, address));
+                    assert_eq!(sent.bank(compute).changed(param, kind, address), slots[index] != value);
+                    assert!(!sent.bank(compute).changed(param, kind, address));
+                    slots[index] = value;
+                }
             }
         }
     }
@@ -5351,19 +5453,13 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        // The finalized stages never change; read their bind requirements without walking them.
+        let BindingNeeds {
+            lists: any_lists,
+            promoted_srvs: any_promoted_srvs,
+            promoted_views: any_promoted_views,
+            promoted_cbvs: any_promoted_cbvs,
+        } = p.binding_needs;
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,

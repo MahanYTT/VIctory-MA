@@ -1193,12 +1193,41 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
-/// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
+/// Adds `[from, to)` to `landed` (the buffer's disjoint, non-touching ranges,
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
+    // When the read starts in or beyond the last range, nothing earlier
+    // can touch it. Extend that entry in place or insert a separate one.
+    if let Some(mut last) = landed.last_entry()
+        && *last.key() <= from
+    {
+        let start = *last.key();
+        let old_end = *last.get();
+        if old_end < from {
+            landed.insert(from, to);
+            return (to - from, false);
+        }
+        if to > old_end {
+            last.insert(to);
+        }
+        return (to.saturating_sub(old_end), start < to && old_end > from);
+    }
+
+    // The usual out-of-order read touches only a few ranges. Gather the
+    // starts and ends before removing them, with an inline buffer for those.
+    let mut touching = landed
+        .range(..=to)
+        .rev()
+        .take_while(|&(_, &end)| end >= from)
+        .map(|(&start, &end)| (start, end));
+    let Some(first) = touching.next() else {
+        landed.insert(from, to);
+        return (to - from, false);
+    };
+    let mut joined = smallvec::SmallVec::<[(usize, usize); 4]>::new();
+    joined.push(first);
+    joined.extend(touching);
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
         landed.remove(&s);
@@ -1209,6 +1238,64 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+#[test]
+fn landed_ranges_merge_bridges_and_repeated_reads() {
+    let mut landed = BTreeMap::new();
+    for ((start, end), expected) in [
+        ((8, 12), (4, false)),
+        ((20, 24), (4, false)),
+        ((0, 4), (4, false)),
+        ((4, 8), (4, false)),
+        ((2, 6), (0, true)),
+        ((11, 21), (8, true)),
+        ((22, 24), (0, true)),
+        ((24, 28), (4, false)),
+        ((29, 30), (1, false)),
+    ] {
+        assert_eq!(cover(&mut landed, start, end), expected);
+    }
+    assert_eq!(landed, BTreeMap::from([(0, 28), (29, 30)]));
+
+    // Out-of-order bridges longer than the inline merge buffer still
+    // remove every touched range and preserve the coverage counts.
+    let mut scattered = BTreeMap::new();
+    for start in (0..24).step_by(4) {
+        assert_eq!(cover(&mut scattered, start, start + 2), (2, false));
+    }
+    assert_eq!(cover(&mut scattered, 1, 21), (10, true));
+    assert_eq!(scattered, BTreeMap::from([(0, 22)]));
+}
+
+#[test]
+fn landed_ranges_match_byte_coverage_after_out_of_order_reads() {
+    const BYTES: usize = 96;
+    let mut rng = 7u64;
+    for _ in 0..32 {
+        let mut landed = BTreeMap::new();
+        let mut written = [false; BYTES];
+        for _ in 0..64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let start = (rng >> 32) as usize % (BYTES - 8);
+            let end = start + 1 + (rng >> 48) as usize % 8;
+            let newly = written[start..end].iter().filter(|&&byte| !byte).count();
+            assert_eq!(
+                cover(&mut landed, start, end),
+                (newly, newly != end - start)
+            );
+            written[start..end].fill(true);
+
+            let mut observed = [false; BYTES];
+            let mut previous_end = None;
+            for (&from, &to) in &landed {
+                assert!(from < to && previous_end.is_none_or(|end| end < from));
+                observed[from..to].fill(true);
+                previous_end = Some(to);
+            }
+            assert_eq!(observed, written);
+        }
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`victory_hle`
@@ -2252,6 +2339,11 @@ fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -
         .count()
 }
 
+// Mip iteration and zero-budget compaction adapted from upstream 19c68e65 (2026-12-15).
+fn retained_levels(first: u32, end: u32, new: (u32, u32)) -> std::iter::Peekable<impl Iterator<Item = u32>> {
+    (first..end).filter(move |level| !(new.0..new.1).contains(level)).peekable()
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -2305,15 +2397,15 @@ fn complete(
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut copy = None;
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut kept = retained_levels(c.first, layout.desc.mips, c.new);
+    if kept.peek().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
@@ -2338,6 +2430,7 @@ fn complete(
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -2861,7 +2954,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let pressure = Pressure {
         level: crate::cardmem::pressure_level(),
         over_target: card_over,
-        at_budget: figures.is_some_and(|(f, _)| f.used >= f.budget),
+        at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
     Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
 }
@@ -2870,7 +2963,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
 /// target relaxes the allocator's fragmentation requirement.
 fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((f, threshold)) if always || f.used > threshold => Some(f.used > f.target()),
+        Some((f, threshold)) if f.budget != 0 && (always || f.used > threshold) => Some(f.used > f.target()),
         _ if always => Some(false),
         _ => None,
     }
@@ -4177,6 +4270,18 @@ mod volume_tests;
 mod row_tests {
     use super::*;
 
+    #[test]
+    fn retained_levels_preserve_the_first_copy_and_missing_source_diagnostic() {
+        assert_eq!(retained_levels(2, 2, (2, 2)).peek(), None);
+        assert_eq!(retained_levels(2, 7, (2, 7)).peek(), None);
+        let mut partial = retained_levels(1, 7, (1, 3));
+        assert_eq!(partial.peek(), Some(&3));
+        assert!(partial.eq(3..7));
+        let mut missing = retained_levels(2, 5, (2, 2));
+        assert_eq!(missing.peek(), Some(&2));
+        assert_eq!(missing.collect::<Vec<_>>(), [2, 3, 4]);
+    }
+
     fn piece(sub: u32) -> (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
         (sub, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default())
     }
@@ -4331,6 +4436,9 @@ mod kept_limit_tests {
         assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
+        let invalid = Figures { budget: 0, system: 0, used: 4 << 30 };
+        assert_eq!(compaction_pressure(Some((invalid, 0)), false), None);
+        assert_eq!(compaction_pressure(Some((invalid, 0)), true), Some(false));
         let f = Figures { budget: 16 << 30, system: 16 << 30, used: 8 << 30 };
         let threshold = compaction_threshold_for(f, false);
         assert_eq!(compaction_pressure(Some((f, threshold)), false), None);

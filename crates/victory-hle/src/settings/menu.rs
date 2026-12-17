@@ -192,7 +192,7 @@ pub(super) fn reset_controls_now(s: &mut State) {
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.ini_only())
         .collect()
 }
 

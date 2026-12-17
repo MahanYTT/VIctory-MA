@@ -729,6 +729,153 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+const COPY_SEARCH_AT: usize = 128;
+const MAX_COPY_INDEX: usize = MOST_GROUPS as usize * MOST_RECORDS as usize;
+const KEEP_COPY_INDEX: usize = MOST_RECORDS as usize;
+
+/// Index only large calls. The vector remains the sole owner, preserving its
+/// first-seen order and the actual Arc lifetimes; this map holds no references.
+#[derive(Default)]
+struct CopyLookup {
+    at: std::collections::HashMap<usize, usize>,
+    disabled: bool,
+}
+
+impl CopyLookup {
+    fn clear(&mut self) {
+        self.disabled = false;
+        if self.at.capacity() > KEEP_COPY_INDEX {
+            self.at = Default::default();
+        } else {
+            self.at.clear();
+        }
+    }
+
+    fn disable(&mut self) {
+        self.at = Default::default();
+        self.disabled = true;
+    }
+
+    fn find_or_hold<T>(
+        &mut self,
+        copies: &mut Vec<std::sync::Arc<T>>,
+        copy: std::sync::Arc<T>,
+    ) -> usize {
+        use std::{collections::hash_map::Entry, sync::Arc};
+        if !self.disabled && copies.len() >= COPY_SEARCH_AT {
+            if self.at.is_empty() {
+                if let Some(needed) = copies.len().checked_add(1).filter(|&n| n <= MAX_COPY_INDEX)
+                    && self.at.try_reserve(needed).is_ok()
+                {
+                    for (i, c) in copies.iter().enumerate() {
+                        self.at.entry(Arc::as_ptr(c) as usize).or_insert(i);
+                    }
+                } else {
+                    self.disable();
+                }
+            }
+            if !self.disabled {
+                let key = Arc::as_ptr(&copy) as usize;
+                if self.at.len() == self.at.capacity() || self.at.len() >= MAX_COPY_INDEX {
+                    // A hit needs no new storage, even if the table is full.
+                    if let Some(&at) = self.at.get(&key) {
+                        return at;
+                    }
+                    if self.at.len() >= MAX_COPY_INDEX || self.at.try_reserve(1).is_err() {
+                        self.disable();
+                    }
+                }
+                if !self.disabled {
+                    return match self.at.entry(key) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            let at = copies.len();
+                            copies.push(copy);
+                            e.insert(at);
+                            at
+                        }
+                    };
+                }
+            }
+        }
+
+        if let Some(at) = copies.iter().position(|c| Arc::ptr_eq(c, &copy)) {
+            return at;
+        }
+        let at = copies.len();
+        copies.push(copy);
+        at
+    }
+}
+
+#[cfg(test)]
+mod copy_lookup_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn legacy<T>(copies: &mut Vec<Arc<T>>, copy: Arc<T>) -> usize {
+        if let Some(at) = copies.iter().position(|c| Arc::ptr_eq(c, &copy)) {
+            return at;
+        }
+        let at = copies.len();
+        copies.push(copy);
+        at
+    }
+
+    #[test]
+    fn copy_lookup_matches_first_arc_identity_across_crossover_and_duplicates() {
+        // Several distinct owners carry exactly the same payload.
+        let objects: Vec<_> = (0..256).map(|i| Arc::new(i % 5)).collect();
+        for n in [0, 1, COPY_SEARCH_AT - 1, COPY_SEARCH_AT, COPY_SEARCH_AT + 1, 256] {
+            let mut lookup = CopyLookup::default();
+            let (mut indexed, mut baseline) = (Vec::new(), Vec::new());
+            for i in (0..n).rev().chain((0..n).cycle().take(n * 7)) {
+                let x = Arc::strong_count(&objects[i]);
+                let got = lookup.find_or_hold(&mut indexed, Arc::clone(&objects[i]));
+                let expected = legacy(&mut baseline, Arc::clone(&objects[i]));
+                assert_eq!(got, expected);
+                assert_eq!(Arc::strong_count(&objects[i]), if x == 1 { 3 } else { x });
+            }
+            assert_eq!(indexed.len(), n);
+            assert_eq!(lookup.at.is_empty(), n < COPY_SEARCH_AT);
+            assert!(indexed.iter().zip(&baseline).all(|(a, b)| Arc::ptr_eq(a, b)));
+
+            lookup.clear();
+            indexed.clear();
+            baseline.clear();
+            assert!(objects.iter().all(|o| Arc::strong_count(o) == 1));
+            if let Some(o) = objects.get(n.saturating_sub(1)) {
+                assert_eq!(lookup.find_or_hold(&mut indexed, Arc::clone(o)), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_lookup_drops_large_scratch_and_fallback_uses_original_order() {
+        let objects: Vec<_> = (0..KEEP_COPY_INDEX * 2).map(Arc::new).collect();
+        let mut lookup = CopyLookup::default();
+        let mut copies = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(o)), i);
+        }
+        assert!(lookup.at.capacity() > KEEP_COPY_INDEX);
+        lookup.disable(); // Same state as a failed or out-of-bound reservation.
+        for (i, o) in objects.iter().enumerate().rev() {
+            assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(o)), i);
+        }
+        assert_eq!(copies.len(), objects.len());
+
+        // Rebuild an exceptional index to cover trimming during ordinary clear.
+        lookup.disabled = false;
+        assert_eq!(lookup.find_or_hold(&mut copies, Arc::clone(&objects[0])), 0);
+        assert!(lookup.at.capacity() > KEEP_COPY_INDEX);
+        lookup.clear();
+        assert_eq!(lookup.at.capacity(), 0);
+        assert!(!lookup.disabled);
+        assert_eq!(Arc::strong_count(&objects[0]), 2);
+    }
+}
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -748,6 +895,7 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    copy_lookup: CopyLookup,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -786,6 +934,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.copy_lookup.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -1150,13 +1299,7 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
-            }
-        };
+        let at = self.copy_lookup.find_or_hold(&mut self.copies, copy);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1833,6 +1976,42 @@ fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     !valid(a) || !valid(b) || [0, 2, 4].into_iter().all(|i| a[i] < b[i] + b[i + 1] && b[i] < a[i] + a[i + 1])
 }
 
+/// Only the overlap decision is indexed. The pending and incoming lists
+/// remain in their exact recorded order, including conservative checks for
+/// flattened and malformed subresource ranges.
+fn texture_barrier_conflict(pending: &[Texture], incoming: &[Texture]) -> bool {
+    if pending.len().min(incoming.len()) <= 8 || pending.len().saturating_mul(incoming.len()) <= 4096 {
+        return texture_barrier_conflict_linear(pending, incoming);
+    }
+
+    // Most incompatible large batches fail on the first repeated texture.
+    // Avoid allocating an index in that common early-exit case.
+    if texture_barrier_conflict_linear(pending, &incoming[..1]) {
+        return true;
+    }
+    let incoming = &incoming[1..];
+    let (index, probe) = if pending.len() <= incoming.len() { (pending, incoming) } else { (incoming, pending) };
+    // Indexing cannot narrow an all-one-resource set, for example disjoint
+    // ranges of a large array texture. Retain the original scan in that case.
+    if index.iter().all(|t| t.resource == index[0].resource) {
+        return texture_barrier_conflict_linear(pending, incoming);
+    }
+    let mut by_resource: Vec<_> = index.iter().collect();
+    by_resource.sort_unstable_by_key(|t| t.resource.addr());
+
+    probe.iter().any(|entry| {
+        let start = by_resource.partition_point(|t| t.resource.addr() < entry.resource.addr());
+        by_resource[start..]
+            .iter()
+            .take_while(|t| t.resource == entry.resource)
+            .any(|t| subresources_overlap(t.sub, entry.sub))
+    })
+}
+
+fn texture_barrier_conflict_linear(pending: &[Texture], incoming: &[Texture]) -> bool {
+    incoming.iter().any(|b| pending.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub)))
+}
+
 fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
     globals.iter().any(|&g| g == FULL || has_split(g) || g.access.contains(&ACCESS_NO_ACCESS))
         || textures.iter().any(Texture::ordering_boundary)
@@ -1874,9 +2053,7 @@ impl Batch {
             if (!self.textures.is_empty() && !globals.is_empty())
                 || ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
+                || texture_barrier_conflict(&self.textures, textures)
             {
                 return false;
             }
@@ -2011,6 +2188,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
+        read.copy_lookup.clear();
         read.copies.clear();
         read.twins.clear();
         read.twin_waits.clear();
@@ -2677,6 +2855,71 @@ mod tests {
         }
         assert!(!subresources_overlap([0; 6], [1, 0, 0, 0, 0, 0]));
         assert!(subresources_overlap([0; 6], [u32::MAX, 0, 0, 1, 0, 1]));
+    }
+
+    fn indexed_test_texture(resource: usize, sub: [u32; 6]) -> Texture {
+        Texture { resource: std::ptr::without_provenance_mut(resource), sub, ..transition(0, 0) }
+    }
+
+    #[test]
+    fn indexed_texture_overlap_matches_linear_checks() {
+        let patterns = [
+            [0; 6],
+            [2, 0, 0, 0, 0, 0],
+            WHOLE,
+            [1, 4, 1, 2, 0, 1],
+            [7, 1, 2, 1, 1, 1],
+            [u32::MAX - 1, 4, 3, 1, 0, 1],
+            [2, 3, 1, 0, 0, 1],
+        ];
+        let mut state = 0x85e2_4413u32;
+        let mut sample = |len, resource_base| {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let resource = resource_base + ((state >> 9) as usize & 255);
+                    let sub = patterns[((state as usize) >> 3) % patterns.len()];
+                    indexed_test_texture(resource, sub)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (na, nb) in [(0, 0), (1, 2048), (8, 1024), (64, 64), (65, 65), (127, 296), (1024, 17)] {
+            for i in 0..120 {
+                let pending = sample(na, 400);
+                let mut incoming = sample(nb, if i % 3 == 0 { 900 } else { 360 });
+                if i % 3 == 1 && na != 0 && nb > 1 {
+                    incoming[nb - 1] = pending[na - 1];
+                }
+                assert_eq!(
+                    texture_barrier_conflict(&pending, &incoming),
+                    texture_barrier_conflict_linear(&pending, &incoming),
+                );
+            }
+        }
+        // Large batches on the same resource need the old flattened/boxed
+        // overlap rule, not a shortcut from pointer equality alone.
+        let pending: Vec<_> = (0..128).map(|i| indexed_test_texture(1, [i, 1, 0, 1, 0, 1])).collect();
+        let mut incoming: Vec<_> = (128..256).map(|i| indexed_test_texture(1, [i, 1, 0, 1, 0, 1])).collect();
+        assert!(!texture_barrier_conflict(&pending, &incoming));
+        incoming[127].sub = WHOLE;
+        assert!(texture_barrier_conflict(&pending, &incoming));
+    }
+
+    #[test]
+    fn indexed_coalescing_preserves_emitted_entries_and_leaves_conflicts_intact() {
+        let a: Vec<_> = (100..700).rev().map(|r| indexed_test_texture(r, [0, 1, 0, 1, 0, 1])).collect();
+        let b: Vec<_> = (700..900).rev().map(|r| indexed_test_texture(r, [2, 1, 0, 1, 0, 1])).collect();
+        let key = |t: &Texture| (t.resource.addr(), t.sub, t.layout, t.access, t.sync, t.flags);
+        let mut batch = Batch::new(&[], &a);
+        assert!(batch.try_merge(&[], &b));
+        let wanted = a.iter().chain(&b).map(key).collect::<Vec<_>>();
+        assert_eq!(batch.textures.iter().map(key).collect::<Vec<_>>(), wanted);
+        let mut another: Vec<_> = (700..900).rev().map(|r| indexed_test_texture(r, [6, 1, 0, 1, 0, 1])).collect();
+        assert!(!texture_barrier_conflict_linear(&batch.textures, &another));
+        another[199].sub = WHOLE;
+        assert!(texture_barrier_conflict_linear(&batch.textures, &another));
+        assert!(!batch.try_merge(&[], &another));
+        assert_eq!(batch.textures.iter().map(key).collect::<Vec<_>>(), wanted);
     }
 
     #[test]

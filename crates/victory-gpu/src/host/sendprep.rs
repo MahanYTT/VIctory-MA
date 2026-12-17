@@ -255,7 +255,16 @@ struct Prefix {
 
 impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
+        self.take_with(summaries, std::iter::empty);
+    }
+
+    /// The live verification has submitted writes as well as planned ones.
+    /// Normalize both together rather than sorting and joining twice.
+    fn take_with<I>(&mut self, summaries: &[Summary], additional: impl Fn() -> I)
+    where
+        I: Iterator<Item = (usize, usize, usize)>,
+    {
+        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(additional());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
         super::join_ranges(
@@ -318,7 +327,7 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Fast zero-allocation lower-bound weight estimate for `lists` so small
+/// Fast lower-bound weight estimate (ordinary list parts stay inline) for `lists` so small
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
@@ -359,8 +368,8 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let hosts: Vec<_> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let counts: Vec<usize> = hosts.iter().map(|h| h.len()).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
@@ -426,6 +435,14 @@ fn cut_bounds_with(
                 bounds.push(j);
                 while remaining != 0 && weight >= total >> remaining {
                     remaining -= 1;
+                }
+                if remaining != 0 {
+                    // This prefix is compatible with the entire suffix.
+                    // Later suffixes are subsets, so only check newly
+                    // included lists against them. Live rechecks are separate.
+                    prefix.written.clear();
+                    prefix.by_copy.clear();
+                    prefix.read.clear();
                 }
             }
             Some(why) => {
@@ -682,19 +699,17 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
+        let actual_writes = || {
+            back.iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+                .chain(super::closed_in_line(closed))
+        };
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        p.take_with(&call.summaries[call.bounds[g]..end], actual_writes);
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -769,6 +784,54 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_prefix_normalizes_planned_and_submitted_ranges_together() {
+        let sums = [
+            Summary {
+                reads: vec![(3, 10, 20, K_REFRESH), (0, 30, 40, K_HOST)],
+                writes: vec![(3, 20, 40), (4, 50, 60), (3, 90, 93)],
+                ..Default::default()
+            },
+            Summary {
+                reads: vec![(3, 20, 30, K_REFRESH)],
+                writes: vec![(3, 10, 20), (4, 70, 75)],
+                ..Default::default()
+            },
+        ];
+        let submitted = [(4, 60, 70), (0, 32, 34), (3, 26, 29), (3, 70, 80), (0, 11, 11), (4, 2, 1)];
+        let mut old = Prefix::default();
+        old.take(&sums);
+        super::super::join_ranges(&mut old.written, submitted.iter().map(|&(_, a, b)| (a, b)));
+        super::super::join_copy_ranges(&mut old.by_copy, submitted);
+        let mut new = Prefix::default();
+        new.take_with(&sums, || submitted.into_iter());
+        assert_eq!(new.written, old.written);
+        assert_eq!(new.by_copy, old.by_copy);
+        assert_eq!(new.read, old.read);
+        assert_eq!(new.written, [(10, 40), (50, 80), (90, 93)]);
+        assert_eq!(new.by_copy, [(0, 32, 34), (3, 10, 40), (3, 70, 80), (3, 90, 93), (4, 50, 75)]);
+
+        let check = |read| rest_reason(&new, &[Summary { reads: vec![read], ..Default::default() }]);
+        assert_eq!(check((3, 18, 30, K_REFRESH)), None);
+        assert_eq!(check((3, 32, 34, K_REFRESH)), Some(CUT_READ_REFRESH));
+        assert_eq!(check((3, 70, 75, K_REFRESH)), Some(CUT_READ_REFRESH));
+        assert_eq!(check((0, 76, 80, K_HOST)), Some(CUT_READ_HOST));
+        assert_eq!(check((0, 80, 90, K_FILL)), None);
+    }
+
+    #[test]
+    fn later_cut_keeps_the_first_cut_proof_but_checks_new_aliased_writes() {
+        let sums = [
+            Summary { weight: 128, writes: vec![(7, 100, 110)], ..Summary::default() },
+            Summary { weight: 128, writes: vec![(9, 100, 110)], ..Summary::default() },
+            Summary { weight: 128, reads: vec![(7, 102, 108, K_REFRESH)], ..Summary::default() },
+            Summary { weight: 128, ..Summary::default() },
+        ];
+        // First cut: the same copy is safe. Second candidate: the newly
+        // included write is on a different copy, so defer past the read.
+        assert_eq!(cut_bounds(&sums, 3), vec![0, 1, 3, 4]);
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

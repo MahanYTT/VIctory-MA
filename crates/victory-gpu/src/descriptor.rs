@@ -122,9 +122,9 @@ impl Heap {
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -366,7 +366,13 @@ impl Drop for Heap {
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    increment_shift(kind).map(|shift| 1 << shift)
+}
+
+/// Descriptor strides are powers of two. Use the same table for both the
+/// byte increment and handle lookup to avoid division on the bind path.
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -614,8 +620,7 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
-/// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// Full shape hash for the permanent index and per-frame recurrence.
 fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
@@ -682,54 +687,83 @@ pub(crate) fn shapes_line(frames: f64) {
 
 #[derive(Clone)]
 struct CachedShape {
-    hash: u64,
+    hint: u64,
     number: u32,
     shape: Shape,
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, 2-way set-associative
-    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
-    /// slashes conflict misses and avoids full tuple compares on mismatch.
+    /// Permanent numbers only. The hint rejects most mismatches cheaply;
+    /// the complete shape comparison is required on both ways.
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+/// A thread-local lookup hint only. The width, first element, element
+/// count, stride and format usually distinguish placed buffer views.
+/// A hit still compares every word and the unordered flag. The ring and
+/// permanent index always use the original full shape hash.
+#[inline]
+fn buffer_hint(shape: &Shape) -> u64 {
+    let (_, resource, desc) = shape;
+    let a = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+    let b = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let c = u64::from(desc[6]) | (u64::from(desc[7]) << 32);
+    let x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ c.wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ u64::from(desc[0]);
+    x ^ (x >> 32)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeName {
+    Permanent(u32),
+    Framed(u64),
+}
+
+/// An immutable permanent shape may be answered directly from the thread's
+/// cache. On a miss use the same full hash for the index, the optional
+/// frame name, and the locked recheck before assigning a new number.
+fn name_shape(shape: &Shape, framed: impl FnOnce(u64) -> Option<u64>) -> Option<ShapeName> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let buffer = shape.1[0] == 1;
+    let hint = if buffer { buffer_hint(shape) } else { shape_hash(shape) };
+    let set = (hint as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[0] && c.hint == hint && c.shape == *shape {
             return Some(c.number);
         }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[1] && c.hint == hint && c.shape == *shape {
             let number = c.number;
             ways.swap(0, 1);
             return Some(number);
         }
         None
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(ShapeName::Permanent(n));
     }
-    let n = match shape_indexed(&shape, h) {
+    let h = if buffer { shape_hash(shape) } else { hint };
+    let n = match shape_indexed(shape, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
             had(1);
             n
         }
         Err(_) => {
+            // The ring is only for shapes without a permanent number. Its
+            // temporary names must never enter the per-thread shape cache.
+            if let Some(name) = framed(h) {
+                return Some(ShapeName::Framed(name));
+            }
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -738,9 +772,9 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
         let ways = &mut kept[set];
         ways[1] = ways[0].take();
-        ways[0] = Some(CachedShape { hash: h, number: n, shape });
+        ways[0] = Some(CachedShape { hint, number: n, shape: *shape });
     });
-    Some(n)
+    Some(ShapeName::Permanent(n))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -964,30 +998,30 @@ fn words_for(mut view: View) -> [u32; 2] {
             *resource = crate::resource::placed_desc_key(resource);
             *desc = normalize_placed_desc(*unordered, desc);
             let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
+            let mip = crate::mips::is_handle(address);
+            if mip || address >> PLACED_ADDRESS_BITS == 0 {
+                let may_frame = !mip && resource[0] == 1 && setnames::enabled();
+                let framed = |hash| {
+                    if !may_frame {
+                        return None;
                     }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
+                    let len = (u64::from(shape.1[4]) | u64::from(shape.1[5]) << 32).max(1);
+                    if !crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                        || setnames::recurring(hash)
+                    {
+                        return None;
+                    }
+                    setnames::name(&view)
+                };
+                match name_shape(&shape, framed) {
+                    Some(ShapeName::Framed(name)) => return placed_words(setnames::FRAMED_SHAPE, name),
+                    Some(ShapeName::Permanent(n)) if mip => return mip_words(n, address),
+                    Some(ShapeName::Permanent(n)) => {
+                        #[cfg(feature = "diagnostics")]
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return placed_words(n, address);
+                    }
+                    None => {}
                 }
             }
         }
@@ -2097,6 +2131,95 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn placed_buffers_with_colliding_hints_keep_their_full_shape() {
+        let mut a = (false, [0; 14], [0; 14]);
+        a.1[0] = 1;
+        a.1[4] = 0x17a3;
+        let mut b = a;
+        b.1[7] = 1;
+        let mut c = a;
+        c.2[2] = 2;
+        let mut d = a;
+        d.0 = true;
+        let number = |s: &Shape| {
+            assert_eq!(buffer_hint(s), buffer_hint(&a));
+            let Some(ShapeName::Permanent(n)) = name_shape(s, |_| None) else {
+                panic!("permanent shape expected")
+            };
+            assert_eq!(shape_at(n as usize), Some(s));
+            assert_eq!(shape_indexed(s, shape_hash(s)), Ok(n));
+            n
+        };
+        let original = number(&a);
+        // Same set, second-way hit, then eviction and lookup in the index.
+        for other in [&b, &a, &c, &d, &b] {
+            assert_eq!(number(other) == original, *other == a);
+        }
+        assert_eq!(name_shape(&a, |_| panic!("already numbered")), Some(ShapeName::Permanent(original)));
+    }
+
+    #[test]
+    fn ring_names_are_not_cached_and_racing_publication_reuses_the_number() {
+        let mut s = (false, [0; 14], [0; 14]);
+        s.1[0] = 1;
+        s.1[4] = 0x7eba_4400;
+        s.2[6] = 0x1112_3456;
+        for token in [1, 2] {
+            let name = name_shape(&s, |hash| {
+                assert_eq!(hash, shape_hash(&s));
+                Some(token)
+            });
+            assert_eq!(name, Some(ShapeName::Framed(token)));
+        }
+        // Publish the permanent number elsewhere between the index miss
+        // and a declined ring request. Views::shape must recheck the index.
+        let mut published = None;
+        let local = name_shape(&s, |_| {
+            published = std::thread::spawn(move || name_shape(&s, |_| None)).join().unwrap();
+            None
+        });
+        assert!(matches!(published, Some(ShapeName::Permanent(_))));
+        assert_eq!(local, published);
+        assert_eq!(name_shape(&s, |_| panic!("cache hit")), published);
+        let fresh = std::thread::spawn(move || name_shape(&s, |_| panic!("index hit"))).join().unwrap();
+        assert_eq!(fresh, published);
+    }
+
+    #[test]
+    fn heap_index_matches_integer_division_for_all_kinds() {
+        let steps = [32u32, 16, 128, 128];
+        let mut heap = Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: 0, count: 0, flags: 0, nodes: 0 },
+            start: 0,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        };
+        for kind in [0, 1, 2, 3, 4, u32::MAX] {
+            heap.desc.kind = kind;
+            let step = steps.get(kind as usize).copied();
+            assert_eq!(increment(kind), step);
+            for start in [0, 0x1003u64, u64::MAX - 255, u64::MAX] {
+                heap.start = start;
+                for count in [0, 1, 2, 7, u32::MAX] {
+                    heap.desc.count = count;
+                    let span = u64::from(step.unwrap_or(1)) * u64::from(count);
+                    let offsets = [0, 1, 15, 16, 31, 32, 127, 128, span.saturating_sub(1), span, span + 1];
+                    let handles = offsets.map(|offset| start.saturating_add(offset));
+                    for handle in [start.saturating_sub(1), u64::MAX].into_iter().chain(handles) {
+                        let expected = handle.checked_sub(start).zip(step).and_then(|(relative, bytes)| {
+                            let index = relative / u64::from(bytes);
+                            (index < u64::from(count)).then_some(index as u32)
+                        });
+                        assert_eq!(heap.index(handle), expected, "kind={kind} start={start:#x} count={count} handle={handle:#x}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {

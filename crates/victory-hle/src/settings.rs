@@ -18,21 +18,23 @@
 //! boundary before it makes the renderer's resources again
 //! (`victory_game::settings::When::Reset`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`victory_game::settings::Setting::at_launch`).
+//! A saved output size takes effect at the next launch, never on a frame
+//! reset. An explicit `VICTORY_RESOLUTION` still takes precedence.
 
+pub mod console_choice;
 mod file;
 mod look;
 mod menu;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use victory_game::hooks::SettingsManager;
-use victory_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use victory_game::settings::{
+    BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, canonical_key, named_upscaler_mode, size, size_of,
+};
 
 pub(crate) use menu::{
     BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids_and_source,
@@ -248,16 +250,18 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn upscaler_scale_env(text: &str) -> Option<f64> {
+    named_upscaler_mode(text).map(|choice| choice.value).or_else(|| {
+        text.trim().parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v))
+    })
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => upscaler_scale_env(&text),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -519,7 +523,13 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let opts = options(&path, &file);
+    let mut opts = options(&path, &file);
+    if let Some(output) = STARTUP_OUTPUT.get()
+        && let Some(opt) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+    {
+        opt.env.clone_from(&output.env);
+        opt.running = output.saved;
+    }
     for o in &opts {
         ours(o.def.target, o.written());
         if o.def.key == "frame_rate" {
@@ -529,8 +539,9 @@ pub fn load(path: PathBuf) {
     install(path, file, opts);
 }
 
-/// The last valid file choice wins, with environment overrides taking
-/// precedence through `Opt::written` on both startup paths.
+/// The last valid current key wins (including `default`). A historical
+/// spelling is read only if the file has no valid current key, regardless of
+/// line order. Environment overrides still take precedence via `Opt::written`.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -549,8 +560,12 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             path.display()
         );
     }
+    let mut has_current = vec![false; opts.len()];
     for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let old_key = canonical_key(e.key);
+        let key = old_key.unwrap_or(e.key);
+        let is_current = old_key.is_none();
+        let Some(i) = opts.iter().position(|o| o.def.key == key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -559,21 +574,13 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             );
             continue;
         };
-        if o.def.at_launch() {
-            // Not read from the file; `default` there asks for nothing.
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::warn!(
-                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
-                    path.display(),
-                    e.line,
-                    e.key,
-                    o.def.env.unwrap_or_default()
-                );
-            }
-            continue;
-        }
+        let o = &mut opts[i];
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(pick) if is_current || !has_current[i] => {
+                o.wanted = pick;
+                has_current[i] = is_current;
+            }
+            Some(_) => {}
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -613,7 +620,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
             format!(
                 "{} of {} options set: {}",
                 set.len(),
-                opts.iter().filter(|o| !o.def.at_launch()).count(),
+                opts.len(),
                 set.join(", ")
             )
         },
@@ -624,9 +631,10 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.running) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i)) => format!("{} from settings.ini", o.def.choices[i].text),
+            (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -643,13 +651,53 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     *state() = Some(st);
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+struct StartupOutput {
+    env: Option<(String, f64)>,
+    saved: Pick,
+}
+
+impl StartupOutput {
+    fn from_file(def: &Setting, env: Option<(String, f64)>, file: &file::File) -> Self {
+        let saved = file
+            .entries()
+            .filter(|entry| entry.key == def.key)
+            .filter_map(|entry| parse(def, entry.value))
+            .last()
+            .flatten();
+        Self { env, saved }
+    }
+
+    fn size(&self, def: &Setting) -> Option<(u32, u32)> {
+        self.env
+            .as_ref()
+            .map(|entry| entry.1)
+            .or_else(|| self.saved.map(|i| def.choices[i].value))
+            .map(size_of)
+    }
+}
+
+static STARTUP_OUTPUT: OnceLock<StartupOutput> = OnceLock::new();
+
+/// Captures the launch's output request before the image is mapped so the
+/// ultrawide patcher and the first apply use the same size, even if a launcher
+/// changes settings.ini in between. This never creates or edits the file.
+pub fn prepare_startup_output(path: Option<&Path>) -> Option<(u32, u32)> {
+    let def = SETTINGS.iter().find(|def| matches!(def.target, Target::OutputSize { .. }))?;
+    let output = STARTUP_OUTPUT.get_or_init(|| {
+        let text = path.and_then(|path| read_settings(path).ok().flatten());
+        let file = file::File::parse(text.as_deref().unwrap_or_default());
+        StartupOutput::from_file(def, env(def), &file)
+    });
+    output.size(def)
+}
+
+/// The output size this run asks for, from the environment or settings.ini.
+/// When neither specifies a size, the title uses its own saved size.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -1327,6 +1375,61 @@ mod tests {
     }
 
     #[test]
+    fn named_launch_scales_match_menu_choices_without_losing_numeric_overrides() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::UpscalerScale).unwrap();
+        for choice in def.choices {
+            assert_eq!(upscaler_scale_env(choice.text), Some(choice.value));
+        }
+        assert_eq!(upscaler_scale_env(" DLAA "), Some(1.0));
+        assert_eq!(upscaler_scale_env("ULTRA_QUALITY"), Some(0.77));
+        assert_eq!(upscaler_scale_env("ultraperformance"), Some(1.0 / 3.0));
+        assert_eq!(upscaler_scale_env(" 0.9 "), Some(0.9));
+        for invalid in ["bogus", "default", "0.329", "1.01", "NaN", "inf"] {
+            assert_eq!(upscaler_scale_env(invalid), None);
+        }
+
+        let file = file::File::parse("[picture]\nupscaler_mode = performance\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let mode = opts.iter_mut().find(|o| o.def.key == def.key).unwrap();
+        mode.env = upscaler_scale_env("quality").map(|v| ("quality".into(), v));
+        assert_eq!(mode.written(), Some(2.0 / 3.0));
+        mode.env = None;
+        assert_eq!(mode.written(), Some(0.5));
+    }
+
+    #[test]
+    fn legacy_detail_choices_are_loaded_without_overwriting_current_keys_or_file() {
+        let original = concat!(
+            "[untested]\n",
+            "texture_distance_all = 2\n",
+            "tex_lod_scale_global = 1.5\n",
+            "texture_distance_all = 4\n",
+            "tex_lod_scale_global = typo\n",
+            "texture_distance_buildings = 2\n",
+            "tex_lod_scale_buildings = default\n",
+            "texture_distance_buildings = 4\n",
+            "texture_distance_objects = 0.5\n",
+            "tex_lod_scale_objects = typo\n",
+            "texture_distance_objects = 1.5\n",
+            "texture_upgrades_a_frame = default\n",
+            "texture_level_bias = -0.75 ; keep this comment\n",
+        );
+        let mut file = file::File::parse(original);
+        let opts = options(Path::new("settings.ini"), &file);
+        let value = |opts: &[Opt], key| opts.iter().find(|o| o.def.key == key).unwrap().written();
+        assert_eq!(value(&opts, "tex_lod_scale_global"), Some(1.5));
+        assert_eq!(value(&opts, "tex_lod_scale_buildings"), None);
+        assert_eq!(value(&opts, "tex_lod_scale_objects"), Some(1.5));
+        assert_eq!(value(&opts, "max_tex_upgrades_per_frame"), None);
+        assert_eq!(value(&opts, "manual_mip_bias"), Some(-0.75));
+        assert_eq!(file.text(), original);
+
+        file.set("manual_mip_bias", "default", victory_game::settings::Page::Untested);
+        assert_eq!(value(&options(Path::new("settings.ini"), &file), "manual_mip_bias"), None);
+        assert!(file.text().contains("texture_level_bias = -0.75 ; keep this comment"));
+    }
+
+    #[test]
     fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
         let file = file::File::parse(
             "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
@@ -1346,7 +1449,7 @@ mod tests {
     fn frame_warp_and_its_reach_are_live_picture_options() {
         let picture: Vec<_> = SETTINGS
             .iter()
-            .filter(|s| s.page == victory_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .filter(|s| s.page == victory_game::settings::Page::Picture && !s.ini_only())
             .map(|s| s.key)
             .collect();
         assert!(picture.contains(&"frame_warp") && picture.contains(&"frame_warp_reach"));
@@ -1420,7 +1523,7 @@ mod tests {
             input(0, false);
         };
         let row = SETTINGS.iter()
-            .filter(|s| s.page == victory_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .filter(|s| s.page == victory_game::settings::Page::Picture && !s.ini_only())
             .position(|s| s.target == Target::PanelScale)
             .unwrap();
         press(TOGGLE);
@@ -1481,6 +1584,26 @@ mod tests {
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
+    }
+
+    #[test]
+    fn startup_output_respects_saved_resolution_default_and_explicit_override() {
+        let def = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
+        let file = file::File::parse("[picture]\nresolution = 3440x1440\nresolution = bad\n");
+        assert!(file::default_text().contains("resolution = default\n"));
+        let saved = StartupOutput::from_file(def, None, &file);
+        assert_eq!(saved.size(def), Some((3440, 1440)));
+        assert_eq!(
+            StartupOutput::from_file(
+                def,
+                Some(("1920x1080".to_owned(), size(1920, 1080))),
+                &file,
+            )
+            .size(def),
+            Some((1920, 1080))
+        );
+        let file = file::File::parse("[picture]\nresolution = 3440x1440\nresolution = default\n");
+        assert_eq!(StartupOutput::from_file(def, None, &file).size(def), None);
     }
 
     #[test]

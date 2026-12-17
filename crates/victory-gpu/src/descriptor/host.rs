@@ -3397,61 +3397,44 @@ pub(super) fn write_slot_shape<B>(shifts: Option<&Shifts<B>>, index: u32, shape:
     }
 }
 
-/// Encodes a D3D12 SRV's `(ViewDimension, Format)` into the DXIL shape byte
-/// (`1,2,4,5,6,7,10,11`; `0` if unsupported).
-fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Option<&ID3D12Resource>) -> u8 {
-    let (dim, _fmt, raw_buf) = if let Some(d) = desc {
-        let raw_buf = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && {
+/// Encodes the DXIL SRV shape, from either an explicit view or the same
+/// resource description used to validate a default view.
+fn srv_desc_shape(
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    resource: Option<&D3D12_RESOURCE_DESC>,
+) -> u8 {
+    let dim = if let Some(d) = desc {
+        if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             // SAFETY: ViewDimension == BUFFER.
-            let b = unsafe { d.Anonymous.Buffer };
-            d.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0
-        };
-        let typed_buf = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && !raw_buf && {
-            // SAFETY: ViewDimension == BUFFER.
-            let b = unsafe { d.Anonymous.Buffer };
-            b.StructureByteStride == 0
-        };
-        if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && !raw_buf && !typed_buf {
-            return 0;
+            let buffer = unsafe { d.Anonymous.Buffer };
+            return if d.Format == DXGI_FORMAT_R32_TYPELESS
+                && buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0
+            {
+                11
+            } else if buffer.StructureByteStride == 0 {
+                10
+            } else {
+                0
+            };
         }
-        let fmt = if d.Format == DXGI_FORMAT_UNKNOWN {
-            // SAFETY: live texture when Some.
-            texture.map_or(d.Format, |t| unsafe { t.GetDesc() }.Format)
-        } else {
-            d.Format
-        };
-        (d.ViewDimension, fmt, raw_buf)
-    } else if let Some(t) = texture {
-        // SAFETY: live texture.
-        let rd = unsafe { t.GetDesc() };
-        let dim = match rd.Dimension {
-            D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-                if rd.DepthOrArraySize > 1 {
-                    D3D12_SRV_DIMENSION_TEXTURE1DARRAY
-                } else {
-                    D3D12_SRV_DIMENSION_TEXTURE1D
-                }
+        d.ViewDimension
+    } else if let Some(rd) = resource {
+        match rd.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D if rd.DepthOrArraySize > 1 => {
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY
             }
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                if rd.SampleDesc.Count > 1 {
-                    return 0;
-                }
-                if rd.DepthOrArraySize > 1 {
-                    D3D12_SRV_DIMENSION_TEXTURE2DARRAY
-                } else {
-                    D3D12_SRV_DIMENSION_TEXTURE2D
-                }
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if rd.SampleDesc.Count > 1 => return 0,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if rd.DepthOrArraySize > 1 => {
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY
             }
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => D3D12_SRV_DIMENSION_TEXTURE2D,
             D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_SRV_DIMENSION_TEXTURE3D,
             _ => return 0,
-        };
-        (dim, rd.Format, false)
+        }
     } else {
         return 0;
     };
-    if raw_buf {
-        return 11;
-    }
     match dim {
         D3D12_SRV_DIMENSION_TEXTURE1D => 1,
         D3D12_SRV_DIMENSION_TEXTURE2D => 2,
@@ -3459,7 +3442,6 @@ fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Optio
         D3D12_SRV_DIMENSION_TEXTURECUBE => 5,
         D3D12_SRV_DIMENSION_TEXTURE1DARRAY => 6,
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => 7,
-        D3D12_SRV_DIMENSION_BUFFER => 10,
         _ => 0,
     }
 }
@@ -3469,12 +3451,10 @@ fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Optio
 /// below it.
 pub(crate) const UAV_SHAPE: u8 = 0x40;
 
-fn uav_desc_shape(desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, texture: &ID3D12Resource) -> u8 {
+fn uav_desc_shape(desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, rd: &D3D12_RESOURCE_DESC) -> u8 {
     let dim = match desc {
         Some(d) => d.ViewDimension,
         None => {
-            // SAFETY: a live texture.
-            let rd = unsafe { texture.GetDesc() };
             let array = rd.DepthOrArraySize > 1;
             match rd.Dimension {
                 D3D12_RESOURCE_DIMENSION_TEXTURE1D if array => D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
@@ -4535,7 +4515,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                let shape = srv_desc_shape(desc.as_ref(), Some(texture));
+                let shape = srv_desc_shape(desc.as_ref(), Some(&shape));
                 Some((Some(texture.clone()), 0, shape, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -4607,7 +4587,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            let shape = uav_desc_shape(desc.as_ref(), texture);
+            let shape = uav_desc_shape(desc.as_ref(), &shape);
             Some((Some(texture.clone()), 0, shape, None))
         }
         View::Sampler(words) => {
@@ -4723,7 +4703,7 @@ fn make_event_found(
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    let shape = srv_desc_shape(Some(&desc), Some(texture));
+    let shape = srv_desc_shape(Some(&desc), None);
     Some((Some(texture.clone()), hosted, shape))
 }
 
@@ -5263,6 +5243,65 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_view_shapes_use_the_validated_resource_description() {
+        let mut resource = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        resource.SampleDesc.Count = 1;
+        for (dimension, slices, tag) in [
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1, 1),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8, 6),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 2),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 7),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8, 4),
+        ] {
+            resource.Dimension = dimension;
+            resource.DepthOrArraySize = slices;
+            assert_eq!(srv_desc_shape(None, Some(&resource)), tag);
+            assert_eq!(uav_desc_shape(None, &resource), UAV_SHAPE | tag);
+        }
+        resource.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resource.SampleDesc.Count = 4;
+        assert_eq!(srv_desc_shape(None, Some(&resource)), 0);
+        assert_eq!(uav_desc_shape(None, &resource), 0);
+        assert_eq!(srv_desc_shape(None, None), 0);
+
+        let explicit = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+            ..Default::default()
+        };
+        assert_eq!(uav_desc_shape(Some(&explicit), &resource), UAV_SHAPE | 4);
+    }
+
+    #[test]
+    fn explicit_view_shapes_do_not_need_a_resource_lookup() {
+        let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Format: DXGI_FORMAT_UNKNOWN,
+            ..Default::default()
+        };
+        assert_eq!(srv_desc_shape(Some(&view), None), 5);
+
+        view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        view.Format = DXGI_FORMAT_R32_TYPELESS;
+        view.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            ..Default::default()
+        };
+        assert_eq!(srv_desc_shape(Some(&view), None), 11);
+        view.Format = DXGI_FORMAT_R32_FLOAT;
+        view.Anonymous.Buffer = D3D12_BUFFER_SRV::default();
+        assert_eq!(srv_desc_shape(Some(&view), None), 10);
+        view.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            StructureByteStride: 16,
+            ..Default::default()
+        };
+        assert_eq!(srv_desc_shape(Some(&view), None), 0);
+    }
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
