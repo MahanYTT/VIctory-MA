@@ -1665,6 +1665,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if matches!(into, None | Some(Destination::Refused)) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A mip hold pins private, unguarded memory until landed(). A failed
+        // read may write a prefix, but landed(false) discards the entire buffer.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            check_file_range(request)?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out)?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain);
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1945,15 +1959,11 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// Reads `request.source`'s file for `source_size` bytes at `offset`.
-///
-/// The range is checked against the file's length first: a request past the
-/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
-/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
-    let size = request.source_size as usize;
-    if size == 0 {
-        return Scratch::read(0).map_err(|_| E_OUTOFMEMORY);
+/// Reject past-EOF and overflowing ranges before writing mip memory or
+/// allocating scratch (a title request can be as large as `u32::MAX`).
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 {
+        return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1971,6 +1981,16 @@ fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
         .is_none_or(|end| end > file_len)
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
+    }
+    Ok(())
+}
+
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
+    check_file_range(request)?;
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Scratch::read(0).map_err(|_| E_OUTOFMEMORY);
     }
     let mut bytes = Scratch::read(size)
         .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;

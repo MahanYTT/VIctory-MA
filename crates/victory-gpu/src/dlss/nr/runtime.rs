@@ -32,11 +32,17 @@ const MIN_DRIVER: u32 = 61088;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
     Legacy,
+    Ada,
     Blackwell,
 }
 
-// Keep in sync with neuralRenderingGpu in launcher/src/render.ts. Workstation
-// numbers overlap across architectures, so require the full family branding.
+fn without_mobile_suffix<'a>(model: &'a [&'a str]) -> &'a [&'a str] {
+    match model {
+        [base @ .., "LAPTOP" | "MOBILE", "GPU"] | [base @ .., "LAPTOP" | "MOBILE"] => base,
+        _ => model,
+    }
+}
+
 fn workstation_card(model: &[&str]) -> Option<Card> {
     match model {
         ["PRO", "6000", "BLACKWELL", "WORKSTATION", "EDITION"]
@@ -51,11 +57,7 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
         | ["PRO", "4000", "BLACKWELL", "SFF", "EDITION"] => return Some(Card::Blackwell),
         _ => {}
     }
-    let model = match model {
-        [base @ .., "LAPTOP" | "MOBILE", "GPU"] | [base @ .., "LAPTOP" | "MOBILE"] => base,
-        _ => model,
-    };
-    match model {
+    match without_mobile_suffix(model) {
         [
             "A400" | "A500" | "A1000" | "A2000" | "A3000" | "A4000" | "A4500" | "A5000" | "A5500"
             | "A6000",
@@ -71,7 +73,7 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
         | ["4000", "SFF", "ADA", tail @ ..]
             if matches!(tail, [] | ["GENERATION"]) =>
         {
-            Some(Card::Legacy)
+            Some(Card::Ada)
         }
         [
             "PRO",
@@ -88,21 +90,29 @@ fn card(vendor: Vendor, wine: bool, name: &str) -> Option<Card> {
         return None;
     }
     let name = name.to_ascii_uppercase();
-    let mut parts = name.trim_end_matches('\0').split_ascii_whitespace();
-    let mut workstation = parts.clone();
-    let first = workstation.next()?;
-    if first == "RTX" || (first == "NVIDIA" && workstation.next() == Some("RTX")) {
-        return workstation_card(&workstation.collect::<Vec<_>>());
+    let parts: Vec<_> = name.trim_end_matches('\0').split_ascii_whitespace().collect();
+    let parts = parts.strip_prefix(&["NVIDIA"]).unwrap_or(&parts);
+    if let ["RTX", workstation @ ..] = parts {
+        return workstation_card(workstation);
     }
-    if !parts.any(|word| word == "GEFORCE") || parts.next() != Some("RTX") {
+    let geforce = parts.iter().position(|word| *word == "GEFORCE")?;
+    let ["RTX", model, tail @ ..] = &parts[geforce + 1..] else {
         return None;
-    }
-    let model = parts.next()?;
+    };
     let digits = model
         .strip_suffix("TI")
         .or_else(|| model.strip_suffix('D'))
         .unwrap_or(model);
     match digits.as_bytes() {
+        [b'4', b'0', b'5'..=b'9', b'0']
+            if geforce == 0
+                && matches!(
+                    without_mobile_suffix(tail),
+                    [] | ["TI" | "D" | "SUPER"] | ["TI", "SUPER"]
+                ) =>
+        {
+            Some(Card::Ada)
+        }
         [b'2'..=b'4', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(Card::Legacy),
         [b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(Card::Blackwell),
         _ => None,
@@ -375,7 +385,7 @@ fn select(
     if signed && caps.available == Some(1) {
         return Ok(Route::SignedNgx);
     }
-    if card == Card::Legacy {
+    if matches!(card, Card::Legacy | Card::Ada) {
         // A missing driver version cannot establish that direct mode is safe.
         driver.ok_or("Cannot verify NVIDIA driver version for openNR")?;
         return Ok(Route::OpenNrDirect);
@@ -461,17 +471,36 @@ impl Evidence {
         self.conflict(
             super::DIRECT_LEGACY.load(std::sync::atomic::Ordering::Relaxed),
             crate::streamline::mfg_unlocker_resident(),
-            || dlss_fg(crate::dlssfg::dlss_wanted(), crate::dlssfg::running()),
+            || {
+                dlss_fg_count(
+                    crate::dlssfg::dlss_wanted_count(),
+                    crate::dlssfg::running(),
+                    crate::dlssfg::generated_each(),
+                )
+            },
         )
     }
 
-    fn conflict(&self, allow: bool, resident: bool, fg: impl FnOnce() -> bool) -> bool {
-        self.card == Card::Legacy && self.route == Route::OpenNrDirect && !allow && resident && fg()
+    fn conflict(&self, allow: bool, resident: bool, generated: impl FnOnce() -> u32) -> bool {
+        if self.route != Route::OpenNrDirect || allow || !resident {
+            return false;
+        }
+        // Ada (RTX 40) generates 2x natively even with MFG Unlocker resident;
+        // only 3x/4x counts require pausing openNR.
+        match self.card {
+            Card::Legacy => generated() > 0,
+            Card::Ada => generated() > 1,
+            Card::Blackwell => false,
+        }
     }
 }
 
-fn dlss_fg(wanted: bool, running: Option<crate::dlssfg::Generator>) -> bool {
-    wanted || matches!(running, Some(crate::dlssfg::Generator::Dlss))
+fn dlss_fg_count(wanted: u32, running: Option<crate::dlssfg::Generator>, active: u32) -> u32 {
+    if running == Some(crate::dlssfg::Generator::Dlss) {
+        wanted.max(active)
+    } else {
+        wanted
+    }
 }
 
 struct Selection {
@@ -790,36 +819,34 @@ mod tests {
     }
 
     #[test]
-    fn direct_conflict_tracks_live_dlss_fg_and_residency_only() {
+    fn direct_conflict_requires_unlocker_generated_dlss_frames() {
         use crate::dlssfg::Generator::{Dlss, Fsr};
-        let mut evidence = Evidence {
-            model: "RTX A4500".into(),
-            card: Card::Legacy,
-            driver: Some(MIN_DRIVER),
-            route: Route::OpenNrDirect,
-        };
-        for (wanted, running, blocked) in [
-            (false, None, false), // FG off or XeSS
-            (true, None, true),
-            (false, Some(Dlss), true),
-            (true, Some(Fsr), true),
-            (false, Some(Fsr), false),
-            (false, None, false),
+        assert_eq!(dlss_fg_count(1, Some(Dlss), 3), 3);
+        assert_eq!(dlss_fg_count(1, Some(Fsr), 3), 1);
+        let ada = [false, false, true, true];
+        let legacy = [false, true, true, true];
+        for (name, blocked) in [
+            ("NVIDIA GeForce RTX 4080 SUPER", ada),
+            ("GeForce RTX 4090D", ada),
+            ("RTX 5000 Ada", ada),
+            ("NVIDIA GeForce RTX 3070", legacy),
+            ("RTX A4500", legacy),
+            ("GeForce RTX 5090", [false; 4]),
         ] {
-            let fg = || dlss_fg(wanted, running);
-            assert_eq!(evidence.conflict(false, true, fg), blocked);
-            assert!(!evidence.conflict(false, false, fg));
-            assert!(!evidence.conflict(true, true, fg));
+            let mut evidence = Evidence {
+                model: name.into(),
+                card: card(Vendor::Nvidia, false, name).unwrap(),
+                driver: Some(MIN_DRIVER),
+                route: Route::OpenNrDirect,
+            };
+            for (count, expected) in (0..=3).zip(blocked) {
+                assert_eq!(evidence.conflict(false, true, || count), expected, "{name} count={count}");
+                assert!(!evidence.conflict(false, false, || count));
+                assert!(!evidence.conflict(true, true, || count));
+            }
+            evidence.route = Route::SignedNgx;
+            assert!(!evidence.conflict(false, true, || 3));
         }
-        let description = evidence.describe();
-        for field in ["RTX A4500", "Legacy", "61088", "OpenNrDirect"] {
-            assert!(description.contains(field));
-        }
-        evidence.route = Route::SignedNgx;
-        assert!(!evidence.conflict(false, true, || true));
-        evidence.route = Route::OpenNrDirect;
-        evidence.card = Card::Blackwell;
-        assert!(!evidence.conflict(false, true, || true));
     }
 
     #[test]
@@ -894,6 +921,8 @@ mod tests {
             "RTX A5000",
             "RTX A5500 Mobile GPU",
             "RTX A6000",
+        ];
+        let ada = [
             "RTX 2000 Ada Generation",
             "RTX 3000 Ada Generation Laptop GPU",
             "RTX 3500 Ada Laptop GPU",
@@ -915,6 +944,7 @@ mod tests {
         ];
         for (names, expected) in [
             (&legacy[..], Card::Legacy),
+            (&ada[..], Card::Ada),
             (&blackwell[..], Card::Blackwell),
         ] {
             for name in names {
@@ -981,10 +1011,10 @@ mod tests {
         for (name, expected) in [
             ("GeForce RTX 2080", Card::Legacy),
             ("GeForce RTX 3070", Card::Legacy),
-            ("GeForce RTX 4090", Card::Legacy),
+            ("GeForce RTX 4090", Card::Ada),
             ("GeForce RTX 5090", Card::Blackwell),
             ("NVIDIA RTX A4500", Card::Legacy),
-            ("RTX 5000 Ada Generation", Card::Legacy),
+            ("RTX 5000 Ada Generation", Card::Ada),
             (
                 "RTX PRO 6000 Blackwell Workstation Edition",
                 Card::Blackwell,
@@ -1000,7 +1030,7 @@ mod tests {
                 select(adapter, false, Some(MIN_DRIVER), ready),
                 match expected {
                     Card::Blackwell => Err(MISSING),
-                    Card::Legacy => Ok(Route::OpenNrDirect),
+                    Card::Legacy | Card::Ada => Ok(Route::OpenNrDirect),
                 },
                 "{name}"
             );

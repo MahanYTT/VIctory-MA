@@ -17,6 +17,32 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::UploadUnavailable;
 
+/// A split depth texture can be used from a different list before its first
+/// bind is recorded. Only live primary depth views need the second twin.
+pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
+    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.by_resource.get(&resource).is_some_and(|indices| {
+        indices.iter().any(|&i| {
+            let view = &views.list[i as usize].0;
+            let View::Unordered(r, _, desc) = view else { return false };
+            *r == resource
+                && views.index.get(view) == Some(&i)
+                && !desc.as_ref().is_some_and(|words| stencil_uav(&uav_desc(words)))
+        })
+    })
+}
+
+fn stencil_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
+    let plane = match desc.ViewDimension {
+        // SAFETY: active union variant matches `ViewDimension`.
+        D3D12_UAV_DIMENSION_TEXTURE2D => unsafe { desc.Anonymous.Texture2D.PlaneSlice },
+        // SAFETY: active union variant matches `ViewDimension`.
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => unsafe { desc.Anonymous.Texture2DArray.PlaneSlice },
+        _ => 0,
+    };
+    plane == 1 || matches!(desc.Format.0, 22 | 47 | 120)
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -2347,6 +2373,16 @@ impl HostHeap {
                     },
                 },
             ),
+            9 => (
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MipLevels: 1,
+                        NumCubes: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
             10 => (
                 D3D12_SRV_DIMENSION_BUFFER,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -3615,6 +3651,7 @@ fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Optio
         D3D12_SRV_DIMENSION_TEXTURECUBE => 5,
         D3D12_SRV_DIMENSION_TEXTURE1DARRAY => 6,
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => 7,
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => 9,
         D3D12_SRV_DIMENSION_BUFFER => 10,
         _ => 0,
     }

@@ -111,9 +111,10 @@ pub fn run(
     // Resolve the choice for this title before any module uses the console
     // memory profile. Changing it in F10 only writes the next-launch choice.
     let explicit_console = console.map(|c| match c {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
+        Console::SeriesX | Console::Ps5Pro => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
+    victory_hle::settings::set_ps5_pro_cli(console == Some(Console::Ps5Pro));
     let console = victory_hle::settings::console_choice::resolve(
         &victory_hle::runtime::title().settings_file(),
         explicit_console,
@@ -341,6 +342,7 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

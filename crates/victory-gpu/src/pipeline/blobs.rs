@@ -1224,6 +1224,14 @@ struct CacheSummary {
     not_kept_no_room: u64,
 }
 
+/// Pipelines begun without a usable cached blob so far (no entry, damaged, or
+/// refused). Counted before host compile so cold-cache runs retire extra
+/// warm-start workers immediately.
+pub(super) fn uncached_creations() -> u64 {
+    let refused: u64 = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+    COUNTS.absent.load(Relaxed) + COUNTS.damaged.load(Relaxed) + refused
+}
+
 /// The first drain may occur either before or after the render-phase fence.
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {

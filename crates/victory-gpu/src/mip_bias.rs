@@ -133,7 +133,9 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX.
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction

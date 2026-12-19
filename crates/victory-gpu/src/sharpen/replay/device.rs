@@ -59,7 +59,7 @@ impl Engine {
         );
         ensure!(!codes.is_empty(), "missing replay shaders");
         ensure!(
-            usable(device, FORMAT),
+            usable(device, FORMAT, super::super::Mode::Rcas),
             "RGBA16F shader load or UAV store unsupported"
         );
         let pass = Pass::new(device).context("sharpen root signature and views")?;
@@ -67,7 +67,7 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(i, code)| {
-                pass.pipeline_from_code(device, code)
+                Pass::pipeline_from_code(&pass.root, device, code)
                     .with_context(|| format!("shader {i} PSO"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -270,6 +270,7 @@ impl Engine {
                 FORMAT,
                 0,
                 &gpu.params,
+                None,
                 Some(&gpu.queries),
             );
             list.ResolveQueryData(

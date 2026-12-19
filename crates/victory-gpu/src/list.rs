@@ -1134,7 +1134,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let spare = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1142,15 +1142,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         list.closed = false;
-        if list.host.is_none() {
+        // Only a newly acquired spare from the idle pool is guaranteed clean.
+        let spare = list.host.is_none();
+        if spare {
             list.host = spare_list(list.compute).map(HostLease::new);
         }
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-    }
+        spare
+    };
     with_state(this, |host, state| {
-        host.reset();
+        host.reset_for_recording(spare);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

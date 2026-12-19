@@ -175,8 +175,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "VICTORY_FRAME_RATE",
+    "VICTORY_FRAME_CATCH_UP",
+    "VICTORY_FLIP_REBASE",
+    "VICTORY_SL_REFLEX_MARKERS_OPT",
     "VICTORY_MEM_LOG",
     "VICTORY_INSTANCE_LIST_GUARD",
+    "VICTORY_RECORD_POOL",
     "VICTORY_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
@@ -263,6 +267,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_FRAME_GENERATOR",
     "VICTORY_REFLEX",
     "VICTORY_REFLEX_WITH_XEFG",
+    "VICTORY_REFLEX_CPU_SLEEP",
     "VICTORY_TEXTURE_DETAIL",
     "VICTORY_FIRST_PERSON",
     "VICTORY_DRAW_SCALE",
@@ -419,6 +424,7 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
+        super::make::warm_manifest_loaded();
     } else {
         tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -1047,13 +1053,14 @@ mod tests {
             "VICTORY_REPLAY_CAPTURE", "VICTORY_REPLAY_AFTER", "VICTORY_REPLAY_LIVE", "VICTORY_REPLAY_UNPACED",
             "VICTORY_TABLE_REPLAY_CAPTURE", "VICTORY_TABLE_REPLAY_AFTER",
             "VICTORY_RR_FRESH_FRAMES", "VICTORY_PSO_BIND_TRACE_US", "VICTORY_PSO_PREBIND",
-            "VICTORY_FRAME_RATE", "VICTORY_MEM_LOG", "VICTORY_LOG_FILE",
+            "VICTORY_FRAME_RATE", "VICTORY_FRAME_CATCH_UP", "VICTORY_FLIP_REBASE", "VICTORY_SL_REFLEX_MARKERS_OPT",
+            "VICTORY_MEM_LOG", "VICTORY_LOG_FILE",
             "VICTORY_TRANSITION_RUNS", "VICTORY_COALESCE_LIST_BARRIERS",
             "VICTORY_DLSS_PATH", "VICTORY_FSR_PATH", "VICTORY_XESS_PATH", "VICTORY_STREAMLINE_DIR",
             "VICTORY_RESOLUTION", "VICTORY_DISPLAY_MODE", "VICTORY_HDR",
             "VICTORY_UPSCALER", "VICTORY_UPSCALER_SCALE", "VICTORY_SHARPENING", "VICTORY_SHARPENER",
             "VICTORY_RR", "VICTORY_FRAME_GENERATION", "VICTORY_FRAME_GENERATOR",
-            "VICTORY_REFLEX", "VICTORY_REFLEX_WITH_XEFG",
+            "VICTORY_REFLEX", "VICTORY_REFLEX_WITH_XEFG", "VICTORY_REFLEX_CPU_SLEEP",
             "VICTORY_NO_AUTO_FETCH", "VICTORY_VISE", "VICTORY_VISE_DIR",
             "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_HOME",
             "VICTORY_RESIDENCY_PRIORITY", "VICTORY_STAGING_REBAR",

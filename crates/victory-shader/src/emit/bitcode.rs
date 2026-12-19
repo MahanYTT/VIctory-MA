@@ -1771,7 +1771,8 @@ impl Module {
                                     false
                                 }
                                 Op::Call(f, _) => {
-                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone | Attr::ReadOnly))
+                                    // ReadOnly loads may observe writes ordered by the anchor barrier.
+                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone))
                                         || self.dx_code(id).is_some_and(|code| {
                                             matches!(code, 1..=46 | 59 | 82..=102 | 111..=122 | 131 | 132 | 216..=218)
                                         })

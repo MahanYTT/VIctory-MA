@@ -523,8 +523,7 @@ const IMAGE_MAX: usize = 0xb06c200;
 /// The light bar colour the title's own effects asked for last (target 4 of
 /// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
 /// puts the default back), as the PS5 build shows it (police lights and the
-/// like). From lobomfz/VIctory-xmem#273 (`pad_effects.rs`). `None`: the pad's
-/// own colour, or `VICTORY_DS_LIGHTBAR`'s.
+/// like). `None`: the pad's own colour, or `VICTORY_DS_LIGHTBAR`'s.
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
 /// Optional live override set from the F10 settings menu:
@@ -745,7 +744,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
         note_target(ty, target);
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
-        // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
+        // already), 2 L2, 3 R2, 4 the light bar.
         if target == 4 {
             let colour = match ty {
                 1 => Some([values[0], values[1], values[2]]),
@@ -852,6 +851,13 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// Map a stick byte (`0..=255`, hardware center `128`) into `-1.0..=1.0` with
+/// exact zero at `128` (`128` steps below, `127` above) instead of `127.5`.
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -869,7 +875,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     }
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -2192,7 +2198,7 @@ mod tests {
             (pad.left_x, pad.left_y, pad.left_trigger),
             (-1.0, -1.0, 1.0)
         );
-        assert!(pad.right_x.abs() < 0.01 && pad.right_y.abs() < 0.01);
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
     }
 
     #[test]
@@ -2240,7 +2246,7 @@ mod tests {
     }
 
     fn at_rest(v: f32) -> bool {
-        v.abs() < 0.01
+        v == 0.0
     }
 
     #[test]

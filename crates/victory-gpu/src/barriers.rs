@@ -1160,7 +1160,15 @@ impl Read {
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
-            if emit_global && scoped_barriers() && pure_twin_wait(r) {
+            let scoped_wait = emit_global && scoped_barriers() && pure_twin_wait(r);
+            if (copy == Some(false) || scoped_wait)
+                && twin.has_plane()
+                && twin.plane_if_made().is_none()
+                && crate::descriptor::host::has_registered_depth_plane_uav(r.resource)
+            {
+                let _ = crate::resource::twin_plane_resource(r.resource as crate::object::This);
+            }
+            if scoped_wait {
                 self.twin_waits.push(twin.clone());
             } else if emit_global {
                 // The shaders' unordered access is the twin's, a texture the
@@ -2045,7 +2053,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.holds_twin(twin);
             }
             crate::host::order_uav_inputs(&list.list, read.twin_waits.iter().flat_map(|twin| {
-                std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
+                std::iter::once(&twin.colour.texture).chain(twin.plane_if_made().map(|plane| &plane.texture))
             }));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {

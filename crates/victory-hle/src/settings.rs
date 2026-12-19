@@ -25,11 +25,12 @@ pub mod console_choice;
 mod file;
 mod look;
 mod menu;
+mod ps5_pro;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use victory_game::hooks::SettingsManager;
 use victory_game::settings::{
@@ -221,6 +222,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    if s.key == "frame_rate"
+        && (value.eq_ignore_ascii_case("uncapped") || value.trim() == "0")
+    {
+        return s
+            .choices
+            .iter()
+            .position(|c| c.text.eq_ignore_ascii_case("unlimited"))
+            .map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     let n = if s.target == Target::Sharpening && n.is_finite() && (1.0..=2.0).contains(&n) {
         1.0
@@ -274,12 +284,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
     let value = match s.target {
         Target::UpscalerScale => upscaler_scale_env(&text),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            if s.key == "frame_rate"
+                && (trimmed.eq_ignore_ascii_case("unlimited")
+                    || trimmed.eq_ignore_ascii_case("uncapped")
+                    || trimmed == "0")
+            {
+                Some(1000.0)
+            } else {
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`victory_gpu::dlss::wanted`).
@@ -299,10 +318,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
                 .map(|v| v.min(1.0)),
         },
-        // DLSS sharpening filter: rcas (0) or cas (1).
+        // Sharpening filter: rcas (0), cas (1), or nis (2).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "rcas" => Some(0.0),
             "1" | "cas" => Some(1.0),
+            "2" | "nis" => Some(2.0),
             _ => None,
         },
         // One of the option's own values, by its text.
@@ -344,7 +364,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
+        Target::FirstPersonFov
+        | Target::NeuralRendering
+        | Target::NeuralRenderingScale
+        | Target::RainFix
+        | Target::StickSensitivity(_)
+        | Target::StickCurve(_) => None,
+        Target::HdrPaperWhite => victory_gpu::hdr::parse_paper_white(&text).map(f64::from),
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -401,18 +427,31 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => victory_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => victory_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => victory_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => victory_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::StickSensitivity(stick) => crate::modules::gameinput::sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
+        Target::StickCurve(stick) => crate::modules::gameinput::sticks::set_quadratic(stick, value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
-fn ours_status(target: Target) -> String {
-    match target {
+fn ours_status(def: &Setting) -> String {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
+        if !victory_gpu::hdr::hdr_active() {
+            return "No effect while HDR10 is inactive.".into();
+        }
+        if def.key == "hdr_peak_brightness"
+            && let Some([_, peak, _]) = victory_gpu::hdr::display_info()
+        {
+            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+        }
+    }
+    match def.target {
         Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
@@ -427,9 +466,16 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => victory_gpu::dlssfg::status(),
         Target::TextureDetail => victory_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => victory_gpu::display_mode_status(),
-        Target::Hdr => victory_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite => victory_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::StickSensitivity(_) | Target::StickCurve(_) => {
+            if crate::mouselook::pad_screens_supported() {
+                String::new()
+            } else {
+                "Stick response inactive on this build. Your choices are saved.".into()
+            }
+        }
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
@@ -475,6 +521,14 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
     result
 }
 
+/// Whether `--console ps5-pro` was explicitly passed on the command line.
+static PS5_PRO_CLI: AtomicBool = AtomicBool::new(false);
+
+/// Request the PS5 Pro profile defaults for this launch (called before `load`).
+pub fn set_ps5_pro_cli(on: bool) {
+    PS5_PRO_CLI.store(on, Ordering::Relaxed);
+}
+
 /// A launcher edit or a temporary sharing violation at startup can make the
 /// in-memory file stale. Apply only the F10 choice to the latest readable text.
 fn save_choice(
@@ -483,12 +537,23 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
+    save_choices(path, file, &[(def, value)])
+}
+
+/// Apply multiple F10 choices in a single atomic `settings.ini` update.
+fn save_choices(
+    path: &Path,
+    file: &mut file::File,
+    changes: &[(&Setting, &str)],
+) -> std::io::Result<()> {
     let previous = read_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for &(def, value) in changes {
+        pending.set(def.key, value, def.page);
+    }
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
@@ -540,6 +605,9 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     let mut opts = options(&path, &file);
+    if PS5_PRO_CLI.load(Ordering::Relaxed) {
+        ps5_pro::apply_at_boot(&mut opts, victory_gpu::is_nvidia_host());
+    }
     if let Some(output) = STARTUP_OUTPUT.get()
         && let Some(opt) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. }))
     {
@@ -910,11 +978,14 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => None,
+            | Target::RainFix
+            | Target::StickSensitivity(_)
+            | Target::StickCurve(_) => None,
         }
     }
 }
@@ -952,11 +1023,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => {}
+            | Target::RainFix
+            | Target::StickSensitivity(_)
+            | Target::StickCurve(_) => {}
         }
     }
 }
@@ -990,7 +1064,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             Some(s) => match o.def.key {
                 "lod_scale" => {
                     if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
+                        (base * s).clamp(base.min(0.5), 4.0)
                     } else {
                         base
                     }
@@ -1046,6 +1120,12 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        let was = if o.def.key == "hdr_black_level" {
+            let step = HDR_STEP.load(Ordering::Acquire);
+            hdr_title_level(was, step, STEP_FROM.load(Ordering::Relaxed))
+        } else {
+            was
+        };
         match o.written() {
             None => {
                 if first
@@ -1086,6 +1166,22 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
+        if let Some(at) = black_level_at() {
+            // SAFETY: the caller's block, writable; a field of the table.
+            let level = unsafe { read(block, at, Kind::U32) as u32 };
+            let from = STEP_FROM.load(Ordering::Relaxed);
+            if let Some(to) = keep_hdr_step(level, from) {
+                // SAFETY: the caller's block, writable; a field of the table.
+                unsafe { write(block, at, Kind::U32, f64::from(to)) };
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+            } else {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+            }
+        } else {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1282,6 +1378,10 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
+        // SAFETY: the caller's manager.
+        unsafe { hdr_step(manager) };
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1355,27 +1455,136 @@ pub unsafe fn asking(manager: usize) {
     if given.is_empty() {
         return;
     }
-    // SAFETY: the manager's vtable and its set slot (the table); the set
-    // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
-    let changed = unsafe {
-        let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
-            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
-    };
+    // SAFETY: the caller's manager and our aligned copy of its block.
+    let changed = unsafe { give_settings(manager, m, block) };
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
+    count::given(changed);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
+        if changed { "" } else { "; it took no change" }
     );
+    drop(copy);
+}
+
+unsafe fn give_settings(manager: usize, m: &SettingsManager, block: *const u8) -> bool {
+    // SAFETY: the manager and vtable slot match the caller's build.
+    unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize) & 1 != 0
+    }
+}
+
+static HDR_STEP: AtomicU8 = AtomicU8::new(STEP_WAITING);
+const STEP_WAITING: u8 = 0;
+const STEP_GIVEN: u8 = 1;
+const STEP_BACK: u8 = 2;
+const STEP_DONE: u8 = 3;
+static STEP_FROM: AtomicU32 = AtomicU32::new(0);
+
+fn stepped(level: u32) -> u32 {
+    if level < 100 { level + 1 } else { level - 1 }
+}
+
+fn keep_hdr_step(level: u32, from: u32) -> Option<u32> {
+    let to = stepped(from);
+    (level == from || level == to).then_some(to)
+}
+
+fn hdr_title_level(was: f64, step: u8, from: u32) -> f64 {
+    if matches!(step, STEP_GIVEN | STEP_BACK) && was == f64::from(stepped(from)) {
+        f64::from(from)
+    } else {
+        was
+    }
+}
+
+fn hdr_refresh_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_HDR_REFRESH").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+fn black_level_at() -> Option<usize> {
+    SETTINGS.iter().find(|s| s.key == "hdr_black_level").and_then(|s| match s.target {
+        Target::Field { at, .. } => Some(at),
+        _ => None,
+    })
+}
+
+/// One-frame startup HDR black-level nudge after 2s of world draws so the title
+/// applies its HDR picture settings reliably (`VICTORY_HDR_REFRESH=0` disables).
+unsafe fn hdr_step(manager: usize) {
+    let step = HDR_STEP.load(Ordering::Acquire);
+    if step == STEP_DONE {
+        return;
+    }
+    if step == STEP_WAITING {
+        if !hdr_refresh_enabled() || victory_gpu::hdr::display_info().is_none() {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
+            return;
+        }
+        if !victory_gpu::hdr::hdr_active()
+            || !victory_gpu::world_drawn_for().is_some_and(|t| t >= std::time::Duration::from_secs(2))
+        {
+            return;
+        }
+    }
+    let Some(at) = black_level_at() else {
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+        return;
+    };
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else {
+        return;
+    };
+    // SAFETY: manager flag offsets from the build table.
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: current settings block is `BLOCK_SIZE` bytes.
+    unsafe { std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE) };
+    // SAFETY: our aligned copy.
+    let level = unsafe { read(block, at, Kind::U32) } as u32;
+    let from = STEP_FROM.load(Ordering::Relaxed);
+    let to = if step == STEP_WAITING {
+        STEP_FROM.store(level, Ordering::Relaxed);
+        HDR_STEP.store(STEP_GIVEN, Ordering::Release);
+        stepped(level)
+    } else {
+        let stepped_val = stepped(from);
+        match (step, level) {
+            (STEP_GIVEN, l) if l == stepped_val => {
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+                return;
+            }
+            (STEP_BACK, l) if l == stepped_val => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                from
+            }
+            _ => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                return;
+            }
+        }
+    };
+    // SAFETY: our aligned copy.
+    unsafe { write(block, at, Kind::U32, f64::from(to)) };
+    // SAFETY: caller's manager and aligned block.
+    if !unsafe { give_settings(manager, m, block) } {
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+    }
     drop(copy);
 }
 
@@ -1406,6 +1615,11 @@ mod tests {
         rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
+        assert_eq!(parse(rate.def, "120").unwrap().map(|i| rate.def.choices[i].value), Some(120.0));
+        assert_eq!(parse(rate.def, "240").unwrap().map(|i| rate.def.choices[i].value), Some(240.0));
+        assert_eq!(parse(rate.def, "unlimited").unwrap().map(|i| rate.def.choices[i].value), Some(1000.0));
+        assert_eq!(parse(rate.def, "uncapped").unwrap().map(|i| rate.def.choices[i].value), Some(1000.0));
+        assert_eq!(parse(rate.def, "0").unwrap().map(|i| rate.def.choices[i].value), Some(1000.0));
     }
 
     #[test]

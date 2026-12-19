@@ -22,7 +22,7 @@ use crate::modules::gameinput::mnk;
 use super::menu::{
     self, BACK, CONFIRM, ControlRow, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP,
 };
-use super::{PointerEvent, State, console_choice};
+use super::{PointerEvent, State, console_choice, ps5_pro};
 use crate::console::{self, Console};
 
 const RESET_CONTROLS_AGAIN: &str = "Press again to reset all controls to defaults.";
@@ -464,7 +464,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Output", &["display_mode", "resolution", "*console_model", "*nv_shader_heap", "frame_rate", "sync_interval", "gamma", "hdr"]),
+            ("Output", &["display_mode", "resolution", "*console_model", "*nv_shader_heap", "frame_rate", "sync_interval", "gamma", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]),
             ("Atmosphere & Effects", &["rain_fix", "vignette", "aim_vignette", "dark_edges", "depth_of_field", "heat_haze"]),
             ("Telemetry Overlay (F3 / F9)", &["*panel_size", "*panel_corner", "*panel_color", "*panel_opacity", "*panel_small_detail", "panel_scale"]),
             ("Menu", &["*see", "*text", "*style"]),
@@ -490,6 +490,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Camera & World",
         &[
             ("Camera", &["first_person", "first_person_fov"]),
+            ("Controller Sticks", &["left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity", "right_stick_curve"]),
             ("World & Population", &["draw_scale", "crowd_density", "traffic_density"]),
         ],
     ),
@@ -615,7 +616,8 @@ fn items_of(tab: &Tab) -> Vec<Item> {
 fn choice_count(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].def.choices.len() + 1,
-        Item::ConsoleModel | Item::Style => 2,
+        Item::ConsoleModel => 3,
+        Item::Style => 2,
         Item::NvShaderHeap => NV_HEAP_CHOICES.len(),
         Item::See => SEE_STEPS.len(),
         Item::Text => TEXTS.len(),
@@ -631,9 +633,16 @@ fn choice_count(s: &State, item: Item) -> usize {
 fn current_choice(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].wanted.map_or(0, |i| i + 1),
-        Item::ConsoleModel => usize::from(
-            s.menu.look.next_console.unwrap_or_else(console::current) == Console::SeriesS,
-        ),
+        Item::ConsoleModel => {
+            let next = s.menu.look.next_console.unwrap_or_else(console::current);
+            if next == Console::SeriesS {
+                1
+            } else if ps5_pro::is_active(&s.opts) {
+                2
+            } else {
+                0
+            }
+        }
         Item::NvShaderHeap => nv_heap_choice_idx(s.menu.look.nv_heap.flatten()),
         Item::Style => usize::from(s.menu.classic),
         Item::See => s.menu.look.see_idx % SEE_STEPS.len(),
@@ -663,7 +672,11 @@ fn current_choice(s: &State, item: Item) -> usize {
 fn choice_text(s: &State, item: Item, idx: usize) -> String {
     match item {
         Item::Opt(o) => s.opts[o].text(idx.checked_sub(1)),
-        Item::ConsoleModel => (if idx == 0 { Console::SeriesX } else { Console::SeriesS }).name().to_owned(),
+        Item::ConsoleModel => match idx {
+            0 => Console::SeriesX.name().to_owned(),
+            1 => Console::SeriesS.name().to_owned(),
+            _ => "PS5 Pro".to_owned(),
+        },
         Item::NvShaderHeap => nv_heap_choice_label(idx % NV_HEAP_CHOICES.len()).to_owned(),
         Item::Style => if idx == 0 { "Vice Obsidian (Painted)" } else { "Classic Text" }.to_owned(),
         Item::See => format!("{}%", SEE_STEPS[idx % SEE_STEPS.len()]),
@@ -705,16 +718,46 @@ fn apply_choice(s: &mut State, item: Item, idx: usize) {
                 s.menu.note = Some("Fixed by this launch's console argument.".to_owned());
                 return;
             }
-            let next = if idx == 0 { Console::SeriesX } else { Console::SeriesS };
-            match console_choice::save(&s.path, next) {
-                Ok(()) => {
-                    s.menu.look.next_console = Some(next);
-                    s.menu.note = Some(format!("{} saved for next launch.", next.name()));
+            let pro = idx == 2;
+            let next = if idx == 1 { Console::SeriesS } else { Console::SeriesX };
+            let was_pro = ps5_pro::is_active(&s.opts);
+            if let Err(error) = console_choice::save(&s.path, next) {
+                tracing::warn!(%error, "settings: console model not saved");
+                s.menu.note = Some("Could not save Console Model. Check file access and try again.".to_owned());
+                return;
+            }
+            s.menu.look.next_console = Some(next);
+            let nvidia = victory_gpu::is_nvidia_host();
+            if pro {
+                match ps5_pro::apply(s, true, nvidia) {
+                    Ok((changed, needs_restart)) => {
+                        let restart = needs_restart || next != console::current();
+                        s.menu.note = Some(if restart {
+                            format!("PS5 Pro applied ({changed} settings). Restart for full effect.")
+                        } else {
+                            format!("PS5 Pro applied ({changed} settings updated).")
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "settings: PS5 Pro overrides not saved");
+                        s.menu.note = Some("Could not save PS5 Pro overrides. Check file access.".to_owned());
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "settings: console model not saved");
-                    s.menu.note = Some("Could not save Console Model. Check file access and try again.".to_owned());
+            } else if was_pro {
+                match ps5_pro::apply(s, false, nvidia) {
+                    Ok((reverted, _)) => {
+                        s.menu.note = Some(format!(
+                            "{} saved ({reverted} PS5 Pro overrides reverted).",
+                            next.name()
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "settings: PS5 Pro revert not saved");
+                        s.menu.note = Some("Saved console model, but could not revert PS5 Pro overrides.".to_owned());
+                    }
                 }
+            } else {
+                s.menu.note = Some(format!("{} saved for next launch.", next.name()));
             }
         }
         Item::NvShaderHeap => {
@@ -1242,7 +1285,7 @@ fn item_meta(s: &State, item: Item) -> (String, String, String, Control, bool, b
             if let Some(var) = opt.def.env.filter(|_| opt.env.is_some()) {
                 notes.push(format!("Locked by {var} in the environment."));
             } else {
-                let status = super::ours_status(opt.def.target);
+                let status = super::ours_status(opt.def);
                 match opt.when(s.live) {
                     When::Now => notes.push(format!("\tTakes effect immediately. {status}").trim_end().to_owned()),
                     When::Reset => notes.push(format!("\tApplies at the next frame reset. {status}").trim_end().to_owned()),
@@ -1260,24 +1303,38 @@ fn item_meta(s: &State, item: Item) -> (String, String, String, Control, bool, b
             let running = console::current();
             let fixed = console_choice::command_line_override();
             let next = s.menu.look.next_console.unwrap_or(running);
-            let current = if fixed { running } else { next };
+            let pro = next == Console::SeriesX && ps5_pro::is_active(&s.opts);
+            let current_name = if fixed {
+                if running == Console::SeriesX && ps5_pro::is_active(&s.opts) {
+                    "PS5 Pro".to_owned()
+                } else {
+                    running.name().to_owned()
+                }
+            } else if pro {
+                "PS5 Pro".to_owned()
+            } else {
+                next.name().to_owned()
+            };
             let choices = if fixed {
                 Vec::new()
             } else {
-                [Console::SeriesX, Console::SeriesS]
-                    .into_iter()
-                    .map(|mode| (mode.name().to_owned(), mode == next))
-                    .collect()
+                vec![
+                    (Console::SeriesX.name().to_owned(), next == Console::SeriesX && !pro),
+                    (Console::SeriesS.name().to_owned(), next == Console::SeriesS),
+                    ("PS5 Pro".to_owned(), pro),
+                ]
             };
             let note = if fixed {
                 "Fixed by this launch's console argument.".to_owned()
+            } else if pro {
+                format!("Series X + 47 PS5 Pro detail overrides (12+ GB VRAM recommended). Running {}.", running.name())
             } else {
                 format!("Takes effect at next launch. Running {}.", running.name())
             };
             (
                 "Console Model".to_owned(),
-                current.name().to_owned(),
-                "The console the game sees, including its memory budgets and defaults.".to_owned(),
+                current_name,
+                "Console memory model and quality baseline. PS5 Pro adds high-detail RT, shadow, water and texture overrides on Series X.".to_owned(),
                 Control::Choice,
                 fixed,
                 !fixed && next != running,

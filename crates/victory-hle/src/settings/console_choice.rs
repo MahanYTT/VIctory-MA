@@ -58,7 +58,7 @@ fn choice_in(text: &str) -> Option<Console> {
     let value = text.lines().rev().find_map(|line| value_span(line).map(|r| &line[r]))?;
     if value.eq_ignore_ascii_case("series-s") {
         Some(Console::SeriesS)
-    } else if value.eq_ignore_ascii_case("series-x") {
+    } else if value.eq_ignore_ascii_case("series-x") || value.eq_ignore_ascii_case("ps5-pro") {
         Some(Console::SeriesX)
     } else {
         None

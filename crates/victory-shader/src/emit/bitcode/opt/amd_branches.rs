@@ -1,23 +1,23 @@
-//! Driver workarounds for two specific Radeon programs. Adapted from
-//! AMD port 5414ec2 and LeagueRaINi's radeon #1026, via
-//! RDNA port 6b35050 and 1d86ea3. Keep other programs and WARP
-//! on their usual control flow, including divergent-loop handle lifetimes.
+//! Radeon driver branch workarounds. Plain-condition rewriting runs across
+//! AMD shaders generally to fix negated-branch miscompiles (`br i1 (xor i1 c, true)`)
+//! in shadow classification and terrain tessellation, while `Skinning` keeps its
+//! per-program scope and NVIDIA / WARP stay on their usual control flow.
 
 use super::{Module, Op, Term, V, pred};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AmdBranches {
     Off,
-    Classifier,
+    Plain,
     Skinning,
 }
 
 impl AmdBranches {
     pub(super) fn for_shader(amd: bool, hash: u64) -> Self {
         match (amd, hash) {
-            (true, 0x9991e29feaa26e3e) => Self::Classifier,
             (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
-            _ => Self::Off,
+            (true, _) => Self::Plain,
+            (false, _) => Self::Off,
         }
     }
 }
@@ -252,12 +252,13 @@ mod tests {
 
     #[test]
     fn workarounds_are_scoped_to_the_vendor_and_program() {
-        use AmdBranches::{Classifier, Off, Skinning};
+        use AmdBranches::{Off, Plain, Skinning};
         for (hash, expected) in [
-            (0x9991e29feaa26e3e, Classifier),
             (0xdd24ff46af3ae6ee, Skinning),
-            (0x67353810417f6c19, Off),
-            (0, Off),
+            (0x9991e29feaa26e3e, Plain),
+            (0xd4138679ab986ea5, Plain),
+            (0x4a61ecb2d9d2b19e, Plain),
+            (0, Plain),
         ] {
             assert_eq!(AmdBranches::for_shader(true, hash), expected);
             assert_eq!(AmdBranches::for_shader(false, hash), Off);

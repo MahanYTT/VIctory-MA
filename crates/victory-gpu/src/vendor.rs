@@ -258,6 +258,11 @@ pub(crate) fn policy() -> &'static HostPolicy {
     HOST.get().unwrap_or_else(|| &UNSELECTED)
 }
 
+/// Whether the selected host D3D12 adapter is an NVIDIA GPU.
+pub fn is_nvidia_host() -> bool {
+    policy().vendor == Vendor::Nvidia
+}
+
 /// Before any worker, heap probe or cache key (victory-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,

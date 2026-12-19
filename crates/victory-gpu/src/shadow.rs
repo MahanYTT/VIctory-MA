@@ -299,10 +299,52 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pages of an asking with their last writes, or marks of 2 MiB chunks.
+type Noted = Vec<(usize, u64)>;
+
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable lists ([`Scratch`]) for the writes an asking of `crate::watch`
+    /// finds and for its chunk marks (`VICTORY_COLD_SKIP`), so refreshes do not
+    /// allocate and free a fresh one on every range check.
+    static WATCH_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Re-entry-safe thread-local reusable scratch list. Returned empty on drop
+/// and trimmed above `crate::host::KEEP_BYTES` (256 KiB).
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -668,8 +710,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -709,7 +751,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -2061,17 +2103,18 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let card_limit = card_window_limit(crate::cardmem::figures());
+    let old_enough = |s: &Shadow, idle_ms: u64| {
+        let limit = if s.mapped || s.card.is_some() { idle_ms.min(card_limit) } else { idle_ms };
+        !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit, IDLE_FRAMES)
+    };
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
+        old_enough,
         |s, idle_ms| {
-            // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-        },
-        |s, idle_ms| {
-            !s.owned
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            old_enough(s, idle_ms)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
@@ -2082,6 +2125,14 @@ pub(crate) fn let_go_idle() {
         },
         retire_idle,
     );
+}
+
+fn card_window_limit(figures: Option<crate::cardmem::Figures>) -> u64 {
+    if figures.is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target()) {
+        2_000
+    } else {
+        u64::MAX
+    }
 }
 
 // Adapted from ExzoTikStyle's upstream #6291, based on ZerefDragnee1l's #3987.
@@ -3143,7 +3194,7 @@ impl Shadow {
             if free.len() <= 4 {
                 pending.retain(|r| !free.contains(r));
             } else {
-                let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
+                let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
                 pending.retain(|r| !free.contains(r));
             }
         }
@@ -3279,20 +3330,20 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
-            }) else {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect()
+            };
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3499,7 +3550,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let mut written = Scratch::take(&WATCH_SCRATCH);
+                if let Some(now) = crate::watch::writes_marked_into(first, last, true, None, &mut written) {
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3531,6 +3583,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                drop(written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3615,15 +3668,19 @@ impl Shadow {
 
             drop(spans);
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-                {
+                if let Some(now) = crate::watch::writes_guarded_marked_into(
+                    from,
+                    to,
+                    skip.then_some(&mut *marks),
+                    &mut written,
+                ) {
                     #[cfg(feature = "diagnostics")]
                     {
                         let us = asking.elapsed().as_micros() as u64;
@@ -3650,9 +3707,13 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
+            if let Some(now) = crate::watch::writes_marked_into(
+                from,
+                to,
+                false,
+                skip.then_some(&mut *marks),
+                &mut written,
+            ) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3691,9 +3752,12 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-            {
+            if let Some(now) = crate::watch::writes_guarded_marked_into(
+                from,
+                to,
+                skip.then_some(&mut *marks),
+                &mut written,
+            ) {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {

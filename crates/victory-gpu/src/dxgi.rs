@@ -206,6 +206,7 @@ static FACTORY_FUNCTIONS: Table<32> = {
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Mode {
     width: u32,
     height: u32,
@@ -231,9 +232,9 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// The console's mode list: 4K at 60 Hz and 120 Hz so titles that probe for
+/// a 120 Hz output enable their native high-refresh interval table.
+/// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
@@ -242,30 +243,33 @@ extern "system" fn modes(
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
+    const RATES: [u32; 2] = [60, 120];
     // SAFETY: the title passes its count (null is tolerated).
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
     if out.is_null() {
-        *count = 1;
+        *count = RATES.len() as u32;
         return S_OK;
     }
-    if *count < 1 {
+    if (*count as usize) < RATES.len() {
         return MORE_DATA;
     }
-    *count = 1;
+    *count = RATES.len() as u32;
     let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    for (i, &hz) in RATES.iter().enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; room for `count` >= RATES.len() modes.
+        unsafe { out.add(i).write(mode) };
+    }
     S_OK
 }
 
@@ -277,3 +281,27 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_modes_advertise_60_and_120_hz() {
+        let mut count = 0u32;
+        assert_eq!(modes(std::ptr::null(), 0, 0, &mut count, std::ptr::null_mut()), S_OK);
+        assert_eq!(count, 2);
+
+        let mut small = 1u32;
+        let mut buf = [Mode { width: 0, height: 0, refresh: [0, 0], format: 0, scanlines: 0, scaling: 0, flags: 0 }; 2];
+        assert_eq!(modes(std::ptr::null(), 0, 0, &mut small, buf.as_mut_ptr()), MORE_DATA);
+
+        let mut exact = 2u32;
+        assert_eq!(modes(std::ptr::null(), 0, 0, &mut exact, buf.as_mut_ptr()), S_OK);
+        assert_eq!(exact, 2);
+        assert_eq!(buf[0].refresh, [60, 1]);
+        assert_eq!(buf[1].refresh, [120, 1]);
+        assert_eq!((buf[0].width, buf[0].height), (3840, 2160));
+        assert_eq!((buf[1].width, buf[1].height), (3840, 2160));
+    }
+}

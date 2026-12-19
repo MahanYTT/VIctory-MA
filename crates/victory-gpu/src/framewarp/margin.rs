@@ -477,11 +477,22 @@ impl Margin {
     pub(super) fn before_resize(&mut self) {
         // Keep delayed guards visible to target_slot, so even across repeated
         // resizes at most two sets of textures and NGX handles can exist.
+        self.trim_idle_targets();
+    }
+
+    /// Releases idle margin target sets; returns true while any recorded list still owns one.
+    pub(super) fn trim_idle_targets(&mut self) -> bool {
+        let mut busy = false;
         for entry in &mut self.targets {
-            if entry.as_ref().is_some_and(|t| Arc::strong_count(t) == 1) {
-                *entry = None;
+            if let Some(target) = entry {
+                if Arc::strong_count(target) == 1 {
+                    *entry = None;
+                } else {
+                    busy = true;
+                }
             }
         }
+        busy
     }
 
     /// Inputs enter and leave in READ, output in WRITE. None means no

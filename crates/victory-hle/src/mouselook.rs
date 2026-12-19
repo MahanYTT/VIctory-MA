@@ -1059,6 +1059,16 @@ thread_local! {
 
 use crate::modules::gameinput::menumouse::{self as mm, UiMode};
 
+/// Whether game-screen inspection hooks are installed on this build.
+pub fn pad_screens_supported() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
+/// Whether physical sticks are currently driving gameplay (outside menus/pause/map/radial wheel).
+pub fn pad_gameplay() -> bool {
+    pad_screens_supported() && menu_or_paused().is_none() && !radial_wheel_active()
+}
+
 /// What the mouse is for now: the map, a menu, or the world (also with F10
 /// open, or without the hooks).
 pub fn ui_mode() -> UiMode {

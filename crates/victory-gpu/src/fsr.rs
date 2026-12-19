@@ -93,7 +93,8 @@ const OUTPUT: usize = 6;
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
-/// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+/// `FFX_UPSCALE_ENABLE_*` create flags for sharpening and frame generation.
+const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -393,15 +394,35 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            let sharpness = crate::sharpen::strength();
+            let output = d.resources[OUTPUT].resource;
+            let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
+            let mode = crate::sharpen::mode();
+            let strength = crate::sharpen::strength();
+            let external = if mode == crate::sharpen::Mode::Nis && strength > 0.0 {
+                crate::sharpen::prepare_target(output, hdr, strength, mode)
+            } else {
+                None
+            };
+            let sharpness = if let Some((src, _, _)) = &external {
+                list.keep(src);
+                d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
+                0.0
+            } else {
+                strength
+            };
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            result = Some(context.record(title.reset != 0, |handle, reset| {
+            let dispatched = context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
-            }));
+            });
+            drop(context);
+            if dispatched.0 == ffx::OK && let Some((src, strength, mode)) = external {
+                crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
+            }
+            result = Some(dispatched);
         } else {
             runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);

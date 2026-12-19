@@ -346,8 +346,64 @@ impl Miss {
     }
 }
 
-/// Failed plain file reads only. Use the original handle for the retry,
-/// independently of the decoded cache. Never extend a borrowed memory span.
+// Reopen the archive handle with FILE_FLAG_NO_BUFFERING on failed zlib decodes
+// so a second read bypasses a stale/corrupt Windows file-cache page.
+#[cold]
+fn reopen_uncached(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+
+    // SAFETY: the request keeps the original handle live throughout the retry.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: ReOpenFile returned a fresh handle owned by this File.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+#[cold]
+fn read_aligned(reader: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+
+    const ALIGN: usize = 4096;
+    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let skip = (offset % ALIGN as u64) as usize;
+    let start = offset - skip as u64;
+    let end = skip.checked_add(out.len())?;
+    let span = end.checked_next_multiple_of(ALIGN)?;
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+    let size = span.checked_add(ALIGN - 1)?;
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0);
+    let pad = bytes.as_ptr().align_offset(ALIGN);
+    let aligned = bytes.get_mut(pad..pad.checked_add(span)?)?;
+    if reader.seek_read(aligned, start).ok()? < end {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..end]);
+    Some(())
+}
+
+#[cold]
+fn read_retry(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    if let Some(reader) = reopen_uncached(file)
+        && read_aligned(&reader, out, offset).is_some()
+    {
+        return Ok(());
+    }
+    super::read_exact_at(file, out, offset)
+}
+
+/// Failed plain file reads only. Never extend a borrowed memory span.
 #[cold]
 pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     if request.options != ZLIB {
@@ -362,7 +418,7 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
         entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
-        |buf, at| super::read_exact_at(&entry.file, buf, at),
+        |buf, at| read_retry(&entry.file, buf, at),
     )
 }
 

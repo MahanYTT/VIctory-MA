@@ -2716,6 +2716,23 @@ impl Queue {
         false
     }
 
+    /// Whether warm-start worker `worker` leaves because the cache it was
+    /// added for turned out cold ([`startup_cache_cold`]).
+    fn retire_warm_worker(&mut self, worker: usize, uncached: u64) -> bool {
+        if !startup_cache_cold(uncached) {
+            return false;
+        }
+        self.done(worker);
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                uncached,
+                "host pipeline workers: pipelines are compiled without a cached blob, the warm-start workers leave"
+            );
+        }
+        true
+    }
+
     fn pressure(&self, workers: usize) -> Option<Pressure> {
         // Parked reserves aren't evidence of low RAM or commit.
         let workers = self.recovery.as_ref().map_or(workers, |r| workers.min(r.slots));
@@ -3107,13 +3124,20 @@ impl Drop for PipelineOwnerGuard<'_> {
     }
 }
 
-fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>) -> Option<PipelineOwnerGuard<'a>> {
+fn next<'a>(
+    worker: usize, plan: &WorkerPlan, warm_extra: bool, current_bulk: &'a mut Option<bool>,
+) -> Option<PipelineOwnerGuard<'a>> {
     let drawn_floor = drawn_preload_floor();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
         if queue.retire_worker(worker, plan, startup_active()) {
+            return None;
+        }
+        if warm_extra && queue.retire_warm_worker(worker, super::blobs::uncached_creations()) {
+            // This worker may have taken the only wake for a queued job.
+            Work::Any.signal().notify_one();
             return None;
         }
         let bulk = bulk_building();
@@ -3283,7 +3307,8 @@ fn worker_plan(
 
 /// `VICTORY_PIPELINE_WORKERS` (or `VICTORY_PRELOAD_THREADS` / `VICTORY_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> WorkerPlan {
+/// Also returns the maximum worker count a warm start may run ([`warm_ceiling`]).
+fn worker_count() -> (WorkerPlan, Option<usize>) {
     let logical = crate::host::logical_cpus().unwrap_or(4);
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("VICTORY_PIPELINE_WORKERS")
@@ -3311,7 +3336,106 @@ fn worker_count() -> WorkerPlan {
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
-    plan
+    (plan, warm_ceiling(logical, asked, cap, recover))
+}
+
+/// Free memory budgeted for each warm-start worker (512 MiB). Warm workers
+/// mostly load cached PSO blobs rather than compiling shaders.
+const WARM_BYTES_PER_WORKER: u64 = 1 << 29;
+
+/// Uncached pipeline creations allowed before warm-start workers retire.
+const WARM_UNCACHED_LIMIT: u64 = 8;
+
+/// Maximum workers for a warm start: up to one per logical processor (max 24).
+/// `None` leaves the planned pool untouched when explicit counts, vendor caps,
+/// or startup recovery apply.
+fn warm_ceiling(logical: usize, asked: Option<usize>, cap: Option<usize>, recover: bool) -> Option<usize> {
+    (asked.is_none() && cap.is_none() && !recover).then(|| logical.clamp(2, 24))
+}
+
+fn startup_cache_cold(uncached: u64) -> bool {
+    uncached > WARM_UNCACHED_LIMIT
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pool {
+    plan: WorkerPlan,
+    ceiling: Option<usize>,
+    started: usize,
+    prebind: bool,
+}
+
+impl Pool {
+    fn warm_target(&self, holding: bool, uncached: u64, headroom: Option<u64>) -> usize {
+        let (Some(ceiling), Some(headroom)) = (self.ceiling, headroom) else { return self.started };
+        if !holding || self.started != self.plan.spawn || startup_cache_cold(uncached) {
+            return self.started;
+        }
+        let kept = self.started as u64 * PHYS_PER_WORKER + RESUME_BYTES;
+        let extra = usize::try_from(headroom.saturating_sub(kept) / WARM_BYTES_PER_WORKER).unwrap_or(usize::MAX);
+        self.started.saturating_add(extra).min(ceiling).max(self.started)
+    }
+}
+
+struct WarmStart {
+    pool: Option<Pool>,
+    manifest: bool,
+    taken: bool,
+}
+
+impl WarmStart {
+    const fn new() -> Self {
+        Self { pool: None, manifest: false, taken: false }
+    }
+
+    fn pool_started(&mut self, pool: Pool) -> Option<Pool> {
+        self.pool = Some(pool);
+        self.take()
+    }
+
+    fn manifest_loaded(&mut self) -> Option<Pool> {
+        self.manifest = true;
+        self.take()
+    }
+
+    fn take(&mut self) -> Option<Pool> {
+        if self.taken || !self.manifest {
+            return None;
+        }
+        let pool = self.pool?;
+        self.taken = true;
+        Some(pool)
+    }
+}
+
+static WARM_START: Mutex<WarmStart> = Mutex::new(WarmStart::new());
+
+/// Called when the warm manifest loads with entries: adds temporary startup
+/// workers to drain cached PSO blob loads faster while retiring automatically
+/// if the cache proves cold or startup finishes.
+pub(super) fn warm_manifest_loaded() {
+    let pool = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).manifest_loaded();
+    if let Some(pool) = pool {
+        add_warm_start_workers(pool);
+    }
+}
+
+fn add_warm_start_workers(pool: Pool) {
+    let holding = startup_active() && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
+    let headroom = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let target = pool.warm_target(holding, super::blobs::uncached_creations(), headroom);
+    let mut workers = pool.started;
+    while workers < target && spawn_worker(workers, pool.plan, pool.prebind, true).is_some() {
+        workers += 1;
+    }
+    if workers > pool.started {
+        tracing::info!(
+            added = workers - pool.started,
+            workers,
+            headroom_mb = ?headroom.map(|b| b >> 20),
+            "host pipeline workers: warm start, more until the startup queue is drained"
+        );
+    }
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -3669,50 +3793,15 @@ fn workers() -> bool {
         // or manifest loading has probed the adapter.
         let _ = crate::host::host();
         crate::drivercache::start();
-        let plan = worker_count();
-        let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
-            (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
+        let (plan, ceiling) = worker_count();
+        PIPELINE_WORKER_SLOTS.get_or_init(|| {
+            (0..plan.spawn.max(ceiling.unwrap_or(0))).map(|_| WorkerSlot::new()).collect()
         });
-        let prebind_on_worker = prebind::enabled();
+        let prebind = prebind::enabled();
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
-            let i = started;
-            WORKERS.fetch_add(1, Ordering::Relaxed);
-            let spawned = super::worker_builder()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(move || {
-                    crate::host::disable_thread_power_throttling();
-                    // Its blobs wait for room in the writers' queue; a
-                    // title thread's do not (`super::blobs::queue`).
-                    super::blobs::waits_for_room();
-                    let _registration = slots[i].register_current_thread();
-                    let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
-                    loop {
-                        if leaves(i, plan.steady, startup_active()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
-                        if !bulk {
-                            sync_driver_compiler_priority(false);
-                        }
-                        let asked = Instant::now();
-                        let Some(mut job) = next(i, &plan, &mut current_bulk) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        };
-                        job.prepare();
-                        worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
-                    }
-                });
-            if let Err(e) = spawned {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
+            if spawn_worker(started, plan, prebind, false).is_some() {
                 started += 1;
             }
         }
@@ -3721,8 +3810,55 @@ fn workers() -> bool {
         if plan.spawn > plan.initial {
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
         }
+        let pool = Pool { plan, ceiling, started, prebind };
+        let warm = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).pool_started(pool);
+        if let Some(pool) = warm {
+            add_warm_start_workers(pool);
+        }
         started != 0
     })
+}
+
+fn spawn_worker(
+    i: usize, plan: WorkerPlan, prebind_on_worker: bool, warm_extra: bool,
+) -> Option<std::thread::JoinHandle<()>> {
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    let spawned = super::worker_builder()
+        .name(format!("victory-pipelines-{i}"))
+        .spawn(move || {
+            crate::host::disable_thread_power_throttling();
+            // Its blobs wait for room in the writers' queue; a
+            // title thread's do not (`super::blobs::queue`).
+            super::blobs::waits_for_room();
+            let _registration = PIPELINE_WORKER_SLOTS.get().unwrap()[i].register_current_thread();
+            let mut current_bulk = None;
+            sync_worker_priority(bulk_building(), &mut current_bulk);
+            loop {
+                if leaves(i, plan.steady, startup_active()) {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                let bulk = bulk_building();
+                sync_worker_priority(bulk, &mut current_bulk);
+                if !bulk {
+                    sync_driver_compiler_priority(false);
+                }
+                let asked = Instant::now();
+                let Some(mut job) = next(i, &plan, warm_extra, &mut current_bulk) else {
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                };
+                job.prepare();
+                worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+            }
+        });
+    spawned
+        .inspect_err(|e| {
+            WORKERS.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline workers: one not started");
+        })
+        .ok()
 }
 
 /// A worker makes `p`, which it asked for at `asked` ([`next`]), and counts

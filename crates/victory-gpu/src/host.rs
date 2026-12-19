@@ -748,6 +748,8 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// last).
 pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    crate::sharpen::trim_disabled();
+    crate::framewarp::trim_disabled();
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
@@ -2093,10 +2095,42 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let host = host();
-    // SAFETY: a plain query.
-    let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
-    finish_failure(host, failure_details(what.to_string(), reason, String::new))
+    fail_hr(windows::Win32::Foundation::S_OK, what)
+}
+
+/// Like [`fail`], preferring `GetDeviceRemovedReason` and falling back to
+/// `code` when a fence or DXGI call reports removal before the device query.
+#[cold]
+pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
+    let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
+        finish_failure(None, (what.to_string(), false));
+    };
+    // SAFETY: plain query on the published device.
+    let status = unsafe { host.device.GetDeviceRemovedReason() };
+    let reason = status.err().or_else(|| {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        matches!(
+            code,
+            DXGI_ERROR_DEVICE_REMOVED
+                | DXGI_ERROR_DEVICE_HUNG
+                | DXGI_ERROR_DEVICE_RESET
+                | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+        )
+        .then(|| windows::core::Error::from_hresult(code))
+    });
+    finish_failure(Some(host), failure_details(what.to_string(), reason, || host.removal_data(&[])))
+}
+
+static DRED_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn dred_once(collect: impl FnOnce() -> String) -> String {
+    if DRED_STARTED.swap(true, Ordering::Relaxed) {
+        return String::new();
+    }
+    collect()
 }
 
 fn failure_details(
@@ -4027,7 +4061,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -13034,9 +13068,8 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        // reserve counts from the cleared length and already accounts for retained capacity.
+        lists.reserve(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
@@ -13785,6 +13818,10 @@ impl Host {
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        dred_once(|| self.collect_removal_data(runs))
+    }
+
+    fn collect_removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return missing_dred(dred_hw_on()).to_owned();
@@ -14018,6 +14055,8 @@ impl Host {
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         return_card_constants(&self.card_constants);
     }
 }
@@ -14238,10 +14277,23 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    /// `spare` is valid only straight from the idle pool (`release()` joined
+    /// the close and cleared the recording) or fresh closed construction.
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if spare {
+            debug_assert!(self.released());
+            debug_assert_eq!(self.repeat.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(self.dirty.load(Ordering::Relaxed), 0);
+            self._alive.used();
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -14374,6 +14426,17 @@ impl HostList {
             // Every submission of the list has run: return slabs to the global
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
             return_card_constants(&self.card_constants);
+        }
+        // Discard previous submission ranges before a new recording can set
+        // their dirty bits and append to stale entries.
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14809,7 +14872,7 @@ impl HostList {
             }
             let Some(range) = plane_range(sub, depth.shape()) else { return false };
             if range[4] + range[5] == 1 {
-                if colour || twin.plane.is_none() { return false; }
+                if colour || twin.plane_if_made().is_none() { return false; }
                 self.note_twin_write(depth.texture.as_raw() as usize);
                 self.holds_twin(twin);
                 self.mark_dirty(DIRTY_NAMED);
@@ -14824,7 +14887,7 @@ impl HostList {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some(),
+            twin.has_plane(),
         );
         let mut known = sync;
         let mut requested = sub;
@@ -14912,7 +14975,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         let Some(range) = plane_range(sub, depth.shape()) else { return };
         if range[4] != 0 { return; }
         if self.compute {
@@ -17416,6 +17479,11 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        crate::reflex::frame_load(crate::reflex::Load {
+            gpu_wait_us: h_us[HITCH_GPU_WAIT],
+            present_us: h_us[HITCH_PRESENT],
+            paced_us: h_us[HITCH_FRAME_WAIT],
+        });
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -18343,27 +18411,74 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// A visible top-level window of this process: prefers the title's hooked
+/// window (`victory.wndproc`) so tiny or transparent mod/overlay windows cannot
+/// steal the swap chain and cause a startup white screen.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        title: Option<HWND>,
+        other: Option<HWND>,
+        title_hidden: bool,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
-        // SAFETY: a window handle from the enumeration; `found` is ours.
+        // SAFETY: a window handle from EnumWindows; `found` lives across the call.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return true.into();
+            }
+            let found = &mut *(found.0 as *mut Found);
+            let hooked = !GetPropW(hwnd, windows::core::w!("victory.wndproc")).0.is_null();
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= hooked;
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut client = windows::Win32::Foundation::RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            match window_candidate(hooked, ex_style, client.right - client.left, client.bottom - client.top) {
+                WindowCandidate::Title => {
+                    found.title = Some(hwnd);
+                    return false.into();
+                }
+                WindowCandidate::Other if found.other.is_none() => found.other = Some(hwnd),
+                _ => {}
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    pick_window(found.title, found.other, found.title_hidden)
+}
+
+fn pick_window<T>(title: Option<T>, other: Option<T>, title_hidden: bool) -> Option<T> {
+    title.or(if title_hidden { None } else { other })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowCandidate {
+    Title,
+    Other,
+    No,
+}
+
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+fn window_candidate(hooked: bool, ex_style: u32, width: i32, height: i32) -> WindowCandidate {
+    if hooked {
+        WindowCandidate::Title
+    } else if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+        || width < MIN_FOREIGN_WINDOW.0
+        || height < MIN_FOREIGN_WINDOW.1
+    {
+        WindowCandidate::No
+    } else {
+        WindowCandidate::Other
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.

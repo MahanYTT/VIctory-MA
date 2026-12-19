@@ -368,9 +368,23 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
+    dlss_wanted_count() != 0
+}
+
+/// Requested DLSS Frame Generation frame count (`0` when off or on another backend).
+pub(crate) fn dlss_wanted_count() -> u32 {
+    if crate::xefg::on() {
+        return 0;
+    }
+    let (generator, count) = wanted();
+    if generator == Generator::Dlss { count } else { 0 }
+}
+
+/// Whether AMD FSR Frame Generation is currently requested.
+pub(crate) fn fsr_wanted() -> bool {
     !crate::xefg::on() && {
         let (generator, count) = wanted();
-        generator == Generator::Dlss && count != 0
+        generator == Generator::Fsr && count != 0
     }
 }
 

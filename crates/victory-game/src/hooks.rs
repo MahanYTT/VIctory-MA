@@ -482,6 +482,20 @@ pub struct InstanceList {
     pub end_at: usize,
 }
 
+/// Draw-record pool layout and exhaustion guard sites.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    pub laid_out: CallSite,
+    pub records: usize,
+    pub bytes: usize,
+    pub region: usize,
+    pub region_size: usize,
+    pub record: usize,
+    pub most: usize,
+    pub taken: Function,
+    pub none: usize,
+}
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -1266,6 +1280,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
+    pub record_room: Option<RecordRoom>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1998,6 +2013,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         first: 0x940_BFF0,
         end_at: 0x957_F170,
     }),
+    record_room: Some(RecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        record: 48,
+        most: 40_000,
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2313,10 +2339,6 @@ pub struct WeatherGlobals {
 /// `_vignettefix`) when moving fast. Each brings a black vignette and moves the spot the
 /// exposure is metered on. With the option off both blocks are skipped: the `jne rel8` ahead
 /// of each becomes a `jmp rel8` with the same displacement.
-///
-/// From upstream's vi_patch (crates/upstream-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
-/// git.upstream.st/trustno1/upstream, release v2026.12.04.01), one of upstream's VI-Patch effects
-/// for the PS5 build (github.com/upstream/VI-Patch), by way of VIda, per upstream's notes.
 #[derive(Debug, Clone, Copy)]
 pub struct AimVignette {
     /// Offsets in the image of the two blocks' guards, with their bytes, each ending in the

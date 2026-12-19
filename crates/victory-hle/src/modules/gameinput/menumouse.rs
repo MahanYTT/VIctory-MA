@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
+use super::{A, B, DOWN, KeyState, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
 /// What the mouse is for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +119,16 @@ pub(crate) fn on_pad_activity() {
     let mode = ui.mode;
     *ui = Ui { mode, ..Default::default() };
     *lock(&DRAG) = None;
+}
+
+/// A newly pressed keyboard key takes map/menu navigation back from the mouse.
+pub(super) fn on_keys(keys: &[KeyState], previous: &[KeyState], mode: impl FnOnce() -> UiMode) {
+    let pressed = keys.iter().any(|key| {
+        !matches!(key.virtual_key, 1..=6) && !previous.iter().any(|old| old.virtual_key == key.virtual_key)
+    });
+    if pressed && mode() != UiMode::None {
+        on_pad_activity();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

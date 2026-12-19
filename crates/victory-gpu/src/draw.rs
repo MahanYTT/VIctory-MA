@@ -9591,14 +9591,27 @@ impl State {
             return Some(first);
         }
         let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
-        // The unused tail still belongs to this list. Keep it available for
-        // single descriptors rather than stranding it behind the next bundle.
+        self.hold_bundle_batch(heap_key, first, n, taken);
+        Some(first)
+    }
+
+    fn hold_bundle_batch(&mut self, heap_key: usize, first: u32, n: u32, taken: u32) {
+        self.dynamic.push((heap_key, first, taken));
+        // An exact allocation (e.g. a 48-view SRV bundle) has no tail to cache;
+        // replacing either cursor would strand its remaining slots until reset.
+        if taken == n {
+            return;
+        }
+        // Preserve the larger old tail for singles, and keep an existing
+        // same-heap bundle tail when a smaller grant under pressure leaves less.
         if self.bundle_slots.remaining.len() > self.singles.remaining.len() {
             std::mem::swap(&mut self.singles, &mut self.bundle_slots);
         }
-        self.dynamic.push((heap_key, first, taken));
-        self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
-        Some(first)
+        let remaining = first + n..first + taken;
+        if self.bundle_slots.heap == heap_key && self.bundle_slots.remaining.len() > remaining.len() {
+            return;
+        }
+        self.bundle_slots = SingleSlots { heap: heap_key, remaining };
     }
 
     /// Sample after the record read. A prior binding can have moved or

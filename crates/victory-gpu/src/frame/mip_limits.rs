@@ -35,7 +35,16 @@ pub(super) fn frame() {
     }
     // Serialize origin samples and live cap changes with the pacing clock.
     let mut clock = super::clock();
-    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c.interval);
+    // Unlimited (Duration::ZERO) stays NATIVE. High-FPS caps (>60 FPS) floor
+    // the streaming baseline to 60 Hz so choosing 120/240 FPS on a 50 FPS card
+    // does not falsely scale mip allowances by 2-4x.
+    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| {
+        if c.interval.is_zero() {
+            Duration::ZERO
+        } else {
+            c.interval.max(super::SIXTIETH)
+        }
+    });
     let quarters = sample(
         &mut clock.mip_sample,
         Instant::now(),

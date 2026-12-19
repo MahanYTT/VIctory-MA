@@ -325,7 +325,9 @@ pub fn apply_play_flags(flags: &PlayFlags) {
     }
 
     if let Some(fps) = flags.fps {
-        if (1..=1000).contains(&fps) {
+        if fps == 0 {
+            set_env_if_unset("VICTORY_FRAME_RATE", "1000");
+        } else if (1..=1000).contains(&fps) {
             set_env_if_unset("VICTORY_FRAME_RATE", &fps.to_string());
         }
     }

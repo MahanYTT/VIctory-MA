@@ -14,6 +14,7 @@ mod mips;
 mod mods;
 mod pieces;
 mod rain;
+mod record_room;
 mod run;
 mod sdks;
 mod shader;
@@ -290,7 +291,7 @@ enum Command {
         /// Frame generation multiplier (`0`..=`6`, `off`, `2x`..=`6x`).
         #[arg(long, value_name = "MULT")]
         framegen: Option<String>,
-        /// Target frame rate cap (`30`, `40`, `60`, or `1000` uncapped).
+        /// Target frame rate cap (`20`..=`240`, or `0` / `1000` for unlimited).
         #[arg(long, value_name = "FPS")]
         fps: Option<u32>,
         /// Native 1:1 mouse aim flag (enabled by default; accepted for launcher compatibility).
@@ -348,6 +349,7 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+    Ps5Pro,
 }
 
 fn play_console(console: Option<Console>, series_s: bool) -> Option<Console> {

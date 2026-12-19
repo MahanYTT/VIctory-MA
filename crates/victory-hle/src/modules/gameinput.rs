@@ -37,6 +37,7 @@ pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
 mod ps5_trigger;
+pub(crate) mod sticks;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
@@ -627,7 +628,7 @@ fn menu_input(
     mut keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
-) -> (PadState, Vec<KeyState>) {
+) -> (Option<PadState>, Vec<KeyState>) {
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let pad_nav = (pad.buttons & (UP | DOWN | LEFT | RIGHT | A | B | X | Y | LEFT_SHOULDER | RIGHT_SHOULDER)) != 0
@@ -652,15 +653,9 @@ fn menu_input(
     let holding = victory_gpu::pipeline::holding_input();
     victory_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
-        (PadState::default(), Vec::new())
+        (None, Vec::new())
     } else {
-        if !holding {
-            if victory_gpu::framewarp::active() {
-                victory_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
-            }
-            victory_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
-        }
-        (pad, keys)
+        ((!holding).then_some(pad), keys)
     }
 }
 
@@ -1834,17 +1829,24 @@ impl Hub {
             Default::default()
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
-        let (mut pad, mut keys) = menu_input(host_pad, perf_key(keys), back, chord);
+        let (pad, mut keys) = menu_input(host_pad, perf_key(keys), back, chord);
+        let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let mut pad = pad.map(|raw| {
+            let shaped = sticks::shaped(raw, physical_zero, pads[0], crate::mouselook::pad_gameplay);
+            if victory_gpu::framewarp::active() {
+                victory_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+            }
+            victory_gpu::framewarp::record_stick(shaped.right_x, shaped.right_y);
+            shaped
+        });
         let mod_cap = mod_input_capture();
         if mod_cap >= 2 {
-            // Mod overlay inline text search / input: silence keyboard typing
-            // so controller walking/driving/camera stay live.
             keys.clear();
         } else if mod_cap == 1 {
-            // Mod overlay open (not typing): only hold D-pad & menu-nav keys
-            // so WASD, sticks, LT/RT triggers, and action buttons keep working.
             const MOD_MENU_PAD_HOLD: u32 = UP | DOWN | LEFT | RIGHT;
-            pad.buttons &= !MOD_MENU_PAD_HOLD;
+            if let Some(p) = &mut pad {
+                p.buttons &= !MOD_MENU_PAD_HOLD;
+            }
             keys.retain(|k| {
                 !matches!(
                     k.virtual_key,
@@ -1853,11 +1855,10 @@ impl Hub {
             });
         }
         if has_mod_input_capture() {
-            // Never leak a mod menu's Insert / F4 toggle key into the title's keyboard reading.
             keys.retain(|k| k.virtual_key != 0x2D && k.virtual_key != 0x73);
         }
         keys.retain(|k| k.virtual_key != 0x70 && k.virtual_key != 0x79);
-        let events = self.state().poll(&self.devices, pad, keys);
+        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -1900,27 +1901,33 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pad: Option<PadState>,
+        pad_pressed: bool,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // One hold decision covers the whole poll. Keep sampling the mouse to
-        // track releases, but a menu click must not start the world while
-        // the layer compiles pipelines, even on the last poll of the hold.
-        let holding = victory_gpu::pipeline::holding_input();
-        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
-        // The keyboard's and mouse's presses on the pad: from bindings.ini
-        // when it is on (`mnk`), with a host pad or without; else the fixed
-        // table's keys until a host pad has pressed something (with a pad
-        // in the user's hands the keyboard is a keyboard).
+        let (pad, keys, holding) = match pad {
+            Some(pad) if !victory_gpu::pipeline::holding_input() => (pad, keys, false),
+            _ => (PadState::default(), Vec::new(), true),
+        };
         let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
             _ if holding => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
+        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(keys)) => keys.as_slice(),
+            _ => &[],
+        };
+        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
         let typed = self.taps.poll(typed, retain_taps, now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

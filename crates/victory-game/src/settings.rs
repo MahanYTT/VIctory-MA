@@ -44,8 +44,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`victory_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
-    /// Which sharpening filter runs on DLSS output (`victory_gpu::sharpen`):
-    /// 0 AMD RCAS (default), 1 AMD CAS.
+    /// Which sharpening filter runs on upscaled output (`victory_gpu::sharpen`):
+    /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
@@ -79,6 +79,9 @@ pub enum Target {
     DisplayMode,
     /// HDR10 output (`victory_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
+    /// Nits the title's interface planes and overlays are shown at in HDR10
+    /// (`victory_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -90,6 +93,17 @@ pub enum Target {
     PanelScale,
     /// Live override of the launcher rain fix. Default follows VICTORY_RAIN_FIX.
     RainFix,
+    /// Sensitivity multiplier for a physical controller stick (`victory_hle::modules::gameinput::sticks`).
+    StickSensitivity(Stick),
+    /// Response curve for a physical controller stick: 0 linear, 1 quadratic.
+    StickCurve(Stick),
+}
+
+/// Physical controller stick selector for [`Target::StickSensitivity`] and [`Target::StickCurve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stick {
+    Left,
+    Right,
 }
 
 impl Target {
@@ -117,8 +131,14 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::StickCurve(_) => Some("linear"),
+            Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PanelScale
+            | Target::StickSensitivity(_) => Some("100%"),
         }
     }
 
@@ -145,10 +165,13 @@ impl Target {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => false,
+            | Target::RainFix
+            | Target::StickSensitivity(_)
+            | Target::StickCurve(_) => false,
         }
     }
 }
@@ -338,6 +361,41 @@ const PANEL_SCALES: &[Choice] = &[
     c("200%", 2.0),
 ];
 
+const STICK_SCALES: &[Choice] = &[
+    c("25%", 0.25),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("110%", 1.10),
+    c("120%", 1.20),
+    c("130%", 1.30),
+    c("140%", 1.40),
+    c("150%", 1.50),
+    c("175%", 1.75),
+    c("200%", 2.0),
+];
+const STICK_CURVES: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
+
+const HDR_PEAKS: &[Choice] = &[
+    c("400", 400.0), c("500", 500.0), c("600", 600.0), c("700", 700.0), c("800", 800.0),
+    c("900", 900.0), c("1000", 1000.0), c("1100", 1100.0), c("1200", 1200.0), c("1300", 1300.0),
+    c("1400", 1400.0), c("1500", 1500.0), c("1600", 1600.0), c("1700", 1700.0), c("1800", 1800.0),
+    c("1900", 1900.0), c("2000", 2000.0), c("2500", 2500.0), c("3000", 3000.0), c("4000", 4000.0),
+];
+const HDR_LEVELS: &[Choice] = &[
+    c("0", 0.0), c("5", 5.0), c("10", 10.0), c("15", 15.0), c("20", 20.0), c("25", 25.0),
+    c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0), c("50", 50.0), c("55", 55.0),
+    c("60", 60.0), c("65", 65.0), c("70", 70.0), c("75", 75.0), c("80", 80.0), c("85", 85.0),
+    c("90", 90.0), c("95", 95.0), c("100", 100.0),
+];
+const HDR_PAPER_WHITES: &[Choice] = &[
+    c("80", 80.0), c("100", 100.0), c("120", 120.0), c("150", 150.0), c("180", 180.0),
+    c("203", 203.0), c("250", 250.0), c("300", 300.0), c("400", 400.0), c("500", 500.0),
+];
+
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -476,15 +534,67 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("VICTORY_HDR"),
     },
     Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Match your display peak brightness (default 1000).",
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "Shadow floor in HDR. Lower gives deeper blacks (default 50).",
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall midtone brightness in HDR while preserving highlight headroom (default 50).",
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, menus, and F9/F10 overlays in HDR, in nits (default 150).",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("VICTORY_HDR_PAPER_WHITE"),
+    },
+    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for (up to 240 FPS or unlimited): the frame interval it asks for and the least step of its game clock.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
-        // every apply.
+        // every apply (1..=1000 natively, 1000 = unlimited/unpaced).
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("240", 240.0),
+            c("unlimited", 1000.0),
+        ],
         when: When::Now,
         env: Some("VICTORY_FRAME_RATE"),
     },
@@ -540,10 +650,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "upscaler_sharpener",
         page: Page::Picture,
-        label: "DLSS sharpener",
-        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
+        label: "Sharpening filter",
+        about: "RCAS (default) or NIS with DLSS and FSR. CAS requires DLSS. Switches live.",
         target: Target::Sharpener,
-        choices: &[c("rcas", 0.0), c("cas", 1.0)],
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("VICTORY_SHARPENER"),
     },
@@ -859,6 +969,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("VICTORY_PANEL_SCALE"),
+    },
+    Setting {
+        key: "left_stick_sensitivity",
+        page: Page::Picture,
+        label: "Left stick sensitivity",
+        about: "Controller only. Scales movement and steering deflection during gameplay.",
+        target: Target::StickSensitivity(Stick::Left),
+        choices: STICK_SCALES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "left_stick_curve",
+        page: Page::Picture,
+        label: "Left stick curve",
+        about: "Controller only. Quadratic softens small moves while keeping full travel.",
+        target: Target::StickCurve(Stick::Left),
+        choices: STICK_CURVES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "right_stick_sensitivity",
+        page: Page::Picture,
+        label: "Right stick sensitivity",
+        about: "Controller only. Scales camera turn speed during gameplay.",
+        target: Target::StickSensitivity(Stick::Right),
+        choices: STICK_SCALES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "right_stick_curve",
+        page: Page::Picture,
+        label: "Right stick curve",
+        about: "Controller only. Quadratic softens small camera aim moves while keeping full turn speed.",
+        target: Target::StickCurve(Stick::Right),
+        choices: STICK_CURVES,
+        when: When::Now,
+        env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

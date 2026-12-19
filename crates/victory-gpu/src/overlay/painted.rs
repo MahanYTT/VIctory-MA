@@ -299,8 +299,12 @@ impl Recorder {
         };
 
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { (a as f32 / b as f32).clamp(0.0, 1.0) };
+        let fps_ceil = crate::frame::target_fps()
+            .unwrap_or_else(|| if title > 120.0 { 240.0 } else if title > 60.0 { 120.0 } else { 60.0 })
+            .max(title)
+            .max(60.0);
         let samples = [
-            ((title / 60.0) as f32).clamp(0.0, 1.0),
+            ((title / fps_ceil) as f32).clamp(0.0, 1.0),
             ((cpu_game_pct / 100.0) as f32).clamp(0.0, 1.0),
             ratio(private, total_ram),
             ratio(vram_used, vram_budget),

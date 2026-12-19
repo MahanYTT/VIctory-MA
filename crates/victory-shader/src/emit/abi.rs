@@ -143,7 +143,7 @@ impl Plan {
 pub(crate) fn stage_weight(stage: crate::native::HwStage, kind: Kind) -> u64 {
     use crate::native::HwStage::*;
     match (stage, kind) {
-        (Ps, Kind::View { shape: 1..=7, .. }) => 6,
+        (Ps, Kind::View { shape: 1..=7 | 9, .. }) => 6,
         (Ms, Kind::ConstRaw { .. } | Kind::Raw) => 6,
         (Cs, Kind::Raw | Kind::Uav { .. }) => 5,
         (_, Kind::Samplers { .. }) => 2,
