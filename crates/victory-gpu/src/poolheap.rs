@@ -141,6 +141,10 @@ struct Layout {
     /// Placement alone cannot distinguish layouts replaced after a cut.
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    /// Total bytes across `heaps`.
+    held: u64,
+    /// Whether this layout isolated its policy's `own` formats (e.g. R11G11B10).
+    isolated: bool,
     places: HashMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
@@ -152,6 +156,10 @@ struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
+    /// Largest isolated alias-pool heap already published in this run, so
+    /// mid-game resets back to the same or smaller size do not drop R11G11B10
+    /// isolation during transient DXGI reset spikes.
+    peak_isolated: u64,
     /// Displaced objects still awaiting Drop. No heap, view or resource holds.
     late: HashMap<(usize, usize), u64>,
     /// Reservations (with their placement) no heap could be made for: not
@@ -189,6 +197,9 @@ impl State {
             let member = self.members.get_mut(address).expect("laid out under STATE");
             debug_assert!(member.layout.is_none());
             member.layout = Some(layout.id);
+        }
+        if layout.isolated {
+            self.peak_isolated = self.peak_isolated.max(layout.held);
         }
         self.layouts.push(layout);
     }
@@ -462,7 +473,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        let result = lay_out(&s.members, range, placement);
+        let live_alias: u64 = s.layouts.iter().map(|l| l.held).sum();
+        let headroom = Headroom {
+            draining_alias: crate::hostmem::card_bytes(crate::hostmem::Pool::AliasPool)
+                .saturating_sub(live_alias),
+            kept_mips: crate::mips::kept_bytes(),
+            prev_isolated: s.peak_isolated,
+        };
+        let result = lay_out(&s.members, range, placement, headroom);
         if crate::regions::pool_at(address) != Some((placement, range)) {
             retired.extend(result);
             return None;
@@ -630,6 +648,17 @@ struct AliasPolicy {
     automatic: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Headroom {
+    /// Bytes of retired alias-pool heaps still counted in DXGI's `used` while
+    /// earlier frames drain and reset views clear.
+    draining_alias: u64,
+    /// Reclaimable cached mip textures (`crate::mips::kept_bytes`).
+    kept_mips: u64,
+    /// Largest isolated alias-pool heap already published earlier in this run.
+    prev_isolated: u64,
+}
+
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
@@ -727,9 +756,37 @@ impl AliasPolicy {
         shares
     }
 
-    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
-        !self.automatic || memory.is_some_and(|f| {
-            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64, headroom: Headroom) -> bool {
+        if !self.automatic {
+            return true;
+        }
+        // A mid-game frame reset (e.g. changing GI quality) recreates the alias
+        // pool while the superseded pool's heaps are still retiring (3-frame
+        // ResetViews grace) and streamed textures already fill VRAM near target.
+        // Keeping isolation at or near a size this run already ran (within a
+        // small tolerance for minor per-setting member-count jitter) avoids
+        // permanently dropping R11G11B10 isolation and introducing blue/violet
+        // alias-pool bleed; a genuine CreateHeap OOM still falls back via lay_out.
+        if headroom.prev_isolated != 0 {
+            let slack = (headroom.prev_isolated / 16).max(32 << 20);
+            if bytes <= headroom.prev_isolated.saturating_add(slack) {
+                return true;
+            }
+            let growth = bytes.saturating_sub(headroom.prev_isolated);
+            return memory.is_some_and(|f| {
+                let effective_used = f
+                    .used
+                    .saturating_sub(headroom.draining_alias)
+                    .saturating_sub(headroom.kept_mips);
+                growth <= f.target().saturating_sub(effective_used)
+            });
+        }
+        memory.is_some_and(|f| {
+            let effective_used = f
+                .used
+                .saturating_sub(headroom.draining_alias)
+                .saturating_sub(headroom.kept_mips);
+            bytes <= f.target().saturating_sub(effective_used).saturating_sub(f.reserve())
         })
     }
 }
@@ -748,9 +805,14 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    headroom: Headroom,
+) -> Result<Layout, Why> {
     let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
+    match try_layout(members, range, placement, policy, headroom) {
         Err(Why::NoHeap) if policy.automatic
             && members.range(range.0..range.1)
                 .any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
@@ -759,7 +821,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // a committed allocation for *every* member on an 8 GiB card.
             tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
             let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            try_layout(members, range, placement, &fallback, headroom)
         }
         result => result,
     }
@@ -770,6 +832,7 @@ fn try_layout(
     range: (usize, usize),
     placement: u64,
     policy: &AliasPolicy,
+    headroom: Headroom,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
@@ -1021,8 +1084,8 @@ fn try_layout(
     if protected_bytes != 0 && policy.automatic {
         let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, bytes) {
-            tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        if !policy.fits(memory, bytes, headroom) {
+            tracing::info!(bytes, ?memory, ?headroom, "alias pool: isolated layout cannot confirm streaming headroom");
             return Err(Why::NoHeap);
         }
     }
@@ -1097,7 +1160,16 @@ fn try_layout(
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
+    Ok(Layout {
+        id,
+        range,
+        placement,
+        heaps,
+        held,
+        isolated: protected_bytes != 0,
+        places,
+        released: HashSet::new(),
+    })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1516,14 +1588,73 @@ mod alias_policy_tests {
     #[test]
     fn automatic_isolation_keeps_streaming_reserve_on_an_eight_gib_card() {
         let auto = AliasPolicy::new(None, None, None);
+        let cold = Headroom::default();
         let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
         let room = memory.target() - memory.used - memory.reserve();
-        assert!(auto.fits(Some(memory), room));
-        assert!(!auto.fits(Some(memory), room + 1));
-        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
-        assert!(!auto.fits(None, 1));
+        assert!(auto.fits(Some(memory), room, cold));
+        assert!(!auto.fits(Some(memory), room + 1, cold));
+        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1, cold));
+        assert!(!auto.fits(None, 1, cold));
         let forced = AliasPolicy::new(Some("26"), None, None);
-        assert!(forced.fits(None, 1));
+        assert!(forced.fits(None, 1, cold));
+    }
+
+    #[test]
+    fn mid_game_reset_keeps_r11g11b10_isolation_across_draining_heaps() {
+        let auto = AliasPolicy::new(None, None, None);
+        let mib = 1u64 << 20;
+        // Cold boot at 1080p Medium succeeded with a 790 MiB isolated pool.
+        // Changing GI Medium -> High (833 MiB) -> Medium (793 MiB) while the
+        // old pool is still retiring in DXGI's `used` must keep isolation.
+        let reset_spike = Figures {
+            system: 7000 * mib,
+            budget: 7000 * mib,
+            used: 7850 * mib,
+        };
+        let after_boot = Headroom {
+            draining_alias: 790 * mib,
+            kept_mips: 260 * mib,
+            prev_isolated: 790 * mib,
+        };
+        assert!(auto.fits(Some(reset_spike), 790 * mib, after_boot));
+        assert!(auto.fits(Some(reset_spike), 793 * mib, after_boot));
+        assert!(auto.fits(Some(reset_spike), 833 * mib, after_boot));
+
+        // Jumping far past `prev_isolated` (e.g. Balanced 504 MiB -> Native 793 MiB)
+        // still checks incremental growth against headroom after draining pools.
+        let large_jump = Headroom {
+            draining_alias: 504 * mib,
+            kept_mips: 0,
+            prev_isolated: 504 * mib,
+        };
+        let roomy = Figures {
+            system: 7000 * mib,
+            budget: 7000 * mib,
+            used: 6850 * mib,
+        };
+        // effective_used = 6346 MiB, target = 6781 MiB -> 435 MiB >= 289 MiB growth
+        assert!(auto.fits(Some(roomy), 793 * mib, large_jump));
+        let saturated = Figures {
+            system: 7000 * mib,
+            budget: 7000 * mib,
+            used: 7200 * mib,
+        };
+        // effective_used = 6696 MiB, target = 6781 MiB -> 85 MiB < 289 MiB growth
+        assert!(!auto.fits(Some(saturated), 793 * mib, large_jump));
+
+        // Even when boot had no prior isolated layout, draining alias heaps and
+        // kept mips are excluded from `used` when re-evaluating cold headroom.
+        let cold_reset = Headroom {
+            draining_alias: 609 * mib,
+            kept_mips: 250 * mib,
+            prev_isolated: 0,
+        };
+        let lowered = Figures {
+            system: 7000 * mib,
+            budget: 7000 * mib,
+            used: 6400 * mib,
+        };
+        assert!(auto.fits(Some(lowered), 524 * mib, cold_reset));
     }
 }
 
@@ -1534,7 +1665,7 @@ mod reset_tests {
     fn layout(id: u64, placement: u64) -> Layout {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
-            id, placement, range: (0, PAGE), heaps: Vec::new(),
+            id, placement, range: (0, PAGE), heaps: Vec::new(), held: 0, isolated: false,
             places: HashMap::from([(0, place)]), released: HashSet::new(),
         }
     }

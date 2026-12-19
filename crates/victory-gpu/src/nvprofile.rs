@@ -39,6 +39,7 @@
 //! whose driver has no such database, nor where the driver is not NVIDIA's.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// NVAPI's driver settings functions, by their numbers for
 /// `nvapi_QueryInterface` (`nvapi_interface.h`).
@@ -69,6 +70,33 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+const ACCESS_DENIED: i32 = -175;
+
+const HEAP_UNAVAILABLE: u32 = 0;
+const HEAP_DEFAULT_512: u32 = 512;
+
+/// Shader heap observed at device startup (`0` = non-NVIDIA / unavailable,
+/// `512` = NVIDIA driver default, `1024`/`2048` = configured MiB).
+static STARTUP_HEAP: AtomicU32 = AtomicU32::new(HEAP_UNAVAILABLE);
+
+fn is_privilege_error(status: i32) -> bool {
+    matches!(status, INVALID_USER_PRIVILEGE | ACCESS_DENIED)
+}
+
+/// Keeps any already-enlarged heap (`>= 1024 MiB`, e.g. `1024` or `2048 MiB`)
+/// intact without modifying it; upgrades unset/default values to `2048 MiB`.
+const fn ensure_heap_dword(before: u32) -> u32 {
+    if before >= BIT { before } else { HEAP_2048_BYTES }
+}
+
+fn target_dword_for_mb(target_mb: u32) -> Result<Option<u32>, Refused> {
+    match target_mb {
+        512 => Ok(None),
+        1024 => Ok(Some(BIT)),
+        2048 => Ok(Some(HEAP_2048_BYTES)),
+        _ => Err(format!("unsupported shader heap size {target_mb} MiB (expected 512, 1024, or 2048)").into()),
+    }
+}
 
 /// `NvAPI_UnicodeString`.
 type Text = [u16; 2048];
@@ -163,6 +191,7 @@ pub struct Done {
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
 /// refused (0 otherwise).
+#[derive(Debug)]
 struct Refused {
     why: String,
     status: i32,
@@ -321,7 +350,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = ensure_heap_dword(before);
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -341,17 +370,16 @@ fn write(api: &Api) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The setting was already `>= 1024 MiB` in the profile: its value.
     Set(u32),
-    /// The bit was written.
+    /// The setting was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
-/// what was found or done.
+/// Has an enlarged shader heap in this program's profile, saying what was found or done.
 pub fn ensure() -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
@@ -368,13 +396,71 @@ pub fn ensure() -> Outcome {
     match write(&api) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
-        Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
+        Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: is_privilege_error(status) },
     }
 }
 
-#[test]
-fn gpu_tests_leave_the_driver_profile_alone() {
-    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+/// Startup-observed NVIDIA shader heap (`None` when non-NVIDIA/Wine/test,
+/// `Some(None)` for driver default `512 MiB`, `Some(Some(mb))` when `>= 1024 MiB`).
+pub fn startup_heap_mb() -> Option<Option<u32>> {
+    match STARTUP_HEAP.load(Ordering::Relaxed) {
+        HEAP_UNAVAILABLE => None,
+        HEAP_DEFAULT_512 => Some(None),
+        mb => Some(Some(mb)),
+    }
+}
+
+/// Reads the live NVIDIA driver profile shader heap for the current executable
+/// without requiring administrator privileges. Returns `None` on non-NVIDIA
+/// GPUs, under Wine, or in GPU tests; `Some(None)` for driver default (`512 MiB`);
+/// `Some(Some(mb))` when configured (`1024` or `2048 MiB`).
+pub fn current_heap_mb() -> Option<Option<u32>> {
+    if cfg!(test) || crate::host::on_wine() {
+        return None;
+    }
+    let api = load().ok()?;
+    match query_effective_heap(&api) {
+        Ok(mib) => Some(mib),
+        Err(_) => startup_heap_mb(),
+    }
+}
+
+/// Outcome of an in-process shader heap update attempt from the F10 menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyResult {
+    /// Driver profile updated (`None` = reset to 512 MiB default, `Some(mb)` = 1024/2048 MiB).
+    Applied(Option<u32>),
+    /// Writing the NVIDIA driver database requires administrator elevation.
+    NeedsAdmin,
+    /// No writable NVIDIA driver profile here (Wine or non-NVIDIA GPU).
+    Unavailable(String),
+    /// Driver call failed for another reason.
+    Failed(String),
+}
+
+/// Attempts to configure NVIDIA's shader heap in-process (`None` or `Some(512)` resets
+/// to driver default; `Some(1024)` / `Some(2048)` sets the corresponding heap size).
+/// Returns [`ApplyResult::NeedsAdmin`] when the current process is not elevated.
+pub fn apply_target_mb(target_mb: Option<u32>) -> ApplyResult {
+    if cfg!(test) {
+        return ApplyResult::Unavailable("driver profile changes disabled in tests".to_owned());
+    }
+    if crate::host::on_wine() {
+        return ApplyResult::Unavailable("under Wine".to_owned());
+    }
+    let api = match load() {
+        Ok(api) => api,
+        Err(why) => return ApplyResult::Unavailable(why),
+    };
+    let res = match target_mb {
+        None | Some(512) => remove_profiles(&api).map(|_| None),
+        Some(mb) => write_target(&api, mb, &[]).map(|()| Some(mb)),
+    };
+    match res {
+        Ok(saved) => ApplyResult::Applied(saved),
+        Err(Refused { status, .. }) if is_privilege_error(status) => ApplyResult::NeedsAdmin,
+        Err(Refused { why, .. }) => ApplyResult::Failed(why),
+    }
 }
 
 /// Before the host device is made: the setting is in this program's driver
@@ -383,33 +469,48 @@ fn gpu_tests_leave_the_driver_profile_alone() {
 pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {
-        Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
-        Outcome::Set(now) => {
-            tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
+        Outcome::NotHere(why) => {
+            STARTUP_HEAP.store(HEAP_UNAVAILABLE, Ordering::Relaxed);
+            tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here");
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
-            %setting,
-            before = format_args!("{before:#010x}"),
-            now = format_args!("{now:#010x}"),
-            program_added_to_profile = added.then_some(PROFILE),
-            "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
-             the profile before this, the next start has it for certain"
-        ),
-        Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
-            %setting,
-            bit = format_args!("{BIT:#010x}"),
-            why,
-            "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `victory nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
-             it by hand in this program's profile (NVIDIA Profile Inspector)"
-        ),
-        Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
-            %setting,
-            bit = format_args!("{BIT:#010x}"),
-            why,
-            "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
-             profile (NVIDIA Profile Inspector)"
-        ),
+        Outcome::Set(now) => {
+            let mib = heap_bytes_to_mib(now);
+            STARTUP_HEAP.store(if now >= BIT { mib } else { HEAP_DEFAULT_512 }, Ordering::Relaxed);
+            tracing::info!(%setting, mib, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
+        }
+        Outcome::Written(Done { added, before, now }) => {
+            let before_mib = if before >= BIT { heap_bytes_to_mib(before) } else { HEAP_DEFAULT_512 };
+            let now_mib = heap_bytes_to_mib(now);
+            STARTUP_HEAP.store(before_mib, Ordering::Relaxed);
+            tracing::info!(
+                %setting,
+                before = format_args!("{before:#010x}"),
+                now = format_args!("{now:#010x}"),
+                mib = now_mib,
+                program_added_to_profile = added.then_some(PROFILE),
+                "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
+                 the profile before this, the next start has it for certain"
+            );
+        }
+        Outcome::Refused { why, needs_administrator: true } => {
+            STARTUP_HEAP.store(HEAP_DEFAULT_512, Ordering::Relaxed);
+            tracing::warn!(
+                %setting,
+                why,
+                "NVIDIA driver profile: the shader heap setting is at the 512 MiB driver default, and writing it needs \
+                 administrator rights: set NVIDIA Shader Heap in F10 -> Display, or run `victory.exe nv-profile --mb 2048` \
+                 as Administrator once"
+            );
+        }
+        Outcome::Refused { why, needs_administrator: false } => {
+            STARTUP_HEAP.store(HEAP_DEFAULT_512, Ordering::Relaxed);
+            tracing::warn!(
+                %setting,
+                why,
+                "NVIDIA driver profile: the shader heap setting could not be written; set it in F10 -> Display, via \
+                 `victory.exe nv-profile --mb 2048` as Administrator, or in NVIDIA Profile Inspector"
+            );
+        }
     }
 }
 
@@ -423,7 +524,44 @@ fn heap_bytes_to_mib(val: u32) -> u32 {
     }
 }
 
+/// Reads the shader heap (`>= 1024 MiB`) from the effective NVIDIA DRS profile
+/// matching `current_exe()` (full path with automatic basename fallback).
+fn query_effective_heap(api: &Api) -> Result<Option<u32>, Refused> {
+    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
+
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: out pointer for session handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: valid session handle.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+
+    let mut profile: Handle = std::ptr::null_mut();
+    let mut app = zeroed::<Application>();
+    app.version = crate::reflex::version::<Application>();
+    // SAFETY: valid session, NUL-terminated buffer, and out structs.
+    let found = unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *app) };
+    if found == EXECUTABLE_NOT_FOUND {
+        return Ok(None);
+    }
+    ok(found, "NvAPI_DRS_FindApplicationByName")?;
+
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: valid session, profile handle, and out struct.
+    let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
+    match st {
+        0 if setting.kind == 0 && setting.current.dword >= BIT => Ok(Some(heap_bytes_to_mib(setting.current.dword))),
+        0 | SETTING_NOT_FOUND => Ok(None),
+        _ => Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {st}"), status: st }),
+    }
+}
+
 fn query_status(api: &Api, extra_exes: &[String]) -> Result<Option<u32>, Refused> {
+    if extra_exes.is_empty() {
+        return query_effective_heap(api);
+    }
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: out pointer for session handle.
     ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
@@ -466,18 +604,19 @@ fn query_status(api: &Api, extra_exes: &[String]) -> Result<Option<u32>, Refused
         setting.version = crate::reflex::version::<Setting>();
         // SAFETY: valid session, profile handle, and out struct.
         let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
-        if st == 0 && setting.kind == 0 {
+        if st == 0 && setting.kind == 0 && setting.current.dword >= BIT {
             let mib = heap_bytes_to_mib(setting.current.dword);
-            if mib >= 512 {
-                best_mib = Some(best_mib.map_or(mib, |cur| cur.max(mib)));
-            }
+            best_mib = Some(best_mib.map_or(mib, |cur| cur.max(mib)));
         }
     }
     Ok(best_mib)
 }
 
 fn write_target(api: &Api, target_mb: u32, extra_exes: &[String]) -> Result<(), Refused> {
-    let target_dword = if target_mb >= 2048 { HEAP_2048_BYTES } else { BIT };
+    let Some(target_dword) = target_dword_for_mb(target_mb)? else {
+        let _ = remove_profiles(api)?;
+        return Ok(());
+    };
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: out pointer for session handle.
     ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
@@ -486,12 +625,14 @@ fn write_target(api: &Api, target_mb: u32, extra_exes: &[String]) -> Result<(), 
     ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
 
     let mut exes: Vec<String> = DEFAULT_EXES.iter().map(|&s| s.to_owned()).collect();
-    if let Ok(p) = std::env::current_exe()
-        && let Some(f) = p.file_name().and_then(|n| n.to_str())
-        && !exes.iter().any(|e| e.eq_ignore_ascii_case(f))
-    {
-        exes.push(f.to_owned());
-    }
+    let current_full = std::env::current_exe().ok().and_then(|p| {
+        if let Some(f) = p.file_name().and_then(|n| n.to_str())
+            && !exes.iter().any(|e| e.eq_ignore_ascii_case(f))
+        {
+            exes.push(f.to_owned());
+        }
+        p.to_str().map(str::to_owned)
+    });
     for ex in extra_exes {
         if !exes.iter().any(|e| e.eq_ignore_ascii_case(ex)) {
             exes.push(ex.clone());
@@ -518,6 +659,28 @@ fn write_target(api: &Api, target_mb: u32, extra_exes: &[String]) -> Result<(), 
         Ok(*our_profile)
     };
 
+    let apply_setting = |profile: Handle, changed: &mut bool| -> Result<(), Refused> {
+        let mut cur = zeroed::<Setting>();
+        cur.version = crate::reflex::version::<Setting>();
+        // SAFETY: valid session, profile handle, and out struct.
+        let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *cur) };
+        let before = match st {
+            0 if cur.kind == 0 => cur.current.dword,
+            SETTING_NOT_FOUND => 0,
+            _ => 0,
+        };
+        if before != target_dword {
+            let mut set = zeroed::<Setting>();
+            set.version = crate::reflex::version::<Setting>();
+            set.id = SETTING;
+            set.current.dword = target_dword;
+            // SAFETY: valid session, profile handle, and setting struct.
+            ok(unsafe { (api.set_setting)(session.handle, profile, &mut *set) }, "NvAPI_DRS_SetSetting")?;
+            *changed = true;
+        }
+        Ok(())
+    };
+
     let mut changed = false;
     for exe in &exes {
         let mut key = text(exe).ok_or("executable name does not fit an NVAPI string")?;
@@ -537,24 +700,21 @@ fn write_target(api: &Api, target_mb: u32, extra_exes: &[String]) -> Result<(), 
         } else {
             ok(found, "NvAPI_DRS_FindApplicationByName")?;
         }
+        apply_setting(profile, &mut changed)?;
+    }
 
-        let mut cur = zeroed::<Setting>();
-        cur.version = crate::reflex::version::<Setting>();
-        // SAFETY: valid session, profile handle, and out struct.
-        let st = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *cur) };
-        let before = match st {
-            0 if cur.kind == 0 => cur.current.dword,
-            SETTING_NOT_FOUND => 0,
-            _ => 0,
-        };
-        if before != target_dword {
-            let mut set = zeroed::<Setting>();
-            set.version = crate::reflex::version::<Setting>();
-            set.id = SETTING;
-            set.current.dword = target_dword;
-            // SAFETY: valid session, profile handle, and setting struct.
-            ok(unsafe { (api.set_setting)(session.handle, profile, &mut *set) }, "NvAPI_DRS_SetSetting")?;
-            changed = true;
+    // If a pre-existing full-path profile matches this executable (e.g. created by
+    // NVIDIA App or Profile Inspector), update it too so it never shadows the basename.
+    if let Some(full) = current_full
+        && let Some(mut key) = text(&full)
+    {
+        let mut profile: Handle = std::ptr::null_mut();
+        let mut app = zeroed::<Application>();
+        app.version = crate::reflex::version::<Application>();
+        // SAFETY: valid session, NUL-terminated buffer, and out pointers.
+        let found = unsafe { (api.find_application_by_name)(session.handle, key.as_mut_ptr(), &mut profile, &mut *app) };
+        if found == 0 {
+            apply_setting(profile, &mut changed)?;
         }
     }
 
@@ -615,7 +775,7 @@ pub fn command_with_options(status_only: bool, mb: Option<u32>, remove: bool, ex
                 0
             }
             Ok(None) => {
-                println!("NVIDIA driver profile: shader heap is not set (default)");
+                println!("NVIDIA driver profile: shader heap is not set (512 MiB driver default)");
                 0
             }
             Err(Refused { why, .. }) => {
@@ -635,17 +795,21 @@ pub fn command_with_options(status_only: bool, mb: Option<u32>, remove: bool, ex
             }
             Err(Refused { why, status }) => {
                 println!("NVIDIA driver profile: remove failed ({why})");
-                if status == INVALID_USER_PRIVILEGE { 2 } else { 1 }
+                if is_privilege_error(status) { 2 } else { 1 }
             }
         }
     } else if let Some(target_mb) = mb {
         match write_target(&api, target_mb, exes) {
             Ok(()) => {
-                println!("NVIDIA driver profile: shader heap set to {target_mb} MiB");
+                if target_mb == 512 {
+                    println!("NVIDIA driver profile: shader heap reset to 512 MiB driver default");
+                } else {
+                    println!("NVIDIA driver profile: shader heap set to {target_mb} MiB");
+                }
                 0
             }
             Err(Refused { why, status }) => {
-                if status == INVALID_USER_PRIVILEGE {
+                if is_privilege_error(status) {
                     println!("NVIDIA driver profile: writing {target_mb} MiB needs administrator rights ({why})");
                     2
                 } else {
@@ -693,5 +857,37 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_tests_leave_the_driver_profile_alone() {
+        assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+        assert_eq!(current_heap_mb(), None);
+        assert!(matches!(apply_target_mb(Some(2048)), ApplyResult::Unavailable(_)));
+    }
+
+    #[test]
+    fn ensure_preserves_1024_and_2048_without_corrupting_bits() {
+        assert_eq!(ensure_heap_dword(0), HEAP_2048_BYTES);
+        assert_eq!(ensure_heap_dword(512 << 20), HEAP_2048_BYTES);
+        assert_eq!(ensure_heap_dword(BIT), BIT);
+        assert_eq!(ensure_heap_dword(HEAP_2048_BYTES), HEAP_2048_BYTES);
+        assert_eq!(heap_bytes_to_mib(BIT), 1024);
+        assert_eq!(heap_bytes_to_mib(HEAP_2048_BYTES), 2048);
+    }
+
+    #[test]
+    fn target_mb_accepts_512_1024_2048_and_rejects_other_values() {
+        assert_eq!(target_dword_for_mb(512).unwrap(), None);
+        assert_eq!(target_dword_for_mb(1024).unwrap(), Some(BIT));
+        assert_eq!(target_dword_for_mb(2048).unwrap(), Some(HEAP_2048_BYTES));
+        assert!(target_dword_for_mb(0).is_err());
+        assert!(target_dword_for_mb(768).is_err());
+        assert!(target_dword_for_mb(4096).is_err());
     }
 }

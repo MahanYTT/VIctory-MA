@@ -373,17 +373,36 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 }
 
 /// Opens the two files (emptied if another identity made them) and reads
-/// the index.
+/// the index. Retries briefly on Windows `ERROR_SHARING_VIOLATION` (os error 32)
+/// so a fast relaunch while the previous process is releasing file handles
+/// does not silently disable the decoded cache for the entire session.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const MAX_RETRIES: u32 = 25;
+        let path = dir.join(name);
+        let mut attempt = 0u32;
+        loop {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                // A second process does not write the same store.
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+            {
+                Ok(file) => return Ok(file),
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                        && attempt < MAX_RETRIES =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(err),
+            }
+        }
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];

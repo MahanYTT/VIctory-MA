@@ -2999,7 +2999,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::host::logical_cpus().unwrap_or(4);
         let default = (logical / 6).clamp(1, 3);
         let cap = std::env::var("VICTORY_IN_WORLD_PIPELINE_WORKERS")
             .ok()
@@ -3014,7 +3014,7 @@ fn in_world_worker_cap() -> usize {
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::host::logical_cpus().unwrap_or(4);
         (logical / 3).clamp(2, 3).max(in_world_worker_cap())
     })
 }
@@ -3284,7 +3284,7 @@ fn worker_plan(
 /// `VICTORY_PIPELINE_WORKERS` (or `VICTORY_PRELOAD_THREADS` / `VICTORY_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = crate::host::logical_cpus().unwrap_or(4);
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("VICTORY_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("VICTORY_PRELOAD_THREADS"))

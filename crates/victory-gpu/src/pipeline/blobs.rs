@@ -1073,7 +1073,7 @@ fn forget(name: &str, blob: &Arc<[u8]>) {
 fn send(job: Job) -> bool {
     static WRITERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     let writers = WRITERS.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::host::logical_cpus().unwrap_or(4);
         let count = writer_count(logical);
         let mut writers = Vec::with_capacity(count);
         for i in 0..count {

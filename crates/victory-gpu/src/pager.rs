@@ -413,16 +413,20 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The least automatic category target (a multiple of 64 KiB) so 6 GiB cards
+/// do not collapse into endless load-refusal thrashing.
+const AUTO_FLOOR: u64 = 2400 << 20;
+
+/// Fixed reserve left for non-streamed title memory and host heaps on discrete
+/// GPUs under 10 GiB, giving 8 GiB cards room to grow past the 6 GiB floor.
+const DISCRETE_REST: u64 = 4 << 30;
+
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// present. For a discrete adapter under 10 GiB, leave [`DISCRETE_REST`] for
+/// render targets and host heaps (floored at [`AUTO_FLOOR`], 64 KiB aligned).
 ///
-/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
-/// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
-/// own budgets stream so much that the NVIDIA kernel driver fails a GPU
-/// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
-/// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
-/// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): a third of the
+/// lesser of dedicated memory and process budget, capped at [`NVIDIA_WINE_MOST`].
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
         return asked;
@@ -430,14 +434,15 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let room = process_budget.min(physical);
+    let third = (room / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
-    if physical >= (10 << 30) {
+    if physical >= (10 << 30) || third == 0 {
         return 0;
     }
-    third
+    (room.saturating_sub(DISCRETE_REST) & !0xFFFF).max(AUTO_FLOOR)
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -479,12 +484,21 @@ fn lower_categories() {
     // SAFETY: init is paused and the title's native pool counter is live.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the category target ({}) is not below the native pool; category budgets stay unchanged",
-            source
-        );
+        if ASKED.load(Relaxed) != 0 {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the category target ({}) is not below the native pool; category budgets stay unchanged",
+                source
+            );
+        } else {
+            tracing::info!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the category target ({}) is not below the native pool; category budgets stay unchanged",
+                source
+            );
+        }
         return;
     }
     // SAFETY: init is paused in the pager's open, before any hand-out;
@@ -2397,8 +2411,13 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        // 8 GiB room minus 4 GiB discrete rest -> 4 GiB (not collapsed onto 6 GiB floor).
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 4 << 30);
+        // 7.1 GiB 8 GB DXGI budget minus 4 GiB rest -> ~3174 MiB.
+        assert_eq!(auto_category_target(0, 7270 * MIB, 8 << 30, false), (7270 - 4096) * MIB);
+        // 6 GiB room minus 4 GiB rest -> floored at 2400 MiB.
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), AUTO_FLOOR);
+        assert_eq!(auto_category_target(0, 5226 * MIB, 6 << 30, false), AUTO_FLOOR);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);

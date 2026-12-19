@@ -626,6 +626,16 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
+    match kind {
+        Kind::Card | Kind::CardTilesFixed => {
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
+        }
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+        }
+        // Leave streamed geometry tile heaps at default NORMAL so WDDM evicts them before hot targets.
+        Kind::CardGeometryTiles => {}
+    }
     crate::host::name(&heap, || heap_name(kind, size));
     let mut free = BTreeMap::new();
     if free_bytes > 0 {

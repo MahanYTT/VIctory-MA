@@ -4880,8 +4880,12 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Start at m_ListsCount (not 0): matching VMA 59734bb (#343). FindFreeBlock
+    // leaves the index untouched when no list of a larger size class holds a block;
+    // starting at 0 caused the fallback loop to walk every too-small free block in
+    // the heap on every refusal. Results are identical; full heaps refuse in O(1).
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

@@ -234,7 +234,7 @@ enum Command {
     /// administrator rights, 3 nothing to do here.
     #[command(visible_alias = "nv-profile")]
     Nvprofile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        /// Set the shader heap to 512 (default), 1024, or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Accepted for launcher compatibility.

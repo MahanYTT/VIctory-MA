@@ -176,11 +176,12 @@ struct Look {
     heaps: u64,
     slabs: u64,
     placed: u64,
+    look_gen: u64,
     over_since: Option<u64>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
-    frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, over_since: None,
+    frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, look_gen: 0, over_since: None,
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -203,6 +204,7 @@ fn refresh_look(l: &mut Look) {
     l.record(frame, fresh_figures());
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
+    l.look_gen = l.look_gen.wrapping_add(1);
     l.at = Some(Instant::now());
     add(LOOKS, 1);
     if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
@@ -338,8 +340,6 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
-    /// The pool's use in thousandths of its budget.
-    pub(crate) pool_milli: u64,
     /// The level the card alone asks for, or zero without a usable budget.
     pub(crate) card_floor: u32,
 }
@@ -383,7 +383,9 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || self.level == floor {
+        // The title intentionally keeps its streamed pool full as a cache; a full
+        // pool with zero refusals and VRAM under target is calm and can step back down.
+        if self.level == floor {
             self.calm = 0;
             return None;
         }
@@ -483,9 +485,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     let next_budget = pressure_figures(card)
         .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
-    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+    if let Some(level) = p.step(Sample { refused: shortage, card_floor }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -669,15 +670,42 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, byte
 /// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
+/// Token returned by [`reserve_place`] so a failed card-memory allocation can
+/// refund its reserved bytes while the same look window is still active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaceReservation {
+    look_gen: u64,
+    bytes: u64,
+}
+
+/// Reserves `bytes` against the card-memory placement budget and returns a
+/// token to refund via [`release_place`] if placing on card memory fails.
+pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
+    let Some(f) = look.figures else {
+        return Some(PlaceReservation { look_gen: look.look_gen, bytes: 0 });
+    };
     if bytes > look.room(f) {
-        return false;
+        return None;
     }
-    look.placed += bytes;
-    true
+    look.placed = look.placed.saturating_add(bytes);
+    Some(PlaceReservation { look_gen: look.look_gen, bytes })
+}
+
+/// Refunds an unused placement reservation if its look window is still current.
+pub(crate) fn release_place(res: PlaceReservation) {
+    if res.bytes == 0 {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if look.look_gen == res.look_gen {
+        look.placed = look.placed.saturating_sub(res.bytes);
+    }
+}
+
+pub(crate) fn may_place(bytes: u64) -> bool {
+    reserve_place(bytes).is_some()
 }
 
 impl Look {
@@ -822,12 +850,21 @@ pub(crate) fn tight_budget() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// Why a kept streamed texture was dropped from the kept cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    /// Dropped because card memory approached or exceeded its target.
+    Target,
+    /// Dropped because the kept-mips LRU cache exceeded its own ceiling.
+    Ceiling,
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
 /// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+const KEPT_DROPPED: usize = 2;
+const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
@@ -838,13 +875,26 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped because the kept cache passed its own ceiling, and their bytes.
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// Counts one kept-texture drop of `bytes` under `why` (target pressure vs LRU ceiling).
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    let (count, total) = match why {
+        KeptDrop::Target => (KEPT_DROPPED, KEPT_DROPPED_BYTES),
+        KeptDrop::Ceiling => (KEPT_CEILING, KEPT_CEILING_BYTES),
+    };
+    add(count, 1);
+    add(total, bytes);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -884,7 +934,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         it ({} MB), {} for ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
@@ -895,6 +945,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -1086,8 +1138,8 @@ mod tests {
     }
 
     // upstream PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: 0 };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: 0 };
+    const PRESSED: Sample = Sample { refused: 1000, card_floor: 0 };
+    const CALM: Sample = Sample { refused: 0, card_floor: 0 };
     const OVER_TARGET: Sample = Sample { card_floor: CARD_OVER_MOST, ..CALM };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
@@ -1117,7 +1169,6 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { pool_milli: 950, ..CALM }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1164,7 +1215,7 @@ mod tests {
         assert_eq!(mixed, 2);
         assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
-        let over = Sample { refused: covered, card_floor: CARD_OVER_MOST, ..PRESSED };
+        let over = Sample { refused: covered, card_floor: CARD_OVER_MOST };
         assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
     }
 
@@ -1174,8 +1225,7 @@ mod tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
+        // Calm frames lower slowly even when the streamed pool stays full as a cache.
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
@@ -1201,7 +1251,7 @@ mod tests {
         assert_eq!(run(&mut p, OVER_TARGET, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, ..OVER_TARGET };
+        let hot = Sample { refused: 5, ..OVER_TARGET };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER_TARGET, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));

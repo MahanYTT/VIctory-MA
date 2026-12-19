@@ -119,7 +119,7 @@ fn exceeds_element_view_limit(first: u64, count: u32, element: u64, on_wine: boo
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset is written as a null buffer view, said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -186,8 +186,11 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, made null (said once)"
             );
         });
+        // SAFETY: a null view of the same kind into a slot of a heap of ours.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+        crate::shows::wrote(at, None, "as a null buffer view");
     }
 }

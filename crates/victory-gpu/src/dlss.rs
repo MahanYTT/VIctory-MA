@@ -994,20 +994,50 @@ struct Feature {
     last_evaluated: AtomicU64,
 }
 
+fn release_ngx_feature(handle: usize, params: usize) {
+    let Some(ngx) = NGX.get() else { return };
+    let _held = lock();
+    // SAFETY: a handle and a map from the core, used by nothing that is
+    // still to run (every list that evaluated it held a share).
+    unsafe {
+        let result = (ngx.release)(handle as *mut c_void);
+        if !succeeded(result) {
+            tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
+        }
+        (ngx.destroy)(params as *mut Params);
+    }
+    RELEASED.fetch_add(1, Relaxed);
+}
+
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
-        let _held = lock();
-        // SAFETY: a handle and a map from the core, used by nothing that is
-        // still to run (every list that evaluated it held a share).
-        unsafe {
-            let result = (ngx.release)(self.handle as *mut c_void);
-            if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
-            }
-            (ngx.destroy)(self.params as *mut Params);
+        if NGX.get().is_none() {
+            return;
         }
-        RELEASED.fetch_add(1, Relaxed);
+        static REAPER: OnceLock<Option<std::sync::mpsc::Sender<(usize, usize)>>> = OnceLock::new();
+        let worker = REAPER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+            std::thread::Builder::new()
+                .name("victory-ngx-release".into())
+                .spawn(move || {
+                    // SAFETY: lowers only this background reaper thread's priority so
+                    // NGX teardown never preempts recording or submission threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    for (handle, params) in rx {
+                        release_ngx_feature(handle, params);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if worker.as_ref().is_none_or(|tx| tx.send((self.handle, self.params)).is_err()) {
+            release_ngx_feature(self.handle, self.params);
+        }
     }
 }
 
@@ -1553,9 +1583,12 @@ fn ensure_feature(
     };
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    // Dropping the last share calls NGX and takes its lock; retire past
+    // in-flight submissions so feature teardown never stalls recording.
     drop(slot);
-    drop(old);
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
     (feature, true)
 }
 

@@ -706,11 +706,14 @@ pub(crate) struct State {
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
-    /// Per-list cache of single-table stage `Source::Own` scratch placements for
-    /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// Per-list cache of stage `Source::Own` scratch placements for standing
+    /// tables with `built.bytes` overlapping `table_plan.slot_bits` or packed
+    /// shifts, keyed by `(built_chunk, built_offset, table_plan_ptr)` ->
+    /// `(chunk, offset, words_start, len)`. `own_table_words` retains the
+    /// patched words so multi-table chunk convergence can copy them safely.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize, usize)>,
+    own_table_words: Vec<u32>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
     /// Per-list scratch-word slab sub-allocator for [`State::place`].
@@ -1585,7 +1588,7 @@ impl FlatBundleCache {
 }
 
 const BUNDLE_RECORDS: usize = 16;
-const BUNDLE_SETS: usize = 32;
+const BUNDLE_SETS: usize = 128;
 
 #[derive(Clone, Default)]
 struct BundleRecordWay {
@@ -1745,7 +1748,7 @@ impl PendingStage {
     }
 }
 
-const PROMOTED_STAGE_SETS: usize = 64;
+const PROMOTED_STAGE_SETS: usize = 128;
 const PROMOTED_STAGE_WAYS: usize = 2;
 pub(crate) const PROMOTED_STAGE_MAX_TABLES: usize = 4;
 const PROMOTED_STAGE_MAX_ARGS: usize = 24;
@@ -2393,7 +2396,7 @@ fn choose_target_chunk(
         return latest_chunk;
     }
     if has_own
-        && let Some(own) = starts.iter().find(|p| matches!(p.source, Source::Own(_)))
+        && let Some(own) = starts.iter().find(|p| matches!(p.source, Source::Own(_) | Source::CachedOwn(_)))
     {
         return own.chunk;
     }
@@ -2504,6 +2507,7 @@ impl State {
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
+        self.own_table_words.clear();
         self.cbv_cache_key = Default::default();
         self.cbv_epoch = 0;
         self.cbv_gpu_cache.clear();
@@ -2950,6 +2954,8 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+    /// From this word of `State::own_table_words` on (a cached `Source::Own` placement).
+    CachedOwn(usize),
 }
 
 const STAGED_MEMO_LEN: usize = 512;
@@ -2986,7 +2992,7 @@ struct StagedScope {
     published: u64,
 }
 
-const TRANSIENT_SETS: usize = 32;
+const TRANSIENT_SETS: usize = 128;
 const TRANSIENT_MAX_ENTRIES: usize = 32;
 // Bound sparse layouts too: words, at and owing grow with count, not entries.
 const TRANSIENT_MAX_SLOTS: u32 = 256;
@@ -3531,7 +3537,7 @@ impl Bits {
 }
 
 /// Single dynamic slots a list takes at a time (`State::single`).
-const SINGLES_AT_ONCE: u32 = 16;
+const SINGLES_AT_ONCE: u32 = 64;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -5259,6 +5265,7 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            own_table_words,
             last_list_view,
             place_slab,
             last_staged_heap,
@@ -5370,6 +5377,7 @@ impl State {
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
+        own_table_words.reuse();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
         *last_staged_heap = (0, None);
@@ -10286,7 +10294,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut pending_own_keys: smallvec::SmallVec<[(usize, (usize, u64, usize)); 4]> = smallvec::SmallVec::new();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -10358,8 +10366,8 @@ impl State {
             if self.own_cache_list != list_id {
                 self.own_cache_list = list_id;
                 self.own_table_cache.clear();
+                self.own_table_words.clear();
             }
-            let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
             // The diagnostic check reads constant records as well. Use the
@@ -10377,7 +10385,7 @@ impl State {
                 }
                 At::Persistent(i) => self.persistent.get_mut(&i).map(Box::as_mut),
             };
-            let cacheable = cfg!(not(feature = "diagnostics")) && single_table_stage && picks.is_empty();
+            let cacheable = cfg!(not(feature = "diagnostics")) && picks.is_empty();
             let mut cached_own = None;
             let mut rebuilt = None;
             let stood;
@@ -10526,15 +10534,15 @@ impl State {
                     }
                     Some(())
                 })?;
+                let placed_idx = starts.len();
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
-                    && single_table_stage
                     && twins.is_empty()
                     && (!viewed.is_empty() || pack_shifts)
                     && picks.is_empty()
                     && reach as usize <= len
                 {
-                    last_own_cache_key = Some((b_chunk, b_offset, table_plan_ptr));
+                    pending_own_keys.push((placed_idx, (b_chunk, b_offset, table_plan_ptr)));
                 }
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -10546,6 +10554,7 @@ impl State {
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
+                        Source::CachedOwn(start) => self.own_table_words[start..start + placed.len].get(k).copied(),
                     };
                     if !word.is_some_and(|w| w & victory_shader::emit::CONSTANTS_IN_HEAP != 0) {
                         continue;
@@ -10579,11 +10588,15 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if cfg!(not(feature = "diagnostics"))
-                && starts.len() == 1
-                && let Some(key) = last_own_cache_key
-            {
-                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
+            if cfg!(not(feature = "diagnostics")) && !pending_own_keys.is_empty() {
+                for (idx, key) in pending_own_keys {
+                    let p = &starts[idx];
+                    if let Source::Own(start) = p.source {
+                        let words_start = self.own_table_words.len();
+                        self.own_table_words.extend_from_slice(&words[start..start + p.len]);
+                        self.own_table_cache.insert(key, (p.chunk, p.offset, words_start, p.len));
+                    }
+                }
             }
         }
         // One chunk: converge lists that span multiple scratch chunks into a
@@ -10613,6 +10626,7 @@ impl State {
                         let from: &[u32] = match p.source {
                             Source::Table(table) => &self.built_ref(compute, table).words,
                             Source::Own(start) => &words[start..start + p.len],
+                            Source::CachedOwn(start) => &self.own_table_words[start..start + p.len],
                         };
                         // SAFETY: room for `away` words at `to`, of the list's
                         // scratch memory, which nothing else writes; `at` and
@@ -10639,6 +10653,7 @@ impl State {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
+                    Source::CachedOwn(start) => &self.own_table_words[start..start + p.len],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
@@ -10864,7 +10879,7 @@ impl State {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
-                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged, entry_kind(e)) {
                     Some(word) => {
                         built.bytes.push(k);
                         // A rebuilt bytes entry may have a different 32-byte
@@ -11069,7 +11084,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
             self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
@@ -12663,9 +12678,14 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
 #[cfg(feature = "diagnostics")]
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    bytes_word_from_record(list, host, &mut (0, 0), Some(&r))
+    bytes_word_from_record(list, host, &mut (0, 0), Some(&r), kind)
 }
 
 fn bytes_word_from_record(
@@ -12673,13 +12693,15 @@ fn bytes_word_from_record(
     host: &crate::descriptor::host::HostHeap,
     fed_held: &mut (u64, usize),
     record: Option<&crate::descriptor::Record>,
+    kind: ResourceType,
 ) -> Option<u32> {
     let r = record?;
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
-    let units = host.heap_view(at, len)?;
+    // Translated shaders decode `BYTES_PLACE` (4-byte sub-unit offsets) at raw SRVs only.
+    let named = if kind == ResourceType::Srv { host.heap_bytes(at, len)? } else { host.heap_view(at, len)? };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_once(fed_held, list, copy, at, u64::from(len), Who::TableSrv);
-    Some(victory_shader::emit::BYTES_IN_HEAP | units)
+    Some(victory_shader::emit::BYTES_IN_HEAP | named)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
@@ -12701,14 +12723,25 @@ impl Built {
         at: At,
         reach: u32,
         needs_own: bool,
-        cached_own: Option<(usize, u64, usize)>,
+        cached_own: Option<(usize, u64, usize, usize)>,
     ) -> Option<Placed> {
-        let (chunk, offset, len) = match cached_own {
-            Some(place) => place,
-            None if !needs_own && reach as usize <= self.words.len() => (self.chunk, self.offset, self.words.len()),
-            None => return None,
-        };
-        Some(Placed { slot, source: Source::Table(at), len, chunk, offset })
+        match cached_own {
+            Some((chunk, offset, words_start, len)) => Some(Placed {
+                slot,
+                source: Source::CachedOwn(words_start),
+                len,
+                chunk,
+                offset,
+            }),
+            None if !needs_own && reach as usize <= self.words.len() => Some(Placed {
+                slot,
+                source: Source::Table(at),
+                len: self.words.len(),
+                chunk: self.chunk,
+                offset: self.offset,
+            }),
+            None => None,
+        }
     }
 
     /// Reuse a standing list only when this stage needs no guarded records
@@ -14218,6 +14251,9 @@ mod tests {
                 assert!(placed.is_none());
                 assert!(matches!(&twins[0].2, View::Shader(_, Some(desc)) if desc[0] == 57));
             }
+            let cached = built.placement(3, At::Slot(3), 2, true, Some((11, 128, 4, 2))).unwrap();
+            assert!(matches!(cached.source, Source::CachedOwn(4)));
+            assert_eq!((cached.slot, cached.chunk, cached.offset, cached.len), (3, 11, 128, 2));
             assert!(built.made);
             assert_eq!(built.words, [13, 17]);
             assert_eq!(built.words.as_ptr(), words);
@@ -15032,14 +15068,16 @@ mod tests {
         assert_eq!(s.last_list_view, (heap_key, 0xBEEF, 42));
         assert!(!s.has_list_view(heap_key + 1, 0xBEEF));
 
-        // `tables_done()` clears slab, list_views, own_table_cache, and SlotTable prior/made.
+        // `tables_done()` clears slab, list_views, own_table_cache, own_table_words, and SlotTable prior/made.
         s.table_slots[0][0].built.prior = true;
-        s.own_table_cache.insert((0xBEEF, 0, 1), (0xBEEF, 64, 8));
+        s.own_table_words.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        s.own_table_cache.insert((0xBEEF, 0, 1), (0xBEEF, 64, 0, 8));
         s.place_slab.note_direct(9, 0xBEEF);
         s.tables_done();
         assert!(!s.table_slots[0][0].built.prior);
         assert!(s.list_views.is_empty());
         assert!(s.own_table_cache.is_empty());
+        assert!(s.own_table_words.is_empty());
         assert_eq!(s.last_list_view, (0, 0, 0));
         assert_eq!(s.place_slab.active_for(9), (0, 0, 0));
     }

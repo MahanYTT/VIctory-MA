@@ -67,8 +67,9 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame: keeps both the readback buffer and the source texture
+/// alive until the submission completes ([`ran`]).
+pub(crate) struct Back(Arc<buffers::Kept>, #[allow(dead_code)] Arc<HostTexture>, u64);
 
 // ----- Counts -----
 
@@ -272,14 +273,15 @@ pub(crate) fn behind<'a>(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, source)| Back(k, source, frame)).collect());
     }
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), then both source texture and readback
+/// buffer references drop.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

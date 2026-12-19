@@ -1620,6 +1620,20 @@ impl HostHeap {
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
     /// list's dword names with `victory_shader::emit::CONSTANTS_IN_HEAP`
     /// or `BYTES_IN_HEAP`.
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a buffer view's bytes on any 4-byte boundary:
+    /// packs its 16-byte units and 4-byte step (`BYTES_PLACE`) under
+    /// `victory_shader::emit::BYTES_IN_HEAP`.
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        placed_units(self.heap_offset(address, size)?)
+    }
+
+    /// The byte offset at which the `size` bytes at title address `address`
+    /// begin in the heap view, if they lie wholly inside it.
     ///
     /// The heap view is a raw view of the title's graphics heap fed in the
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
@@ -1630,12 +1644,11 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
+            (address >= start && address + u64::from(size) <= end).then(|| address - start)
         };
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
@@ -5267,6 +5280,15 @@ fn neutral_texture(host: &crate::host::Host) -> Option<&'static ID3D12Resource> 
     }).as_ref()
 }
 
+/// Encodes byte offset `at` (4-byte aligned) in the heap view under
+/// `victory_shader::emit::BYTES_IN_HEAP`: 16-byte units in bits 0..27 and
+/// 4-byte sub-unit step in `BYTES_PLACE` (bits 28..29).
+fn placed_units(at: u64) -> Option<u32> {
+    let place = victory_shader::emit::BYTES_PLACE;
+    at.is_multiple_of(4)
+        .then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
 /// Zero samples decode to green in YCoCg and two-channel normals. Give
 /// waiting 2D SRVs a gray sample and use matching nulls for other views.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<ID3D12Resource>, u8) {
@@ -5579,6 +5601,21 @@ mod tests {
         }
         host.release(first, 5);
         assert!(!held(first + 2));
+    }
+
+    #[test]
+    fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
+        let read = |word: u32| (word << 4) | ((word >> 26) & 0xC);
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 0x1230, 0x123c, 0x7ffe_fffc] {
+            let units = super::placed_units(at).unwrap_or_else(|| panic!("{at:#x} is on 4 bytes"));
+            let word = victory_shader::emit::BYTES_IN_HEAP | units;
+            assert_eq!(u64::from(read(word)), at, "word {word:#010x} for byte {at:#x}");
+            assert_eq!(units & 0x0fff_ffff, (at / 16) as u32, "units of byte {at:#x}");
+        }
+        assert_eq!(super::placed_units(0x18), Some(2 << 28 | 1));
+        for at in [1u64, 2, 6, 0x1232] {
+            assert_eq!(super::placed_units(at), None, "byte {at:#x} is off 4");
+        }
     }
 
     #[test]

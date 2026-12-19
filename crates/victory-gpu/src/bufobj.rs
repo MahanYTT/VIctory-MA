@@ -55,7 +55,11 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+    fence,
+};
 use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
@@ -281,17 +285,399 @@ impl Object {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HeapBounds {
+    count: usize,
+    min: usize,
+    max: usize,
+}
+
+impl HeapBounds {
+    const EMPTY: Self = Self {
+        count: 0,
+        min: usize::MAX,
+        max: 0,
+    };
+}
+
+/// The objects by start (they do not overlap), paired with per-heap live
+/// counts and `[min, max)` bounds maintained in O(1) amortized.
+struct ObjectsTable {
+    map: BTreeMap<usize, Arc<Object>>,
+    heaps: [HeapBounds; 2],
+}
+
+impl ObjectsTable {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            heaps: [HeapBounds::EMPTY; 2],
+        }
+    }
+
+    fn note_removed(&mut self, removed: &[Arc<Object>]) {
+        let mut need_min = [false; 2];
+        let mut need_max = [false; 2];
+        for gone in removed {
+            let hi = gone.heap as usize;
+            let h = &mut self.heaps[hi];
+            h.count -= 1;
+            if h.count == 0 {
+                *h = HeapBounds::EMPTY;
+                need_min[hi] = false;
+                need_max[hi] = false;
+            } else {
+                if gone.start == h.min {
+                    need_min[hi] = true;
+                }
+                if gone.start.saturating_add(gone.len) == h.max {
+                    need_max[hi] = true;
+                }
+            }
+        }
+        for heap in [Heap::WcHeap, Heap::Coherent] {
+            let hi = heap as usize;
+            if self.heaps[hi].count == 0 {
+                continue;
+            }
+            if need_min[hi] {
+                self.heaps[hi].min = self
+                    .map
+                    .values()
+                    .find(|o| o.heap == heap)
+                    .map_or(usize::MAX, |o| o.start);
+            }
+            if need_max[hi] {
+                self.heaps[hi].max = self
+                    .map
+                    .values()
+                    .rev()
+                    .find(|o| o.heap == heap)
+                    .map_or(0, |o| o.start.saturating_add(o.len));
+            }
+        }
+    }
+
+    fn insert_replacing(&mut self, object: &Arc<Object>) -> (Vec<Arc<Object>>, bool) {
+        let end = object.start.saturating_add(object.len);
+        let over: Vec<usize> = meeting(&self.map, object.start, end)
+            .filter(|o| !Arc::ptr_eq(o, object))
+            .map(|o| o.start)
+            .collect();
+        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        if !stale.is_empty() {
+            self.note_removed(&stale);
+        }
+        let prev = self.map.insert(object.start, object.clone());
+        let changed = match prev {
+            Some(prev) if Arc::ptr_eq(&prev, object) => !stale.is_empty(),
+            Some(prev) => {
+                self.note_removed(std::slice::from_ref(&prev));
+                let h = &mut self.heaps[object.heap as usize];
+                h.count += 1;
+                h.min = h.min.min(object.start);
+                h.max = h.max.max(end);
+                true
+            }
+            None => {
+                let h = &mut self.heaps[object.heap as usize];
+                h.count += 1;
+                h.min = h.min.min(object.start);
+                h.max = h.max.max(end);
+                true
+            }
+        };
+        (stale, changed)
+    }
+
+    fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
+        let end = object.start.saturating_add(object.len);
+        if meeting(&self.map, object.start, end).next().is_some() {
+            return false;
+        }
+        self.map.insert(object.start, object.clone());
+        let h = &mut self.heaps[object.heap as usize];
+        h.count += 1;
+        h.min = h.min.min(object.start);
+        h.max = h.max.max(end);
+        true
+    }
+
+    fn remove_key(&mut self, start: usize, want_borrowed: bool) -> Option<Arc<Object>> {
+        if self.map.get(&start).is_none_or(|o| o.borrowed != want_borrowed) {
+            return None;
+        }
+        let gone = self.map.remove(&start)?;
+        self.note_removed(std::slice::from_ref(&gone));
+        Some(gone)
+    }
+
+    fn remove_meeting(&mut self, start: usize, end: usize) -> Vec<Arc<Object>> {
+        let over: Vec<usize> = meeting(&self.map, start, end).map(|o| o.start).collect();
+        if over.is_empty() {
+            return Vec::new();
+        }
+        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        self.note_removed(&stale);
+        stale
+    }
+}
+
+/// Cache-line-aligned seqlock summary of per-heap live bounds in [`ObjectsTable`].
+#[repr(align(64))]
+struct ObjectsFast {
+    seq: AtomicU64,
+    wc_count: AtomicUsize,
+    wc_min: AtomicUsize,
+    wc_max: AtomicUsize,
+    coh_count: AtomicUsize,
+    coh_min: AtomicUsize,
+    coh_max: AtomicUsize,
+}
+
+impl ObjectsFast {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            wc_count: AtomicUsize::new(0),
+            wc_min: AtomicUsize::new(usize::MAX),
+            wc_max: AtomicUsize::new(0),
+            coh_count: AtomicUsize::new(0),
+            coh_min: AtomicUsize::new(usize::MAX),
+            coh_max: AtomicUsize::new(0),
+        }
+    }
+
+    fn publish(&self, table: &ObjectsTable) {
+        let s = self.seq.load(Relaxed);
+        debug_assert_eq!(s & 1, 0);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        let [wc, coh] = table.heaps;
+        self.wc_count.store(wc.count, Relaxed);
+        self.wc_min.store(wc.min, Relaxed);
+        self.wc_max.store(wc.max, Relaxed);
+        self.coh_count.store(coh.count, Relaxed);
+        self.coh_min.store(coh.min, Relaxed);
+        self.coh_max.store(coh.max, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    #[inline]
+    fn snapshot(&self) -> Option<[HeapBounds; 2]> {
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let wc = HeapBounds {
+            count: self.wc_count.load(Acquire),
+            min: self.wc_min.load(Acquire),
+            max: self.wc_max.load(Acquire),
+        };
+        let coh = HeapBounds {
+            count: self.coh_count.load(Acquire),
+            min: self.coh_min.load(Acquire),
+            max: self.coh_max.load(Acquire),
+        };
+        fence(Acquire);
+        if self.seq.load(Acquire) != s1 {
+            return None;
+        }
+        Some([wc, coh])
+    }
+}
+
+struct ObjectIndex {
+    table: RwLock<ObjectsTable>,
+    fast: ObjectsFast,
+}
+
+impl ObjectIndex {
+    const fn new() -> Self {
+        Self {
+            table: RwLock::new(ObjectsTable::new()),
+            fast: ObjectsFast::new(),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ObjectsTable> {
+        self.table.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ObjectsTable> {
+        self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn may_hold_key(&self, start: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= start && start <= wc.max)
+            || (coh.count > 0 && coh.min <= start && start <= coh.max)
+    }
+
+    #[inline]
+    fn may_hold_addr(&self, address: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= address && address < wc.max)
+            || (coh.count > 0 && coh.min <= address && address < coh.max)
+    }
+
+    #[inline]
+    fn may_contain(&self, at: usize, end: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= at && at < wc.max && end <= wc.max)
+            || (coh.count > 0 && coh.min <= at && at < coh.max && end <= coh.max)
+    }
+
+    #[inline]
+    fn may_meet(&self, at: usize, end: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min < end && at < wc.max)
+            || (coh.count > 0 && coh.min < end && at < coh.max)
+    }
+
+    fn insert_replacing(&self, object: &Arc<Object>) -> Vec<Arc<Object>> {
+        let mut table = self.write();
+        let (stale, changed) = table.insert_replacing(object);
+        if changed {
+            self.fast.publish(&table);
+        }
+        stale
+    }
+
+    fn insert_borrowed(&self, object: &Arc<Object>) -> bool {
+        let mut table = self.write();
+        if !table.insert_if_disjoint(object) {
+            return false;
+        }
+        self.fast.publish(&table);
+        true
+    }
+
+    fn allocated_over(&self, start: usize, len: usize) -> Vec<Arc<Object>> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = start.saturating_add(len);
+        if !self.may_meet(start, end) {
+            return Vec::new();
+        }
+        if meeting(&self.read().map, start, end).next().is_none() {
+            return Vec::new();
+        }
+        let mut table = self.write();
+        let stale = table.remove_meeting(start, end);
+        if !stale.is_empty() {
+            self.fast.publish(&table);
+        }
+        stale
+    }
+
+    fn remove_key(&self, start: usize, want_borrowed: bool) -> Option<Arc<Object>> {
+        if !self.may_hold_key(start) {
+            return None;
+        }
+        if !self.read().map.get(&start).is_some_and(|o| o.borrowed == want_borrowed) {
+            return None;
+        }
+        let mut table = self.write();
+        let gone = table.remove_key(start, want_borrowed)?;
+        self.fast.publish(&table);
+        Some(gone)
+    }
+
+    #[inline]
+    fn meets(&self, start: usize, len: usize) -> bool {
+        let end = start.saturating_add(len.max(1));
+        self.may_meet(start, end) && meeting(&self.read().map, start, end).next().is_some()
+    }
+
+    #[inline]
+    fn at(&self, start: usize) -> Option<Arc<Object>> {
+        if !self.may_hold_key(start) {
+            return None;
+        }
+        self.read().map.get(&start).cloned()
+    }
+
+    #[inline]
+    fn holding(&self, address: usize) -> Option<Arc<Object>> {
+        if !self.may_hold_addr(address) {
+            return None;
+        }
+        let table = self.read();
+        table
+            .map
+            .range(..=address)
+            .next_back()
+            .map(|(_, o)| o)
+            .filter(|o| address < o.start.saturating_add(o.len))
+            .cloned()
+    }
+
+    #[inline]
+    fn in_one(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        if !self.may_contain(at, end) {
+            return false;
+        }
+        let table = self.read();
+        table
+            .map
+            .range(..=at)
+            .next_back()
+            .map(|(_, o)| o)
+            .is_some_and(|o| {
+                let obj_end = o.start.saturating_add(o.len);
+                at < obj_end && o.in_class() && end <= obj_end
+            })
+    }
+
+    fn leave_over(&self, at: usize, len: usize, why: Leave) {
+        if len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        if !self.may_meet(at, end) {
+            return;
+        }
+        let mut first: Option<Arc<Object>> = None;
+        let mut rest: Vec<Arc<Object>> = Vec::new();
+        {
+            let table = self.read();
+            for o in meeting(&table.map, at, end).filter(|o| o.in_class()) {
+                if first.is_none() {
+                    first = Some(o.clone());
+                } else {
+                    rest.push(o.clone());
+                }
+            }
+        }
+        if let Some(o) = first {
+            o.leave(why);
+            for o in rest {
+                o.leave(why);
+            }
+        }
+    }
+}
+
 /// The objects by start; they do not overlap.
-static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+static OBJECTS: ObjectIndex = ObjectIndex::new();
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+#[cfg(feature = "diagnostics")]
+fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
+    OBJECTS.read()
 }
 
 /// Whether any object was registered.
@@ -348,17 +734,8 @@ pub(crate) fn left_out(why: Out) {
 /// release was not seen: counted, must be 0), which are returned for the
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
-    let stale: Vec<Arc<Object>> = {
-        let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
-        stale
-    };
+    let stale = OBJECTS.insert_replacing(object);
+    ANY.store(true, Release);
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
@@ -378,17 +755,17 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     if !ANY.load(Relaxed) || len == 0 {
         return Vec::new();
     }
-    let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-    add(STALE, stale.len() as u64);
+    let stale = OBJECTS.allocated_over(start, len);
+    if !stale.is_empty() {
+        add(STALE, stale.len() as u64);
+    }
     stale
 }
 
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && meeting(&objects(), start, start.saturating_add(len.max(1))).next().is_some()
+    ANY.load(Relaxed) && OBJECTS.meets(start, len)
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -396,14 +773,10 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 /// memory (false: nothing is let go, the memory has a live owner). The
 /// check takes its first hash.
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
-    {
-        let mut map = objects_mut();
-        if meeting(&map, object.start, object.start + object.len).next().is_some() {
-            return false;
-        }
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
+    if !OBJECTS.insert_borrowed(object) {
+        return false;
     }
+    ANY.store(true, Release);
     add(BORROWED_IN + object.heap as usize, 1);
     add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
     #[cfg(feature = "diagnostics")]
@@ -424,12 +797,7 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let mut map = objects_mut();
-    if map.get(&start).is_none_or(|o| o.borrowed) {
-        return None;
-    }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = OBJECTS.remove_key(start, false)?;
     add(RELEASED, 1);
     Some(gone)
 }
@@ -441,12 +809,7 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let mut map = objects_mut();
-    if !map.get(&start).is_some_and(|o| o.borrowed) {
-        return None;
-    }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = OBJECTS.remove_key(start, true)?;
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }
@@ -456,7 +819,7 @@ pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    objects().get(&start).cloned()
+    OBJECTS.at(start)
 }
 
 /// The object holding `address`, in the class or not.
@@ -464,13 +827,13 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let map = objects();
-    map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+    OBJECTS.holding(address)
 }
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
+#[inline]
 pub(crate) fn in_one(at: usize, len: usize) -> bool {
-    holding(at).is_some_and(|o| o.in_class() && at + len.max(1) <= o.start + o.len)
+    ANY.load(Relaxed) && OBJECTS.in_one(at, len)
 }
 
 /// The objects of the class sharing a byte with `[at, at + len)` leave it
@@ -479,11 +842,7 @@ pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
     if !ANY.load(Relaxed) || len == 0 {
         return;
     }
-    let hit: Vec<Arc<Object>> =
-        meeting(&objects(), at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
-    for o in hit {
-        o.leave(why);
-    }
+    OBJECTS.leave_over(at, len, why);
 }
 
 /// The layer is about to write title memory `[at, at + len)` (a copy-back,
@@ -868,7 +1227,8 @@ pub(crate) mod check {
         let mut bytes = 0usize;
         let mut next = 0usize;
         {
-            let map = objects();
+            let table = objects();
+            let map = &table.map;
             for (&start, o) in map.range(from..).chain(map.range(..from)) {
                 if bytes >= PER_FRAME {
                     next = start;
@@ -950,7 +1310,8 @@ pub(crate) fn report(frames: f64) {
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
     let (alive, alive_bytes, left, left_bytes, used) = {
-        let map = objects();
+        let table = objects();
+        let map = &table.map;
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
         for o in map.values() {
             if o.in_class() {
@@ -990,8 +1351,8 @@ pub(crate) fn report(frames: f64) {
         ever[OVERLAID],
     );
     let (borrowed, borrowed_bytes) = {
-        let map = objects();
-        map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
+        let table = objects();
+        table.map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
     };
     let outs: Vec<String> = (0..OUTS)
         .map(|i| format!("{} {:.2} ({} since the start)", OUT_WORDS[i], per(BORROWED_OUT + i), ever[BORROWED_OUT + i]))

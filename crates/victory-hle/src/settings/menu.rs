@@ -309,6 +309,7 @@ fn poll_inner(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], pad_inpu
             s.menu.swallow = None;
             s.menu.look.hover = None;
             s.menu.look.pad = pad_input;
+            super::look::on_open(s);
             show(s);
         }
         return true;
@@ -406,7 +407,7 @@ fn poll_inner(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], pad_inpu
         _ => {}
     }
     let pointers = super::drain_pointers();
-    let mut painted_changed = false;
+    let mut painted_changed = super::look::poll_async(s);
     if !s.menu.classic && !s.opts.is_empty() {
         for ev in pointers {
             if s.menu.look.pad {

@@ -1368,7 +1368,7 @@ fn shard_index(address: u64, count: usize) -> usize {
 fn texture_shards() -> &'static [Arc<Shard>] {
     static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let logical = crate::host::logical_cpus().unwrap_or(1);
         let count = texture_threads(logical, std::env::var("VICTORY_TEXEVENT_THREADS").ok().as_deref());
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {

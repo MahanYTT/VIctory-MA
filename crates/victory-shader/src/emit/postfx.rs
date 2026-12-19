@@ -1,11 +1,8 @@
-//! Ported from upstream (crates/upstream-shader/src/emit/postfx.rs, GPL-3.0, TrustNo1,
-//! upstream, release v2026.12.04.01). upstream ported it from VIda
-//! (`victory-shader`'s `emit`), the vignette from a VIctory-MTrv0-Ultra build (2026-11-29), per
-//! upstream's notes, and the gradient after upstream's VI-Patch "No Dark Edges". The matchers are
-//! upstream's, shape for shape and constant for constant; its whole-screen overlay strip is not
-//! ported. victory's own additions: a program a code rule by hash applies to ([`super::by_hash`])
-//! is left as it is (the rule is keyed by the code as stored, which a strip would change), and
-//! the strips are put back when the translation unwinds.
+//! Screen-effect strip matchers for post-processing shaders.
+//!
+//! Strips optional post-processing passes before translation while leaving any
+//! program governed by a per-hash code rule ([`super::by_hash`]) untouched,
+//! and restores state cleanly on unwind.
 //!
 //! The screen effects left out at the settings' request (each kept unless asked): the
 //! composite's vignette (the `F10` `vignette` row, `VICTORY_VIGNETTE=0`), the screen gradient
@@ -113,8 +110,7 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 
 /// The PostFX composite's screen gradient (the dark screen edges, `VICTORY_DARK_EDGES=0`,
 /// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
-/// and its bottom by 0.3, with a part the card works out from the picture;
-/// the "dark edges" VI-Patch takes away on the PS5). In
+/// and its bottom by 0.3, with a part the card works out from the picture). In
 /// `PS_Composite*_97148495` a colour from top to bottom (constants from
 /// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
 /// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,

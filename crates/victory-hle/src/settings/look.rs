@@ -11,9 +11,10 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use victory_game::settings::{Page, When};
+use victory_gpu::nvprofile::{self, ApplyResult};
 use victory_gpu::overlay::{panels, perf};
 
 use crate::modules::gameinput::mnk;
@@ -48,6 +49,9 @@ pub(super) struct Place {
     pub(super) text_idx: usize,
     /// Saved console for a later launch. Never changes the running model.
     next_console: Option<Console>,
+    /// Cached NVIDIA driver profile shader heap (`None` = unavailable/non-NVIDIA,
+    /// `Some(None)` = 512 MiB driver default, `Some(Some(mb))` = 1024/2048 MiB).
+    nv_heap: Option<Option<u32>>,
 }
 
 /// Interactive element hit by the mouse pointer in reference `1920 x 1080` space.
@@ -68,6 +72,7 @@ pub(super) enum HitTarget {
 pub(super) enum Item {
     Opt(usize),
     ConsoleModel,
+    NvShaderHeap,
     Style,
     See,
     Text,
@@ -101,6 +106,244 @@ const CORNERS: [&str; 4] = ["Top left", "Top right", "Bottom left", "Bottom righ
 const CORNER_KEYS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 const OPACITIES: [u8; 6] = [80, 100, 60, 40, 20, 0];
 
+const NV_HEAP_CHOICES: [Option<u32>; 3] = [None, Some(1024), Some(2048)];
+
+#[derive(Default)]
+struct NvHeapTask {
+    in_flight: bool,
+    target_mb: Option<u32>,
+    finished_saved: Option<Option<u32>>,
+    finished_note: Option<String>,
+}
+
+static NV_HEAP_TASK: Mutex<NvHeapTask> = Mutex::new(NvHeapTask {
+    in_flight: false,
+    target_mb: None,
+    finished_saved: None,
+    finished_note: None,
+});
+
+fn nv_heap_choice_idx(mb: Option<u32>) -> usize {
+    match mb {
+        Some(v) if v >= 2048 => 2,
+        Some(v) if v >= 1024 => 1,
+        _ => 0,
+    }
+}
+
+fn nv_heap_choice_label(idx: usize) -> &'static str {
+    match idx {
+        0 => "512 MiB (Driver Default)",
+        1 => "1024 MiB",
+        _ => "2048 MiB (Recommended)",
+    }
+}
+
+fn nv_heap_short_label(mb: Option<u32>) -> String {
+    match mb {
+        Some(v) if v >= 2048 => "2048 MiB".to_owned(),
+        Some(v) if v >= 1024 => "1024 MiB".to_owned(),
+        Some(v) => format!("{v} MiB"),
+        None => "512 MiB (Driver Default)".to_owned(),
+    }
+}
+
+/// Refreshes the cached NVIDIA shader heap status when F10 opens.
+pub(super) fn on_open(s: &mut State) {
+    s.menu.look.nv_heap = nvprofile::startup_heap_mb()
+        .map(|startup| nvprofile::current_heap_mb().unwrap_or(startup));
+    let _ = poll_async(s);
+}
+
+/// Applies completed background UAC `nv-profile` results into menu state.
+/// Returns `true` if the menu should repaint.
+pub(super) fn poll_async(s: &mut State) -> bool {
+    let mut task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = task.finished_saved.take();
+    let note = task.finished_note.take();
+    drop(task);
+    let mut changed = false;
+    if let Some(mb) = saved {
+        s.menu.look.nv_heap = Some(mb);
+        changed = true;
+    }
+    if let Some(note) = note {
+        s.menu.note = Some(note);
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct ShellExecuteInfoW {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: *mut c_void,
+    lpVerb: *const u16,
+    lpFile: *const u16,
+    lpParameters: *const u16,
+    lpDirectory: *const u16,
+    nShow: i32,
+    hInstApp: *mut c_void,
+    lpIDList: *mut c_void,
+    lpClass: *const u16,
+    hkeyClass: *mut c_void,
+    dwHotKey: u32,
+    hIconOrMonitor: *mut c_void,
+    hProcess: *mut c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+}
+
+#[cfg(windows)]
+fn run_elevated_nvprofile(target_mb: Option<u32>) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let exe = std::env::current_exe().map_err(|e| format!("could not locate executable ({e})"))?;
+    let mut params = match target_mb {
+        Some(mb) => format!("nv-profile --mb {mb} --allow-existing-profile"),
+        None => "nv-profile --mb 512 --allow-existing-profile".to_owned(),
+    };
+    if let Some(title) = std::env::args()
+        .nth(2)
+        .as_deref()
+        .and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
+        && title.to_ascii_lowercase().ends_with(".exe")
+    {
+        params.push_str(&format!(" --exe \"{title}\""));
+    }
+    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    let mut info = ShellExecuteInfoW {
+        cbSize: size_of::<ShellExecuteInfoW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: std::ptr::null(),
+        nShow: 0, // SW_HIDE
+        hInstApp: std::ptr::null_mut(),
+        lpIDList: std::ptr::null_mut(),
+        lpClass: std::ptr::null(),
+        hkeyClass: std::ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: std::ptr::null_mut(),
+        hProcess: std::ptr::null_mut(),
+    };
+    // SAFETY: `info` carries exact `cbSize`; all UTF-16 buffers outlive `ShellExecuteExW`.
+    if unsafe { ShellExecuteExW(&raw mut info) } == 0 {
+        return Err(format!("Administrator prompt cancelled or refused ({})", std::io::Error::last_os_error()));
+    }
+    if info.hProcess.is_null() {
+        return Err("helper returned no process handle".to_owned());
+    }
+    // SAFETY: `hProcess` is a valid process handle owned via `SEE_MASK_NOCLOSEPROCESS`.
+    let wait = unsafe { WaitForSingleObject(info.hProcess, 30_000) };
+    let mut exit_code: u32 = 1;
+    // SAFETY: `hProcess` is valid until `CloseHandle` below.
+    let got_code = wait == WAIT_OBJECT_0 && unsafe { GetExitCodeProcess(info.hProcess, &raw mut exit_code) } != 0;
+    // SAFETY: closed once here.
+    unsafe { CloseHandle(info.hProcess) };
+    if wait != WAIT_OBJECT_0 {
+        return Err("timed out waiting for elevated nv-profile helper".to_owned());
+    }
+    if !got_code || exit_code != 0 {
+        return Err(format!("nv-profile exited with code {exit_code}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_elevated_nvprofile(_target_mb: Option<u32>) -> Result<(), String> {
+    Err("not supported on this platform".to_owned())
+}
+
+fn request_nv_shader_heap(s: &mut State, target_mb: Option<u32>) {
+    let label = nv_heap_short_label(target_mb);
+    {
+        let task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        if task.in_flight {
+            s.menu.note = Some("Waiting for the Administrator prompt to finish...".to_owned());
+            return;
+        }
+    }
+    if s.menu.look.nv_heap == Some(target_mb) {
+        s.menu.note = Some(format!("NVIDIA Shader Heap is already set to {label}."));
+        return;
+    }
+    match nvprofile::apply_target_mb(target_mb) {
+        ApplyResult::Applied(saved) => {
+            s.menu.look.nv_heap = Some(saved);
+            tracing::info!(?saved, "settings menu: NVIDIA shader heap updated in-process");
+            s.menu.note = Some(format!(
+                "NVIDIA Shader Heap set to {}. Takes effect on next launch.",
+                nv_heap_short_label(saved)
+            ));
+        }
+        ApplyResult::NeedsAdmin => {
+            {
+                let mut task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+                if task.in_flight {
+                    s.menu.note = Some("Waiting for the Administrator prompt to finish...".to_owned());
+                    return;
+                }
+                task.in_flight = true;
+                task.target_mb = target_mb;
+                task.finished_saved = None;
+                task.finished_note = None;
+            }
+            s.menu.note = Some(format!(
+                "Approve the Administrator prompt to set NVIDIA Shader Heap to {label}..."
+            ));
+            let spawned = std::thread::Builder::new()
+                .name("victory-nvprofile-uac".into())
+                .spawn(move || {
+                    let result = run_elevated_nvprofile(target_mb);
+                    let mut task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+                    task.in_flight = false;
+                    match result {
+                        Ok(()) => {
+                            let observed = nvprofile::current_heap_mb().unwrap_or(target_mb);
+                            task.finished_saved = Some(observed);
+                            task.finished_note = Some(format!(
+                                "NVIDIA Shader Heap saved as {} (takes effect on next launch).",
+                                nv_heap_short_label(observed)
+                            ));
+                            tracing::info!(?observed, "settings menu: NVIDIA shader heap saved via elevated helper");
+                        }
+                        Err(err) => {
+                            let cmd_mb = target_mb.unwrap_or(512);
+                            tracing::warn!(%err, cmd_mb, "settings menu: elevated nv-profile update failed");
+                            task.finished_note = Some(format!(
+                                "Could not save NVIDIA Shader Heap ({err}). Run `victory.exe nv-profile --mb {cmd_mb}` as Administrator."
+                            ));
+                        }
+                    }
+                });
+            if let Err(err) = spawned {
+                let mut task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+                task.in_flight = false;
+                s.menu.note = Some(format!("Could not launch Administrator helper ({err})."));
+            }
+        }
+        ApplyResult::Unavailable(why) => {
+            s.menu.note = Some(format!("NVIDIA driver profile unavailable ({why})."));
+        }
+        ApplyResult::Failed(why) => {
+            s.menu.note = Some(format!("Could not update NVIDIA Shader Heap ({why})."));
+        }
+    }
+}
+
 fn menu_style_path(s: &State) -> std::path::PathBuf {
     s.path.with_file_name("menu_style.ini")
 }
@@ -109,6 +352,7 @@ fn menu_style_path(s: &State) -> std::path::PathBuf {
 /// leaving any explicit `VICTORY_PERF_OVERLAY` / `VICTORY_PANEL_*` environment overrides intact.
 pub(super) fn load_menu_style(s: &mut State) {
     s.menu.look.next_console = console_choice::choice(&s.path);
+    s.menu.look.nv_heap = nvprofile::startup_heap_mb();
     let path = menu_style_path(s);
     let Ok(raw) = std::fs::read(&path) else {
         return;
@@ -220,7 +464,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Output", &["display_mode", "resolution", "*console_model", "frame_rate", "sync_interval", "gamma", "hdr"]),
+            ("Output", &["display_mode", "resolution", "*console_model", "*nv_shader_heap", "frame_rate", "sync_interval", "gamma", "hdr"]),
             ("Atmosphere & Effects", &["rain_fix", "vignette", "aim_vignette", "dark_edges", "depth_of_field", "heat_haze"]),
             ("Telemetry Overlay (F3 / F9)", &["*panel_size", "*panel_corner", "*panel_color", "*panel_opacity", "*panel_small_detail", "panel_scale"]),
             ("Menu", &["*see", "*text", "*style"]),
@@ -291,6 +535,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         .iter()
                         .filter_map(|&k| match k {
                             "*console_model" => Some(Item::ConsoleModel),
+                            "*nv_shader_heap" => s.menu.look.nv_heap.map(|_| Item::NvShaderHeap),
                             "*style" => Some(Item::Style),
                             "*see" => Some(Item::See),
                             "*text" => Some(Item::Text),
@@ -371,6 +616,7 @@ fn choice_count(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].def.choices.len() + 1,
         Item::ConsoleModel | Item::Style => 2,
+        Item::NvShaderHeap => NV_HEAP_CHOICES.len(),
         Item::See => SEE_STEPS.len(),
         Item::Text => TEXTS.len(),
         Item::PanelSize => 3,
@@ -388,6 +634,7 @@ fn current_choice(s: &State, item: Item) -> usize {
         Item::ConsoleModel => usize::from(
             s.menu.look.next_console.unwrap_or_else(console::current) == Console::SeriesS,
         ),
+        Item::NvShaderHeap => nv_heap_choice_idx(s.menu.look.nv_heap.flatten()),
         Item::Style => usize::from(s.menu.classic),
         Item::See => s.menu.look.see_idx % SEE_STEPS.len(),
         Item::Text => s.menu.look.text_idx % TEXTS.len(),
@@ -417,6 +664,7 @@ fn choice_text(s: &State, item: Item, idx: usize) -> String {
     match item {
         Item::Opt(o) => s.opts[o].text(idx.checked_sub(1)),
         Item::ConsoleModel => (if idx == 0 { Console::SeriesX } else { Console::SeriesS }).name().to_owned(),
+        Item::NvShaderHeap => nv_heap_choice_label(idx % NV_HEAP_CHOICES.len()).to_owned(),
         Item::Style => if idx == 0 { "Vice Obsidian (Painted)" } else { "Classic Text" }.to_owned(),
         Item::See => format!("{}%", SEE_STEPS[idx % SEE_STEPS.len()]),
         Item::Text => TEXTS[idx % TEXTS.len()].0.to_owned(),
@@ -468,6 +716,10 @@ fn apply_choice(s: &mut State, item: Item, idx: usize) {
                     s.menu.note = Some("Could not save Console Model. Check file access and try again.".to_owned());
                 }
             }
+        }
+        Item::NvShaderHeap => {
+            let target = NV_HEAP_CHOICES[idx % NV_HEAP_CHOICES.len()];
+            request_nv_shader_heap(s, target);
         }
         Item::Style => {
             s.menu.classic = idx != 0;
@@ -538,6 +790,7 @@ fn reset_item(s: &mut State, item: Item) {
             }
         }
         Item::ConsoleModel => apply_choice(s, item, 0),
+        Item::NvShaderHeap => apply_choice(s, item, 2),
         Item::Style => {
             s.menu.classic = false;
             save_menu_style_key(s, "style", "new");
@@ -1032,6 +1285,43 @@ fn item_meta(s: &State, item: Item) -> (String, String, String, Control, bool, b
                 vec![note],
             )
         }
+        Item::NvShaderHeap => {
+            let saved = s.menu.look.nv_heap.flatten();
+            let startup = nvprofile::startup_heap_mb().flatten();
+            let (in_flight, pending_target) = {
+                let task = NV_HEAP_TASK.lock().unwrap_or_else(|e| e.into_inner());
+                (task.in_flight, task.target_mb)
+            };
+            let cur_idx = nv_heap_choice_idx(saved);
+            let pending = saved != startup;
+            let value = if in_flight {
+                format!("Setting {}...", nv_heap_short_label(pending_target))
+            } else {
+                nv_heap_short_label(saved)
+            };
+            let choices = (0..NV_HEAP_CHOICES.len())
+                .map(|i| (nv_heap_choice_label(i).to_owned(), i == cur_idx))
+                .collect();
+            let mut notes = vec![format!(
+                "Takes effect at next launch. Active this run: {}.",
+                nv_heap_short_label(startup)
+            )];
+            if in_flight {
+                notes.push("Waiting for Administrator prompt (UAC)...".to_owned());
+            } else {
+                notes.push("\tChanging triggers a one-time Administrator prompt to update NVIDIA DRS (0x001ABC0F).".to_owned());
+            }
+            (
+                "NVIDIA Shader Heap".to_owned(),
+                value,
+                "NVIDIA driver shader heap size (setting 0x001ABC0F). Raising from the 512 MiB driver default to 2048 MiB prevents 0x887A0005 device removals with large shader caches.".to_owned(),
+                Control::Choice,
+                in_flight,
+                pending,
+                choices,
+                notes,
+            )
+        }
         Item::Style => (
             "Menu Style".to_owned(),
             choice_text(s, item, current_choice(s, item)),
@@ -1204,7 +1494,10 @@ fn view(s: &State) -> View {
     let pending_any = s
         .opts
         .iter()
-        .any(|o| o.wanted != o.running && matches!(o.when(s.live), When::Start(_)));
+        .any(|o| o.wanted != o.running && matches!(o.when(s.live), When::Start(_)))
+        || (!console_choice::command_line_override()
+            && s.menu.look.next_console.is_some_and(|next| next != console::current()))
+        || s.menu.look.nv_heap.is_some_and(|saved| saved != nvprofile::startup_heap_mb().flatten());
     let series_s = crate::console::current() == crate::console::Console::SeriesS;
 
     View {
@@ -2790,6 +3083,23 @@ mod tests {
         let display = &tabs(&s)[0];
         let output = display.sections.iter().find(|section| section.title == "Output").unwrap();
         assert!(output.items.contains(&Item::ConsoleModel));
+        assert!(!output.items.contains(&Item::NvShaderHeap));
+        s.menu.look.nv_heap = Some(None);
+        let display_nv = &tabs(&s)[0];
+        let output_nv = display_nv.sections.iter().find(|section| section.title == "Output").unwrap();
+        assert!(output_nv.items.contains(&Item::NvShaderHeap));
+        assert_eq!(current_choice(&s, Item::NvShaderHeap), 0);
+        let (label, value, _, _, _, pending, choices, _) = item_meta(&s, Item::NvShaderHeap);
+        assert_eq!(label, "NVIDIA Shader Heap");
+        assert_eq!(value, "512 MiB (Driver Default)");
+        assert!(!pending);
+        assert_eq!(choices.len(), 3);
+        s.menu.look.nv_heap = Some(Some(2048));
+        assert_eq!(current_choice(&s, Item::NvShaderHeap), 2);
+        let (_, value_2048, _, _, _, pending_2048, _, _) = item_meta(&s, Item::NvShaderHeap);
+        assert_eq!(value_2048, "2048 MiB");
+        assert!(pending_2048);
+        s.menu.look.nv_heap = None;
         let index = s.opts.iter().position(|opt| opt.def.key == "resolution").unwrap();
         let item = Item::Opt(index);
         assert!(output.items.contains(&item));

@@ -239,8 +239,10 @@ fn api() -> Option<Backend> {
 }
 
 /// The frame the present being made carries (0: none), for its constants
-/// (`crate::dlssfg`, with Streamline).
+/// (`crate::dlssfg`, with Streamline) and accurate submission/present markers.
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
+static PRESENT_SUBMIT_ENDED: AtomicBool = AtomicBool::new(false);
+static PRESENT_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
@@ -530,24 +532,72 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
+/// The title begins presenting a frame: claims its frame number for Streamline
+/// constants/tags (`presenting_frame`), deferring `SubmitEnd` until the final
+/// display copy list submits and `PresentStart`/`PresentEnd` to the swap-chain
+/// `Present` call itself. Returns 0 when Reflex is inactive.
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let Some(_api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    PRESENT_SUBMIT_ENDED.store(false, Relaxed);
+    PRESENT_STARTED.store(false, Relaxed);
     PRESENTING.store(frame, Relaxed);
     frame
 }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
-    PRESENTING.store(0, Relaxed);
+/// The final command list for the presenting frame has been submitted to the GPU.
+pub(crate) fn present_submitted() {
+    let frame = PRESENTING.load(Relaxed);
     if frame != 0
+        && !PRESENT_SUBMIT_ENDED.swap(true, Relaxed)
         && let Some(api) = api()
     {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
+/// Immediately before `IDXGISwapChain::Present` for the presenting frame.
+pub(crate) fn present_call_begin() {
+    present_submitted();
+    let frame = PRESENTING.load(Relaxed);
+    if frame != 0
+        && !PRESENT_STARTED.swap(true, Relaxed)
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::PresentStart);
+    }
+}
+
+/// Immediately after `IDXGISwapChain::Present` for the presenting frame.
+pub(crate) fn present_call_end() {
+    if PRESENT_STARTED.swap(false, Relaxed) {
+        let frame = PRESENTING.swap(0, Relaxed);
+        if frame != 0
+            && let Some(api) = api()
+        {
+            mark(api, frame, Kind::PresentEnd);
+        }
+    }
+}
+
+/// Completes the presenting frame opened by [`present_begin`] if `host.present`
+/// returned early or handed presentation off to a background pacer before
+/// [`present_call_end`] ran.
+pub(crate) fn present_end(_frame: u64) {
+    let frame = PRESENTING.swap(0, Relaxed);
+    if frame == 0 {
+        return;
+    }
+    let ended_submit = PRESENT_SUBMIT_ENDED.swap(true, Relaxed);
+    let started_present = PRESENT_STARTED.swap(false, Relaxed);
+    if let Some(api) = api() {
+        if !ended_submit {
+            mark(api, frame, Kind::SubmitEnd);
+        }
+        if !started_present {
+            mark(api, frame, Kind::PresentStart);
+        }
         mark(api, frame, Kind::PresentEnd);
     }
 }

@@ -24,17 +24,86 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
+/// Bytes of an upload arena on native Windows (16 MiB packs 8 arenas per
+/// 128 MiB pooled `heaps::Kind::Upload` heap with zero VRAM footprint).
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
+
+/// Whether upload staging arenas should prefer `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// (ReBAR VRAM) over pooled host `UPLOAD` heaps (`heaps::Kind::Upload`).
+///
+/// Default ON under Wine/Proton (where `vkd3d-proton` strips ReBAR promotion
+/// from `UPLOAD` once any `GPU_UPLOAD` buffer exists) and OFF on native Windows
+/// (where pooled `heaps::Kind::Upload` suballocates in ~2 us with zero VRAM
+/// cost and identical CopyQueue DMA time, avoiding 500+ MiB VRAM bloat and
+/// committed-resource WDDM stalls). Override with `VICTORY_STAGING_REBAR=1|0`.
+fn prefer_card_mapped() -> bool {
+    static PREFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREFER.get_or_init(|| match std::env::var("VICTORY_STAGING_REBAR").ok().as_deref().map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+/// Where a [`Want::make`] upload allocation was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Placement {
+    CardMapped = 0,
+    UploadFallback = 1,
+    UploadOverBudget = 2,
+    UploadPooled = 3,
+}
+
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+static PLACEMENTS: [PaddedCounter; 4] = [const { PaddedCounter(AtomicU64::new(0)) }; 4];
+static PLACEMENT_LOGGED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+
+fn record_placement(placement: Placement) {
+    PLACEMENTS[placement as usize].0.fetch_add(1, Relaxed);
+}
+
+fn should_log_once(placement: Placement) -> bool {
+    let flag = &PLACEMENT_LOGGED[placement as usize];
+    !flag.load(Relaxed) && !flag.swap(true, Relaxed)
+}
+
+/// Allocates CPU-written (write-combined), GPU-read staging memory.
+/// Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) when `use_card_mapped` is true
+/// and local VRAM stays within budget (refunding on failure); otherwise uses
+/// pooled host `UPLOAD` heaps directly.
+fn allocate_staging<T, R>(
+    use_card_mapped: bool,
+    reserve_budget: impl FnOnce() -> Option<R>,
+    release_budget: impl FnOnce(R),
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<(T, Placement)> {
+    if !use_card_mapped {
+        return try_upload().map(|buf| (buf, Placement::UploadPooled));
+    }
+    if let Some(token) = reserve_budget() {
+        if let Some(buf) = try_card() {
+            return Some((buf, Placement::CardMapped));
+        }
+        release_budget(token);
+        return try_upload().map(|buf| (buf, Placement::UploadFallback));
+    }
+    try_upload().map(|buf| (buf, Placement::UploadOverBudget))
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -311,7 +380,17 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = self.bytes();
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let ((buffer, data), placement) = allocate_staging(
+            prefer_card_mapped(),
+            || crate::cardmem::reserve_place(bytes),
+            crate::cardmem::release_place,
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
+        record_placement(placement);
+        if should_log_once(placement) {
+            tracing::info!(?placement, arena_mb = ARENA >> 20, "staging: upload arena placement mode");
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());

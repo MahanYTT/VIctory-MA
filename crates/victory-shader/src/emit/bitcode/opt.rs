@@ -2288,6 +2288,7 @@ impl Module {
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
+            self.dedup_discards();
             self.drop_dead();
             self.dedup_barriers();
             self.narrow_barrier_modes();
@@ -2374,6 +2375,38 @@ impl Module {
             return Some(bits as u32);
         }
         None
+    }
+
+    /// A pixel discard is idempotent for the exact same SSA predicate within
+    /// a block; keep its first position relative to every side effect and drop
+    /// constant-false discards.
+    fn dedup_discards(&mut self) {
+        if !self.pixel_stage {
+            return;
+        }
+        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for b in 0..self.blocks.len() {
+            seen.clear();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { return true };
+                if *f as usize != discard || args.len() != 2 {
+                    return true;
+                }
+                let cond = args[1];
+                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
+                    return false;
+                }
+                if matches!(cond, V::Inst(_)) {
+                    seen.push(cond);
+                }
+                true
+            });
+            self.blocks[b].body = body;
+        }
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
@@ -6232,9 +6265,10 @@ impl Module {
         self.host_table_slot(*handle)
     }
 
-    /// `lower::in_heap` multiplies a tagged table entry by 16 to use its
-    /// low 28 bits as a byte offset. The host only sets the tag for bytes
-    /// inside its heap view, which is capped at CONSTANTS_REACH.
+    /// `lower::in_heap` / `lower::heap_bytes` decodes a tagged table entry as a
+    /// byte offset inside the heap view (`entry << 4` or `(entry << 4) | ((entry >> 26) & 0xC)`).
+    /// The host only sets the top tag bit for bytes inside its heap view, capped
+    /// at `CONSTANTS_REACH`.
     fn is_heap_view_offset(&self, condition: V, offset: V) -> bool {
         let word = match self.op_of(condition) {
             Some(&Op::Cmp(pred::SLT, word, zero)) if self.int_k(zero) == Some((32, 0)) => word,
@@ -6249,10 +6283,22 @@ impl Module {
             }
             _ => return false,
         };
-        let Some(&Op::Bin(Bin::Shl, entry, four)) = self.op_of(offset) else {
-            return false;
+        let is_units = |v: V| {
+            matches!(self.op_of(v), Some(&Op::Bin(Bin::Shl, entry, four))
+                if entry == word && self.int_k(four) == Some((32, 4)))
         };
-        word == entry && self.int_k(four) == Some((32, 4)) && self.is_table_entry(word, 4)
+        let is_place = |v: V| {
+            let Some(&Op::Bin(Bin::And, a, b)) = self.op_of(v) else { return false };
+            [(a, b), (b, a)].into_iter().any(|(shifted, mask)| {
+                self.int_k(mask) == Some((32, 0xC))
+                    && matches!(self.op_of(shifted), Some(&Op::Bin(Bin::LShr, entry, s26))
+                        if entry == word && self.int_k(s26) == Some((32, 26)))
+            })
+        };
+        let matches_offset = is_units(offset)
+            || matches!(self.op_of(offset), Some(&Op::Bin(Bin::Or, a, b))
+                if (is_units(a) && is_place(b)) || (is_units(b) && is_place(a)));
+        matches_offset && self.is_table_entry(word, 4)
     }
 
     fn is_promoted_root_srv_load(&self, i: u32) -> bool {

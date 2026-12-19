@@ -1970,6 +1970,40 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+/// Logical processors this process is allowed to run on: the count from its
+/// Windows process affinity mask when narrower than the system mask, otherwise
+/// `std::thread::available_parallelism()`. Prevents oversubscribing worker
+/// pools when pinned to one CCD or a subset of cores.
+pub(crate) fn logical_cpus() -> Option<usize> {
+    static LOGICAL: OnceLock<Option<usize>> = OnceLock::new();
+    *LOGICAL.get_or_init(|| {
+        let system = std::thread::available_parallelism().ok().map(std::num::NonZero::get);
+        let (mut ours, mut all) = (0usize, 0usize);
+        // SAFETY: queries this process's own affinity masks.
+        let masks = (unsafe {
+            windows_sys::Win32::System::Threading::GetProcessAffinityMask(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &mut ours,
+                &mut all,
+            )
+        } != 0)
+            .then_some((ours, all));
+        let logical = match masks {
+            Some((ours, all)) if ours != 0 && (ours & all) != all => Some((ours & all).count_ones() as usize),
+            _ => system,
+        };
+        if logical != system {
+            tracing::info!(
+                logical,
+                system,
+                mask = format_args!("{ours:#x}"),
+                "process affinity restricts usable CPUs; sizing worker pools to allowed count"
+            );
+        }
+        logical
+    })
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {
@@ -1977,7 +2011,7 @@ pub(crate) fn effective_frame_threads() -> usize {
     if bound > 0 {
         bound
     } else {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
+        logical_cpus().unwrap_or(8)
     }
 }
 
@@ -4504,6 +4538,7 @@ struct Spare<T> {
     window_frame: u64,
     last_alloc_frame: [u64; 2],
     cap: u64,
+    tight: bool,
 }
 
 impl<T> Spare<T> {
@@ -4532,6 +4567,7 @@ impl<T> Spare<T> {
             window_frame: 0,
             last_alloc_frame: [0; 2],
             cap,
+            tight,
         }
     }
 
@@ -4626,12 +4662,25 @@ enum TrimPressure {
 impl<T> Spare<T> {
     fn trim(&mut self, frame: u64, level: TrimPressure) -> Vec<T> {
         let pressure = level != TrimPressure::Calm;
-        let window = if pressure { PRESSURE_WINDOW } else { 120 };
+        // On roomy GPUs (!tight) under Calm VRAM headroom, keep a 48 MiB warm
+        // scratch working set and trim less aggressively (every 600 frames) to
+        // avoid hundreds of CreateCommittedResource/Release churn cycles per hour.
+        let window = if pressure {
+            PRESSURE_WINDOW
+        } else if self.tight {
+            120
+        } else {
+            600
+        };
         let mut removed = Vec::new();
         if frame.saturating_sub(self.window_frame) < window {
             return removed;
         }
-        let floor = if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+        let floor = match (level, self.tight) {
+            (TrimPressure::OverBudget, _) => 8 << 20,
+            (TrimPressure::Calm, false) => 48 << 20,
+            _ => 16 << 20,
+        };
         let mut budget = self.card_bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
         for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
             let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
@@ -4776,8 +4825,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
-        SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
+        let tight = crate::cardmem::tight_budget();
+        let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            spare.cap = cap;
+            spare.tight = tight;
+        }
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
 }
@@ -4967,7 +5021,9 @@ mod scratch_pool_tests {
 
     #[test]
     fn spare_demand_requires_two_cold_windows_after_burst_reuse() {
-        let mut pool = Spare::with_card(|_: &usize| true);
+        // Tight-budget GPU: 120-frame calm windows and 16 MiB floor.
+        let mut pool = Spare::with_budget(|_: &usize| true, true);
+        pool.cap = SPARE_MOST;
         pool.give(&mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect());
         assert!(pool.trim(120, TrimPressure::Calm).is_empty());
         assert!(pool.trim(240, TrimPressure::Calm).is_empty());
@@ -4977,6 +5033,15 @@ mod scratch_pool_tests {
         assert!(pool.trim(480, TrimPressure::Calm).is_empty());
         assert_eq!(pool.trim(600, TrimPressure::Calm).len(), 4);
         assert_eq!(pool.card_bytes, 6 * SCRATCH_CHUNK);
+
+        // Roomy GPU (!tight): keeps 48 MiB warm under Calm and trims over 600-frame windows.
+        let mut roomy = Spare::with_budget(|_: &usize| true, false);
+        roomy.give(&mut (0..16).map(|i| (i, SCRATCH_CHUNK)).collect());
+        assert!(roomy.trim(600, TrimPressure::Calm).is_empty());
+        assert!(roomy.trim(1200, TrimPressure::Calm).is_empty());
+        assert_eq!(roomy.trim(1800, TrimPressure::Calm).len(), 4);
+        assert_eq!(roomy.card_bytes, 12 * SCRATCH_CHUNK);
+        assert!(roomy.trim(2400, TrimPressure::Calm).is_empty());
     }
 
     #[test]
@@ -18072,6 +18137,7 @@ impl Host {
                     0
                 }
             };
+            crate::reflex::present_submitted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -18095,8 +18161,11 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                crate::reflex::present_call_begin();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let hr = p.swap_chain.Present(sync_interval, flags);
+                crate::reflex::present_call_end();
+                presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -18777,6 +18846,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -18829,6 +18899,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -18881,6 +18952,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -18953,6 +19025,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -19002,6 +19075,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

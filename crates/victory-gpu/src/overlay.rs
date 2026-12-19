@@ -575,6 +575,13 @@ fn raster_with(panel: &Panel, look: Look, backdrop: Backdrop) -> Picture {
     }
 
     let mut blend_glyph = |at: usize, colour: [u8; 3], cover: f32| {
+        if cover == 1.0 {
+            pixels[at] = colour;
+            if let Some(rgba_buf) = rgba.as_mut() {
+                rgba_buf[at] = [colour[0], colour[1], colour[2], 255];
+            }
+            return;
+        }
         let under = pixels[at];
         pixels[at] = std::array::from_fn(|n| {
             (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
@@ -618,22 +625,35 @@ fn raster_with(panel: &Panel, look: Look, backdrop: Backdrop) -> Picture {
             let (x0, y0) = (px(left), px(top));
             let x1 = px(left + glyph[0].len() as u32 * big).min(width);
             let y1 = px(top + GLYPH_H * big).min(height);
-            for y in y0..y1 {
-                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                for x in x0..x1 {
+            // Each row of a glyph covers the same source columns; compute their
+            // bounds once in stack strips so large headings need no heap space.
+            const STRIP: usize = 16;
+            for strip_left in (x0..x1).step_by(STRIP) {
+                let strip_end = (strip_left + STRIP as u32).min(x1);
+                let strip_len = (strip_end - strip_left) as usize;
+                let mut columns = [(0.0f32, 0.0f32, 0usize, 0usize); STRIP];
+                for (dx, bounds) in columns[..strip_len].iter_mut().enumerate() {
+                    let x = strip_left + dx as u32;
                     let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                    let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                    *bounds = (u0, u1, u0 as usize, glyph[0].len().min(u1.ceil() as usize));
+                }
+                for y in y0..y1 {
+                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                    let row_base = (y * width + strip_left) as usize;
+                    for (dx, &(u0, u1, from, to)) in columns[..strip_len].iter().enumerate() {
+                        let mut cover = 0.0f32;
+                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                            for gx in from..to {
+                                if glyph[gy][gx] {
+                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                }
                             }
                         }
-                    }
-                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                    if cover > 0.0 {
-                        blend_glyph((y * width + x) as usize, colour, cover);
+                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            blend_glyph(row_base + dx, colour, cover);
+                        }
                     }
                 }
             }
@@ -748,14 +768,15 @@ pub(crate) fn encode_rgb10a2_pq(r: u8, g: u8, b: u8, paper_white: f32) -> u32 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let hdr_pq = texel == Texel::Rgb10a2 && crate::hdr::hdr_active();
     let paper_white = crate::hdr::paper_white();
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    // Each input channel is a byte; precompute the 256 sRGB-to-linear FP16 values once.
+    static LINEAR_F16: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        })
+    });
+    let linear_f16 = if texel == Texel::Rgba16f { Some(&*LINEAR_F16) } else { None };
+    let one_f16 = half(1.0);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -782,7 +803,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let linear = linear_f16.expect("initialized for Rgba16f");
+                        let v = [linear[r as usize], linear[g as usize], linear[b as usize], one_f16];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
