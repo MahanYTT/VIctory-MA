@@ -290,8 +290,8 @@ pub fn apply_play_flags(flags: &PlayFlags) {
     if let Some(up) = flags.upscaler.as_deref() {
         let lower = up.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "auto" | "default" => set_env_if_unset("VICTORY_UPSCALER", "default"),
-            "off" | "dlss" | "fsr" | "xess" | "dittosr" => {
+            "auto" | "default" | "dittosr" => {}
+            "off" | "dlss" | "fsr" | "xess" => {
                 set_env_if_unset("VICTORY_UPSCALER", &lower);
             }
             _ => {}
@@ -300,9 +300,6 @@ pub fn apply_play_flags(flags: &PlayFlags) {
         set_env_if_unset("VICTORY_UPSCALER", "fsr");
     } else if dlss_off && !fg_active {
         set_env_if_unset("VICTORY_UPSCALER", "off");
-    } else if (dlss_off && fg_active) || flags.dlss.as_deref().and_then(map_upscaler_mode).is_some()
-    {
-        set_env_if_unset("VICTORY_UPSCALER", "default");
     }
 
     if dlss_off && fg_active && !upscaler_explicit_off {
@@ -313,12 +310,9 @@ pub fn apply_play_flags(flags: &PlayFlags) {
 
     if let Some(fg_type) = flags.fg_type.as_deref() {
         let mapped = match fg_type.trim().to_ascii_lowercase().as_str() {
-            "auto" | "default" => Some("default"),
             "dlss" => Some("dlss"),
             "fsr" | "fsr4" => Some("fsr"),
             "xess" | "xefg" => Some("xess"),
-            "mvfg" => Some("mvfg"),
-            "ditto" | "dittosr" => Some("ditto"),
             _ => None,
         };
         if let Some(generator) = mapped {
@@ -331,10 +325,8 @@ pub fn apply_play_flags(flags: &PlayFlags) {
     }
 
     if let Some(fps) = flags.fps {
-        if matches!(fps, 30 | 40 | 60) {
+        if (1..=1000).contains(&fps) {
             set_env_if_unset("VICTORY_FRAME_RATE", &fps.to_string());
-        } else if fps >= 120 || fps == 0 {
-            set_env_if_unset("VICTORY_FRAME_RATE", "default");
         }
     }
 }

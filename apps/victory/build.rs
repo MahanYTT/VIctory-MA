@@ -48,7 +48,7 @@ fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("VICTORY_BUILD").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "v2026.12.19-ma.1".to_owned());
+        .unwrap_or_else(|| "v2026.12.19-ma.2".to_owned());
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
     let id = std::env::var("VICTORY_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=VICTORY_BUILD_ID={}", id.unwrap_or(build));

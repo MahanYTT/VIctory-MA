@@ -222,6 +222,11 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
+    let n = if s.target == Target::Sharpening && n.is_finite() && (1.0..=2.0).contains(&n) {
+        1.0
+    } else {
+        n
+    };
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -260,6 +265,13 @@ fn upscaler_scale_env(text: &str) -> Option<f64> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || (matches!(s.target, Target::Upscaler | Target::FrameGenerator)
+            && (trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("auto")))
+    {
+        return None;
+    }
     let value = match s.target {
         Target::UpscalerScale => upscaler_scale_env(&text),
         Target::Field { .. } => text
@@ -278,10 +290,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" if s.target == Target::Upscaler => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // A strength from 0 to 1, or off.
+        // A strength from 0 to 1, or off (legacy launcher values in 1.0..=2.0 clamp to 1.0).
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+            t => t
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
+                .map(|v| v.min(1.0)),
         },
         // DLSS sharpening filter: rcas (0) or cas (1).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
@@ -566,12 +582,30 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         let key = old_key.unwrap_or(e.key);
         let is_current = old_key.is_none();
         let Some(i) = opts.iter().position(|o| o.def.key == key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
+            const LEGACY_IGNORED_KEYS: &[&str] = &[
+                "language",
+                "hud_placement",
+                "hud_scale",
+                "exposure",
+                "nvapi_cvv",
+                "keep_graphics_pipelines",
+                "desired_fps",
+            ];
+            if LEGACY_IGNORED_KEYS.iter().any(|k| k.eq_ignore_ascii_case(e.key)) {
+                tracing::debug!(
+                    "settings: {} line {}: legacy key `{}`, ignored",
+                    path.display(),
+                    e.line,
+                    e.key
+                );
+            } else {
+                tracing::warn!(
+                    "settings: {} line {}: unknown key `{}`, ignored",
+                    path.display(),
+                    e.line,
+                    e.key
+                );
+            }
             continue;
         };
         let o = &mut opts[i];
@@ -1810,5 +1844,16 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn sharpening_clamps_legacy_above_one_and_rejects_out_of_range() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::Sharpening).unwrap();
+        let max_idx = def.choices.len() - 1;
+        assert_eq!(def.choices[max_idx].value, 1.0);
+        assert_eq!(parse(def, "1.5"), Some(Some(max_idx)));
+        assert_eq!(parse(def, "2.0"), Some(Some(max_idx)));
+        assert_eq!(parse(def, "0.5"), Some(Some(5)));
+        assert_eq!(parse(def, "2.5"), None);
     }
 }
