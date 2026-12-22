@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VIctory-MA Deck
+Comment=Simple pure-Rust launcher for VIctory-MA
+Exec=victory-deck
+Icon=victory-deck
+Terminal=false
+Categories=Game;Utility;

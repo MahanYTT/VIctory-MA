@@ -1,0 +1,10 @@
+[package]
+name = "deck-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deck-core.workspace = true
+dirs.workspace = true
+serde_json.workspace = true

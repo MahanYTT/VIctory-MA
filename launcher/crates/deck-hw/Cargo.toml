@@ -1,0 +1,12 @@
+[package]
+name = "deck-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-sys.workspace = true

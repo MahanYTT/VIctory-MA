@@ -1,0 +1,17 @@
+[package]
+name = "victory-deck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deck-core.workspace = true
+deck-config.workspace = true
+deck-hw.workspace = true
+deck-fps.workspace = true
+deck-updater.workspace = true
+deck-platform.workspace = true
+deck-rpc.workspace = true
+iced.workspace = true
+rfd.workspace = true
+tokio.workspace = true

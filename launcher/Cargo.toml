@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/deck-core",
+    "crates/deck-config",
+    "crates/deck-hw",
+    "crates/deck-fps",
+    "crates/deck-updater",
+    "crates/deck-platform",
+    "crates/deck-rpc",
+    "apps/victory-deck",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+deck-core = { path = "crates/deck-core" }
+deck-config = { path = "crates/deck-config" }
+deck-hw = { path = "crates/deck-hw" }
+deck-fps = { path = "crates/deck-fps" }
+deck-updater = { path = "crates/deck-updater" }
+deck-platform = { path = "crates/deck-platform" }
+deck-rpc = { path = "crates/deck-rpc" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+dirs = "6.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "fs", "macros", "sync", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+sha2 = "0.10"
+rfd = "0.15"
+iced = { version = "0.14.0", features = ["canvas", "tokio", "svg"] }
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
