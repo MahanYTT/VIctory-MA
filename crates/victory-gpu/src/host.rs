@@ -270,6 +270,7 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    adapter_memory: OnceLock<u64>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
 }
@@ -812,13 +813,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// into the pagefile: free physical RAM alone says nothing about the
 /// commit charge already standing against it.
 pub(crate) fn available_commit_headroom() -> Option<u64> {
+    available_memory_headroom().map(|(commit, _)| commit)
+}
+
+/// Available `(commit, physical)` headroom in bytes from one `GlobalMemoryStatusEx` query.
+pub(crate) fn available_memory_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    ok.then_some((m.ullAvailPageFile, m.ullAvailPhys))
 }
 
 /// Optional card mirrors only. Adapted from dazacode's VIctory-MA #919
@@ -1373,10 +1379,19 @@ pub(crate) fn thread_id() -> u32 {
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
 }
 
-/// Notes something done to the host's objects ([`TRAIL`]).
+/// Notes something done to the host's objects ([`TRAIL`]), coalescing
+/// repeated `"prebuilt BLAS compaction:"` bursts so other events stay visible.
 pub(crate) fn trail(what: impl FnOnce() -> String) {
-    let entry = (now_us(), thread_id(), what());
+    let text = what();
+    let entry = (now_us(), thread_id(), text);
     let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    if entry.2.starts_with("prebuilt BLAS compaction:")
+        && let Some(last) = trail.back_mut()
+        && last.2.starts_with("prebuilt BLAS compaction:")
+    {
+        *last = (entry.0, entry.1, format!("{} [coalesced]", entry.2));
+        return;
+    }
     if trail.len() >= TRAIL_MOST {
         trail.pop_front();
     }
@@ -2879,6 +2894,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            adapter_memory: OnceLock::new(),
             shadow_od: policy.shadow_od,
         })
     }
@@ -4170,12 +4186,16 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+fn dred_env() -> Option<String> {
+    std::env::var("VICTORY_D3D12_DRED")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !matches!(v.as_str(), "" | "0" | "off" | "false" | "no"))
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
-    })
+    *ON.get_or_init(|| dred_env().is_some_and(|v| v != "hw"))
 }
 
 /// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
@@ -4183,7 +4203,7 @@ pub(crate) fn dred_on() -> bool {
 /// enabled by either `VICTORY_D3D12_DRED=1` or `VICTORY_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some())
+    *ON.get_or_init(|| dred_env().is_some())
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -13833,9 +13853,15 @@ impl Host {
         unsafe {
             match dred.GetPageFaultAllocationOutput1() {
                 Ok(fault) if fault.PageFaultVA != 0 => {
-                    let va = fault.PageFaultVA;
+                    // Matched against GPU addresses used by the layer: some
+                    // runtimes return the VA truncated to 48 bits.
+                    let raw = fault.PageFaultVA;
+                    let va = sign_extended_fault(raw).unwrap_or(raw);
                     fault_va = Some(va);
-                    text.push_str(&format!("; page fault at GPU address {va:#x}"));
+                    text.push_str(&format!("; page fault at GPU address {raw:#x}"));
+                    if va != raw {
+                        text.push_str(&format!(" (read as {va:#x}: sign-extended from 48-bit VA)"));
+                    }
                     for (what, head) in [
                         ("allocations it lies in", fault.pHeadExistingAllocationNode),
                         ("recently freed allocations it lay in", fault.pHeadRecentFreedAllocationNode),
@@ -16786,8 +16812,18 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
     for f in flights {
+        let mut empty_lists = 0usize;
         for list in &f.lists {
             let n = list.index;
+            let has_pipelines = list.pipelines.as_ref().is_some_and(|p| !p.is_empty());
+            #[cfg(feature = "diagnostics")]
+            let has_notes = list.notes.as_ref().is_some_and(|(_, notes)| !notes.is_empty());
+            #[cfg(not(feature = "diagnostics"))]
+            let has_notes = false;
+            if !has_pipelines && !has_notes {
+                empty_lists += 1;
+                continue;
+            }
             let pipelines = describe_pipelines(list.pipelines.as_deref());
             #[cfg(feature = "diagnostics")]
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
@@ -16803,6 +16839,12 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
                     say!("{what}, submission {}, list {n} command: {}", f.number, note.chars().take(6000).collect::<String>());
                 }
             }
+        }
+        if empty_lists > 0 {
+            say!(
+                "{what}, submission {} ({} queue, fence {}): {empty_lists} empty list(s) omitted",
+                f.number, crate::queues::name(f.queue), f.fence
+            );
         }
     }
 }
@@ -17180,13 +17222,20 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        static NATIVE_BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *NATIVE_BUFFERS.get_or_init(|| {
+            std::env::var("VICTORY_SWAPCHAIN_BUFFERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| (2..=4).contains(&n))
+                .unwrap_or(BUFFERS)
+        })
     }
 }
 
@@ -17521,6 +17570,8 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
+                    commit_free_mb = available_commit_headroom().map_or(0, |b| b >> 20),
+                    dyn_slots_pct = crate::descriptor::host::singles_peak_pct(),
                     "hitch: frame interval exceeded threshold"
                 );
                 #[cfg(feature = "diagnostics")]
@@ -17574,6 +17625,7 @@ impl Meter {
         let [copy_ms, copy_mb] = [0, 1].map(|i| prep[i] as f64 / [1e3, 1e6][i] / frames);
         let [back_ms, back_mb] = [0, 1].map(|i| back[i] as f64 / [1e3, 1e6][i] / frames);
         let dropped_count = crate::draw::take_dropped();
+        let dropped_other = crate::draw::take_dropped_other() as f64 / frames;
         let dropped = dropped_count as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect_count = crate::list::take_indirect();
@@ -17863,10 +17915,12 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let dropped_no_pipe = (dropped - dropped_other).max(0.0);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} ({dropped_no_pipe:.0} without a host pipeline, {dropped_other:.0} bind/setup; {making} being made), \
+                 {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -18330,6 +18384,16 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            if crate::dlssfg::dlss_wanted() {
+                static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
+                CHECK_RTSS.call_once(|| {
+                    if windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("RTSSHooks64.dll")).is_ok() {
+                        tracing::warn!(
+                            "RTSSHooks64.dll is loaded with DLSS Frame Generation. If the game crashes, close RTSS or set Application detection level to None for victory.exe and restart."
+                        );
+                    }
+                });
+            }
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
@@ -18763,10 +18827,12 @@ impl Host {
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        *self.adapter_memory.get_or_init(|| {
+            self.adapter
+                .as_ref()
+                .and_then(|a| unsafe { a.GetDesc1() }.ok())
+                .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        })
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -19454,6 +19520,12 @@ fn last_notes(runs: &[&HostList]) -> String {
         }
     }
     text
+}
+
+/// Sign-extends 48-bit GPU page-fault VAs reported by some runtimes
+/// (bit 47 set with zero upper 16 bits) so address matching succeeds.
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
 }
 
 /// Where the faulting address `va` lies against a range `(start, bytes)` a

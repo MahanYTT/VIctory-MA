@@ -1,5 +1,5 @@
-//! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `VICTORY_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! The decoded-result store keeps file-backed BCPack results across runs.
+//! Large plain zlib results are opt-in with `VICTORY_DSTORAGE_STORE_ZLIB=1`.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -261,9 +261,16 @@ fn current_store() -> Option<&'static Store> {
     STORE.get()
 }
 
+fn parse_store_zlib(raw: Option<&str>) -> bool {
+    // Writing large inflated records to disk during play can trigger multi-second
+    // driving freezes once the zlib store fills on 16-32 GiB hosts; keep BCPack
+    // caching on by default and make plain-zlib disk persistence opt-in.
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn store_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VICTORY_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| parse_store_zlib(std::env::var("VICTORY_DSTORAGE_STORE_ZLIB").ok().as_deref()))
 }
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
@@ -1271,7 +1278,7 @@ mod tests {
         assert!(wanted(&Request { options: ZLIB | MEMORY_SOURCE, ..req }, file).is_none());
         assert!(wanted(&req, None).is_none());
         assert!(wanted(&Request { options: 2, ..req }, file).is_some());
-        if std::env::var("VICTORY_DSTORAGE_STORE_ZLIB").as_deref() == Ok("0") {
+        if !store_zlib_enabled() {
             assert!(wanted(&req, file).is_none());
             LOCAL_STORE.set(None);
             return;

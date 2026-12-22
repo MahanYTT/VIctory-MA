@@ -141,12 +141,24 @@ fn open_crash_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
-    if let Ok(mut f) = open_crash_log(file) {
-        write_header(&mut f);
-        let _ = writeln!(f, "{text}");
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    append_record(file, now, std::process::id(), text);
 }
 
+// Build each crash record into a single buffer before write_all so concurrent
+// failing threads cannot interleave headers in the append-only crash log.
+fn append_record(file: &std::path::Path, now: u64, process: u32, text: &str) {
+    let record = format!("unix time {now}, process {process}\n{text}\n");
+    if let Ok(mut f) = open_crash_log(file) {
+        let _ = f.write_all(record.as_bytes());
+    }
+    victory_core::logging::write_crash_line(record.as_bytes());
+}
+
+/// The record header for the exception path, which must not allocate:
+/// formatted into a fixed buffer and written in one call.
 fn write_header(file: &mut impl Write) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -509,10 +521,63 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     if is_fatal(fault.ExceptionCode) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        match first_chance_verdict(&FIRST_CHANCE_SITES, fault.ExceptionCode, fault.ExceptionAddress as usize) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Quiet => {}
+            FirstChance::Repeated(n) => report_repeated(fault.ExceptionCode as u32, fault.ExceptionAddress as usize, n),
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+const FIRST_CHANCE_SITE_COUNT: usize = 64;
+const FIRST_CHANCE_REPORTS_PER_SITE: u32 = 8;
+
+struct FirstChanceSite {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl FirstChanceSite {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static FIRST_CHANCE_SITES: [FirstChanceSite; FIRST_CHANCE_SITE_COUNT] =
+    [const { FirstChanceSite::new() }; FIRST_CHANCE_SITE_COUNT];
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    Report,
+    Quiet,
+    Repeated(u32),
+}
+
+fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering;
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = match site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
+        if owner != at {
+            continue;
+        }
+        let n = site.seen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        return if n <= FIRST_CHANCE_REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if n.is_power_of_two() {
+            FirstChance::Repeated(n)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -796,6 +861,35 @@ fn report_line(out: &mut dyn Write, line: &str) {
     let _ = out.write_all(b"\n");
 }
 
+struct PlayLogMirror;
+
+impl Write for PlayLogMirror {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        victory_core::logging::write_crash_line(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One line for a first-chance exception site past its full reports, to stderr only.
+fn report_repeated(code: u32, at: usize, n: u32) {
+    report_to_sinks(None, &mut SehStderr, |out| {
+        report_line(
+            out,
+            fixed!(
+                1000,
+                "victory: repeated first-chance exception {code:#010x} at {} seen {n} times; reports after the first {} left out",
+                location(at).as_str(),
+                FIRST_CHANCE_REPORTS_PER_SITE
+            )
+            .as_str(),
+        )
+    });
+}
+
 /// At a title assertion the texture-request lists can show how wide a
 /// corrupting write was. Both the slot and the block may already be stale.
 fn report_tls(array: usize, index: u32, mut line: impl FnMut(&str)) -> Option<bool> {
@@ -863,8 +957,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         write_header(handle);
     }
     let file = file.as_mut().map(|f| f as &mut dyn Write);
+    let mut mirror = PlayLogMirror;
     report_to_sinks(file, &mut SehStderr, |out| {
-        let mut line = |l: &str| report_line(out, l);
+        let mut line = |l: &str| {
+            report_line(out, l);
+            if to_file && std::ptr::eq(out as *mut dyn Write as *const (), &SehStderr as *const SehStderr as *const ()) {
+                report_line(&mut mirror, l);
+            }
+        };
         // A stack overflow may leave too little space for the detailed report.
         if record.ExceptionCode == EXCEPTION_STACK_OVERFLOW {
             line(

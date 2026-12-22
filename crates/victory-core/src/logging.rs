@@ -93,6 +93,12 @@ fn flush_play_log() {
     }
 }
 
+/// Best-effort mirror of crash text into the active play log without locking.
+pub fn write_crash_line(text: &[u8]) {
+    write_play_log(text);
+    flush_play_log();
+}
+
 #[cfg(windows)]
 fn local_timestamp() -> String {
     #[repr(C)]
@@ -542,7 +548,10 @@ fn drain(
                         flush_play_log();
                     }
                     let _ = stderr.write_all(&buf);
-                    break;
+                    // Keep draining: a Flush queued behind this error must
+                    // still get its ack in this pass, and the dropped-count
+                    // notice below must not run mid-batch.
+                    continue;
                 }
                 LogMsg::Flush(done) => {
                     ack = Some(done);
@@ -564,6 +573,7 @@ fn drain(
             if let Some(file) = &mut file {
                 let _ = file.write_all(notice.as_bytes());
             }
+            write_play_log(notice.as_bytes());
             let _ = stderr.write_all(notice.as_bytes());
         }
         if let Some(file) = &mut file {
@@ -590,8 +600,11 @@ fn with_writer(
     filter: EnvFilter,
     writer: AsyncMakeWriter,
 ) -> impl tracing::Subscriber + Send + Sync {
+    use std::io::IsTerminal;
+    let ansi = io::stderr().is_terminal();
     tracing_subscriber::registry().with(CAP).with(filter).with(
         tracing_subscriber::fmt::layer()
+            .with_ansi(ansi)
             .with_target(true)
             .with_writer(writer),
     )

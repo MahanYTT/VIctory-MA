@@ -303,7 +303,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
-        physical().reservations.insert(at as usize, size);
+        physical().insert_reservation(at as usize, size);
     }
     at
 }
@@ -452,6 +452,17 @@ fn alloc_default(
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::warn!(
+                size,
+                align = layout.align(),
+                attributes = format_args!("{attributes:#x}"),
+                failures = n,
+                "XMemAllocDefault: host allocator returned null (commit or RAM exhaustion)"
+            );
+        }
         return block.cast();
     }
     // SAFETY: the block holds the alignment (at least the header) and then
@@ -479,8 +490,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // SAFETY: the 32-bit path allocates a whole virtual reservation.
-        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        // Serialize release and removal with registration of a reused address.
+        physical().release_reservation(address as usize, || {
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 }
+        });
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -687,6 +701,20 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+/// Remove whole stale entries from a map of disjoint half-open ranges.
+fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize) {
+    let end = base + len;
+    if let Some((&at, &size)) = ranges.range(..base).next_back()
+        && at + size > base
+    {
+        ranges.remove(&at);
+    }
+    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
+    for at in inside {
+        ranges.remove(&at);
+    }
+}
+
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
@@ -705,16 +733,7 @@ impl Placeholders {
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
-        if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
-        {
-            self.0.remove(&at);
-        }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
-            self.0.remove(&at);
-        }
+        forget_overlaps(&mut self.0, base, len);
     }
 
     /// `[base, base + len)` is now exactly one placeholder: a view of it
@@ -746,6 +765,19 @@ impl Placeholders {
 }
 
 impl Physical {
+    // The title can release placeholders directly through VirtualFree. A new
+    // reservation is proof that any overlapping predecessor is stale.
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        forget_overlaps(&mut self.reservations, base, size);
+        self.reservations.insert(base, size);
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) {
+        if release() {
+            self.reservations.remove(&base);
+        }
+    }
+
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go

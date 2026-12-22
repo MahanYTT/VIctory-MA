@@ -1083,8 +1083,10 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         return;
     }
     if kept.contains(&FULL) {
-        kept.clear();
-        kept.push(FULL);
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it even when the merge pass is off.
+        kept.retain(|&g| has_split(g));
+        kept.insert(0, FULL);
         return;
     }
     let mut write = 0;
@@ -1343,30 +1345,25 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `VICTORY_WINDOW_FENCE`): its
+    /// culling dispatch wrote both the arguments and shader inputs.
+    WindowMask,
     /// Before the byte dump's copies (`VICTORY_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
 }
 
 impl Wait {
-    /// The global barrier it is: from the accesses that may have written
-    /// what follows reads, to the access that follows.
-    /// - After the clamp: its compute writes before; the fetch after.
-    /// - Before a copy: earlier accesses, including copies and uploads
-    ///   recorded outside this helper; the copy after, named by its sync.
-    /// - Between the two copies through a list buffer: the first copy's
-    ///   read of a range the second writes.
-    /// - After a copy: its reads and writes before; anything after.
-    /// - Before the dump's copies: anything before; the copies after.
-    ///
-    /// A global barrier whose access before is any (COMMON) has any after:
-    /// D3D12 refuses another (the list does not close; vkd3d-proton takes
-    /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1378,6 +1375,7 @@ impl Wait {
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1388,6 +1386,7 @@ impl Wait {
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -2446,7 +2445,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_MASK: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -3180,10 +3180,11 @@ mod tests {
         let mut off = vec![g1, g2, g1];
         dedup_globals_with(&mut off, false);
         assert_eq!(off, vec![g1, g2]);
-        // Off: FULL still collapses, as before the merge pass existed.
-        let mut off_full = vec![g1, FULL, g2];
+        // Off: FULL still collapses non-split entries but keeps split halves.
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut off_full = vec![g1, FULL, g2, split];
         dedup_globals_with(&mut off_full, false);
-        assert_eq!(off_full, vec![FULL]);
+        assert_eq!(off_full, vec![FULL, split]);
     }
 
     #[test]

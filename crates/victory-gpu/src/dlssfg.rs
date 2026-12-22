@@ -1931,7 +1931,7 @@ pub(crate) fn present(
     // Resolve the old owner before starting another. Both inactive sides
     // keep draining even on the selected generator's zero-count route.
     if next != Some(Generator::Dlss) && running() == Some(Generator::Dlss) {
-        streamline_off();
+        streamline_off(next);
     }
     if next != Some(Generator::Fsr) {
         let mut fsr = held(&PRESENTING);
@@ -2197,7 +2197,32 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+static SL_EARLIER: Mutex<Option<SlHistory>> = Mutex::new(None);
+
+struct SlHistory {
+    view: View,
+    formats: crate::streamline::DlssgFormats,
+    at: Instant,
+    usual: Option<Duration>,
+}
+
+/// Resets DLSS-G history after a hitch (>100 ms or >3x smoothed interval) and
+/// reseeds the baseline so frame-rate changes don't keep tripping the old cap.
+fn history_gap(usual: &mut Option<Duration>, interval: Duration) -> bool {
+    if interval > Duration::from_millis(100) || usual.is_some_and(|step| interval > step * 3) {
+        *usual = None;
+        return true;
+    }
+    if !interval.is_zero() {
+        *usual = Some(usual.map_or(interval, |step| (step * 7 + interval) / 8));
+    }
+    false
+}
+
+fn retain_when_off(next: Option<Generator>) -> bool {
+    next == Some(Generator::Dlss)
+}
+
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 // The presentation thread keeps the last eight valid Streamline counts, one
@@ -2238,9 +2263,9 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     said
 }
 
-/// Streamline's frame generation off, its resources kept.
-fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+/// Leave DLSS-G and release Streamline resources when disabled or switching.
+fn streamline_off(next: Option<Generator>) {
+    crate::streamline::dlssg(None, 1, retain_when_off(next));
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2336,14 +2361,14 @@ fn streamline_frame(
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    let off = |earlier: &mut Option<SlHistory>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
         false
     };
     if plain {
@@ -2378,7 +2403,18 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset);
+    let [depth, vectors] = &inputs.copies.made_for;
+    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let at = Instant::now();
+    let mut usual = None;
+    let previous = earlier.as_ref().filter(|old| {
+        if old.formats != formats || inputs.reset {
+            return false;
+        }
+        usual = old.usual;
+        !history_gap(&mut usual, at.saturating_duration_since(old.at))
+    });
+    let reset = view.set_history(&mut constants, previous.map(|old| &old.view), inputs.reset);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2591,7 +2627,7 @@ fn streamline_frame(
         );
         rearmed
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
+        let Some(active) = crate::streamline::dlssg(Some(formats), count, true) else {
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         active
@@ -2602,7 +2638,7 @@ fn streamline_frame(
         GENERATED_EACH.store(active_count, Relaxed);
     }
     let continuous = continuous && focused && !changed && active_count == count;
-    *earlier = Some(view);
+    *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
@@ -2642,7 +2678,7 @@ fn streamline_frame(
         }
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = held(&LAST);
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             *last = Some(Instant::now());
             tracing::info!(
                 status = format_args!("{status:#x}"),

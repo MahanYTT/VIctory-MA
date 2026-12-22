@@ -634,22 +634,32 @@ const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
 ///
-/// Keep the long-standing split until peak use in demanding scenes is
-/// measured ([`note_singles_peak`]): moving slots from the staged region
-/// trades staged views for bundle room.
-const SINGLES: u32 = 1 << 17;
+/// High-draw-count scenes (15k-32k draws/frame across concurrent deferred
+/// lists) can exhaust 131,072 single slots while staged views stay well under
+/// 196,608. Expanding `SINGLES` inside the fixed `LIST_SLOTS` reservation
+/// leaves the shader-baked title clamp and raw heap-view index untouched.
+const SINGLES: u32 = 196_608;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = LIST_SLOTS - SINGLES;
 
-const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+const _: () = assert!(SINGLES == 196_608 && STAGED == 196_608 && SINGLES + STAGED == LIST_SLOTS);
 
 /// The most single slots any view heap had taken at once since the start
 /// (fixed slots included), for headroom reports.
 static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The highest eighth of the single slots already reported in the log.
 static SINGLES_PEAK_EIGHTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Lifetime peak single-slot utilization as a percentage (0..=100).
+pub(crate) fn singles_peak_pct() -> u32 {
+    if SINGLES == 0 {
+        return 0;
+    }
+    (u64::from(SINGLES_PEAK.load(std::sync::atomic::Ordering::Relaxed)) * 100 / u64::from(SINGLES))
+        .min(100) as u32
+}
 
 /// The lifetime peak of single slots in use, and the capacity per heap.
 #[cfg(any(feature = "diagnostics", test))]
@@ -751,29 +761,7 @@ impl HostHeap {
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        for i in count..size {
-                            host.device.CreateSampler(
-                                &plain,
-                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
-                            );
-                        }
-                    }
-                    (heap, count, size)
-                }
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -919,10 +907,17 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Initialize every
+        // view slot and only the title slots of a sampler heap, preserving
+        // the linear fallbacks in count..size.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        let initialized = initialize_slots(
+            sampler, count, size,
+            // SAFETY: a live sampler heap, indices in count..size.
+            |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
+            |total| h.fill_null(kind, total),
+        );
+        if let Err(e) = initialized {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -940,14 +935,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -960,20 +958,16 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
-            let mut done = 0;
-            while done < total {
-                let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                if let Some(shadow) = &self.shadow {
-                    host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
-                }
-                done += n;
-            }
+            copy_null_blocks(
+                total, block_size, self.shadow.as_ref(),
+                |i, n| host.device.CopyDescriptorsSimple(n, self.cpu(i), start, kind),
+                |shadow, i, n| host.device.CopyDescriptorsSimple(n, shadow.at(i), start, kind),
+            );
         }
         Ok(())
     }
@@ -985,10 +979,70 @@ impl HostHeap {
     }
 }
 
+fn initialize_slots(
+    sampler: bool,
+    count: u32,
+    size: u32,
+    mut write_sampler: impl FnMut(u32, &D3D12_SAMPLER_DESC),
+    fill_null: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if sampler {
+        let desc = fallback_sampler();
+        for i in count..size {
+            write_sampler(i, &desc);
+        }
+        fill_null(count)
+    } else {
+        fill_null(size)
+    }
+}
+
+fn copy_null_blocks<S>(
+    total: u32,
+    block_size: u32,
+    shadow: Option<&S>,
+    mut copy_visible: impl FnMut(u32, u32),
+    mut copy_shadow: impl FnMut(&S, u32, u32),
+) {
+    debug_assert!(block_size > 0);
+    let mut done = 0;
+    while done < total {
+        let n = block_size.min(total - done);
+        copy_visible(done, n);
+        if let Some(shadow) = shadow {
+            copy_shadow(shadow, done, n);
+        }
+        done += n;
+    }
+}
+
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
+}
+
+/// Linear clamp for computed indices past the title's sampler slots.
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
+    }
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
+    // SAFETY: a slot of a sampler heap of ours.
+    unsafe { host.device.CreateSampler(&point_sampler(), at) };
+}
+
+fn point_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -996,9 +1050,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         MaxAnisotropy: 1,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
-    };
-    // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    }
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -6028,7 +6080,7 @@ mod tests {
 
     #[test]
     fn default_split_keeps_the_long_standing_staged_region() {
-        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!((SINGLES, STAGED), (196_608, 196_608));
         assert_eq!(SINGLES + STAGED, LIST_SLOTS);
     }
 

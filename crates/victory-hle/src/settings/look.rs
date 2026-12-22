@@ -475,7 +475,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Super Resolution", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "upscaler_sharpener"]),
             ("NVIDIA Neural & Ray Reconstruction", &["ray_reconstruction", "neural_rendering", "neural_rendering_scale"]),
-            ("Detail", &["taa", "texture_detail"]),
+            ("Detail", &["taa", "texture_detail", "texture_sharpness", "anisotropic_filtering", "full_reflections"]),
         ],
     ),
     (

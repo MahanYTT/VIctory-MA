@@ -2742,14 +2742,22 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        if going >= asked || self.kept.is_empty() {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        static CREDIT: OnceLock<Option<String>> = OnceLock::new();
+        let setting = CREDIT.get_or_init(|| std::env::var("VICTORY_KEPT_HOLES_CREDIT").ok());
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let holes = if credits_holes(dedicated, setting.as_deref()) {
+            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+            heaps.saturating_sub(taken)
+        } else {
+            0
+        };
+        let mut short = kept_deficit(asked, going, holes);
+        while short > 0 {
             let Some(bytes) = self.drop_oldest(frame, crate::cardmem::KeptDrop::Target) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
         }
     }
 
@@ -2800,6 +2808,21 @@ impl Store {
         crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Credit free holes in partly occupied heaps on 16 GiB+ cards (or when VRAM
+/// is unknown); below 15 GiB, DXGI still counts the whole heap so holes are
+/// not credited unless explicitly overridden (`VICTORY_KEPT_HOLES_CREDIT=1`).
+fn credits_holes(dedicated: u64, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => dedicated == 0 || dedicated >= 15 << 30,
+    }
+}
+
+fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
+    asked.saturating_sub(going).saturating_sub(holes)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.

@@ -301,6 +301,31 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_RT_COMPACT_PREBUILT",
     "VICTORY_RT_COMPACT_MOST",
     "VICTORY_RT_SLAB_HEAPS",
+    "VICTORY_RT_FULL_TLAS",
+    "VICTORY_PSO_FIRST_BIND_LOCK",
+    "VICTORY_WINDOW_FENCE",
+    "VICTORY_SKIP_TITLE_CLWB",
+    "VICTORY_SL_REFLEX_SLEEP",
+    "VICTORY_FRAME_PACING",
+    "VICTORY_FRAME_WAITABLE_TIMER",
+    "VICTORY_SWAPCHAIN_BUFFERS",
+    "VICTORY_UNLOCK_COPY_OFFLOCK",
+    "VICTORY_PIECES_READ_IN_PLACE",
+    "VICTORY_RR_WATER",
+    "VICTORY_DLSS_MASK_COMBINE",
+    "VICTORY_RR_MENU_PLAIN",
+    "VICTORY_D3D12_BG_MODE",
+    "VICTORY_DRIVER_CACHE_WARM",
+    "VICTORY_SUBRENDER_DEFER_WAKE",
+    "VICTORY_LIGHTING_A1_SYNC",
+    "VICTORY_DSTORAGE_STORE_ZLIB",
+    "VICTORY_PLACED_DROP_EVICT",
+    "VICTORY_KEPT_HOLES_CREDIT",
+    "VICTORY_RT_FULL_TLAS",
+    "VICTORY_ANISO_16",
+    "VICTORY_FULL_REFLECTIONS",
+    "VICTORY_TEXTURE_SHARPNESS",
+    "VICTORY_ANISOTROPY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["VICTORY_PRELOAD_", "VICTORY_LOG_", "VICTORY_FRAME_WARP"];
@@ -735,6 +760,8 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
+    /// Whether the static samplers filter at 16x (`crate::sampler::aniso16`).
+    aniso16: bool,
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
     /// The `VICTORY_` and `VKD3D_` variables that may change a description.
@@ -757,6 +784,7 @@ impl Parts {
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
+        part(&[u8::from(self.aniso16)]);
         for module in &self.modules {
             part(module);
         }
@@ -792,6 +820,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
+        aniso16: crate::sampler::aniso16(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
@@ -943,6 +972,7 @@ mod tests {
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
+            aniso16: true,
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"VICTORY_X".to_vec(), b"1".to_vec())],
         }
@@ -958,7 +988,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -970,6 +1000,7 @@ mod tests {
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
+            ("title anisotropy", |p| p.aniso16 = false),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),

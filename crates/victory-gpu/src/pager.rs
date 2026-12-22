@@ -105,11 +105,16 @@ const MAX_ORDER: usize = 20;
 const WARM_CAP_NORMAL: u64 = 512 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
-/// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
-const WARM_CAP_CRITICAL: u64 = 0;
+/// Floor warm pool cap under tight lazy-pagefile commit headroom (< 3 GiB, >= 1 GiB)
+/// so streaming churn does not thrash VirtualAlloc/VirtualFree every frame.
+const WARM_CAP_CRITICAL: u64 = 64 << 20;
 const HEADROOM_LOW: u64 = 6 << 30;
 const HEADROOM_CRITICAL: u64 = 3 << 30;
+const HEADROOM_FLOOR: u64 = 1 << 30;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
+const KEEP_SPARE: u64 = 8 << 30;
+const KEEP_SHARE: u64 = 4;
+const WARM_CAP_KEEP: u64 = 2 << 30;
 
 static ARENA_GEN: AtomicU64 = AtomicU64::new(0);
 static ARENA_LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -129,18 +134,28 @@ static TEST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     match headroom {
         None => WARM_CAP_NORMAL,
+        Some(h) if h < HEADROOM_FLOOR => 0,
         Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
         Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW,
         Some(_) => WARM_CAP_NORMAL,
     }
 }
 
-fn configured_warm_cap() -> u64 {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
+fn warm_cap_for(headroom: Option<(u64, u64)>) -> u64 {
+    let cap = warm_cap_for_headroom(headroom.map(|(commit, _)| commit));
+    if cap < WARM_CAP_NORMAL {
+        return cap;
+    }
+    let spare = headroom.map_or(0, |(commit, physical)| commit.min(physical).saturating_sub(KEEP_SPARE));
+    (cap + spare / KEEP_SHARE).min(WARM_CAP_KEEP) & !(PAGE as u64 - 1)
+}
+
+fn configured_warm_cap() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ARENA_KEEP").ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+            .map(|mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -157,11 +172,11 @@ fn cached_warm_cap() -> u64 {
     if crate::heaps::low_ram() {
         return 0;
     }
-    let limit = configured_warm_cap();
+    let limit = configured_warm_cap().unwrap_or(u64::MAX);
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
+            let cap = warm_cap_for(crate::host::available_memory_headroom());
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }
@@ -2703,7 +2718,11 @@ mod tests {
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1)), WARM_CAP_LOW);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1)), WARM_CAP_CRITICAL);
-        assert_eq!(warm_cap_for_headroom(Some(0)), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_FLOOR)), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_FLOOR - 1)), 0);
+        assert_eq!(warm_cap_for_headroom(Some(0)), 0);
+        assert_eq!(warm_cap_for(Some((16 << 30, 16 << 30))), WARM_CAP_KEEP);
+        assert_eq!(warm_cap_for(Some((16 << 30, 4 << 30))), WARM_CAP_NORMAL);
     }
 
     #[test]
@@ -2844,8 +2863,8 @@ mod tests {
         assert_eq!(REFUSED_FOR_SPACE.load(Relaxed), refused_total0);
         assert_eq!(state().as_ref().expect("open").warm.bytes, 0);
 
-        // Under critical headroom (< 3 GiB), free_map stages deferred decommit outside locks.
-        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // Under critical floor (< 1 GiB), free_map stages deferred decommit outside locks.
+        TEST_HEADROOM.store(HEADROOM_FLOOR - 1, Relaxed);
         let decommits_before_crit = FRAME[DECOMMITS].load(Relaxed);
         // SAFETY: live map.
         unsafe { free_map(whole.as_mut_ptr().cast()) };
@@ -3146,7 +3165,7 @@ mod tests {
             assert_eq!(st.warm.bytes, 2 * PAGE as u64);
         }
         TEST_WRITING.store(0, Relaxed);
-        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        TEST_HEADROOM.store(HEADROOM_FLOOR - 1, Relaxed);
         let hits0 = FRAME[WARM_HITS].load(Relaxed);
         let commits0 = FRAME[COMMITS].load(Relaxed);
         let decommits0 = FRAME[DECOMMITS].load(Relaxed);
@@ -3180,8 +3199,8 @@ mod tests {
         assert!(unsafe { alloc_map(p2.as_mut_ptr().cast()) });
         assert!(unsafe { alloc_map(p3.as_mut_ptr().cast()) });
 
-        // Free pages 0 and 3 under critical headroom so buddy owns them; keep page 1 live.
-        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // Free pages 0 and 3 below floor headroom so buddy owns them; keep page 1 live.
+        TEST_HEADROOM.store(HEADROOM_FLOOR - 1, Relaxed);
         // SAFETY: live maps.
         unsafe {
             free_map(p0.as_mut_ptr().cast());

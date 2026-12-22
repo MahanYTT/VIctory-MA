@@ -208,19 +208,31 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+fn offset_beside(mode: Mode, ratio: Option<f32>, biased: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if biased => 0.0,
+        _ => offset(mode, ratio),
+    }
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    adjust_beside(crate::sampler::console(words), || crate::sampler::takes_upscaler_bias(words))
+}
+
+/// The sampler the title made, with the requested anisotropic filtering and
+/// optional mip-bias shift.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_beside(desc, || false)
+}
+
+fn adjust_beside(desc: D3D12_SAMPLER_DESC, biased: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_beside(mode, ratio, biased()));
     if SUMMARISED.load(Relaxed) {
         return out;
     }

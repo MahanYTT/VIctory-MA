@@ -1438,14 +1438,25 @@ struct FedTableSrvEntry {
     shadow: bool,
 }
 
+/// 2-way set-associative cache (256 sets x 2 ways = 512 entries) for fed-heap
+/// raw buffer SRVs, backed by a `spill` map so way evictions on busy lists
+/// never allocate duplicate dynamic slots until list reset.
 struct FedTableSrvCache {
-    entries: [FedTableSrvEntry; 256],
+    entries: Box<[[FedTableSrvEntry; 2]; 256]>,
+    mru: [u8; 256],
     epoch: u16,
+    /// `(heap, at, len)` -> `(slot, bias, shadow)`, cleared with the ways.
+    spill: crate::host::FastMap<(usize, u64, u32), (u32, u32, bool)>,
 }
 
 impl Default for FedTableSrvCache {
     fn default() -> Self {
-        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1 }
+        Self {
+            entries: Box::new([[FedTableSrvEntry::default(); 2]; 256]),
+            mru: [0; 256],
+            epoch: 1,
+            spill: Default::default(),
+        }
     }
 }
 
@@ -1457,22 +1468,57 @@ impl FedTableSrvCache {
     }
 
     #[inline]
-    fn get(&self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
-        let e = &self.entries[Self::index(key)];
-        (e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow))
-            .then_some((e.slot, e.bias))
+    fn get(&mut self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
+        let idx = Self::index(key);
+        let ways = &self.entries[idx];
+        for (way, e) in ways.iter().enumerate() {
+            if e.epoch == self.epoch && (e.heap, e.at, e.len) == key {
+                if in_bundle && !e.shadow {
+                    return None;
+                }
+                self.mru[idx] = way as u8;
+                return Some((e.slot, e.bias));
+            }
+        }
+        let &(slot, bias, shadow) = self.spill.get(&key)?;
+        if in_bundle && !shadow {
+            return None;
+        }
+        self.front(key, slot, bias, shadow);
+        Some((slot, bias))
     }
 
     #[inline]
     fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+        self.front(key, slot, bias, shadow);
+        self.spill.insert(key, (slot, bias, shadow));
+    }
+
+    #[inline]
+    fn front(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
         let (heap, at, len) = key;
-        self.entries[Self::index(key)] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
+        let idx = Self::index(key);
+        let ways = &mut self.entries[idx];
+        let way = if ways[0].epoch == self.epoch && (ways[0].heap, ways[0].at, ways[0].len) == key {
+            0
+        } else if ways[1].epoch == self.epoch && (ways[1].heap, ways[1].at, ways[1].len) == key {
+            1
+        } else if ways[0].epoch != self.epoch {
+            0
+        } else if ways[1].epoch != self.epoch {
+            1
+        } else {
+            usize::from(self.mru[idx] == 0)
+        };
+        ways[way] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
+        self.mru[idx] = way as u8;
     }
 
     fn clear(&mut self) {
+        self.spill.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.entries.fill(FedTableSrvEntry::default());
+            self.entries.fill([FedTableSrvEntry::default(); 2]);
             self.epoch = 1;
         }
     }
@@ -3977,6 +4023,11 @@ pub(crate) fn take_dropped() -> u64 {
     dropped
 }
 
+/// Draws/dispatches dropped for bind, descriptor, or setup reasons (not missing PSO).
+pub(crate) fn take_dropped_other() -> u64 {
+    DROPPED_OTHER.swap(0, Ordering::Relaxed)
+}
+
 /// Draws and dispatches dropped since the last [`take_dropped`].
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
@@ -4703,6 +4754,7 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     joined.get(k).is_some_and(|r| r.0 < end)
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED_OTHER: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -6518,8 +6570,11 @@ impl State {
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
-            // SAFETY: an open list and a live pipeline.
-            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. A PSO's first bind is
+            // serialized across deferred list threads (`FirstBind`).
+            let set_pipeline = || {
+                p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) })
+            };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
                     trace.measure(set_pipeline)
@@ -7815,6 +7870,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED_OTHER.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.observe_rr_dispatch(p);
@@ -8772,17 +8828,45 @@ impl State {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.indirect.rr_hit_distance
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
         }
+    }
+
+    /// Right after an indirect dispatch of the water ray prepass, snapshot the
+    /// water surface and depth it read for Ray Reconstruction's guides.
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.indirect.rr_water
+            && crate::rr::wants_water()
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table + offset * 4)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d))
+                if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 =>
+            {
+                Some(r)
+            }
+            _ => None,
+        };
+        Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
     }
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
@@ -10208,6 +10292,10 @@ impl State {
         note_shape_mismatch(uav, base_shape, actual);
         // A view made just now that shows another shape (e.g. a placeholder
         // for a view the host could not make yet): resolve again next bind.
+        // Return placeholder slots immediately so repeated binds do not leak dynamic slots.
+        if made != HeldViewKind::Made {
+            self.return_single(heap_key, slot);
+        }
         self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out)
     }
 
@@ -12277,11 +12365,15 @@ impl State {
         } else {
             None
         };
-        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
+        let exempt = based.and(p.indirect.bound)
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Ahead of the refresh, any rectangle expansion and the fetch. Advances
+        // `indirect_epoch` so stale arguments or inputs from before it are never reused.
+        if p.indirect.needs_window_mask_wait(window_fence_enabled) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -12335,12 +12427,12 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
                 && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
+                && p.indirect.guarded
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -12365,9 +12457,8 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
-                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded_ref, at), p.indirect.check_tag)
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -12415,8 +12506,8 @@ impl State {
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
         }
-        // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        // Any dispatch/mesh or storing/replaced draw could modify indirect buffers read later.
+        if matches!(kind, DISPATCH | MESH) || p.indirect.writes_buffers {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -12481,11 +12572,27 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            self.keep_rr_water(list, p);
         } else {
             inc_drawn();
         }
         true
     }
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `VICTORY_WINDOW_FENCE=0` leaves distant windows to the title's own barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("VICTORY_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (VICTORY_WINDOW_FENCE)");
+        on
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -12510,7 +12617,7 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
 static BASED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
 #[repr(align(64))]
-struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<String, u64>>>);
+struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<usize, (std::sync::Arc<crate::pipeline::Shader>, u64)>>>);
 #[cfg(feature = "diagnostics")]
 static SPLIT_BY: [SplitCounts; crate::list::RECORDING_SHARDS] =
     [const { SplitCounts(std::sync::Mutex::new(None)) }; crate::list::RECORDING_SHARDS];
@@ -12523,16 +12630,11 @@ fn note_based(exempt: Option<crate::indirect::Bound>, split: Option<&crate::pipe
     if let Some(b) = exempt {
         BASED[b as usize].fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(p) = split {
-        let hash = p.stages.first().map_or("?", |s| s.shader.hash.as_str());
+    if let Some(first) = split.and_then(|p| p.stages.first()) {
+        let shader = &first.shader;
         let mut by = SPLIT_BY[crate::list::recording_shard()].0.lock().unwrap_or_else(|e| e.into_inner());
         let by = by.get_or_insert_with(Default::default);
-        match by.get_mut(hash) {
-            Some(n) => *n += 1,
-            None => {
-                by.insert(hash.to_owned(), 1);
-            }
-        }
+        by.entry(std::sync::Arc::as_ptr(shader) as usize).or_insert_with(|| (shader.clone(), 0)).1 += 1;
     }
 }
 
@@ -12545,8 +12647,8 @@ fn split_report(frames: f64) {
     let mut all = crate::host::FastMap::default();
     for shard in &SPLIT_BY {
         let by = shard.0.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        for (hash, n) in by {
-            *all.entry(hash).or_default() += n;
+        for (shader, n) in by.into_values() {
+            *all.entry(shader.hash.clone()).or_default() += n;
         }
     }
     let mut by: Vec<(String, u64)> = all.into_iter().collect();
@@ -15846,11 +15948,23 @@ mod promoted_stage_cache_tests {
         assert_eq!(cache.get(key, false), Some((10, 4)));
         let other = (1..).map(|i| (7, key.1 + i * 16, 64))
             .find(|&k| FedTableSrvCache::index(k) == FedTableSrvCache::index(key)).unwrap();
+        let third = (1..).map(|i| (7, other.1 + i * 16, 64))
+            .find(|&k| k != key && k != other && FedTableSrvCache::index(k) == FedTableSrvCache::index(key)).unwrap();
         cache.insert(other, 11, 4, false);
-        assert_eq!(cache.get(key, false), None);
         assert_eq!(cache.get(other, false), Some((11, 4)));
+        cache.insert(third, 12, 8, true);
+        let idx = FedTableSrvCache::index(key);
+        assert!(cache.entries[idx].iter().all(|e| (e.heap, e.at, e.len) != key));
+        assert_eq!(cache.get(other, false), Some((11, 4)));
+        assert_eq!(cache.get(third, true), Some((12, 8)));
+        // Evicted key retains its slot in the backing spill map.
+        assert_eq!(cache.get(key, false), Some((10, 4)));
+        assert_eq!(cache.get(key, true), Some((10, 4)));
+        assert_eq!(cache.get(other, true), None);
         cache.clear();
+        assert_eq!(cache.get(key, false), None);
         assert_eq!(cache.get(other, false), None);
+        assert_eq!(cache.get(third, true), None);
         cache.epoch = 1;
         cache.insert(key, 12, 4, true);
         cache.epoch = u16::MAX;

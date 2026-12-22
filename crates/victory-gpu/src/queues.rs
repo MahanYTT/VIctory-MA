@@ -103,6 +103,12 @@ pub(crate) fn async_compute() -> bool {
     })
 }
 
+/// Whether a host list's type identifies the host queue it runs on (false when
+/// title compute queues run on a separate direct queue).
+pub(crate) fn told_by_list() -> bool {
+    one() || async_compute()
+}
+
 /// The D3D12 command queue type for host queue [`COMPUTE`].
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if async_compute() {

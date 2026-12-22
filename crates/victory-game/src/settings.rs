@@ -97,6 +97,12 @@ pub enum Target {
     StickSensitivity(Stick),
     /// Response curve for a physical controller stick: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// How much of the title's secondary upscaler LOD bias is used: 0 sharp, 1 soft, 2 off.
+    TextureSharpness,
+    /// Whether anisotropic samplers are raised to 16x: 0 off, 1 on (default).
+    AnisotropicFiltering,
+    /// Whether reflections trace on the full grid at every quality level: 0 off, 1 on.
+    FullReflections,
 }
 
 /// Physical controller stick selector for [`Target::StickSensitivity`] and [`Target::StickCurve`].
@@ -126,6 +132,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::TextureSharpness => Some("sharp"),
+            Target::AnisotropicFiltering => Some("on"),
+            Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -160,6 +169,9 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
+            | Target::AnisotropicFiltering
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -758,6 +770,36 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("VICTORY_DEPTH_OF_FIELD"),
     },
     Setting {
+        key: "texture_sharpness",
+        page: Page::Picture,
+        label: "Texture sharpness",
+        about: "Sharp keeps fine texture detail when upscaling. Soft is one level softer to reduce shimmering on grating or fabric. Off ignores the title's upscaler bias.",
+        target: Target::TextureSharpness,
+        choices: &[c("sharp", 0.0), c("soft", 1.0), c("off", 2.0)],
+        when: When::Start("the title's samplers are made with it once, at start"),
+        env: Some("VICTORY_SECONDARY_MIP_BIAS"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Keeps roads, floors and walls sharp at low viewing angles. Off uses the title's own lower levels. A change rebuilds some pipelines.",
+        target: Target::AnisotropicFiltering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title's samplers and pipelines are made with it"),
+        env: Some("VICTORY_ANISO_16"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full grid detail at every quality level, matching Ultra. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title's quality table is changed at start"),
+        env: Some("VICTORY_FULL_REFLECTIONS"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -1058,7 +1100,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    // The RT local-shadow scene (0x84CEA58) is made once at startup with 33
+    // instance lists above Low and 1 at Low; toggling live across Low breaks
+    // the heap on frame reset.
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title makes the scene they are traced in once, at start")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),

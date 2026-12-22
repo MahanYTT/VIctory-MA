@@ -451,7 +451,8 @@ impl WheelPulse {
                 return Some(dir);
             }
             self.active = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // A long frame sees the release itself: next notch waits for a later frame.
+            self.free_at = (until + WHEEL_GAP_MS).max(now_ms + 1);
         }
         if now_ms >= self.free_at
             && let Some(dir) = self.queue.pop_front()
@@ -747,7 +748,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let triggers = scan.triggers(on_foot_in_world, paused || mnk::menu_open(), previous);
             if triggers != previous {
                 TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
-                tracing::info!(?triggers, "native actions: trigger minigame context switched");
+                tracing::debug!(?triggers, "native actions: trigger minigame context switched");
             }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
@@ -758,7 +759,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                         (usize::from(ctl) < count).then(|| control_hash(cptr, usize::from(ctl)))
                     })
                 });
-                tracing::info!(
+                tracing::debug!(
                     active = context == StickContext::Minigame,
                     ?context,
                     control_hash = format_args!("{:#010x}", matched_hash.unwrap_or(0)),
@@ -783,7 +784,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                         };
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
-                            tracing::info!(
+                            tracing::debug!(
                                 ?seat, sprint_or_handbrake = layout.source(6),
                                 jump = layout.source(7), crouch_or_horn = layout.source(10),
                                 reload = layout.source(5), "keyboard controls: active pad sources"

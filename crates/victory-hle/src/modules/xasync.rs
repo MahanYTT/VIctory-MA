@@ -639,12 +639,12 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
 
 /// A port handle points at the port, which its queue keeps alive.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() || port > COMPLETION || out.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    if port > COMPLETION || out.is_null() {
-        return E_INVALIDARG;
-    }
     // SAFETY: checked non-null.
     unsafe { out.write(Arc::as_ptr(&queue.ports[port as usize]).cast()) };
     S_OK

@@ -101,6 +101,9 @@ pub const MODULE: u32 =
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
+/// Asphalt road material pixel shader hash ([`Module::road_normal_gradients`]).
+const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
+
 /// `VICTORY_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// raw buffer reads are widened across what cannot change a buffer (texture
 /// and output stores, stores to the code's own memory) and over a hole of
@@ -1056,6 +1059,19 @@ impl Module {
         }
     }
 
+    /// True for DXIL screen-space derivative intrinsics (`dx.op.unary.*`
+    /// opcodes 83..=86: `DerivCoarseX/Y`, `DerivFineX/Y`), which read
+    /// neighbouring quad lanes and must not cross control flow.
+    fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs
+            .get(f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.unary."))
+            && args
+                .first()
+                .and_then(|&v| self.int_value(v))
+                .is_some_and(|code| matches!(code, 83..=86))
+    }
+
     fn is_sinkable_pure(&self, effects: &[Effect], id: u32) -> bool {
         if self.class(effects, id) != Effect::Pure {
             return false;
@@ -1071,17 +1087,9 @@ impl Module {
                         Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.")
                     )
             }
-            Op::Call(f, args) => {
+            Op::Call(f, _) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.loadInput.") {
-                    return false;
-                }
-                if name.starts_with("dx.op.unary.")
-                    && args
-                        .first()
-                        .and_then(|&v| self.int_value(v))
-                        .is_some_and(|code| matches!(code, 83..=86))
-                {
                     return false;
                 }
                 true
@@ -2287,11 +2295,8 @@ impl Module {
             }
             self.narrow_raw_loads();
         }
+        self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
-            self.dedup_discards();
-            self.drop_dead();
-            self.dedup_barriers();
-            self.narrow_barrier_modes();
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
@@ -2324,6 +2329,105 @@ impl Module {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
+        }
+        // Keep synthesized fine derivatives at their join block after all motion passes.
+        if crate::emit::by_hash::current_hash() == ROAD_MATERIAL {
+            self.road_normal_gradients();
+        }
+    }
+
+    /// Rewrites the four branch-local normal samples of [`ROAD_MATERIAL`] to
+    /// `sampleGrad` using fine derivatives computed at the dominating join block
+    /// where both parallax-corrected coordinate pairs meet.
+    fn road_normal_gradients(&mut self) -> bool {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
+            return false;
+        };
+        let reached = self.reached();
+        let blocks = || self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]);
+        let mut joins = HashMap::new();
+        let mut channels = HashMap::<u32, u32>::new();
+        for (block, b) in blocks() {
+            joins.extend(b.phis.iter().map(|&id| (V::Inst(id), block)));
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(read), channel) = self.insts[id as usize].op {
+                    *channels.entry(read).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        let mut sites = Vec::new();
+        for (block, b) in blocks() {
+            for (at, &id) in b.body.iter().enumerate() {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if *f != sample || args.len() != 11 || channels.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                    (self.op_of(args[3]), self.op_of(args[4]))
+                else {
+                    continue;
+                };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else {
+                    continue;
+                };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, at, id, cond, join, uv));
+                }
+            }
+        }
+        let &[(.., join, uv), _, _, _] = sites.as_slice() else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, .., j, pairs)| {
+            j == join && pairs == uv && block != join && Self::dominates(&tree.idom, join, block)
+        }) {
+            return false;
+        }
+
+        let float = self.float();
+        let gradients = [85, 86].map(|fine| {
+            uv.map(|x| self.emit_dx_op(join, "unary.f32", Attr::ReadNone, float, fine, &[x]))
+        });
+        let undef = self.undef(float);
+        for &(block, at, id, cond, ..) in sites.iter().rev() {
+            let rest = self.blocks[block].body.split_off(at);
+            let axes = gradients.map(|[u, v, s, t]| {
+                let x = self.select(block, cond, u, s);
+                [x, self.select(block, cond, v, t), undef]
+            });
+            let Op::Call(_, args) = &self.insts[id as usize].op else {
+                unreachable!()
+            };
+            let mut args = args[1..].to_vec();
+            args.splice(9..9, axes.into_iter().flatten());
+            let ret = self.insts[id as usize].ty;
+            let V::Inst(read) =
+                self.emit_dx_op(block, "sampleGrad.f32", Attr::ReadOnly, ret, 63, &args)
+            else {
+                unreachable!()
+            };
+            self.blocks[block].body.pop();
+            self.insts[id as usize].op = self.insts[read as usize].op.clone();
+            self.blocks[block].body.extend(rest);
+        }
+        self.drop_unused_functions();
+        true
+    }
+
+    fn finish_control_flow(&mut self, passes: u32, branches: AmdBranches) {
+        if branches == AmdBranches::Plain && passes & FOLD != 0 {
+            self.branch_on_plain_conditions();
+        }
+        if passes & DEAD != 0 {
+            self.dedup_discards();
+            self.drop_dead();
+            self.dedup_barriers();
+            self.narrow_barrier_modes();
         }
     }
 
@@ -6037,8 +6141,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.is_host_table_read(i) {
+            Op::Call(f, args) => {
+                if self.is_derivative_call(*f, args) {
+                    Effect::Lanes
+                } else if self.is_host_table_read(i) {
                     Effect::Pure
                 } else {
                     effects
@@ -10922,9 +11028,6 @@ impl Module {
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                if short.starts_with("deriv") {
-                    return false;
-                }
                 if name == "dx.op.createHandleFromHeap" {
                     let non_uniform = args
                         .get(3)
@@ -11488,7 +11591,7 @@ impl Module {
                                     V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
                                 ) || is_u(off)
                             })
-                    } else if short.starts_with("unary.")
+                    } else if (short.starts_with("unary.") && !self.is_derivative_call(*f, args))
                         || short.starts_with("unaryBits.")
                         || short.starts_with("binary.")
                         || short.starts_with("tertiary.")
@@ -13333,7 +13436,6 @@ impl Module {
                     DepCall::StoreOutput
                 } else if name.starts_with("wave")
                     || name.starts_with("quad")
-                    || name.starts_with("deriv")
                     || name.starts_with("sample.")
                     || name.starts_with("sampleBias.")
                     || name.starts_with("sampleCmp.")
@@ -13410,6 +13512,9 @@ impl Module {
                                 }
                             }
                             DepCall::CrossLane => {
+                                d |= ctrl;
+                            }
+                            DepCall::None if self.is_derivative_call(*f, args) => {
                                 d |= ctrl;
                             }
                             DepCall::StoreOutput | DepCall::None => {}

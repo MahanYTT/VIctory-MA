@@ -520,14 +520,63 @@ pub(crate) struct Load {
 }
 
 const WINDOW: usize = 4;
+const SHARE_FRAMES: usize = 16;
 const STALE: u64 = 32;
-const CALM_FRAMES: u32 = 16;
+const CALM_FRAMES: u32 = 32;
+const BUSY_FRAMES: u32 = 3 * WINDOW as u32 + 1;
 const SHORT_STRETCH: u32 = 240;
-const CALM_MOST: u32 = 512;
-/// GPU busy percent hysteresis: enter CPU-bound pause below 88%, resume Reflex at >= 96%.
+const CALM_MOST: u32 = 128;
+const EASE_FRAMES: u32 = 128;
+/// GPU busy percent hysteresis: enter CPU-bound pause below 88%, resume Reflex at >= 96%
+/// after 4 consecutive busy readings (~30 frames).
 const BUSY_PERCENT: [u64; 2] = [88, 96];
 const WAIT_US: [u64; 2] = [500, 2_000];
 const PRESENT_US: [u64; 2] = [2_000, 5_000];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlSleep {
+    Auto,
+    Always,
+    Off,
+}
+
+fn parse_sl_sleep(value: &str) -> SlSleep {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "always" => SlSleep::Always,
+        "0" | "off" | "false" | "never" => SlSleep::Off,
+        _ => SlSleep::Auto,
+    }
+}
+
+const fn should_sl_sleep(policy: SlSleep, dlss_fg_running: bool, dlss_fg_unlocker: bool) -> bool {
+    match policy {
+        SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker),
+        SlSleep::Always => true,
+        SlSleep::Off => false,
+    }
+}
+
+fn sl_sleep_policy() -> SlSleep {
+    static POLICY: OnceLock<SlSleep> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SL_REFLEX_SLEEP").unwrap_or_default();
+        let policy = parse_sl_sleep(&raw);
+        match policy {
+            SlSleep::Auto => {}
+            SlSleep::Always => tracing::info!("VICTORY_SL_REFLEX_SLEEP=1 forces slReflexSleep even under unlocked DLSS FG"),
+            SlSleep::Off => tracing::info!("VICTORY_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers"),
+        }
+        policy
+    })
+}
+
+fn sl_sleep_now() -> bool {
+    should_sl_sleep(
+        sl_sleep_policy(),
+        matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
+        crate::streamline::dlss_fg_unlocker_active(),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reading {
@@ -558,10 +607,11 @@ enum Change {
 }
 
 fn gpu_busy(reports: &[FrameReport; REPORTS], since: u64, presented: u64) -> Option<Reading> {
+    let untimed = |r: &FrameReport| r.gpu_start == 0 || r.gpu_end <= r.gpu_start || r.gpu_active_us == 0 || r.gpu_frame_us == 0;
     let newest = &reports[REPORTS - WINDOW..];
     if newest.iter().any(|r| r.frame <= since || r.frame > presented)
         || newest.windows(2).any(|p| p[0].frame >= p[1].frame)
-        || newest.iter().any(|r| r.gpu_start == 0 || r.gpu_end <= r.gpu_start || r.gpu_active_us == 0 || r.gpu_frame_us == 0)
+        || newest.iter().any(untimed)
     {
         return None;
     }
@@ -569,8 +619,19 @@ fn gpu_busy(reports: &[FrameReport; REPORTS], since: u64, presented: u64) -> Opt
     if presented.wrapping_sub(last_frame) > STALE {
         return None;
     }
-    let active: u64 = newest.iter().map(|r| u64::from(r.gpu_active_us)).sum();
-    let frame: u64 = newest.iter().map(|r| u64::from(r.gpu_frame_us)).sum();
+    // Average GPU share across up to SHARE_FRAMES (16) valid reports so CPU-bound
+    // frame jitter does not falsely report a busy card every few seconds.
+    let mut from = REPORTS - WINDOW;
+    while from > REPORTS - SHARE_FRAMES {
+        let older = &reports[from - 1];
+        if older.frame <= since || older.frame >= reports[from].frame || untimed(older) {
+            break;
+        }
+        from -= 1;
+    }
+    let counted = &reports[from..];
+    let active: u64 = counted.iter().map(|r| u64::from(r.gpu_active_us)).sum();
+    let frame: u64 = counted.iter().map(|r| u64::from(r.gpu_frame_us)).sum();
     Some(Reading { busy: (active * 100 / frame.max(1)).min(100), newest: last_frame })
 }
 
@@ -579,12 +640,14 @@ struct CpuBound {
     at: usize,
     calm: u32,
     need: u32,
+    busy: u32,
+    eased: u32,
     without: Option<u32>,
 }
 
 impl CpuBound {
     const fn new() -> Self {
-        Self { presents: [0; WINDOW], at: 0, calm: 0, need: CALM_FRAMES, without: None }
+        Self { presents: [0; WINDOW], at: 0, calm: 0, need: CALM_FRAMES, busy: 0, eased: 0, without: None }
     }
 
     fn present_us(&self) -> u64 {
@@ -597,25 +660,40 @@ impl CpuBound {
             return Some(Keeps::Pacing);
         }
         let Some(busy) = busy else { return Some(Keeps::Unread) };
-        if busy >= BUSY_PERCENT[level] {
-            Some(Keeps::GpuBusy)
-        } else if load.gpu_wait_us >= WAIT_US[level] {
-            Some(Keeps::GpuWait)
-        } else if self.present_us() >= PRESENT_US[level] {
-            Some(Keeps::Present)
-        } else if load.paced_us >= WAIT_US[level] {
-            Some(Keeps::Cap)
-        } else {
-            None
+        let waits = [
+            (load.gpu_wait_us >= WAIT_US[level], Keeps::GpuWait),
+            (self.present_us() >= PRESENT_US[level], Keeps::Present),
+            (load.paced_us >= WAIT_US[level], Keeps::Cap),
+        ]
+        .into_iter()
+        .find_map(|(over, why)| over.then_some(why));
+        if busy < BUSY_PERCENT[level] || (waits.is_none() && level == 1 && self.busy < BUSY_FRAMES) {
+            return waits;
+        }
+        Some(Keeps::GpuBusy)
+    }
+
+    fn ease(&mut self, keeps: Option<Keeps>) {
+        match keeps {
+            None => self.eased += 1,
+            Some(Keeps::GpuBusy) => self.eased = self.eased.saturating_sub(1),
+            Some(_) => {}
+        }
+        if self.eased >= EASE_FRAMES {
+            self.eased = 0;
+            self.need = (self.need / 2).max(CALM_FRAMES);
         }
     }
 
     fn frame(&mut self, load: Load, busy: Option<u64>, held: bool) -> Option<Change> {
         self.presents[self.at] = load.present_us;
         self.at = (self.at + 1) % WINDOW;
+        let full = busy.is_some_and(|busy| busy >= BUSY_PERCENT[1]);
+        self.busy = if full { self.busy.saturating_add(1) } else { 0 };
         let keeps = self.keeps(load, busy, held);
         let Some(frames) = self.without else {
             self.calm = if keeps.is_none() { self.calm + 1 } else { 0 };
+            self.ease(keeps);
             if self.calm < self.need {
                 return None;
             }
@@ -634,6 +712,7 @@ impl CpuBound {
         if why.card() && frames < SHORT_STRETCH {
             self.need = (self.need * 2).min(CALM_MOST);
         }
+        self.eased = 0;
         self.without = None;
         Some(Change::Ends(why))
     }
@@ -844,7 +923,7 @@ pub fn tick_begin() {
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
     let do_sleep = match api {
-        Backend::Streamline => true,
+        Backend::Streamline => sl_sleep_now(),
         Backend::Nvapi(nv) => nvapi_pace_sleeps(nv),
     };
     if do_sleep {
@@ -880,12 +959,15 @@ pub fn tick_end() {
     }
 }
 
-/// The update thread flips the frame heaps: the tick it is in has a frame
-/// for the render thread. Outside a tick (the title's start and end) and at
-/// a tick's second flip, nothing.
+/// The update thread is about to flip the frame heaps: ends simulation before
+/// render synchronization so render waits are not counted as simulation time.
+/// Outside a tick or on a duplicate flip, nothing.
 pub fn frame_built() {
-    let frame = TICK.load(Relaxed);
+    let frame = TICK.swap(0, Relaxed);
     if frame != 0 {
+        if let Some(api) = api() {
+            mark(api, frame, Kind::SimulationEnd);
+        }
         if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
             NOT_BEGUN.fetch_add(1, Relaxed);
         }

@@ -44,6 +44,7 @@ pub(crate) enum GpuFamily {
     Rdna2,
     Rdna3,
     Rdna4,
+    NvidiaAda,
     NvidiaBlackwell,
     Other,
 }
@@ -60,6 +61,7 @@ impl GpuFamily {
                 _ => Self::Other,
             },
             Vendor::Nvidia if blackwell(name) => Self::NvidiaBlackwell,
+            Vendor::Nvidia if ada(name) => Self::NvidiaAda,
             _ => Self::Other,
         }
     }
@@ -88,7 +90,9 @@ pub(crate) struct HostPolicy {
     pub limit_pager_budget: bool,
     pub drop_unbuilt_rt: bool,
     pub keep_blas_compaction: bool,
+    pub full_tlas_builds: bool,
     pub compact_prebuilt_rt: bool,
+    pub has_fp8: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
@@ -149,13 +153,19 @@ impl HostPolicy {
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("VICTORY_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
-            // Restrict the default to native NVIDIA. Clancy reported device
-            // loss on the RX 9000 series during prebuilt copies.
+            full_tlas_builds: match setting("VICTORY_RT_FULL_TLAS").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => amd,
+            },
+            // Prebuilt compaction copies can trigger device removal on RX 9000
+            // and RTX 50 Blackwell GPUs. Keep explicit opt-ins for diagnostics.
             compact_prebuilt_rt: match setting("VICTORY_RT_COMPACT_PREBUILT").as_deref().map(str::trim) {
                 Some("0") => false,
                 Some("1") => true,
-                _ => native_nvidia,
+                _ => native_nvidia && family != GpuFamily::NvidiaBlackwell,
             },
+            has_fp8: matches!(family, GpuFamily::NvidiaAda | GpuFamily::NvidiaBlackwell),
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
             bvh_fences: amd,
@@ -203,6 +213,7 @@ impl HostPolicy {
             (self.limit_pager_budget, "pager-cap"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
             (self.keep_blas_compaction, "blas-compaction"),
+            (self.full_tlas_builds, "full-tlas"),
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
@@ -324,6 +335,20 @@ fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &
         Err(std::env::VarError::NotPresent) => (None, "absent"),
         _ => (None, "invalid"),
     }
+}
+
+fn ada(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    words.clone().any(|word| word == "ADA")
+        || (words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model
+                    .strip_suffix("TI")
+                    .or_else(|| model.strip_suffix('D'))
+                    .unwrap_or(model);
+                matches!(digits.as_bytes(), [b'4', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }))
 }
 
 fn blackwell(name: &str) -> bool {
@@ -501,7 +526,7 @@ mod tests {
             (AMD, 0x7550, "RX 9070 XT", Vendor::Amd, Rdna4),
             (AMD, 0x7590, "RX 9060 XT", Vendor::Amd, Rdna4),
             (AMD, 0xffff, "Blackwell", Vendor::Amd, Other),
-            (NVIDIA, 0x7550, "RTX 4090", Vendor::Nvidia, Other),
+            (NVIDIA, 0x7550, "RTX 4090", Vendor::Nvidia, NvidiaAda),
             (NVIDIA, 0x73df, "GeForce RTX 5080", Vendor::Nvidia, NvidiaBlackwell),
             (0x8086, 0x73f0, "Intel Arc", Vendor::Intel, Other),
             (0x1414, 0x8c, "WARP", Vendor::Other(0x1414), Other),
@@ -530,14 +555,20 @@ mod tests {
     #[test]
     fn compaction_default_follows_the_vendor_policy_and_the_variable() {
         for (pci, id) in [
-            (NVIDIA, 0x2684), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
+            (NVIDIA, 0x2684), (NVIDIA, 0x2d59), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
             (AMD, 0xffff), (0x8086, 0x7550), (0x1234, 0),
         ] {
             for wine in [false, true] {
-                let default = pci == NVIDIA && !wine;
-                assert_eq!(defaults(pci, id, wine).compact_prebuilt_rt, default);
+                let name = match id {
+                    0x2d59 => "GeForce RTX 5070",
+                    0x2684 => "GeForce RTX 4090",
+                    _ => "",
+                };
+                let default = pci == NVIDIA && id != 0x2d59 && !wine;
+                let p = HostPolicy::defaults(Vendor::from(pci), id, name, wine, || None);
+                assert_eq!(p.compact_prebuilt_rt, default);
                 for (value, expected) in [(" 1 ", true), ("0", false), ("unknown", default)] {
-                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, name, wine, || None, |key| {
                         (key == "VICTORY_RT_COMPACT_PREBUILT").then(|| value.to_owned()).ok_or(VarError::NotPresent)
                     });
                     assert_eq!(p.compact_prebuilt_rt, expected);

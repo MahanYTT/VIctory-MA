@@ -33,6 +33,94 @@ const UNLIMITED_FPS: u32 = 1000;
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth frame-cap pacing
 /// from 20 FPS up through 240 FPS.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Final spin when reusing a Windows high-resolution waitable timer (`600 us`).
+const TIMER_MARGIN: Duration = Duration::from_micros(600);
+
+/// Relative due time in negative 100 ns units and a finite timeout in ms.
+#[cfg(any(windows, test))]
+fn timer_request(coarse: Duration) -> Option<(i64, u32)> {
+    let ticks = i64::try_from(coarse.as_nanos().div_ceil(100)).ok()?;
+    let timeout = u32::try_from(coarse.as_millis()).ok()?.checked_add(50)?;
+    (ticks != 0 && timeout != u32::MAX).then_some((-ticks, timeout))
+}
+
+#[cfg(windows)]
+mod waitable {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SYNCHRONIZATION_SYNCHRONIZE,
+        SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    };
+
+    thread_local! {
+        static TIMER: Option<OwnedHandle> = open();
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let enabled = std::env::var("VICTORY_FRAME_WAITABLE_TIMER")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .is_none_or(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"));
+            if enabled {
+                tracing::info!(
+                    spin_us = TIMER_MARGIN.as_micros() as u64,
+                    "frame pacing: per-thread high-resolution waitable timers active"
+                );
+            }
+            enabled
+        })
+    }
+
+    fn open() -> Option<OwnedHandle> {
+        // SAFETY: unnamed, auto-reset timer with default security attributes.
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: fresh handle owned solely by this thread's TLS slot.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    pub(super) fn sleep_until(wake: Instant) -> bool {
+        let result = TIMER
+            .try_with(|timer| {
+                let Some(timer) = timer else { return WAIT_FAILED };
+                let coarse = wake.saturating_duration_since(Instant::now());
+                if coarse.is_zero() {
+                    return WAIT_OBJECT_0;
+                }
+                let Some((due, timeout)) = timer_request(coarse) else { return WAIT_FAILED };
+                let handle = timer.as_raw_handle();
+                // SAFETY: thread-private live timer handle; due time copied synchronously.
+                unsafe {
+                    if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) == 0 {
+                        return WAIT_FAILED;
+                    }
+                    WaitForSingleObject(handle, timeout)
+                }
+            })
+            .unwrap_or(WAIT_FAILED);
+        if result == WAIT_TIMEOUT {
+            static TIMEOUT_WARN: std::sync::Once = std::sync::Once::new();
+            TIMEOUT_WARN.call_once(|| tracing::warn!("frame pacing: waitable timer guard timed out, falling back"));
+        } else if result != WAIT_OBJECT_0 {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("frame pacing: waitable timer unavailable, falling back to sleep"));
+        }
+        result == WAIT_OBJECT_0
+    }
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -45,6 +133,34 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     } else {
         (Duration::ZERO, wait)
     }
+}
+
+fn wait_until_deadline(deadline: Instant) -> (Duration, Duration) {
+    #[cfg(windows)]
+    if waitable::enabled() {
+        let began = Instant::now();
+        let remaining = deadline.saturating_duration_since(began);
+        if remaining > TIMER_MARGIN {
+            if let Some(wake) = deadline.checked_sub(TIMER_MARGIN)
+                && waitable::sleep_until(wake)
+            {
+                let mut end = Instant::now();
+                while end < deadline {
+                    std::hint::spin_loop();
+                    end = Instant::now();
+                }
+                return (end.saturating_duration_since(began), end.saturating_duration_since(deadline));
+            }
+        } else {
+            let mut end = began;
+            while end < deadline {
+                std::hint::spin_loop();
+                end = Instant::now();
+            }
+            return (end.saturating_duration_since(began), end.saturating_duration_since(deadline));
+        }
+    }
+    wait_until(deadline, Instant::now, std::thread::sleep)
 }
 
 /// Measure actual blocking against the original target, including coarse overshoot.
@@ -412,7 +528,7 @@ pub(crate) extern "system" fn wait(
         if kind != ORIGIN && !poll {
             crate::reflex::submit_end_before_pace();
         }
-        wait_until(deadline, Instant::now, std::thread::sleep)
+        wait_until_deadline(deadline)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)

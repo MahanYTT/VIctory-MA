@@ -505,7 +505,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                     if (!amd || !victory_gpu::pipeline::left_out_on_amd(name))
                         && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
                     {
-                        shader = victory_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
+                        shader = victory_gpu::pipeline::shader_for_preparation(&bytes, name, shader)
+                            .map(victory_gpu::with_asked_samplers);
                         if let Ok(s) = &shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
                                 let result = check_pipeline(device, name, s, &mut stubs);

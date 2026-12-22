@@ -38,6 +38,44 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
     true
 }
 
+/// Three switches per quality level controlling half-grid reflection tracing.
+const HALF_GRID: usize = 0x20;
+const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+const FULL: [u8; 12] = [0; 12];
+
+fn half_grids(table: &[u8]) -> Option<[usize; 3]> {
+    let at = |row: usize| row * ROW + HALF_GRID;
+    let is = |row: usize, grid: [u8; 12]| table.get(at(row)..at(row) + grid.len()) == Some(&grid[..]);
+    ((0..3).all(|row| is(row, HALF)) && is(3, FULL)).then_some([at(0), at(1), at(2)])
+}
+
+/// Enables full-grid reflection tracing at every quality level when requested
+/// (`full_reflections` / `VICTORY_FULL_REFLECTIONS`) on the verified retail build.
+///
+/// # Safety
+/// `base` is the mapped title image matching `hash`, before any title thread runs.
+pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
+    if !victory_hle::settings::full_reflections() {
+        return;
+    }
+    if hash != BUILD {
+        tracing::warn!("reflections: full detail is not known for this game version");
+        return;
+    }
+    let start = base + TABLE as usize;
+    // SAFETY: table lies inside the mapped image; read-only before title threads start.
+    let places = half_grids(unsafe { std::slice::from_raw_parts(start as *const u8, SIZE) });
+    let Some(places) = places else {
+        tracing::warn!("reflections: unrecognized quality table, left unchanged");
+        return;
+    };
+    // SAFETY: verified offsets inside the mapped image, before any title thread runs.
+    match places.iter().try_for_each(|at| unsafe { victory_loader::patch(start + at, &HALF, &FULL) }) {
+        Ok(()) => tracing::info!("reflections: full detail enabled at every quality level"),
+        Err(e) => tracing::warn!("reflections: full detail not applied at every level: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1296,9 +1296,11 @@ struct AlignedU64(AtomicU64);
 /// The order of every copy queued, across the feed and its shards.
 static SEQ: AlignedU64 = AlignedU64(AtomicU64::new(0));
 
+/// Taken before the copy's bytes are read so later sequence numbers observe
+/// title writes made ahead of earlier snapshots.
 #[inline]
 fn next_seq() -> u64 {
-    SEQ.0.fetch_add(1, Ordering::Relaxed)
+    SEQ.0.fetch_add(1, Ordering::AcqRel)
 }
 
 /// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
@@ -1848,9 +1850,11 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                    // Numbered before reading title bytes so an older snapshot
+                    // never receives a higher sequence number than a newer write.
+                    let seq = next_seq();
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
-                    let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
                     s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
                     s.pending_small.push(ShardedSmallWrite {
