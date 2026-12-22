@@ -35,20 +35,20 @@ impl QualityPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fast => "FAST",
-            Self::Good => "GOOD",
-            Self::Pretty => "PRETTY",
-            Self::Max => "MAX",
+            Self::Fast => "MAX FPS",
+            Self::Good => "PERFORMANCE",
+            Self::Pretty => "BALANCED",
+            Self::Max => "QUALITY",
             Self::Custom => "CUSTOM",
         }
     }
 
     pub fn short_hint(self) -> &'static str {
         match self {
-            Self::Fast => "720p · max fps",
-            Self::Good => "1080p · balanced",
+            Self::Fast => "720p · 8 GB best",
+            Self::Good => "1080p · smooth",
             Self::Pretty => "1080p · sharp",
-            Self::Max => "1440p · heavy",
+            Self::Max => "1440p · full detail",
             Self::Custom => "your own mix",
         }
     }

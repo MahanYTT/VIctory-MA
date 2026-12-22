@@ -16,10 +16,12 @@ mod views;
 use anim::{AnimState, ease_out_cubic};
 use deck_config::{DeckPaths, load_config, save_config};
 use deck_core::palette::Palette;
-use deck_core::settings::SettingsSection;
+use deck_core::settings::{
+    ENGINE_OVERRIDES, KEYBIND_GROUPS, SettingKind, SettingsSection, SettingsSubview, VODKA_SETTINGS,
+};
 use deck_core::{
     ConsoleProfile, DeckConfig, DeckTab, GAME_EXE_NAME, QualityPreset, ReleaseInfo, ThemeKind,
-    Upscaler,
+    Upscaler, UpscalerMode,
 };
 use deck_fps::{FitStatus, estimate};
 use deck_hw::HardwareSpecs;
@@ -39,8 +41,9 @@ use std::time::Instant;
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 const LOGO_SVG: &str = include_str!("../assets/logo.svg");
 use theme::{
-    BODY_FONT_BYTES, FONT_MONO, FONT_PIXEL, MONO_FONT_BYTES, PIXEL_FONT_BYTES, btn_tab_anim,
-    btn_wc_anim, c3, dock_style, window_shell,
+    BODY_BOLD_FONT_BYTES, BODY_FONT_BYTES, BODY_MED_FONT_BYTES, BODY_SEMI_FONT_BYTES, FONT_MONO,
+    FONT_PIXEL, MONO_BOLD_FONT_BYTES, MONO_FONT_BYTES, MONO_MED_FONT_BYTES, PIXEL_FONT_BYTES,
+    btn_tab_anim, btn_wc_anim, c3, dock_style, window_shell,
 };
 
 fn main() -> iced::Result {
@@ -51,7 +54,12 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .font(PIXEL_FONT_BYTES)
         .font(BODY_FONT_BYTES)
+        .font(BODY_MED_FONT_BYTES)
+        .font(BODY_SEMI_FONT_BYTES)
+        .font(BODY_BOLD_FONT_BYTES)
         .font(MONO_FONT_BYTES)
+        .font(MONO_MED_FONT_BYTES)
+        .font(MONO_BOLD_FONT_BYTES)
         .window(window::Settings {
             size: Size::new(1120.0, 700.0),
             min_size: Some(Size::new(860.0, 580.0)),
@@ -89,9 +97,13 @@ pub struct App {
     cancel_flag: Arc<AtomicBool>,
 
     // Settings state
-    pub pro_settings: bool,
     pub settings_section: SettingsSection,
+    pub settings_subview: SettingsSubview,
+    pub look_keys_open: bool,
+    pub settings_changed_only: bool,
     pub settings_search: String,
+    pub hovered_setting: Option<&'static str>,
+    pub preset_undo: Option<PresetBackup>,
 
     // Transient bottom message (only shown on real error/action confirmation)
     pub status_toast: Option<String>,
@@ -102,6 +114,50 @@ pub struct App {
     last_rpc_push: Instant,
     game_child: Option<Child>,
     game_started_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresetBackup {
+    pub preset: QualityPreset,
+    pub console: ConsoleProfile,
+    pub upscaler_mode: UpscalerMode,
+    pub frame_gen_mult: u8,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub draw_scale_pct: u8,
+    pub crowd_density_pct: u8,
+    pub traffic_density_pct: u8,
+    pub texture_detail_drop: u8,
+}
+
+impl PresetBackup {
+    fn from_cfg(c: &DeckConfig) -> Self {
+        Self {
+            preset: c.preset,
+            console: c.console,
+            upscaler_mode: c.upscaler_mode,
+            frame_gen_mult: c.frame_gen_mult,
+            output_width: c.output_width,
+            output_height: c.output_height,
+            draw_scale_pct: c.draw_scale_pct,
+            crowd_density_pct: c.crowd_density_pct,
+            traffic_density_pct: c.traffic_density_pct,
+            texture_detail_drop: c.texture_detail_drop,
+        }
+    }
+
+    fn apply(self, c: &mut DeckConfig) {
+        c.preset = self.preset;
+        c.console = self.console;
+        c.upscaler_mode = self.upscaler_mode;
+        c.frame_gen_mult = self.frame_gen_mult;
+        c.output_width = self.output_width;
+        c.output_height = self.output_height;
+        c.draw_scale_pct = self.draw_scale_pct;
+        c.crowd_density_pct = self.crowd_density_pct;
+        c.traffic_density_pct = self.traffic_density_pct;
+        c.texture_detail_drop = self.texture_detail_drop;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,10 +185,21 @@ pub enum Message {
     ToggleRainFix,
     SetTheme(ThemeKind),
 
-    SetProMode(bool),
     SetSettingsSection(SettingsSection),
+    SetSettingsSubview(SettingsSubview),
+    ToggleLookKeys,
+    ToggleChangedOnly,
+    SetKeybind(String, String),
+    ResetKeybinds,
+    ResetExperimental,
     SettingsSearchChanged(String),
+    FocusSetting(Option<&'static str>),
     SetExtraIni(String, String),
+    ResetSetting(&'static str),
+    ResetSettingsSection(SettingsSection),
+    UndoPreset,
+    PickSettingPath(&'static str, bool),
+    SettingPathPicked(&'static str, Option<PathBuf>),
 
     PickGameFolder,
     GameFolderPicked(Option<PathBuf>),
@@ -158,11 +225,34 @@ impl App {
         let rpc_cfg = rpc_config_from(&cfg);
         let rpc = RpcService::start(rpc_cfg, paths.rpc_status_path.clone(), LOGO_SVG);
 
+        let start_tab = match std::env::var("VICTORY_DECK_START_TAB")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "speed" | "fps" => DeckTab::Speed,
+            "downloads" => DeckTab::Downloads,
+            "settings" => DeckTab::Settings,
+            _ => DeckTab::Play,
+        };
+        let start_section = match std::env::var("VICTORY_DECK_START_SECTION")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "display" => SettingsSection::Display,
+            "controls" => SettingsSection::Controls,
+            "game" => SettingsSection::Game,
+            "launcher" => SettingsSection::Launcher,
+            "advanced" => SettingsSection::Advanced,
+            _ => SettingsSection::Graphics,
+        };
+
         let mut app = Self {
             paths,
             cfg,
             hw,
-            tab: DeckTab::Play,
+            tab: start_tab,
             window_id: None,
             maximized: false,
             dwm_rounded: false,
@@ -178,9 +268,13 @@ impl App {
             dl_bps: 0.0,
             dl_message: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            pro_settings: false,
-            settings_section: SettingsSection::Graphics,
+            settings_section: start_section,
+            settings_subview: SettingsSubview::None,
+            look_keys_open: false,
+            settings_changed_only: false,
             settings_search: String::new(),
+            hovered_setting: None,
+            preset_undo: None,
             status_toast: None,
             rpc,
             rpc_session_start: unix_now(),
@@ -422,6 +516,11 @@ impl App {
                     QualityPreset::Custom => self.anim.preset_pos,
                 };
 
+                let settings_tab_pos = SettingsSection::ALL
+                    .iter()
+                    .position(|s| *s == self.settings_section)
+                    .unwrap_or(0) as f32;
+
                 self.anim.step(
                     dt,
                     Palette::for_theme(self.cfg.theme),
@@ -435,8 +534,18 @@ impl App {
                     x_hi,
                     self.dl_progress,
                     preset_pos,
-                    self.pro_settings,
+                    settings_tab_pos,
+                    false,
                 );
+
+                // Animate all toggle switches cleanly at display refresh rate.
+                for spec in VODKA_SETTINGS {
+                    if spec.kind == SettingKind::Toggle {
+                        let cur = effective_setting_value(&self.cfg, spec.key, spec.default_val);
+                        let is_on = cur.eq_ignore_ascii_case("on") || cur.eq_ignore_ascii_case("true");
+                        self.anim.step_toggle(spec.key, is_on, dt);
+                    }
+                }
 
                 // Poll spawned victory.exe so RPC switches back cleanly when game exits.
                 let mut child_exited = false;
@@ -465,8 +574,17 @@ impl App {
                 self.status_toast = None;
             }
             Message::SelectPreset(preset) => {
+                if self.cfg.preset != preset {
+                    self.preset_undo = Some(PresetBackup::from_cfg(&self.cfg));
+                }
                 self.cfg.apply_preset(preset);
                 self.persist();
+            }
+            Message::UndoPreset => {
+                if let Some(prev) = self.preset_undo.take() {
+                    prev.apply(&mut self.cfg);
+                    self.persist();
+                }
             }
             Message::SetConsole(c) => {
                 self.cfg.console = c;
@@ -507,51 +625,130 @@ impl App {
                 self.cfg.theme = theme;
                 self.persist();
             }
-            Message::SetProMode(pro) => {
-                if self.pro_settings != pro {
-                    self.pro_settings = pro;
-                    self.anim.trigger_tab_enter();
-                }
-            }
             Message::SetSettingsSection(s) => {
-                if self.settings_section != s {
-                    self.settings_section = s;
-                    self.anim.trigger_tab_enter();
+                self.settings_section = s;
+                self.settings_subview = SettingsSubview::None;
+                self.settings_changed_only = false;
+                self.hovered_setting = None;
+                self.settings_search.clear();
+                self.anim.trigger_settings_enter();
+            }
+            Message::SetSettingsSubview(sub) => {
+                if let Some(parent) = sub.parent() {
+                    self.settings_section = parent;
+                }
+                self.settings_subview = sub;
+                self.settings_changed_only = false;
+                self.hovered_setting = None;
+                self.anim.trigger_settings_enter();
+            }
+            Message::ToggleLookKeys => {
+                self.look_keys_open = !self.look_keys_open;
+            }
+            Message::ToggleChangedOnly => {
+                self.settings_changed_only = !self.settings_changed_only;
+                self.settings_subview = SettingsSubview::None;
+                self.anim.trigger_settings_enter();
+            }
+            Message::SetKeybind(action, bind) => {
+                let t = bind.trim().to_string();
+                if t.is_empty() {
+                    self.cfg.keybinds.remove(&action);
+                } else {
+                    self.cfg.keybinds.insert(action, t);
+                }
+                self.persist();
+            }
+            Message::ResetKeybinds => {
+                self.cfg.keybinds.clear();
+                for grp in KEYBIND_GROUPS {
+                    for act in grp.actions {
+                        if !act.default_bind.is_empty() {
+                            self.cfg
+                                .keybinds
+                                .insert(act.key.to_string(), act.default_bind.to_string());
+                        }
+                    }
+                }
+                self.status_toast = Some("Reset key bindings to defaults.".into());
+                self.persist();
+            }
+            Message::ResetExperimental => {
+                for ov in ENGINE_OVERRIDES {
+                    self.cfg.extra_ini.remove(ov.key);
+                }
+                self.status_toast = Some("Cleared engine overrides.".into());
+                self.persist();
+            }
+            Message::SettingsSearchChanged(q) => {
+                if self.settings_search != q {
+                    if !q.trim().is_empty() {
+                        self.settings_subview = SettingsSubview::None;
+                    }
+                    self.settings_search = q;
+                    self.anim.trigger_settings_enter();
                 }
             }
-            Message::SettingsSearchChanged(q) => self.settings_search = q,
+            Message::FocusSetting(key) => {
+                self.hovered_setting = key;
+            }
             Message::SetExtraIni(k, v) => {
-                let is_on = v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true");
-                let mut rpc_dirty = false;
-                match k.as_str() {
-                    "rpcDiscord" => {
-                        self.cfg.rpc_discord_enabled = is_on;
-                        rpc_dirty = true;
-                    }
-                    "rpcDiscordAppId" => {
-                        self.cfg.rpc_discord_app_id = v.trim().to_string();
-                        rpc_dirty = true;
-                    }
-                    "rpcLocalApi" => {
-                        self.cfg.rpc_local_enabled = is_on;
-                        rpc_dirty = true;
-                    }
-                    "rpcShowGpu" => {
-                        self.cfg.rpc_show_gpu = is_on;
-                        rpc_dirty = true;
-                    }
-                    "rpcShowButtons" => {
-                        self.cfg.rpc_show_buttons = is_on;
-                        rpc_dirty = true;
-                    }
-                    _ => {}
-                }
-                self.cfg.extra_ini.insert(k, v);
+                let rpc_dirty = apply_setting_value(&mut self.cfg, &k, &v);
                 if rpc_dirty {
                     self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 }
                 self.persist();
             }
+            Message::ResetSetting(key) => {
+                if let Some(spec) = VODKA_SETTINGS.iter().find(|s| s.key == key) {
+                    let rpc_dirty = apply_setting_value(&mut self.cfg, key, spec.default_val);
+                    self.cfg.extra_ini.remove(key);
+                    if rpc_dirty {
+                        self.rpc.reconfigure(rpc_config_from(&self.cfg));
+                    }
+                    self.persist();
+                }
+            }
+            Message::ResetSettingsSection(sec) => {
+                let mut rpc_dirty = false;
+                for spec in VODKA_SETTINGS.iter().filter(|s| s.section == sec) {
+                    rpc_dirty |= apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
+                    self.cfg.extra_ini.remove(spec.key);
+                }
+                if rpc_dirty {
+                    self.rpc.reconfigure(rpc_config_from(&self.cfg));
+                }
+                self.status_toast = Some(format!("Reset {} to defaults.", sec.pro_label()));
+                self.persist();
+            }
+            Message::PickSettingPath(key, is_dir) => {
+                return Task::perform(
+                    async move {
+                        let dialog = rfd::AsyncFileDialog::new().set_title(if is_dir {
+                            "Select folder"
+                        } else {
+                            "Select file"
+                        });
+                        if is_dir {
+                            dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                        } else {
+                            dialog.pick_file().await.map(|h| h.path().to_path_buf())
+                        }
+                    },
+                    move |picked| Message::SettingPathPicked(key, picked),
+                );
+            }
+            Message::SettingPathPicked(key, Some(path)) => {
+                let val = path.to_string_lossy().into_owned();
+                if key == "gameDir" && !path.join(GAME_EXE_NAME).is_file() {
+                    self.status_toast = Some(format!("{GAME_EXE_NAME} was not found in that folder."));
+                } else {
+                    let _ = apply_setting_value(&mut self.cfg, key, &val);
+                    self.status_toast = None;
+                    self.persist();
+                }
+            }
+            Message::SettingPathPicked(_, None) => {}
             Message::PickGameFolder => {
                 return Task::perform(
                     async {
@@ -893,6 +1090,248 @@ impl App {
 
         stack![shell, resize_overlay].into()
     }
+}
+
+pub fn effective_setting_value(cfg: &DeckConfig, key: &str, default_val: &str) -> String {
+    match key {
+        "preset" => match cfg.preset {
+            QualityPreset::Fast => "max-fps",
+            QualityPreset::Good => "performance",
+            QualityPreset::Pretty => "balanced",
+            QualityPreset::Max => "quality",
+            QualityPreset::Custom => "custom",
+        }
+        .to_string(),
+        "console" => cfg.console.cli_value().to_string(),
+        "upscaler" => cfg.upscaler.ini_value().to_string(),
+        "upscaler_mode" => cfg.upscaler_mode.ini_value().to_string(),
+        "frame_generation" => {
+            if cfg.frame_gen_mult <= 1 {
+                "off".to_string()
+            } else {
+                format!("{}x", cfg.frame_gen_mult)
+            }
+        }
+        "resolution" => format!("{}x{}", cfg.output_width, cfg.output_height),
+        "draw_scale" => format!("{}%", cfg.draw_scale_pct),
+        "crowd_density" => format!("{}%", cfg.crowd_density_pct),
+        "traffic_density" => format!("{}%", cfg.traffic_density_pct),
+        "texture_detail" => cfg.texture_detail_drop.to_string(),
+        "dsLightbar" => format!(
+            "#{:02x}{:02x}{:02x}",
+            cfg.dualsense_color[0], cfg.dualsense_color[1], cfg.dualsense_color[2]
+        ),
+        "rainFix" => on_off(cfg.rain_fix).to_string(),
+        "weatherFix" => on_off(cfg.weather_fix).to_string(),
+        "skipIntro" => on_off(cfg.skip_intro).to_string(),
+        "theme" => match cfg.theme {
+            ThemeKind::DotMatrixDark => "dark",
+            ThemeKind::MaLightMist => "light",
+            ThemeKind::PhosphorAmber => "amber",
+        }
+        .to_string(),
+        "uiScale" => format!("{}%", cfg.ui_scale_pct),
+        "language" => cfg.language.clone(),
+        "autoMinimize" => on_off(cfg.auto_minimize).to_string(),
+        "autoRuntimes" => on_off(cfg.auto_runtimes).to_string(),
+        "rememberWindowState" => on_off(cfg.remember_window).to_string(),
+        "rpcDiscord" => on_off(cfg.rpc_discord_enabled).to_string(),
+        "rpcDiscordAppId" => cfg.rpc_discord_app_id.clone(),
+        "rpcLocalApi" => on_off(cfg.rpc_local_enabled).to_string(),
+        "rpcShowGpu" => on_off(cfg.rpc_show_gpu).to_string(),
+        "rpcShowButtons" => on_off(cfg.rpc_show_buttons).to_string(),
+        "gameDir" => path_str(&cfg.game_dir),
+        "victoryExe" => path_str(&cfg.victory_exe),
+        "dataDir" => path_str(&cfg.data_dir),
+        "cacheDir" => path_str(&cfg.cache_dir),
+        "bindings" => path_str(&cfg.bindings_path),
+        "mfgUnlocker" => path_str(&cfg.mfg_unlocker_path),
+        "shaderReplace" => path_str(&cfg.shader_replace_dir),
+        _ => cfg
+            .extra_ini
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default_val.to_string()),
+    }
+}
+
+fn on_off(v: bool) -> &'static str {
+    if v { "on" } else { "off" }
+}
+
+fn path_str(p: &Option<PathBuf>) -> String {
+    p.as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn opt_path(v: &str) -> Option<PathBuf> {
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(t))
+    }
+}
+
+fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Applies any Vodka setting key to both strongly typed `DeckConfig` fields and
+/// `extra_ini`. Returns `true` if RPC needs live reconfiguration.
+pub fn apply_setting_value(cfg: &mut DeckConfig, key: &str, value: &str) -> bool {
+    let is_on = value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true");
+    let mut rpc_dirty = false;
+    let mut custom_gfx = false;
+
+    match key {
+        "preset" => match value.to_ascii_lowercase().as_str() {
+            "fast" | "max-fps" => cfg.apply_preset(QualityPreset::Fast),
+            "good" | "performance" => cfg.apply_preset(QualityPreset::Good),
+            "pretty" | "balanced" => cfg.apply_preset(QualityPreset::Pretty),
+            "max" | "quality" => cfg.apply_preset(QualityPreset::Max),
+            _ => cfg.preset = QualityPreset::Custom,
+        },
+        "console" => {
+            cfg.console = match value.to_ascii_lowercase().as_str() {
+                "series-x" => ConsoleProfile::SeriesX,
+                "ps5-pro" => ConsoleProfile::Ps5Pro,
+                _ => ConsoleProfile::SeriesS,
+            };
+            custom_gfx = true;
+        }
+        "upscaler" => {
+            cfg.upscaler = match value.to_ascii_lowercase().as_str() {
+                "fsr" => Upscaler::Fsr,
+                "xess" => Upscaler::Xess,
+                "nis" => Upscaler::Nis,
+                "off" => Upscaler::Off,
+                _ => Upscaler::Dlss,
+            };
+            custom_gfx = true;
+        }
+        "upscaler_mode" => {
+            cfg.upscaler_mode = match value.to_ascii_lowercase().as_str() {
+                "ultra performance" => UpscalerMode::UltraPerformance,
+                "performance" => UpscalerMode::Performance,
+                "quality" => UpscalerMode::Quality,
+                "ultra quality" => UpscalerMode::UltraQuality,
+                "native" => UpscalerMode::Native,
+                _ => UpscalerMode::Balanced,
+            };
+            custom_gfx = true;
+        }
+        "frame_generation" => {
+            cfg.frame_gen_mult = match value.to_ascii_lowercase().as_str() {
+                "off" | "1x" => 1,
+                "2x" => 2,
+                "3x" => 3,
+                "4x" => 4,
+                "6x" => 6,
+                _ => 2,
+            };
+            custom_gfx = true;
+        }
+        "resolution" => {
+            if let Some((w, h)) = value.split_once('x')
+                && let (Ok(wi), Ok(hi)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+            {
+                cfg.output_width = wi;
+                cfg.output_height = hi;
+                custom_gfx = true;
+            }
+        }
+        "draw_scale" => {
+            if let Ok(pct) = value.trim().trim_end_matches('%').parse::<u8>() {
+                cfg.draw_scale_pct = pct.clamp(50, 100);
+                custom_gfx = true;
+            }
+        }
+        "crowd_density" => {
+            if let Ok(pct) = value.trim().trim_end_matches('%').parse::<u8>() {
+                cfg.crowd_density_pct = pct.clamp(25, 100);
+                custom_gfx = true;
+            }
+        }
+        "traffic_density" => {
+            if let Ok(pct) = value.trim().trim_end_matches('%').parse::<u8>() {
+                cfg.traffic_density_pct = pct.clamp(25, 100);
+                custom_gfx = true;
+            }
+        }
+        "texture_detail" => {
+            if let Ok(drop) = value.trim().parse::<u8>() {
+                cfg.texture_detail_drop = drop.min(2);
+                custom_gfx = true;
+            }
+        }
+        "dsLightbar" => {
+            if let Some(rgb) = parse_hex_rgb(value) {
+                cfg.dualsense_color = rgb;
+            }
+        }
+        "rainFix" => cfg.rain_fix = is_on,
+        "weatherFix" => cfg.weather_fix = is_on,
+        "skipIntro" => cfg.skip_intro = is_on,
+        "theme" => {
+            cfg.theme = match value.to_ascii_lowercase().as_str() {
+                "light" => ThemeKind::MaLightMist,
+                "amber" => ThemeKind::PhosphorAmber,
+                _ => ThemeKind::DotMatrixDark,
+            };
+        }
+        "uiScale" => {
+            if let Ok(pct) = value.trim().trim_end_matches('%').parse::<u16>() {
+                cfg.ui_scale_pct = pct.clamp(80, 150);
+            }
+        }
+        "language" => cfg.language = value.to_string(),
+        "autoMinimize" => cfg.auto_minimize = is_on,
+        "autoRuntimes" => cfg.auto_runtimes = is_on,
+        "rememberWindowState" => cfg.remember_window = is_on,
+        "rpcDiscord" => {
+            cfg.rpc_discord_enabled = is_on;
+            rpc_dirty = true;
+        }
+        "rpcDiscordAppId" => {
+            cfg.rpc_discord_app_id = value.trim().to_string();
+            rpc_dirty = true;
+        }
+        "rpcLocalApi" => {
+            cfg.rpc_local_enabled = is_on;
+            rpc_dirty = true;
+        }
+        "rpcShowGpu" => {
+            cfg.rpc_show_gpu = is_on;
+            rpc_dirty = true;
+        }
+        "rpcShowButtons" => {
+            cfg.rpc_show_buttons = is_on;
+            rpc_dirty = true;
+        }
+        "gameDir" => cfg.game_dir = opt_path(value),
+        "victoryExe" => cfg.victory_exe = opt_path(value),
+        "dataDir" => cfg.data_dir = opt_path(value),
+        "cacheDir" => cfg.cache_dir = opt_path(value),
+        "bindings" => cfg.bindings_path = opt_path(value),
+        "mfgUnlocker" => cfg.mfg_unlocker_path = opt_path(value),
+        "shaderReplace" => cfg.shader_replace_dir = opt_path(value),
+        _ => {}
+    }
+
+    if custom_gfx {
+        cfg.preset = QualityPreset::Custom;
+    }
+    cfg.extra_ini.insert(key.to_string(), value.to_string());
+    rpc_dirty
 }
 
 fn rpc_config_from(cfg: &DeckConfig) -> RpcConfig {

@@ -1,15 +1,43 @@
 use crate::anim::{lerp_rgb, lerp_rgba};
 use deck_core::palette::Palette;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, scrollable, slider, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Vector};
 
 pub const PIXEL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/PixelifySans-SemiBold.ttf");
 pub const BODY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf");
+pub const BODY_MED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Medium.ttf");
+pub const BODY_SEMI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-SemiBold.ttf");
+pub const BODY_BOLD_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf");
 pub const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+pub const MONO_MED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
+pub const MONO_BOLD_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 
 pub const FONT_PIXEL: Font = Font::with_name("Pixelify Sans");
-pub const FONT_BODY: Font = Font::with_name("Space Grotesk");
-pub const FONT_MONO: Font = Font::with_name("JetBrains Mono");
+pub const FONT_BODY: Font = Font {
+    family: iced::font::Family::Name("Space Grotesk"),
+    weight: iced::font::Weight::Medium,
+    ..Font::DEFAULT
+};
+pub const FONT_BODY_SEMI: Font = Font {
+    family: iced::font::Family::Name("Space Grotesk"),
+    weight: iced::font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+pub const FONT_BODY_BOLD: Font = Font {
+    family: iced::font::Family::Name("Space Grotesk"),
+    weight: iced::font::Weight::Bold,
+    ..Font::DEFAULT
+};
+pub const FONT_MONO: Font = Font {
+    family: iced::font::Family::Name("JetBrains Mono"),
+    weight: iced::font::Weight::Medium,
+    ..Font::DEFAULT
+};
+pub const FONT_MONO_BOLD: Font = Font {
+    family: iced::font::Family::Name("JetBrains Mono"),
+    weight: iced::font::Weight::Bold,
+    ..Font::DEFAULT
+};
 
 pub fn c3(rgb: [f32; 3]) -> Color {
     Color::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -334,6 +362,85 @@ pub fn input_style(p: Palette) -> impl Fn(&iced::Theme, text_input::Status) -> t
             placeholder: c3(p.ink_3),
             value: c3(p.ink_1),
             selection: c3a(p.green, 0.3),
+        }
+    }
+}
+
+/// Custom Victory Green slider matching the dot-matrix obsidian palette (replaces default blue).
+pub fn slider_style(p: Palette) -> impl Fn(&iced::Theme, slider::Status) -> slider::Style {
+    move |_, status| {
+        let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (
+                    Background::Color(c3(if active { p.green_soft } else { p.green })),
+                    Background::Color(c3a(p.ink_1, 0.14)),
+                ),
+                width: 4.0,
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Default::default()
+                },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle {
+                    radius: if active { 7.5 } else { 6.5 },
+                },
+                background: Background::Color(c3(if active { p.green_soft } else { p.ink_1 })),
+                border_width: if active { 2.0 } else { 1.5 },
+                border_color: c3(p.green),
+            },
+        }
+    }
+}
+
+pub fn tag_style(p: Palette, warn: bool) -> container::Style {
+    let tint = if warn { p.amber } else { p.ink_3 };
+    container::Style {
+        background: Some(Background::Color(c3a(tint, if warn { 0.14 } else { 0.10 }))),
+        border: Border {
+            color: c3a(tint, if warn { 0.42 } else { 0.24 }),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Sleek Obsidian + subtle Victory Green hover scrollbar replacing the thick default rail.
+pub fn scrollable_style(p: Palette) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style {
+    move |_, status| {
+        let hovered = matches!(
+            status,
+            scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
+        );
+        let scroller_col = if hovered {
+            c3a(p.green, 0.55)
+        } else {
+            c3a(p.ink_1, 0.16)
+        };
+        let rail = scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: scrollable::Scroller {
+                background: Background::Color(scroller_col),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+            },
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: rail,
+            horizontal_rail: rail,
+            gap: None,
+            auto_scroll: scrollable::AutoScroll {
+                background: Background::Color(c3a(p.bg_surface, 0.8)),
+                border: Border::default(),
+                shadow: Shadow::default(),
+                icon: c3(p.ink_2),
+            },
         }
     }
 }

@@ -79,11 +79,14 @@ pub struct AnimState {
     pub dl_progress: f32,
     pub preset_pos: f32,
     pub tab_enter: f32,
+    pub settings_tab_pos: f32,
+    pub settings_enter: f32,
     pub mode_pos: f32,
     hovered: HashSet<&'static str>,
     hover_t: HashMap<&'static str, f32>,
     pressed: HashSet<&'static str>,
     press_t: HashMap<&'static str, f32>,
+    toggle_t: HashMap<&'static str, f32>,
 }
 
 impl AnimState {
@@ -103,11 +106,14 @@ impl AnimState {
             dl_progress: 0.0,
             preset_pos: 1.0,
             tab_enter: 0.0,
+            settings_tab_pos: 0.0,
+            settings_enter: 1.0,
             mode_pos: 0.0,
             hovered: HashSet::new(),
             hover_t: HashMap::new(),
             pressed: HashSet::new(),
             press_t: HashMap::new(),
+            toggle_t: HashMap::new(),
         }
     }
 
@@ -147,6 +153,23 @@ impl AnimState {
         self.tab_enter = 0.0;
     }
 
+    pub fn trigger_settings_enter(&mut self) {
+        self.settings_enter = 0.0;
+    }
+
+    pub fn toggle_val(&self, key: &'static str, on: bool) -> f32 {
+        self.toggle_t
+            .get(key)
+            .copied()
+            .unwrap_or(if on { 1.0 } else { 0.0 })
+    }
+
+    pub fn step_toggle(&mut self, key: &'static str, on: bool, dt: f32) {
+        let tgt = if on { 1.0 } else { 0.0 };
+        let entry = self.toggle_t.entry(key).or_insert(tgt);
+        *entry = damp(*entry, tgt, 18.0, dt);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -162,6 +185,7 @@ impl AnimState {
         speed_x_hi: u32,
         dl_progress: f32,
         preset_pos: f32,
+        settings_tab_pos: f32,
         pro_mode: bool,
     ) {
         let dt = dt.clamp(0.001, 0.05);
@@ -188,10 +212,12 @@ impl AnimState {
         // Liquid download progress bar.
         self.dl_progress = damp(self.dl_progress, dl_progress.clamp(0.0, 1.0), 10.0, dt);
 
-        // Sliding preset pill + simple/pro switch + tab entrance reveal.
+        // Sliding preset pill + settings category rail + tab entrance reveals.
         self.preset_pos = damp(self.preset_pos, preset_pos, 14.0, dt);
+        self.settings_tab_pos = damp(self.settings_tab_pos, settings_tab_pos, 15.0, dt);
         self.mode_pos = damp(self.mode_pos, if pro_mode { 1.0 } else { 0.0 }, 14.0, dt);
         self.tab_enter = damp(self.tab_enter, 1.0, 11.5, dt);
+        self.settings_enter = damp(self.settings_enter, 1.0, 13.0, dt);
 
         // Smooth per-button hover & press blends.
         for (&id, val) in self.hover_t.iter_mut() {

@@ -7,7 +7,7 @@ use crate::theme::{FONT_MONO, c3, c3a, c4};
 use deck_core::palette::Palette;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
-use iced::{Color, Point, Rectangle, Size};
+use iced::{Point, Rectangle, Size};
 use std::f32::consts::PI;
 
 /// 5x5 dot-matrix "V" emblem (green + gently breathing coral top-center dot).
@@ -128,6 +128,148 @@ impl<Message> canvas::Program<Message> for NotchBackdrop {
                 .with_width(1.0),
         );
 
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Vodka's exact `3px` sliding bottom underline (`.ul`) inside the `44px` `.tabs` strip.
+pub struct SettingsTabRail {
+    pub palette: Palette,
+    pub pos: f32,
+    pub count: usize,
+}
+
+impl<Message> canvas::Program<Message> for SettingsTabRail {
+    type State = ();
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = self.palette;
+        let n = self.count.max(1) as f32;
+        let gap = 22.0_f32;
+        let slot_w = ((bounds.width - gap * (n - 1.0)) / n).max(20.0);
+        let x = self.pos.clamp(0.0, n - 1.0) * (slot_w + gap);
+        let y = (bounds.height - 3.0).max(0.0);
+        let ul = Path::rounded_rectangle(Point::new(x, y), Size::new(slot_w, 3.0), 2.0.into());
+        frame.fill(&ul, c3(p.green));
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Smooth animated toggle switch pill (Victory Green when on, calm charcoal when off).
+pub struct ToggleSwitch {
+    pub palette: Palette,
+    pub t: f32,
+    pub hover: f32,
+}
+
+impl<Message> canvas::Program<Message> for ToggleSwitch {
+    type State = ();
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = self.palette;
+        let t = self.t.clamp(0.0, 1.0);
+        let w = bounds.width.max(36.0);
+        let h = bounds.height.max(20.0);
+        let radius = h * 0.5;
+
+        let off_bg = lerp_rgb(p.bg_elevated, p.ink_1, 0.08 + 0.05 * self.hover);
+        let on_bg = lerp_rgb(p.green, p.green_soft, 0.25 * self.hover);
+        let track_col = lerp_rgb(off_bg, on_bg, t);
+        let track = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0), radius.into());
+        frame.fill(&track, c3(track_col));
+        let border_col = lerp_rgb(
+            lerp_rgb(p.bg_elevated, p.ink_1, 0.22 + 0.14 * self.hover),
+            p.green,
+            t,
+        );
+        frame.stroke(
+            &track,
+            Stroke::default().with_color(c3(border_col)).with_width(1.0),
+        );
+
+        let pad = 3.0;
+        let knob_r = (h - pad * 2.0) * 0.5;
+        let x0 = pad + knob_r;
+        let x1 = w - pad - knob_r;
+        let cx = x0 + (x1 - x0) * t;
+        let knob_col = lerp_rgb(p.ink_1, p.green_ink, t);
+        frame.fill(&Path::circle(Point::new(cx, h * 0.5), knob_r), c3(knob_col));
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Vodka-inspired VRAM Fit Meter bar with animated fill, subtle segment ticks, and limit marker.
+pub struct VramFitBar {
+    pub palette: Palette,
+    pub ratio: f32,
+    pub warn_mix: f32,
+}
+
+impl<Message> canvas::Program<Message> for VramFitBar {
+    type State = ();
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = self.palette;
+        let w = bounds.width.max(40.0);
+        let h = bounds.height.max(8.0);
+        let track_y = (h - 6.0) * 0.5;
+        let track = Path::rounded_rectangle(Point::new(0.0, track_y), Size::new(w, 6.0), 3.0.into());
+        frame.fill(&track, c3a(p.ink_1, 0.08));
+
+        let fill_col = lerp_rgb(p.green, p.partner, self.warn_mix.clamp(0.0, 1.0));
+        // Reserve 8% headroom at the right edge so the budget marker sits inside the bar.
+        let limit_x = (w * 0.90).round();
+        let fill_w = (self.ratio.clamp(0.0, 1.11) * limit_x).min(w).max(0.0);
+        if fill_w > 1.0 {
+            let fill = Path::rounded_rectangle(
+                Point::new(0.0, track_y),
+                Size::new(fill_w, 6.0),
+                3.0.into(),
+            );
+            frame.fill(&fill, c3(fill_col));
+        }
+
+        // Quiet internal segment marks (matching Vodka's segmented VRAM breakdown feel).
+        for frac in [0.22_f32, 0.48, 0.72] {
+            let sx = limit_x * frac;
+            if sx < fill_w - 2.0 {
+                frame.fill(
+                    &Path::rectangle(Point::new(sx, track_y), Size::new(1.5, 6.0)),
+                    c3(p.bg_surface),
+                );
+            }
+        }
+
+        // Hardware budget limit tick marker.
+        let tick = Path::rounded_rectangle(Point::new(limit_x - 1.5, 0.0), Size::new(3.0, h), 1.5.into());
+        frame.fill(&tick, c3(p.bg_surface));
+        let inner_tick = Path::rounded_rectangle(
+            Point::new(limit_x - 1.0, 1.0),
+            Size::new(2.0, (h - 2.0).max(2.0)),
+            1.0.into(),
+        );
+        frame.fill(&inner_tick, c3(fill_col));
         vec![frame.into_geometry()]
     }
 }
@@ -445,164 +587,6 @@ impl<Message> canvas::Program<Message> for FpsArc {
             ..Default::default()
         });
 
-        vec![frame.into_geometry()]
-    }
-}
-
-/// Simple visual icons inside the 6 Picture-Card Settings tiles (zero "AI" labels).
-#[derive(Clone, Copy)]
-pub enum TileKind {
-    Console,
-    Frames,
-    Sharpen,
-    Size,
-    Crowd,
-    Controller,
-}
-
-pub struct TileArt {
-    pub palette: Palette,
-    pub kind: TileKind,
-    pub phase: f32,
-}
-
-impl<Message> canvas::Program<Message> for TileArt {
-    type State = ();
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let p = self.palette;
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-
-        match self.kind {
-            TileKind::Console => {
-                frame.fill_rectangle(Point::new(cx - 52.0, cy - 8.0), Size::new(48.0, 22.0), c3(p.green_soft));
-                frame.fill(&Path::circle(Point::new(cx - 28.0, cy + 3.0), 7.0), c3(p.green_ink));
-                let tower = Path::rectangle(Point::new(cx + 22.0, cy - 20.0), Size::new(26.0, 38.0));
-                frame.stroke(&tower, Stroke::default().with_color(c3(p.ink_3)).with_width(1.5));
-            }
-            TileKind::Frames => {
-                let bob = (self.phase * 1.8).sin() * 2.0;
-                for (i, label) in ["F1", "+FG", "F2", "+FG"].iter().enumerate() {
-                    let x = cx - 80.0 + i as f32 * 42.0;
-                    let is_gen = i % 2 == 1;
-                    let y = cy - 13.0 + if is_gen { bob } else { -bob * 0.4 };
-                    let box_p = Path::rounded_rectangle(Point::new(x, y), Size::new(34.0, 26.0), 4.0.into());
-                    if is_gen {
-                        frame.fill(&box_p, c3a(p.green, 0.16));
-                    }
-                    frame.stroke(
-                        &box_p,
-                        Stroke::default()
-                            .with_color(if is_gen { c3(p.green) } else { c3(p.green_soft) })
-                            .with_width(1.5),
-                    );
-                    frame.fill_text(Text {
-                        content: (*label).into(),
-                        position: Point::new(x + 17.0, y + 13.0),
-                        color: if is_gen { c3(p.green) } else { c3(p.ink_1) },
-                        size: 9.0.into(),
-                        font: FONT_MONO,
-                        align_x: iced::alignment::Horizontal::Center.into(),
-                        align_y: iced::alignment::Vertical::Center,
-                        ..Default::default()
-                    });
-                }
-            }
-            TileKind::Sharpen => {
-                for r in 0..3 {
-                    for c in 0..3 {
-                        let a = 0.16 + ((r + c) % 3) as f32 * 0.08;
-                        frame.fill_rectangle(
-                            Point::new(cx - 58.0 + c as f32 * 12.0, cy - 16.0 + r as f32 * 12.0),
-                            Size::new(9.5, 9.5),
-                            c3a(p.green_soft, a),
-                        );
-                    }
-                }
-                frame.fill_text(Text {
-                    content: "→".into(),
-                    position: Point::new(cx - 8.0, cy),
-                    color: c3(p.green),
-                    size: 14.0.into(),
-                    font: FONT_MONO,
-                    align_x: iced::alignment::Horizontal::Center.into(),
-                    align_y: iced::alignment::Vertical::Center,
-                    ..Default::default()
-                });
-                for r in 0..5 {
-                    for c in 0..6 {
-                        let col = if r == 2 && c == 3 {
-                            c3(p.partner)
-                        } else if (r + c) % 2 == 0 {
-                            c3(p.green)
-                        } else {
-                            c3(p.green_soft)
-                        };
-                        let pulse = 2.3 + 0.3 * (self.phase * 1.4 + (r + c) as f32 * 0.5).sin();
-                        frame.fill(
-                            &Path::circle(Point::new(cx + 12.0 + c as f32 * 7.5, cy - 14.0 + r as f32 * 7.0), pulse),
-                            col,
-                        );
-                    }
-                }
-            }
-            TileKind::Size => {
-                let rects = [(26.0, 15.0, false), (40.0, 23.0, true), (52.0, 30.0, false), (62.0, 36.0, false)];
-                let mut x = cx - 98.0;
-                for (w, h, active) in rects {
-                    let pt = Point::new(x, cy + 16.0 - h);
-                    let rp = Path::rounded_rectangle(pt, Size::new(w, h), 3.0.into());
-                    if active {
-                        frame.fill(&rp, c3a(p.green, 0.16));
-                    }
-                    frame.stroke(
-                        &rp,
-                        Stroke::default()
-                            .with_color(if active { c3(p.green) } else { Color::from_rgba(p.ink_3[0], p.ink_3[1], p.ink_3[2], 0.5) })
-                            .with_width(if active { 2.0 } else { 1.2 }),
-                    );
-                    x += w + 8.0;
-                }
-            }
-            TileKind::Crowd => {
-                frame.fill_rectangle(Point::new(cx - 86.0, cy + 10.0), Size::new(172.0, 2.0), c3a(p.green_soft, 0.18));
-                let spots = [-72.0, -48.0, -28.0, 18.0];
-                for sx in spots {
-                    frame.fill(&Path::circle(Point::new(cx + sx, cy - 2.0), 4.0), c3(p.green));
-                    frame.fill_rectangle(Point::new(cx + sx - 4.0, cy + 3.0), Size::new(8.0, 6.0), c3(p.green));
-                }
-                let car_drift = (self.phase * 1.1).sin() * 4.0;
-                frame.fill_rectangle(Point::new(cx - 12.0 + car_drift, cy - 1.0), Size::new(22.0, 10.0), c3(p.green_soft));
-                frame.fill_rectangle(Point::new(cx + 34.0 - car_drift, cy - 1.0), Size::new(24.0, 10.0), c3(p.partner));
-                frame.fill(&Path::circle(Point::new(cx + 72.0, cy - 2.0), 4.0), c3a(p.ink_3, 0.45));
-            }
-            TileKind::Controller => {
-                let body = Path::new(|b| {
-                    b.move_to(Point::new(cx - 40.0, cy - 12.0));
-                    b.line_to(Point::new(cx + 40.0, cy - 12.0));
-                    b.line_to(Point::new(cx + 52.0, cy + 16.0));
-                    b.line_to(Point::new(cx + 34.0, cy + 16.0));
-                    b.line_to(Point::new(cx + 22.0, cy + 2.0));
-                    b.line_to(Point::new(cx - 22.0, cy + 2.0));
-                    b.line_to(Point::new(cx - 34.0, cy + 16.0));
-                    b.line_to(Point::new(cx - 52.0, cy + 16.0));
-                    b.close();
-                });
-                frame.stroke(&body, Stroke::default().with_color(c3a(p.green_soft, 0.45)).with_width(1.5));
-                let pad = Path::rounded_rectangle(Point::new(cx - 20.0, cy - 11.0), Size::new(40.0, 12.0), 3.0.into());
-                frame.stroke(&pad, Stroke::default().with_color(c3(p.green)).with_width(1.5));
-                frame.fill(&Path::circle(Point::new(cx + 32.0, cy - 3.0), 2.8), c3(p.partner));
-                frame.fill(&Path::circle(Point::new(cx - 32.0, cy - 3.0), 2.8), c3(p.ink_2));
-            }
-        }
         vec![frame.into_geometry()]
     }
 }
