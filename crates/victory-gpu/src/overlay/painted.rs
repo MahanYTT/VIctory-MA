@@ -300,11 +300,11 @@ impl Recorder {
 
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { (a as f32 / b as f32).clamp(0.0, 1.0) };
         let fps_ceil = crate::frame::target_fps()
-            .unwrap_or_else(|| if title > 120.0 { 240.0 } else if title > 60.0 { 120.0 } else { 60.0 })
-            .max(title)
+            .unwrap_or_else(|| if screen_fps > 120.0 { 240.0 } else if screen_fps > 60.0 { 120.0 } else { 60.0 })
+            .max(screen_fps)
             .max(60.0);
         let samples = [
-            ((title / fps_ceil) as f32).clamp(0.0, 1.0),
+            ((screen_fps / fps_ceil) as f32).clamp(0.0, 1.0),
             ((cpu_game_pct / 100.0) as f32).clamp(0.0, 1.0),
             ratio(private, total_ram),
             ratio(vram_used, vram_budget),
@@ -323,6 +323,7 @@ impl Recorder {
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             worst_ms,
+            trend: 0.0,
             counted: lows.is_some(),
             fg_label,
             fg_value,
@@ -370,19 +371,125 @@ fn painter() -> Sender<Snapshot> {
     to
 }
 
+/// Smoothly interpolates displayed FPS numbers, sparkline head, and trend color
+/// between 500 ms samples (~24 Hz while animating, sleeps idle when settled).
 fn paint_loop(from: Receiver<Snapshot>) {
-    while let Ok(mut s) = from.recv() {
-        while let Ok(newer) = from.try_recv() {
-            s = newer;
+    const ANIM_STEP: Duration = Duration::from_millis(42);
+    let mut target: Option<Snapshot> = None;
+    let mut disp_fps = 0.0_f64;
+    let mut disp_screen_fps = 0.0_f64;
+    let mut disp_frame_ms = 0.0_f64;
+    let mut disp_low1_fps = 0.0_f64;
+    let mut disp_trend = 0.0_f32;
+    let mut disp_tail = 0.0_f32;
+    let mut last_tick = Instant::now();
+    let mut initialized = false;
+
+    loop {
+        let was_idle = target.is_none();
+        let next = if !was_idle {
+            match from.recv_timeout(ANIM_STEP) {
+                Ok(s) => Some(s),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match from.recv() {
+                Ok(s) => Some(s),
+                Err(_) => break,
+            }
+        };
+
+        if let Some(mut newest) = next {
+            while let Ok(newer) = from.try_recv() {
+                newest = newer;
+            }
+            if initialized {
+                let prev_hero = if newest.fg_active { disp_screen_fps } else { disp_fps };
+                let new_hero = if newest.fg_active { newest.screen_fps } else { newest.fps };
+                let delta = (new_hero - prev_hero) as f32;
+                if delta.abs() > 0.8 {
+                    // Noticeable green rise or coral dip flash that decays smoothly back to green.
+                    disp_trend = (delta / 8.0).clamp(-1.0, 1.0);
+                }
+                if was_idle {
+                    // Take one clean animation step on wake instead of jumping after sleeping.
+                    last_tick = Instant::now() - ANIM_STEP;
+                }
+            } else {
+                disp_fps = newest.fps;
+                disp_screen_fps = newest.screen_fps;
+                disp_frame_ms = newest.frame_ms;
+                disp_low1_fps = newest.low1_fps;
+                disp_tail = newest.history[0].last().copied().unwrap_or(0.0);
+                initialized = true;
+            }
+            target = Some(newest);
         }
+
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            initialized = false;
+            target = None;
             continue;
         }
-        let canvas = small::paint(&s, s.height);
+
+        let Some(ref tgt) = target else {
+            continue;
+        };
+
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.005, 0.08);
+        last_tick = now;
+
+        // Exponential damping: crisp ~180 ms glide for FPS counters, softer ~650 ms decay for trend color.
+        let alpha_num = f64::from(1.0 - (-10.0 * dt).exp());
+        let alpha_tail = 1.0 - (-10.0 * dt).exp();
+        let alpha_trend = 1.0 - (-3.2 * dt).exp();
+
+        disp_fps += (tgt.fps - disp_fps) * alpha_num;
+        disp_screen_fps += (tgt.screen_fps - disp_screen_fps) * alpha_num;
+        disp_frame_ms += (tgt.frame_ms - disp_frame_ms) * alpha_num;
+        disp_low1_fps += (tgt.low1_fps - disp_low1_fps) * alpha_num;
+        disp_trend *= 1.0 - alpha_trend;
+        let tgt_tail = tgt.history[0].last().copied().unwrap_or(0.0);
+        disp_tail += (tgt_tail - disp_tail) * alpha_tail;
+
+        let settled = (tgt.fps - disp_fps).abs() < 0.2
+            && (tgt.screen_fps - disp_screen_fps).abs() < 0.2
+            && (tgt.frame_ms - disp_frame_ms).abs() < 0.1
+            && (tgt.low1_fps - disp_low1_fps).abs() < 0.2
+            && disp_trend.abs() < 0.03
+            && (tgt_tail - disp_tail).abs() < 0.005;
+
+        let mut frame_snap = tgt.clone();
+        if settled {
+            frame_snap.trend = 0.0;
+            disp_fps = tgt.fps;
+            disp_screen_fps = tgt.screen_fps;
+            disp_frame_ms = tgt.frame_ms;
+            disp_low1_fps = tgt.low1_fps;
+            disp_trend = 0.0;
+            disp_tail = tgt_tail;
+        } else {
+            frame_snap.fps = disp_fps;
+            frame_snap.screen_fps = disp_screen_fps;
+            frame_snap.frame_ms = disp_frame_ms;
+            frame_snap.low1_fps = disp_low1_fps;
+            frame_snap.trend = disp_trend;
+            if let Some(last) = frame_snap.history[0].last_mut() {
+                *last = disp_tail;
+            }
+        }
+
+        let canvas = small::paint(&frame_snap, frame_snap.height);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && panel_active(super::perf::size()) {
             super::show_painted_in_corner(shows(strip));
+        }
+
+        if settled {
+            target = None;
         }
     }
 }

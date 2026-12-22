@@ -100,6 +100,20 @@ impl Canvas {
         }
     }
 
+    /// Clears `[x0, x1) x [y0, y1)` to transparent `[0, 0, 0, 0]` (used for pixel-notched corners).
+    pub fn clear_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            let start = ((y * self.w + x0) * 4) as usize;
+            let end = ((y * self.w + x1) * 4) as usize;
+            self.px[start..end].fill(0);
+        }
+    }
+
     /// Fills `[x0, x1) x [y0, y1)` with `color` at `alpha` over what is there.
     pub fn fill_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 3], alpha: f32) {
         let x1 = x1.min(self.w);
@@ -109,35 +123,6 @@ impl Canvas {
         }
         for y in y0..y1 {
             for x in x0..x1 {
-                self.put(x as i32, y as i32, color, alpha);
-            }
-        }
-    }
-
-    /// Fills `[x0, x1) x [y0, y1)` with a horizontal `left -> right` gradient at `alpha`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_gradient_h(
-        &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        left: [u8; 3],
-        right: [u8; 3],
-        alpha: f32,
-    ) {
-        let x1 = x1.min(self.w);
-        let y1 = y1.min(self.h);
-        if x0 >= x1 || y0 >= y1 || alpha <= 0.0 {
-            return;
-        }
-        let span = (x1 - x0).saturating_sub(1).max(1) as f32;
-        for x in x0..x1 {
-            let t = (x - x0) as f32 / span;
-            let color = std::array::from_fn(|i| {
-                (f32::from(left[i]) + (f32::from(right[i]) - f32::from(left[i])) * t).round() as u8
-            });
-            for y in y0..y1 {
                 self.put(x as i32, y as i32, color, alpha);
             }
         }
@@ -288,6 +273,125 @@ impl Canvas {
             }
         }
         adv_w as f32
+    }
+
+    /// Measures a string drawn with crisp MA-style pixel numerals (`measure_pixel`).
+    pub fn measure_pixel(&self, text: &str, cell: f32) -> (f32, f32) {
+        let px = cell.round().max(1.0);
+        let gap = (px * 0.5).round().max(1.0);
+        let mut w = 0.0_f32;
+        for (i, ch) in text.chars().enumerate() {
+            if i > 0 {
+                w += gap;
+            }
+            w += pixel_glyph_width(ch) as f32 * px;
+        }
+        (w, 7.0 * px)
+    }
+
+    /// Draws crisp pixel numerals (`0-9`, `.`, `%`, `/`, `-`, `G`, `m`, `s`, `X`)
+    /// inspired by MA Music's `Pixelify Sans` — bold, clean, and easily readable at a glance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_pixel(
+        &mut self,
+        x: f32,
+        y: f32,
+        cell: f32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        shadow: bool,
+        text: &str,
+    ) -> f32 {
+        let (total_w, _) = self.measure_pixel(text, cell);
+        let px_i = cell.round().max(1.0) as i32;
+        let gap_i = (cell.round().max(1.0) * 0.5).round().max(1.0) as i32;
+        let mut cx = match align {
+            Align::Left => x,
+            Align::Right => x - total_w,
+            Align::Center => x - total_w * 0.5,
+        }
+        .round() as i32;
+        let cy = y.round() as i32;
+        let sh_off = self.k.round().max(1.0) as i32;
+
+        // Slight crisp gap between large hero pixel blocks gives a clean dot-matrix feel
+        // while keeping small HUD numbers solid and razor-sharp.
+        let dot = if px_i >= 4 { px_i - 1 } else { px_i };
+
+        for ch in text.chars() {
+            let (gw, rows) = pixel_glyph(ch);
+            if shadow {
+                for (ry, &mask) in rows.iter().enumerate() {
+                    for col in 0..gw {
+                        if (mask >> (gw - 1 - col)) & 1 != 0 {
+                            let sx = cx + col as i32 * px_i + sh_off;
+                            let sy = cy + ry as i32 * px_i + sh_off;
+                            for dy in 0..dot {
+                                for dx in 0..dot {
+                                    self.put(sx + dx, sy + dy, O_SHADOW, 0.85 * alpha);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (ry, &mask) in rows.iter().enumerate() {
+                for col in 0..gw {
+                    if (mask >> (gw - 1 - col)) & 1 != 0 {
+                        let sx = cx + col as i32 * px_i;
+                        let sy = cy + ry as i32 * px_i;
+                        for dy in 0..dot {
+                            for dx in 0..dot {
+                                self.put(sx + dx, sy + dy, color, alpha);
+                            }
+                        }
+                    }
+                }
+            }
+            cx += gw as i32 * px_i + gap_i;
+        }
+        total_w
+    }
+
+    /// Draws a small crisp upward (`up = true`) or downward (`up = false`) trend arrow.
+    pub fn draw_arrow(&mut self, x: i32, y: i32, size: i32, up: bool, color: [u8; 3], alpha: f32) {
+        let rows = size.max(3);
+        for r in 0..rows {
+            let half = if up { r } else { rows - 1 - r };
+            for dx in -half..=half {
+                self.put(x + dx, y + r, color, alpha);
+            }
+        }
+    }
+}
+
+fn pixel_glyph_width(ch: char) -> u8 {
+    pixel_glyph(ch).0
+}
+
+/// Hand-tuned 7-row bold pixel glyphs built for instant peripheral-vision legibility.
+fn pixel_glyph(ch: char) -> (u8, [u8; 7]) {
+    match ch {
+        '0' => (5, [0b01110, 0b10011, 0b10101, 0b11001, 0b10001, 0b10001, 0b01110]),
+        '1' => (4, [0b0100, 0b1100, 0b0100, 0b0100, 0b0100, 0b0100, 0b1110]),
+        '2' => (5, [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111]),
+        '3' => (5, [0b11110, 0b00001, 0b00110, 0b00001, 0b00001, 0b10001, 0b01110]),
+        '4' => (5, [0b10010, 0b10010, 0b10010, 0b11111, 0b00010, 0b00010, 0b00010]),
+        '5' => (5, [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
+        '6' => (5, [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110]),
+        '7' => (5, [0b11111, 0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b01000]),
+        '8' => (5, [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
+        '9' => (5, [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]),
+        '.' => (2, [0b00, 0b00, 0b00, 0b00, 0b00, 0b11, 0b11]),
+        '-' => (4, [0b0000, 0b0000, 0b0000, 0b1111, 0b0000, 0b0000, 0b0000]),
+        '/' => (4, [0b0001, 0b0001, 0b0010, 0b0100, 0b0100, 0b1000, 0b1000]),
+        '%' => (5, [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011]),
+        'G' => (5, [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111]),
+        'm' => (5, [0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001]),
+        's' => (4, [0b0000, 0b0000, 0b0111, 0b1000, 0b0110, 0b0001, 0b1110]),
+        ' ' => (2, [0; 7]),
+        _ => (4, [0b1111, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b1111]),
     }
 }
 

@@ -1,20 +1,24 @@
 //! What a painted telemetry panel is drawn from: the figures and 2-minute
-//! rolling history of the moment ([`Snapshot`]) and the Vice Obsidian palette.
+//! rolling history of the moment ([`Snapshot`]) and the Victory Green + Vice
+//! Coral dot-matrix palette (MA Music lineage).
 
-/// The figures a painted panel is drawn from, taken every half second.
+/// The figures a painted panel is drawn from, sampled every half second and
+/// smoothly animated between samples on the paint thread.
 #[derive(Clone)]
 pub(super) struct Snapshot {
     /// True for the full Medium studio telemetry card; false for the Compact HUD card.
     pub(super) mode_medium: bool,
-    /// Title's frame rate, presented screen rate (including FG), frame time, 1% low, worst frame.
+    /// Title's real frame rate, presented screen rate (including FG), frame time, 1% low, worst frame.
     pub(super) fps: f64,
     pub(super) screen_fps: f64,
     pub(super) frame_ms: f64,
     pub(super) low1_fps: f64,
     pub(super) worst_ms: f64,
+    /// Animated FPS direction (`-1.0` dipping toward Coral, `0.0` steady Green, `+1.0` rising Pistachio).
+    pub(super) trend: f32,
     /// Whether any frame counts yet (at least 100 warm frames for 1% low).
     pub(super) counted: bool,
-    /// Frame generation status (`"FG 2X"`..`"FG 6X"`, `"FSR 2X"`, `"MVFG 2X"`, or `"FG"` when off).
+    /// Frame generation status (`"FG 2X"`..`"FG 6X"`, `"FSR 2X"`, or `"FG"` when off).
     pub(super) fg_label: &'static str,
     pub(super) fg_value: String,
     pub(super) fg_active: bool,
@@ -56,6 +60,7 @@ impl Default for Snapshot {
             frame_ms: 16.7,
             low1_fps: 56.0,
             worst_ms: 21.0,
+            trend: 0.0,
             counted: true,
             fg_label: "FG",
             fg_value: "OFF".to_owned(),
@@ -102,22 +107,33 @@ pub(super) fn blend_rgb(a: [u8; 3], b: [u8; 3], num: u32, den: u32) -> [u8; 3] {
     })
 }
 
-// Palette (sRGB 0..255), Vice City Obsidian-Plum.
-pub(super) const O_SURFACE: [u8; 3] = [21, 16, 34];      // #151022
-pub(super) const O_SURFACE_ALT: [u8; 3] = [18, 14, 29];  // #120E1D
-pub(super) const O_WELL: [u8; 3] = [10, 8, 18];          // #0A0812
-pub(super) const O_BORDER: [u8; 3] = [62, 48, 90];       // #3E305A
-pub(super) const O_BORDER_SOFT: [u8; 3] = [42, 33, 64];  // #2A2140
-pub(super) const O_DIVIDER: [u8; 3] = [44, 34, 67];      // #2C2243
-pub(super) const O_GRAPH_BG: [u8; 3] = [18, 13, 30];     // #120D1E
-pub(super) const O_GRAPH_GRID: [u8; 3] = [34, 26, 54];   // #221A36
-pub(super) const O_WHITE: [u8; 3] = [238, 233, 248];     // #EEE9F8
-pub(super) const O_LABEL: [u8; 3] = [200, 192, 222];     // #C8C0DE
-pub(super) const O_MUTED: [u8; 3] = [144, 134, 172];     // #9086AC
-pub(super) const O_CYAN: [u8; 3] = [92, 235, 255];       // #5CEBFF
-pub(super) const O_MINT: [u8; 3] = [92, 255, 184];       // #5CFFB8
-pub(super) const O_MINT_BG: [u8; 3] = [15, 46, 38];      // #0F2E26
-pub(super) const O_PINK: [u8; 3] = [255, 79, 163];       // #FF4FA3
-pub(super) const O_AMBER: [u8; 3] = [255, 190, 92];      // #FFBE5C
-pub(super) const O_CORAL: [u8; 3] = [255, 108, 138];     // #FF6C8A
-pub(super) const O_SHADOW: [u8; 3] = [5, 3, 10];         // #05030A
+/// Blends `a` toward `b` by `t` (`0.0..=1.0`).
+#[inline]
+pub(super) fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let f = t.clamp(0.0, 1.0);
+    std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * f).round() as u8)
+}
+
+// Palette (sRGB 0..255): Obsidian Charcoal + Victory Green + Vice Coral (MA Music lineage).
+pub(super) const O_BACKDROP: [[f32; 3]; 4] = [
+    [11.0, 15.0, 12.0], // top-left
+    [19.0, 27.0, 21.0], // top-right
+    [8.0, 11.0, 9.0],   // bottom-left
+    [14.0, 20.0, 16.0], // bottom-right
+];
+pub(super) const O_SURFACE: [u8; 3] = [14, 19, 16];      // #0E1310
+pub(super) const O_SURFACE_ALT: [u8; 3] = [19, 26, 21];  // #131A15
+pub(super) const O_WELL: [u8; 3] = [8, 11, 9];           // #080B09
+pub(super) const O_BORDER_SOFT: [u8; 3] = [31, 42, 34];  // #1F2A22
+pub(super) const O_DIVIDER: [u8; 3] = [34, 45, 37];      // #222D25
+pub(super) const O_GRAPH_BG: [u8; 3] = [11, 15, 12];     // #0B0F0C
+pub(super) const O_GRAPH_GRID: [u8; 3] = [24, 34, 27];   // #18221B
+pub(super) const O_WHITE: [u8; 3] = [243, 247, 241];     // #F3F7F1
+pub(super) const O_LABEL: [u8; 3] = [180, 190, 176];     // #B4BEB0
+pub(super) const O_MUTED: [u8; 3] = [118, 128, 115];     // #768073
+pub(super) const O_GREEN: [u8; 3] = [155, 240, 106];     // #9BF06A (Victory Green)
+pub(super) const O_PISTACHIO: [u8; 3] = [220, 244, 202]; // #DCF4CA (MA Music highlight)
+pub(super) const O_GREEN_BG: [u8; 3] = [22, 48, 20];     // #163014
+pub(super) const O_CORAL: [u8; 3] = [255, 93, 77];       // #FF5D4D (Vice Coral partner)
+pub(super) const O_AMBER: [u8; 3] = [255, 196, 87];      // #FFC457
+pub(super) const O_SHADOW: [u8; 3] = [4, 7, 5];          // #040705
