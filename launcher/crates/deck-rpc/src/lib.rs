@@ -258,7 +258,8 @@ fn run_worker(
                     || snap.download_pct != latest.download_pct
                     || snap.preset != latest.preset
                     || snap.console != latest.console
-                    || snap.resolution != latest.resolution;
+                    || snap.resolution != latest.resolution
+                    || snap.gpu != latest.gpu;
                 latest = snap;
                 if changed {
                     dirty_discord = true;

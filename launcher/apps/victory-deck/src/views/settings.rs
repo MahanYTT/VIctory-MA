@@ -11,10 +11,11 @@
 
 use crate::anim::ease_out_cubic;
 use crate::halftone::{PresetRail, SettingsTabRail, ToggleSwitch, VramFitBar};
+use crate::smooth_scroll::smooth_scroll;
 use crate::theme::{
     FONT_BODY, FONT_BODY_BOLD, FONT_BODY_SEMI, FONT_MONO, FONT_MONO_BOLD, FONT_PIXEL,
     btn_ghost_anim, btn_preset_clear, btn_seg, c3, c3a, c4, card_style, input_style,
-    scrollable_style, slider_style, tag_style,
+    slider_style, tag_style,
 };
 use crate::{App, Message, effective_setting_value};
 use deck_core::palette::Palette;
@@ -25,8 +26,8 @@ use deck_core::settings::{
 use deck_core::{DeckTab, QualityPreset, ThemeKind};
 use deck_fps::{FitStatus, estimate};
 use iced::widget::{
-    Space, button, canvas, column, container, mouse_area, row, rule, scrollable, slider, stack,
-    text, text_input,
+    Space, button, canvas, column, container, mouse_area, row, rule, slider, stack, text,
+    text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
@@ -269,10 +270,15 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         let id = tab_ids[i];
         mouse_area(
             button(
-                text(sec.pro_label())
-                    .size(15)
-                    .font(FONT_BODY_SEMI)
-                    .align_x(iced::alignment::Horizontal::Center),
+                container(
+                    text(sec.pro_label())
+                        .size(15)
+                        .font(FONT_BODY_SEMI),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center),
             )
             .width(Length::Fill)
             .height(44)
@@ -373,18 +379,19 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .into(),
     );
 
-    let scroller = scrollable(
+    let reset_key = (app.settings_section as u64) * 16
+        + (app.settings_subview as u64)
+        + if filtering { 1000 } else { 0 };
+    let scroller = smooth_scroll(
         container(column(scroll_inner).spacing(22).width(Length::Fill)).padding(Padding {
             top: 20.0 + slide_y,
             right: 12.0,
             bottom: 24.0,
             left: 4.0,
         }),
+        p,
+        reset_key,
     )
-    .direction(scrollable::Direction::Vertical(
-        scrollable::Scrollbar::new().width(6).scroller_width(5).margin(2),
-    ))
-    .style(scrollable_style(p))
     .width(Length::Fill)
     .height(Length::Fill);
 
@@ -471,9 +478,9 @@ fn graphics_top<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         let id = pids[i];
         mouse_area(
             button(
-                text(pr.label())
-                    .size(16)
-                    .font(FONT_PIXEL)
+                container(text(pr.label()).size(16).font(FONT_PIXEL))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Center)
                     .align_y(iced::alignment::Vertical::Center),
             )
@@ -560,39 +567,6 @@ fn build_content<'a>(app: &'a App, p: Palette, filtering: bool) -> Element<'a, M
         effective_setting_value(&app.cfg, "perfOverlay", "off").eq_ignore_ascii_case("on");
 
     let mut sections_ui: Vec<Element<'a, Message>> = Vec::new();
-
-    if (!filtering && app.settings_section == SettingsSection::Launcher)
-        || q.contains("rpc")
-        || q.contains("discord")
-    {
-        let st = app.rpc.status();
-        let api_txt = st.local_endpoint.unwrap_or_else(|| "off".into());
-        sections_ui.push(
-            container(
-                row![
-                    text("RPC").size(11).font(FONT_MONO).color(c3(p.green)),
-                    text(format!("Discord: {}   ·   API: {}", st.discord_label, api_txt))
-                        .size(12)
-                        .font(FONT_MONO)
-                        .color(c3(p.ink_2)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 12])
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(c3a(p.green, 0.07).into()),
-                border: Border {
-                    color: c3a(p.green, 0.30),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
-            .into(),
-        );
-    }
 
     let matching: Vec<&'static SettingSpec> = VODKA_SETTINGS
         .iter()
@@ -997,9 +971,9 @@ fn build_control<'a>(
 
             let step_btn = |sym: &'static str, target: Option<&'static str>| {
                 button(
-                    text(sym)
-                        .size(16)
-                        .font(FONT_BODY)
+                    container(text(sym).size(16).font(FONT_BODY))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
                         .align_x(iced::alignment::Horizontal::Center)
                         .align_y(iced::alignment::Vertical::Center),
                 )
@@ -1168,8 +1142,7 @@ fn build_keybinds_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Message> 
         row![
             Space::new().width(Length::Fill),
             button(text("Reset all keys").size(12).font(FONT_BODY))
-                .height(32)
-                .padding([0, 12])
+                .padding([7, 13])
                 .style(btn_ghost_anim(p, app.anim.hover("reset_kb")))
                 .on_press(Message::ResetKeybinds),
         ]
@@ -1278,8 +1251,7 @@ fn build_experimental_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Messa
                 .spacing(2)
                 .width(Length::Fill),
                 button(text("Reset").size(12).font(FONT_BODY))
-                    .height(32)
-                    .padding([0, 12])
+                    .padding([7, 13])
                     .style(btn_ghost_anim(p, app.anim.hover("reset_exp")))
                     .on_press(Message::ResetExperimental),
             ]
@@ -1343,40 +1315,58 @@ fn build_experimental_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Messa
             let key = ov.key;
             let picker = container(
                 row![
-                    button(text("‹").size(16).font(FONT_BODY))
-                        .width(32)
-                        .height(34)
-                        .padding(0)
-                        .style(move |_, _| button::Style {
-                            background: None,
-                            text_color: c3a(p.ink_2, if prev_opt.is_some() { 1.0 } else { 0.25 }),
-                            ..Default::default()
-                        })
-                        .on_press_maybe(prev_opt.map(|v| Message::SetExtraIni(key.into(), v.into()))),
                     button(
-                        text(format_choice(ov.key, ov.choices[idx]))
-                            .size(13)
-                            .font(FONT_BODY)
-                            .color(c3(p.ink_1))
-                            .align_x(iced::alignment::Horizontal::Center),
+                        container(text("‹").size(16).font(FONT_BODY))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(iced::alignment::Horizontal::Center)
+                            .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .width(32)
+                    .height(34)
+                    .padding(0)
+                    .style(move |_, _| button::Style {
+                        background: None,
+                        text_color: c3a(p.ink_2, if prev_opt.is_some() { 1.0 } else { 0.25 }),
+                        ..Default::default()
+                    })
+                    .on_press_maybe(prev_opt.map(|v| Message::SetExtraIni(key.into(), v.into()))),
+                    button(
+                        container(
+                            text(format_choice(ov.key, ov.choices[idx]))
+                                .size(13)
+                                .font(FONT_BODY)
+                                .color(c3(p.ink_1)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center),
                     )
                     .width(Length::Fill)
                     .height(34)
+                    .padding(0)
                     .style(|_, _| button::Style {
                         background: None,
                         ..Default::default()
                     })
                     .on_press(Message::SetExtraIni(key.into(), next_wrap.into())),
-                    button(text("›").size(16).font(FONT_BODY))
-                        .width(32)
-                        .height(34)
-                        .padding(0)
-                        .style(move |_, _| button::Style {
-                            background: None,
-                            text_color: c3a(p.ink_2, if next_opt.is_some() { 1.0 } else { 0.25 }),
-                            ..Default::default()
-                        })
-                        .on_press_maybe(next_opt.map(|v| Message::SetExtraIni(key.into(), v.into()))),
+                    button(
+                        container(text("›").size(16).font(FONT_BODY))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(iced::alignment::Horizontal::Center)
+                            .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .width(32)
+                    .height(34)
+                    .padding(0)
+                    .style(move |_, _| button::Style {
+                        background: None,
+                        text_color: c3a(p.ink_2, if next_opt.is_some() { 1.0 } else { 0.25 }),
+                        ..Default::default()
+                    })
+                    .on_press_maybe(next_opt.map(|v| Message::SetExtraIni(key.into(), v.into()))),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -1423,18 +1413,17 @@ fn build_version_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
             .font(FONT_MONO)
             .color(c3(p.ink_2)),
         row![
-            button(text("Check for updates").size(13).font(FONT_BODY))
-                .height(36)
-                .padding([0, 15])
+            button(text("Check for updates").size(13).font(FONT_BODY_SEMI))
+                .padding([9, 16])
                 .style(btn_seg(p, true))
                 .on_press(Message::RefreshReleases),
-            button(text("Other versions").size(13).font(FONT_BODY))
-                .height(36)
-                .padding([0, 15])
+            button(text("Other versions").size(13).font(FONT_BODY_SEMI))
+                .padding([9, 16])
                 .style(btn_ghost_anim(p, app.anim.hover("open_dl")))
                 .on_press(Message::SwitchTab(DeckTab::Downloads)),
         ]
-        .spacing(10),
+        .spacing(10)
+        .align_y(Alignment::Center),
     ]
     .spacing(14)
     .padding([6, 10])
@@ -1531,8 +1520,7 @@ fn build_inspector<'a>(app: &'a App, p: Palette, filtering: bool) -> Element<'a,
         if modified {
             col = col.push(
                 button(text("Reset to default").size(12).font(FONT_BODY))
-                    .height(32)
-                    .padding([0, 12])
+                    .padding([7, 13])
                     .style(btn_ghost_anim(p, app.anim.hover("reset_insp")))
                     .on_press(Message::ResetSetting(spec.key)),
             );

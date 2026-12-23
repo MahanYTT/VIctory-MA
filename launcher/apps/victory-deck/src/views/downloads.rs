@@ -1,11 +1,12 @@
 use crate::halftone::DownloadWave;
+use crate::smooth_scroll::smooth_scroll;
 use crate::theme::{
     FONT_BODY, FONT_MONO, FONT_PIXEL, btn_ghost_anim, btn_partner_anim, btn_seg_anim, c3, c3a,
     card_style, card_tinted,
 };
 use crate::{App, Message};
 use deck_core::palette::Palette;
-use iced::widget::{Space, button, canvas, column, container, mouse_area, row, scrollable, text};
+use iced::widget::{Space, button, canvas, column, container, mouse_area, row, text};
 use iced::{Alignment, Element, Length};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
@@ -151,12 +152,19 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .spacing(4),
             mouse_area(
                 button(
-                    text(if app.downloading { "DOWNLOADING..." } else { "UPDATE & KEEP SAVES" })
-                        .size(17)
-                        .font(FONT_PIXEL),
+                    container(
+                        text(if app.downloading { "DOWNLOADING..." } else { "UPDATE & KEEP SAVES" })
+                            .size(17)
+                            .font(FONT_PIXEL),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
                 )
                 .width(Length::Fill)
                 .height(48)
+                .padding(0)
                 .style(btn_partner_anim(p, app.anim.hover("upd_btn"), app.anim.press("upd_btn")))
                 .on_press_maybe(if app.downloading { None } else { Some(Message::StartDownload(rel.clone())) }),
             )
@@ -171,12 +179,19 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             text(&rel.tag).size(18).font(FONT_MONO).color(c3(p.ink_1)),
             mouse_area(
                 button(
-                    text(if step2_done { "REINSTALL LATEST" } else { "DOWNLOAD NOW" })
-                        .size(17)
-                        .font(FONT_PIXEL),
+                    container(
+                        text(if step2_done { "REINSTALL LATEST" } else { "DOWNLOAD NOW" })
+                            .size(17)
+                            .font(FONT_PIXEL),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
                 )
                 .width(Length::Fill)
                 .height(48)
+                .padding(0)
                 .style(btn_seg_anim(p, true, app.anim.hover("dl_now")))
                 .on_press_maybe(if app.downloading { None } else { Some(Message::StartDownload(rel.clone())) }),
             )
@@ -195,7 +210,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(8)
     };
 
-    let older_list = scrollable(
+    let older_list = smooth_scroll(
         column(app.releases.iter().map(|rel| {
             let active = app.installed_tag.as_deref() == Some(rel.tag.as_str());
             container(
@@ -250,6 +265,8 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .into()
         }))
         .spacing(7),
+        p,
+        0,
     )
     .height(Length::Fill);
 

@@ -172,7 +172,12 @@ pub fn sanitize_text(input: &str) -> String {
 
 pub fn build_activity(snap: &RpcSnapshot, cfg: &RpcConfig) -> Value {
     let mut act = serde_json::Map::new();
-    act.insert("details".into(), Value::String(sanitize_text(&snap.details)));
+    let details = if cfg.show_gpu && !snap.gpu.is_empty() {
+        sanitize_text(&format!("{} · {}", snap.details, snap.gpu))
+    } else {
+        sanitize_text(&snap.details)
+    };
+    act.insert("details".into(), Value::String(details));
     act.insert("state".into(), Value::String(sanitize_text(&snap.state)));
 
     if cfg.show_elapsed {
@@ -223,5 +228,29 @@ mod tests {
     fn sanitize_pads_single_char_and_caps_len() {
         assert_eq!(sanitize_text("V"), "V ");
         assert_eq!(sanitize_text(&"x".repeat(200)).len(), 128);
+    }
+
+    #[test]
+    fn activity_respects_gpu_description_and_github_button_flags() {
+        let snap = RpcSnapshot {
+            details: "Playing VIctory-MA".into(),
+            gpu: "RTX 4070".into(),
+            ..Default::default()
+        };
+
+        let mut cfg = RpcConfig {
+            show_gpu: true,
+            show_buttons: true,
+            ..Default::default()
+        };
+        let act = build_activity(&snap, &cfg);
+        assert!(act["details"].as_str().unwrap().contains("RTX 4070"));
+        assert_eq!(act["buttons"][0]["url"].as_str(), Some(REPO_URL));
+
+        cfg.show_gpu = false;
+        cfg.show_buttons = false;
+        let act_off = build_activity(&snap, &cfg);
+        assert!(!act_off["details"].as_str().unwrap().contains("RTX 4070"));
+        assert!(act_off.get("buttons").is_none());
     }
 }

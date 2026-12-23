@@ -34,7 +34,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 sha2 = "0.10"
 rfd = "0.15"
-iced = { version = "0.14.0", features = ["canvas", "tokio", "svg"] }
+iced = { version = "0.14.0", features = ["advanced", "canvas", "tokio", "svg"] }
 raw-window-handle = "0.6"
 windows = { version = "0.61", features = [
     "Win32_Foundation",

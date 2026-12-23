@@ -241,11 +241,9 @@ pub const VODKA_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Launcher, group: "Appearance", key: "theme", label: "Theme", hint: "Switch launcher accent palette.", default_val: "dark", kind: Choice(&["dark", "light", "amber"]), restart_only: false, tag: None, impact: NONE },
 
     // Presence (RPC)
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscord", label: "Discord Rich Presence", hint: "Supports Discord, Vesktop, Equibop, Canary, PTB, arRPC.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscordAppId", label: "Discord App ID", hint: "Optional portal snowflake (or VICTORY_DISCORD_APP_ID).", default_val: "", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcLocalApi", label: "Local Apps Status API", hint: "status.json + 127.0.0.1:17421 for OBS / Stream Deck / bars.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowGpu", label: "Show GPU in Status", hint: "Displays GPU model in presence hover text.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowButtons", label: "Show GitHub Button", hint: "Adds repo link button to Discord presence.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscord", label: "Discord Rich Presence", hint: "Shows VIctory-MA Deck activity in Discord.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowGpu", label: "Show GPU in description", hint: "Includes your GPU model in your Discord activity description.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowButtons", label: "Show GitHub button", hint: "Adds the GitHub link button to Discord presence.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
 
     // Behavior
     SettingSpec { section: Launcher, group: "Behavior", key: "autoMinimize", label: "While playing", hint: "Minimizes launcher on start. Comes back when you quit the game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },

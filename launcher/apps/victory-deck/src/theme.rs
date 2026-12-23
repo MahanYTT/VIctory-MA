@@ -1,6 +1,6 @@
 use crate::anim::{lerp_rgb, lerp_rgba};
 use deck_core::palette::Palette;
-use iced::widget::{button, container, scrollable, slider, text_input};
+use iced::widget::{button, container, slider, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Vector};
 
 pub const PIXEL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/PixelifySans-SemiBold.ttf");
@@ -404,43 +404,5 @@ pub fn tag_style(p: Palette, warn: bool) -> container::Style {
             radius: 6.0.into(),
         },
         ..Default::default()
-    }
-}
-
-/// Sleek Obsidian + subtle Victory Green hover scrollbar replacing the thick default rail.
-pub fn scrollable_style(p: Palette) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style {
-    move |_, status| {
-        let hovered = matches!(
-            status,
-            scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
-        );
-        let scroller_col = if hovered {
-            c3a(p.green, 0.55)
-        } else {
-            c3a(p.ink_1, 0.16)
-        };
-        let rail = scrollable::Rail {
-            background: None,
-            border: Border::default(),
-            scroller: scrollable::Scroller {
-                background: Background::Color(scroller_col),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-            },
-        };
-        scrollable::Style {
-            container: container::Style::default(),
-            vertical_rail: rail,
-            horizontal_rail: rail,
-            gap: None,
-            auto_scroll: scrollable::AutoScroll {
-                background: Background::Color(c3a(p.bg_surface, 0.8)),
-                border: Border::default(),
-                shadow: Shadow::default(),
-                icon: c3(p.ink_2),
-            },
-        }
     }
 }

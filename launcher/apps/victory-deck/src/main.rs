@@ -10,6 +10,7 @@
 
 mod anim;
 mod halftone;
+mod smooth_scroll;
 mod theme;
 mod views;
 
@@ -247,6 +248,16 @@ impl App {
             "advanced" => SettingsSection::Advanced,
             _ => SettingsSection::Graphics,
         };
+        let start_subview = match std::env::var("VICTORY_DECK_START_SUBVIEW")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "keybinds" => SettingsSubview::Keybinds,
+            "experimental" => SettingsSubview::Experimental,
+            "version" => SettingsSubview::Version,
+            _ => SettingsSubview::None,
+        };
 
         let mut app = Self {
             paths,
@@ -269,7 +280,7 @@ impl App {
             dl_message: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             settings_section: start_section,
-            settings_subview: SettingsSubview::None,
+            settings_subview: start_subview,
             look_keys_open: false,
             settings_changed_only: false,
             settings_search: String::new(),
