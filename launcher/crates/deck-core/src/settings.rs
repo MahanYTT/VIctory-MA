@@ -1,8 +1,9 @@
-//! Exact Vodka settings layout, option catalog, keybind groups, and engine overrides.
+//! VIctory-MA settings layout, option catalog, keybind groups, and engine overrides.
 //!
-//! Directly mirrors `skuza-oss/vodka` (`launcher/src/pages/settings/sections.ts`,
-//! `controls.ts`, `copy.ts`, `rows.ts`, `graphics-presets.ts`, and `keybinds.ts`)
-//! while letting the launcher apply its own Victory Green + Vice Coral visual look.
+//! Every engine key and choice list matches `victory-game::settings::SETTINGS`
+//! (all 128 keys: 47 Picture + 81 Untested), and every keybind action matches
+//! `victory-hle::modules::gameinput::mnk::CONTROLS` (all 39 actions) and its
+//! `DEFAULT_BINDINGS_INI` preference keys.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -24,6 +25,17 @@ impl SettingsSection {
         Self::Advanced,
     ];
 
+    pub fn simple_label(self) -> &'static str {
+        match self {
+            Self::Graphics => "Picture",
+            Self::Display => "Screen",
+            Self::Controls => "Buttons",
+            Self::Game => "Game",
+            Self::Launcher => "App",
+            Self::Advanced => "Deep",
+        }
+    }
+
     pub fn pro_label(self) -> &'static str {
         match self {
             Self::Graphics => "Graphics",
@@ -36,7 +48,7 @@ impl SettingsSection {
     }
 }
 
-/// Vodka's three drill-down subviews (`parents` in `sections.ts`).
+/// Three drill-down subviews nested under Controls, Advanced, and Launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSubview {
     #[default]
@@ -74,7 +86,7 @@ pub enum SettingKind {
     Path,
     /// Navigational drill-down row (`Key bindings`, `Engine overrides`, `Version`).
     Subview(SettingsSubview),
-    /// Action row (`Apply NV Profile`, `Desktop shortcut`).
+    /// Action row (`NVIDIA driver profile`).
     Action,
 }
 
@@ -106,92 +118,261 @@ pub const fn imp(gpu: u8, vram: u8, cpu: u8, latency: u8) -> SettingImpact {
 
 const NONE: SettingImpact = SettingImpact { gpu: 0, vram: 0, cpu: 0, latency: 0 };
 
+/// All 128 exact `settings.ini` keys defined in `crates/victory-game/src/settings.rs::SETTINGS`
+/// (47 Picture + 81 Untested).
+pub const ENGINE_SETTINGS_KEYS: &[&str] = &[
+    // Picture (47)
+    "resolution",
+    "display_mode",
+    "hdr",
+    "hdr_peak_brightness",
+    "hdr_black_level",
+    "hdr_brightness",
+    "hdr_paper_white",
+    "frame_rate",
+    "upscaler",
+    "upscaler_mode",
+    "upscaler_sharpening",
+    "upscaler_sharpener",
+    "ray_reconstruction",
+    "neural_rendering",
+    "neural_rendering_scale",
+    "frame_generation",
+    "frame_generator",
+    "reflex",
+    "frame_warp",
+    "frame_warp_reach",
+    "texture_detail",
+    "depth_of_field",
+    "texture_sharpness",
+    "anisotropic_filtering",
+    "full_reflections",
+    "first_person",
+    "first_person_fov",
+    "vignette",
+    "aim_vignette",
+    "dark_edges",
+    "heat_haze",
+    "draw_scale",
+    "crowd_density",
+    "traffic_density",
+    "scaling_mode",
+    "taa",
+    "motion_blur",
+    "motion_blur_limit",
+    "motion_blur_scale",
+    "gamma",
+    "sync_interval",
+    "rain_fix",
+    "panel_scale",
+    "left_stick_sensitivity",
+    "left_stick_curve",
+    "right_stick_sensitivity",
+    "right_stick_curve",
+    // Untested (81)
+    "desired_fps",
+    "directional_shadow_quality",
+    "global_illumination_quality",
+    "graphics_quality_preset",
+    "lighting_quality",
+    "local_shadow_quality",
+    "mirror_quality",
+    "particle_quality",
+    "reflection_quality",
+    "subsurface_scatter_quality",
+    "tessellation",
+    "texture_quality",
+    "volumetrics_quality",
+    "water_quality",
+    "async_compute_enabled",
+    "alpha_transmission",
+    "bvh_quality",
+    "damage_models_enabled",
+    "decal_quality",
+    "decoration_resolution_shift",
+    "deepsurface_quality",
+    "directional_screen_space_shadow_quality",
+    "fur_display_quality",
+    "grass_lod",
+    "hair_gpu_memory_budget",
+    "hair_simulation_quality",
+    "lod_scale",
+    "tex_lod_scale_global",
+    "tex_lod_scale_mat_high",
+    "tex_lod_scale_mat_med",
+    "tex_lod_scale_mat_low",
+    "tex_lod_scale_buildings",
+    "tex_lod_scale_objects",
+    "tex_lod_scale_hd",
+    "tex_lod_scale_orphan_hd",
+    "tex_lod_scale_lod",
+    "tex_lod_scale_slod1",
+    "tex_lod_scale_slod2",
+    "tex_lod_scale_slod3",
+    "tex_lod_scale_slod4",
+    "small_cull_threshold",
+    "max_tex_upgrades_per_frame",
+    "texture_streaming_quality",
+    "lens_flares_screen_res_div_exponent",
+    "ped_max_texture_quality",
+    "ped_prop_max_texture_quality",
+    "pom_quality",
+    "rt_directional_shadows",
+    "rt_local_shadows",
+    "rt_lod_light_shadows",
+    "rt_dynamic_shadows",
+    "shadow_alpha_shadow_quality",
+    "shadow_alpha_tinted_shadows",
+    "shadow_grass_shadows",
+    "shadow_long_shadows",
+    "shadow_particle_shadows",
+    "shadow_soft_shadows",
+    "sharpen_intensity",
+    "ssro_sample_count",
+    "transfer_queues_enabled",
+    "tree_quality",
+    "tree_tessellation_enabled",
+    "imposter_quality",
+    "vehicle_lod_bias",
+    "vehicle_max_texture_quality",
+    "vehicle_hd_count",
+    "volumetrics_lighting_quality",
+    "volumetrics_raymarch_resolution_unclamped",
+    "water_lighting_quality",
+    "water_reflection_res_x",
+    "water_reflection_res_y",
+    "water_reflection_ssr",
+    "water_simulation_quality",
+    "water_surface_wave_sim_quality",
+    "water_tessellation_quality",
+    "weapon_max_texture_quality",
+    "world_height_shadow_quality",
+    "map_msaa",
+    "vrs_enabled",
+    "timecycle_quality",
+    "manual_mip_bias",
+];
+
+/// Launcher preference keys mirrored into `bindings.ini`.
+pub const BINDINGS_PREF_KEYS: &[&str] = &[
+    "nativeAim",
+    "aimSensitivity",
+    "sensitivity",
+    "invertY",
+    "menuMouse",
+    "wheelWeaponSwitch",
+    "prompts",
+    "nativeActions",
+    "autoPadLayout",
+    "keyboardDriving",
+    "vehicleAutoCenter",
+    "sprintMode",
+];
+
+const GAMMA_CHOICES: &[&str] = &[
+    "default", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+    "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+];
+const HDR_PEAK_CHOICES: &[&str] = &[
+    "default", "400", "500", "600", "700", "800", "900", "1000", "1100", "1200", "1300", "1400",
+    "1500", "1600", "1700", "1800", "1900", "2000", "2500", "3000", "4000",
+];
+const HDR_PAPER_WHITE_CHOICES: &[&str] = &[
+    "default", "80", "100", "120", "150", "180", "203", "250", "300", "400", "500",
+];
+const HDR_LEVEL_CHOICES: &[&str] = &[
+    "default", "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65",
+    "70", "75", "80", "85", "90", "95", "100",
+];
+const STICK_SENSITIVITY_CHOICES: &[&str] = &[
+    "25%", "50%", "60%", "70%", "80%", "90%", "100%", "110%", "120%", "130%", "140%", "150%",
+    "175%", "200%",
+];
+const FIRST_PERSON_FOV_CHOICES: &[&str] = &[
+    "default", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83",
+    "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99",
+    "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112",
+    "113", "114", "115", "116", "117", "118", "119", "120",
+];
+const DRAW_SCALE_CHOICES: &[&str] = &[
+    "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "125%", "150%",
+];
+const DENSITY_CHOICES: &[&str] = &[
+    "0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%",
+];
+
 use SettingKind::{Action, Choice, Path, Subview, Text, Toggle};
 use SettingsSection::{Advanced, Controls, Display, Game, Graphics, Launcher};
 
-pub const VODKA_SETTINGS: &[SettingSpec] = &[
+pub const ALL_SETTINGS: &[SettingSpec] = &[
     // ============================= GRAPHICS =============================
     // Preset
-    SettingSpec { section: Graphics, group: "Preset", key: "preset", label: "Quality preset", hint: "Sets upscaling, frame generation, texture quality, draw distance, and crowd and traffic density.", default_val: "balanced", kind: Choice(&["max-fps", "performance", "balanced", "quality"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Preset", key: "console", label: "Console profile", hint: "Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).", default_val: "series-s", kind: Choice(&["series-s", "series-x", "ps5-pro"]), restart_only: false, tag: None, impact: imp(2, 3, 0, 0) },
+    SettingSpec { section: Graphics, group: "Preset", key: "preset", label: "Quality preset", hint: "Sets upscaling, frame generation, texture quality, draw distance, and crowd and traffic density.", default_val: "performance", kind: Choice(&["max-fps", "performance", "balanced", "quality"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Preset", key: "console", label: "Console profile", hint: "Series S saves VRAM. Series X adds detail. PS5 Pro uses Series X memory with higher detail presets.", default_val: "series-s", kind: Choice(&["series-s", "series-x", "ps5-pro"]), restart_only: true, tag: None, impact: imp(2, 3, 0, 0) },
 
     // Image quality
-    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler", label: "Upscaling", hint: "Renders below your display resolution and rebuilds a sharp image from it. Auto picks the best method for your GPU.", default_val: "default", kind: Choice(&["default", "off", "dlss", "fsr", "xess"]), restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
-    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_mode", label: "Upscaling mode", hint: "Lower modes render fewer pixels for higher frame rates. DLAA renders at full resolution for the sharpest image.", default_val: "balanced", kind: Choice(&["ultra performance", "performance", "balanced", "quality", "ultra quality", "native"]), restart_only: false, tag: None, impact: imp(3, 1, 0, 0) },
-    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpener", label: "Sharpening filter", hint: "RCAS looks most natural. CAS brings out fine detail. NIS sharpens edges hardest.", default_val: "default", kind: Choice(&["default", "cas", "nis"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpening", label: "Sharpness", hint: "Raise for crisper detail. Too high adds bright halos around edges.", default_val: "35", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler", label: "Upscaling", hint: "Renders below your display resolution and rebuilds a sharp image from it.", default_val: "dlss", kind: Choice(&["dlss", "fsr", "xess", "off"]), restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_mode", label: "Upscaling mode", hint: "Lower modes render fewer pixels for higher frame rates. Native renders at full resolution.", default_val: "balanced", kind: Choice(&["ultra performance", "performance", "balanced", "quality", "ultra quality", "native"]), restart_only: false, tag: None, impact: imp(3, 1, 0, 0) },
+    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpener", label: "Sharpening filter", hint: "RCAS looks most natural. CAS brings out fine detail under DLSS. NIS sharpens edges hardest.", default_val: "rcas", kind: Choice(&["rcas", "cas", "nis"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpening", label: "Sharpness", hint: "Raise for crisper detail. Too high adds bright halos around edges.", default_val: "0.2", kind: Choice(&["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Image quality", key: "ray_reconstruction", label: "Ray Reconstruction", hint: "Replaces the game's denoisers with an AI model, giving cleaner and more stable ray-traced reflections and shadows.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(2, 2, 0, 0) },
 
     // Frame generation
-    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generation", label: "Frame generation", hint: "Inserts generated frames between rendered ones for smoother motion. Best when base FPS is 40 or higher.", default_val: "2x", kind: Choice(&["off", "2x", "3x", "4x", "6x"]), restart_only: false, tag: None, impact: imp(1, 2, 0, 2) },
-    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generator", label: "Frame generation type", hint: "DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.", default_val: "default", kind: Choice(&["default", "dlss", "fsr", "xess"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Frame generation", key: "useMfgUnlocker", label: "Unlock frame generation", hint: "Enables DLSS Frame Generation on RTX 20/30 and 3x/4x Multi Frame Generation on RTX 40. RTX 50 does not need it.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generation", label: "Frame generation", hint: "Inserts generated frames between rendered ones for smoother motion (2x to 4x).", default_val: "2x", kind: Choice(&["off", "2x", "3x", "4x"]), restart_only: false, tag: None, impact: imp(1, 2, 0, 2) },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generator", label: "Frame generation type", hint: "DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.", default_val: "default", kind: Choice(&["default", "dlss", "fsr", "xess"]), restart_only: true, tag: None, impact: NONE },
 
     // Input delay
-    SettingSpec { section: Graphics, group: "Input delay", key: "reflex", label: "NVIDIA Reflex", hint: "Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high.", default_val: "default", kind: Choice(&["default", "off", "on", "boost"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 3) },
-    SettingSpec { section: Graphics, group: "Input delay", key: "frame_warp", label: "Reflex Frame Warp", hint: "Shifts each frame to your latest mouse movement just before it reaches the screen for faster camera response.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(0, 0, 0, 3) },
+    SettingSpec { section: Graphics, group: "Input delay", key: "reflex", label: "NVIDIA Reflex", hint: "Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high.", default_val: "on", kind: Choice(&["off", "on", "boost"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 3) },
+    SettingSpec { section: Graphics, group: "Input delay", key: "frame_warp", label: "Reflex 2 Frame Warp", hint: "Shifts each frame to your latest mouse movement just before it reaches the screen for faster camera response.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(0, 0, 0, 3) },
+    SettingSpec { section: Graphics, group: "Input delay", key: "frame_warp_reach", label: "Frame Warp reach", hint: "Max camera shift per frame in degrees. Above 1.9 leaves NGX's cleanest kernel and can smear edges.", default_val: "1.9", kind: Choice(&["1.0", "1.5", "1.9", "2.5", "3.0", "4.0"]), restart_only: false, tag: None, impact: NONE },
 
     // Detail
-    SettingSpec { section: Graphics, group: "Detail", key: "texture_detail", label: "Texture quality", hint: "Lower this if you run out of VRAM. Each step halves texture resolution.", default_val: "0", kind: Choice(&["0", "1", "2"]), restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
-    SettingSpec { section: Graphics, group: "Detail", key: "texture_sharpness", label: "Texture sharpness", hint: "Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers.", default_val: "default", kind: Choice(&["default", "soft", "off"]), restart_only: true, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Detail", key: "anisotropic_filtering", label: "16x anisotropic filtering", hint: "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's lower levels.", default_val: "default", kind: Choice(&["default", "off"]), restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Detail", key: "texture_detail", label: "Texture detail", hint: "Lower this if you run out of VRAM. Each level down drops streamed textures one step coarser.", default_val: "full", kind: Choice(&["full", "1 level down", "2 levels down"]), restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
+    SettingSpec { section: Graphics, group: "Detail", key: "texture_sharpness", label: "Texture sharpness", hint: "Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers.", default_val: "sharp", kind: Choice(&["sharp", "soft", "off"]), restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Detail", key: "anisotropic_filtering", label: "16x anisotropic filtering", hint: "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's lower levels.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Detail", key: "full_reflections", label: "Full-detail reflections", hint: "Reflections in water and glass look sharper. Costs some FPS.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(2, 0, 0, 0) },
-    SettingSpec { section: Graphics, group: "Detail", key: "draw_scale", label: "Draw distance", hint: "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.", default_val: "80%", kind: Text, restart_only: false, tag: None, impact: imp(2, 0, 3, 0) },
-    SettingSpec { section: Graphics, group: "Detail", key: "crowd_density", label: "Pedestrian density", hint: "Fewer pedestrians reduce CPU load in busy areas.", default_val: "75%", kind: Text, restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
-    SettingSpec { section: Graphics, group: "Detail", key: "traffic_density", label: "Traffic density", hint: "Fewer vehicles reduce CPU load in busy areas.", default_val: "75%", kind: Text, restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
+    SettingSpec { section: Graphics, group: "Detail", key: "draw_scale", label: "Draw distance", hint: "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.", default_val: "80%", kind: Choice(DRAW_SCALE_CHOICES), restart_only: false, tag: None, impact: imp(2, 0, 3, 0) },
+    SettingSpec { section: Graphics, group: "Detail", key: "crowd_density", label: "Pedestrian density", hint: "Fewer pedestrians reduce CPU load in busy areas.", default_val: "75%", kind: Choice(DENSITY_CHOICES), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
+    SettingSpec { section: Graphics, group: "Detail", key: "traffic_density", label: "Traffic density", hint: "Fewer vehicles reduce CPU load in busy areas.", default_val: "75%", kind: Choice(DENSITY_CHOICES), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
 
     // Effects
-    SettingSpec { section: Graphics, group: "Effects", key: "motion_blur", label: "Motion blur", hint: "Blur during fast camera motion.", default_val: "default", kind: Choice(&["default", "off", "on"]), restart_only: false, tag: None, impact: imp(1, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Effects", key: "motion_blur", label: "Motion blur", hint: "Blur during fast camera motion.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: imp(1, 0, 0, 0) },
     SettingSpec { section: Graphics, group: "Effects", key: "depth_of_field", label: "Depth of field", hint: "Blurs whatever is outside the camera's focus, mostly in cutscenes.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 0, 0) },
-    SettingSpec { section: Graphics, group: "Effects", key: "color_filter", label: "Color filter", hint: "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% is strongest.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Effects", key: "vignette", label: "Vignette", hint: "Darkens the corners of the screen.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Effects", key: "aim_vignette", label: "Aim and speed vignette", hint: "Darkens the corners while you aim or drive fast.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Effects", key: "dark_edges", label: "Dark screen edges", hint: "Darkens the borders of the image. Turn back on if edges look blocky.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Effects", key: "heat_haze", label: "Heat haze", hint: "Shimmer above hot roads and engines.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 0, 0) },
 
-    // Experimental (exact 10 Neural Rendering DLSS 5 options from controls.ts)
+    // Experimental
     SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering", label: "Neural Rendering", hint: "AI-enhanced lighting for RTX GPUs. Heavy on FPS and VRAM.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("DLSS 5"), impact: imp(3, 3, 0, 0) },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_scale", label: "Neural Rendering resolution", hint: "Lower values raise the frame rate, with softer lighting detail.", default_val: "default", kind: Choice(&["default", "75%", "50%", "25%"]), restart_only: false, tag: None, impact: imp(2, 2, 0, 0) },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_passes", label: "Neural Rendering passes", hint: "Stacks multiple DLSS 5 passes per frame (capped at 1x on 8 GB GPUs).", default_val: "default", kind: Choice(&["default", "2x", "3x"]), restart_only: false, tag: None, impact: imp(3, 3, 0, 0) },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_style", label: "Neural Rendering style", hint: "Natural keeps original exposure. Standard and Cinematic add contrast.", default_val: "default", kind: Choice(&["default", "standard", "cinematic"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_strength", label: "Neural Rendering strength", hint: "Blends the neural result with the original picture in linear light.", default_val: "default", kind: Choice(&["default", "80%", "60%", "40%", "20%"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_detail", label: "Neural Rendering detail", hint: "Controls fine surface micro-contrast without lowering resolution.", default_val: "default", kind: Choice(&["default", "75%", "50%", "25%", "0%"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_local_tone", label: "Neural Rendering local tone", hint: "Adjusts local contrast and tone mapping applied by DLSS 5.", default_val: "default", kind: Choice(&["default", "25%", "50%", "75%", "100%"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_skin_detail", label: "Neural Rendering skin detail", hint: "Controls character skin detail independently of world micro-contrast.", default_val: "default", kind: Choice(&["default", "0%", "25%", "50%", "75%", "100%"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_auto_mask", label: "Neural Rendering auto mask", hint: "Automatically masks characters and foreground elements.", default_val: "default", kind: Choice(&["default", "off"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_preset", label: "Neural Rendering preset", hint: "Preset B is lighter and faster than Preset A.", default_val: "default", kind: Choice(&["default", "A", "B"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Experimental", key: "neural_rendering_scale", label: "Neural Rendering resolution", hint: "Lower values raise the frame rate, with softer lighting detail.", default_val: "100%", kind: Choice(&["100%", "75%", "50%", "25%"]), restart_only: false, tag: None, impact: imp(2, 2, 0, 0) },
 
     // ============================= DISPLAY =============================
     // Screen
-    SettingSpec { section: Display, group: "Screen", key: "display_mode", label: "Display mode", hint: "Alt+Enter switches between them in game.", default_val: "default", kind: Choice(&["default", "windowed"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Screen", key: "aspectRatio", label: "Aspect ratio", hint: "Matches standard 16:9 or ultrawide 21:9 / 32:9 screens.", default_val: "16:9", kind: Choice(&["16:9", "16:10", "21:9", "32:9"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Screen", key: "resolution", label: "Resolution", hint: "Output frame resolution.", default_val: "1920x1080", kind: Choice(&["1280x720", "1920x1080", "2560x1440", "3840x2160"]), restart_only: true, tag: None, impact: imp(3, 2, 0, 0) },
-    SettingSpec { section: Display, group: "Screen", key: "ultrawide", label: "Ultrawide options (uw-options.ini)", hint: "Native display size with FOV/HUD options from uw-options.ini. Applies with Resolution Auto.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Screen", key: "noLetterbox", label: "Remove letterboxing", hint: "Removes the black bars at the top and bottom of cutscenes and the idle camera.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Screen", key: "vsync", label: "VSync", hint: "Matches frames to the display's refresh rate to prevent tearing. Adds input latency.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: imp(0, 0, 0, 2) },
-    SettingSpec { section: Display, group: "Screen", key: "frame_rate", label: "Frame rate limit", hint: "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.", default_val: "default", kind: Choice(&["default", "20", "30", "40", "60", "120"]), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
-    SettingSpec { section: Display, group: "Screen", key: "frame_pacing", label: "Smooth frame pacing", hint: "Keeps frames evenly spaced when the game runs below the limit. May add a little input delay.", default_val: "auto", kind: Choice(&["auto", "tight", "off"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 1) },
+    SettingSpec { section: Display, group: "Screen", key: "display_mode", label: "Display mode", hint: "Borderless fills the monitor with Direct Flip. Alt+Enter switches modes in game.", default_val: "borderless", kind: Choice(&["borderless", "windowed"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Screen", key: "resolution", label: "Resolution", hint: "Output frame resolution for window and back buffers.", default_val: "1920x1080", kind: Choice(&["3840x2400", "3840x2160", "3440x1440", "2560x1600", "2560x1440", "1920x1200", "1920x1080", "1680x1050", "1664x936", "1280x800", "1280x720"]), restart_only: true, tag: None, impact: imp(3, 2, 0, 0) },
+    SettingSpec { section: Display, group: "Screen", key: "ultrawide", label: "Ultrawide options (uw-options.ini)", hint: "Enables any-resolution patches and FOV/HUD options from uw-options.ini.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Screen", key: "vsync", label: "VSync", hint: "Matches frames to the display's refresh rate to prevent tearing. Adds input latency.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 0, 0, 2) },
+    SettingSpec { section: Display, group: "Screen", key: "frame_rate", label: "Frame rate limit", hint: "Target FPS cap (20 to 240 or unlimited).", default_val: "unlimited", kind: Choice(&["20", "30", "40", "60", "75", "90", "120", "144", "165", "240", "unlimited"]), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
 
     // Brightness and HDR
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "gamma", label: "Gamma", hint: "Adjusts mid-tone brightness in SDR. Higher values look darker.", default_val: "2.2", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr", label: "HDR", hint: "Turn on HDR in Windows display settings first.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_peak_brightness", label: "Peak brightness", hint: "Set to your display's maximum brightness. Too high clips highlights to white.", default_val: "1000", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_paper_white", label: "HUD brightness", hint: "Brightness of the HUD, menus and subtitles in HDR.", default_val: "200", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_black_level", label: "Black level", hint: "Lower for deeper blacks. Raise if dark areas lose detail.", default_val: "0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_brightness", label: "Picture brightness", hint: "Overall picture brightness in HDR.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "gamma", label: "Gamma", hint: "Adjusts mid-tone brightness in SDR (15 is the title default of 2.4).", default_val: "default", kind: Choice(GAMMA_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr", label: "HDR10", hint: "Turn on HDR in Windows display settings first.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_peak_brightness", label: "Peak brightness", hint: "Display peak brightness in nits (default 1000).", default_val: "default", kind: Choice(HDR_PEAK_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_paper_white", label: "HUD brightness", hint: "Brightness of the HUD, menus and overlays in HDR, in nits (default 150).", default_val: "default", kind: Choice(HDR_PAPER_WHITE_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_black_level", label: "Black level", hint: "Shadow floor in HDR (default 50).", default_val: "default", kind: Choice(HDR_LEVEL_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Brightness and HDR", key: "hdr_brightness", label: "Picture brightness", hint: "Overall midtone brightness in HDR (default 50).", default_val: "default", kind: Choice(HDR_LEVEL_CHOICES), restart_only: false, tag: None, impact: NONE },
 
     // Overlays
-    SettingSpec { section: Display, group: "Overlays", key: "perfOverlay", label: "Performance overlay", hint: "Show the performance overlay when the game starts.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Overlays", key: "panel_scale", label: "Performance overlay size", hint: "Resize the performance overlay and its text.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Overlays", key: "panel_key", label: "Performance overlay key", hint: "Cycle the overlay between Off, Simple and Full (default F9/F3).", default_val: "F9", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Overlays", key: "perf_alerts", label: "Performance alerts", hint: "Auto warns when memory or shader compilation slows the game. F11 dismisses.", default_val: "auto", kind: Choice(&["auto", "always", "off"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Display, group: "Overlays", key: "hidePipelineBanner", label: "Shader progress bar", hint: "Hides the on-screen shader loading bar while compiling shaders.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Overlays", key: "perfOverlay", label: "Performance overlay", hint: "Initial size of the F9 performance overlay at launch.", default_val: "off", kind: Choice(&["off", "small", "medium"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Overlays", key: "panel_scale", label: "Performance overlay size", hint: "Resize the F9 performance overlay and its text.", default_val: "100%", kind: Choice(&["75%", "100%", "125%", "150%", "200%"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Overlays", key: "hidePipelineBanner", label: "Shader progress bar", hint: "Hides the on-screen shader loading bar while compiling shaders.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
 
     // ============================= CONTROLS =============================
     // Mouse
     SettingSpec { section: Controls, group: "Mouse", key: "nativeAim", label: "Raw mouse aim", hint: "Aims with direct mouse input, without controller-style acceleration.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Mouse", key: "aimSensitivity", label: "Aim sensitivity", hint: "Mouse aim speed when Raw mouse aim is on.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Mouse", key: "sensitivity", label: "Weapon wheel sensitivity", hint: "Camera speed in menus and the weapon wheel, and when raw mouse aim is off.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Mouse", key: "aimSensitivity", label: "Aim sensitivity", hint: "Mouse aim speed when Raw mouse aim is on (default 0.0015).", default_val: "0.0015", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Mouse", key: "sensitivity", label: "Weapon wheel sensitivity", hint: "Camera speed in menus, the weapon wheel, and when raw mouse aim is off (default 0.135).", default_val: "0.135", kind: Text, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Controls, group: "Mouse", key: "invertY", label: "Invert Y axis", hint: "Flip vertical look direction.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Controls, group: "Mouse", key: "menuMouse", label: "Mouse cursor in menus", hint: "Click menus and drag the map with the mouse.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Controls, group: "Mouse", key: "wheelWeaponSwitch", label: "Scroll wheel switches weapons", hint: "Scroll wheel cycles weapons on foot and in the Weapon Wheel.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
@@ -211,89 +392,85 @@ pub const VODKA_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Controls, group: "Controller", key: "dsTriggerStrength", label: "Trigger Strength", hint: "DualSense resistance level.", default_val: "strong", kind: Choice(&["strong", "medium", "weak", "off"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Controls, group: "Controller", key: "dsHaptics", label: "Haptic feedback", hint: "Detailed DualSense vibration. Requires a USB connection.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Controls, group: "Controller", key: "dsLightbar", label: "Light bar", hint: "Game changes the color with what happens on screen.", default_val: "#9bf06a", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Controller", key: "left_stick_sensitivity", label: "Left stick sensitivity", hint: "Below 100% also lowers the top movement speed.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Controller", key: "left_stick_curve", label: "Left stick response", hint: "Quadratic gives finer control near the center of the stick.", default_val: "default", kind: Choice(&["default", "quadratic"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Controller", key: "right_stick_sensitivity", label: "Right stick sensitivity", hint: "Below 100% also lowers the top turn speed.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Controls, group: "Controller", key: "right_stick_curve", label: "Right stick response", hint: "Quadratic gives finer control near the center of the stick.", default_val: "default", kind: Choice(&["default", "quadratic"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Controller", key: "left_stick_sensitivity", label: "Left stick sensitivity", hint: "Below 100% also lowers the top movement speed.", default_val: "100%", kind: Choice(STICK_SENSITIVITY_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Controller", key: "left_stick_curve", label: "Left stick response", hint: "Quadratic gives finer control near the center of the stick.", default_val: "linear", kind: Choice(&["linear", "quadratic"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Controller", key: "right_stick_sensitivity", label: "Right stick sensitivity", hint: "Below 100% also lowers the top turn speed.", default_val: "100%", kind: Choice(STICK_SENSITIVITY_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Controls, group: "Controller", key: "right_stick_curve", label: "Right stick response", hint: "Quadratic gives finer control near the center of the stick.", default_val: "linear", kind: Choice(&["linear", "quadratic"]), restart_only: false, tag: None, impact: NONE },
 
     // ============================= GAME =============================
     // General
     SettingSpec { section: Game, group: "General", key: "gameLanguage", label: "Game language", hint: "Audio and subtitle language.", default_val: "auto", kind: Choice(&["auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU", "pl-PL", "ko-KR", "zh-CN", "zh-TW"]), restart_only: true, tag: None, impact: NONE },
-    SettingSpec { section: Game, group: "General", key: "skipIntro", label: "Skip intro videos", hint: "Jump straight to the menu on launch.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
 
     // Camera
     SettingSpec { section: Game, group: "Camera", key: "first_person", label: "First-person view", hint: "Plays on foot and in vehicles from first person. F7 switches views in game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Game, group: "Camera", key: "first_person_fov", label: "First-person field of view", hint: "Wider or narrower camera view in first person.", default_val: "78", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Game, group: "Camera", key: "first_person_fov", label: "First-person field of view", hint: "Base horizontal field of view at 16:9. Default leaves the camera alone.", default_val: "default", kind: Choice(FIRST_PERSON_FOV_CHOICES), restart_only: false, tag: None, impact: NONE },
 
     // Fixes
-    SettingSpec { section: Game, group: "Fixes", key: "weatherFix", label: "Dynamic weather fix", hint: "Turn on if the weather stops changing.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: NONE },
-    SettingSpec { section: Game, group: "Fixes", key: "rainFix", label: "Rain fix", hint: "Restores missing rain in free roam. Mission weather is not changed. F10 can change it live.", default_val: "on", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: NONE },
-    SettingSpec { section: Game, group: "Fixes", key: "rain_fix", label: "Rain fix override (F10)", hint: "Overrides Rain fix live in game (Auto follows launcher).", default_val: "default", kind: Choice(&["default", "off", "on"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Game, group: "Fixes", key: "weatherFix", label: "Dynamic weather fix", hint: "Turn on if the weather stops changing.", default_val: "off", kind: Toggle, restart_only: true, tag: Some("Beta"), impact: NONE },
+    SettingSpec { section: Game, group: "Fixes", key: "rain_fix", label: "Rain fix override (F10)", hint: "Overrides Rain fix live in game (Default follows the launcher).", default_val: "default", kind: Choice(&["default", "off", "on"]), restart_only: false, tag: None, impact: NONE },
 
     // Owned content
-    SettingSpec { section: Game, group: "Owned content", key: "ultimateEdition", label: "Ultimate Edition", hint: "Turn on if you own it in your dump.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Game, group: "Owned content", key: "viceCityPack", label: "Vice City Pack", hint: "Turn on if you own it in your dump.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Game, group: "Owned content", key: "ultimateEdition", label: "Ultimate Edition", hint: "Turn on if you own it in your dump.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
 
     // ============================= LAUNCHER =============================
     // Appearance
-    SettingSpec { section: Launcher, group: "Appearance", key: "language", label: "Language", hint: "Launcher interface language.", default_val: "en", kind: Choice(&["en", "de", "es", "fr", "pt-BR", "ru", "ja", "zh-CN"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Appearance", key: "uiScale", label: "Interface size", hint: "Make text and buttons bigger or smaller.", default_val: "100%", kind: Choice(&["90%", "100%", "110%", "125%"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Appearance", key: "theme", label: "Theme", hint: "Switch launcher accent palette.", default_val: "dark", kind: Choice(&["dark", "light", "amber"]), restart_only: false, tag: None, impact: NONE },
 
-    // Presence (RPC)
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscord", label: "Discord Rich Presence", hint: "Shows VIctory-MA Deck activity in Discord.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowGpu", label: "Show GPU in description", hint: "Includes your GPU model in your Discord activity description.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowButtons", label: "Show GitHub button", hint: "Adds the GitHub link button to Discord presence.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
-
     // Behavior
-    SettingSpec { section: Launcher, group: "Behavior", key: "autoMinimize", label: "While playing", hint: "Minimizes launcher on start. Comes back when you quit the game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Behavior", key: "autoMinimize", label: "Minimize while playing", hint: "Minimizes launcher on start. Restores when you quit the game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Behavior", key: "autoRuntimes", label: "Install runtimes automatically", hint: "Lets victory.exe fetch DLSS, FSR, and Agility components automatically.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Behavior", key: "autoCheckUpdates", label: "Check for updates", hint: "Checks GitHub releases for newer victory.exe builds at startup.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Behavior", key: "useVise", label: "VISE runtime optimizations", hint: "Enables VISE runtime integration when supported.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Behavior", key: "rememberWindowState", label: "Remember window size", hint: "Restores window size and maximized state next launch.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Behavior", key: "version", label: "Version", hint: "Check for updates, or install an earlier version.", default_val: "", kind: Subview(SettingsSubview::Version), restart_only: false, tag: None, impact: NONE },
 
+    // Presence (RPC)
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscord", label: "Discord Rich Presence", hint: "Shows VIctory-MA activity in Discord.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcDiscordAppId", label: "Discord App ID", hint: "Optional portal snowflake (or VICTORY_DISCORD_APP_ID).", default_val: "", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcLocalApi", label: "Local Apps Status API", hint: "status.json + 127.0.0.1:17421 for OBS / Stream Deck / bars.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowGpu", label: "Show GPU in description", hint: "Includes your GPU model in your Discord activity description.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Presence (RPC)", key: "rpcShowButtons", label: "Show GitHub button", hint: "Adds the GitHub link button to Discord presence.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+
     // Folders
-    SettingSpec { section: Launcher, group: "Folders", key: "gameDir", label: "Game", hint: "The folder with game_scarlett_master.exe.", default_val: "", kind: Path, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Launcher, group: "Folders", key: "victoryExe", label: "VIctory core", hint: "Custom path to victory.exe.", default_val: "", kind: Path, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Folders", key: "dataDir", label: "Saves and settings", hint: "Default: %LOCALAPPDATA%\\victory\\data.", default_val: "", kind: Path, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Folders", key: "cacheDir", label: "Shader cache", hint: "Compiled shaders. Keep it on a fast SSD.", default_val: "", kind: Path, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Folders", key: "bindings", label: "Key bindings file", hint: "Optional. Leave empty to use the bindings set in Controls.", default_val: "", kind: Path, restart_only: false, tag: None, impact: NONE },
 
     // ============================= ADVANCED =============================
     // Rendering
-    SettingSpec { section: Advanced, group: "Rendering", key: "dlssPreset", label: "DLSS model preset", hint: "Selects the DLSS AI model. Leave on Auto if unsure.", default_val: "default", kind: Choice(&["default", "M", "L", "K", "J", "E", "D", "C", "B", "A"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Rendering", key: "dlssInt8", label: "DLSS INT8 acceleration", hint: "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Gen without the unlocker.", default_val: "off", kind: Choice(&["off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf"]), restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
-    SettingSpec { section: Advanced, group: "Rendering", key: "frame_warp_reach", label: "Frame Warp reach", hint: "Max camera shift per frame. Above 1.9° the screen edges can blur.", default_val: "auto", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Rendering", key: "scaling_mode", label: "Render scale", hint: "Render resolution mode when upscaling is TAAU / off.", default_val: "aspect", kind: Choice(&["aspect", "stretch", "integer"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Rendering", key: "taa", label: "Temporal anti-aliasing", hint: "Smooths jagged edges by blending several frames.", default_val: "default", kind: Choice(&["default", "0", "1", "2"]), restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_scale", label: "Motion blur strength", hint: "Strength multiplier.", default_val: "1.0", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_limit", label: "Motion blur limit", hint: "Max blur pixels.", default_val: "16", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Rendering", key: "dlssPreset", label: "DLSS model preset", hint: "Selects the DLSS AI model. Leave on default if unsure.", default_val: "default", kind: Choice(&["default", "M", "L", "K", "J", "E", "D", "C", "B", "A"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Rendering", key: "dlssInt8", label: "DLSS INT8 acceleration", hint: "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Gen without an unlocker.", default_val: "off", kind: Choice(&["off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf"]), restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Advanced, group: "Rendering", key: "scaling_mode", label: "Title Render Scale", hint: "Game internal render ratio when no replacement upscaler is active.", default_val: "default", kind: Choice(&["default", "1/1", "1/2", "2/3", "3/4", "4/5", "5/6", "7/8", "9/10", "11/12", "14/15", "29/30"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Rendering", key: "taa", label: "Temporal anti-aliasing", hint: "Smooths jagged edges by blending several frames (1 is the title default).", default_val: "default", kind: Choice(&["default", "0", "1", "2"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_scale", label: "Motion blur strength", hint: "Strength multiplier on motion blur length (title default is 1).", default_val: "default", kind: Choice(&["default", "0.25", "0.5", "0.75", "1", "1.5", "2"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_limit", label: "Motion blur limit", hint: "Max motion blur length (title default is 16).", default_val: "default", kind: Choice(&["default", "4", "8", "12", "16", "24", "32"]), restart_only: false, tag: None, impact: NONE },
 
     // Performance
     SettingSpec { section: Advanced, group: "Performance", key: "asyncCompute", label: "Async compute", hint: "Runs GPU work in parallel for higher FPS. Turn off if your driver crashes.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
-    SettingSpec { section: Advanced, group: "Performance", key: "subrenderWorkers", label: "Rendering threads", hint: "How many CPU threads prepare frames for the GPU. Leave on Auto unless testing.", default_val: "0", kind: Choice(&["0", "5", "6", "7", "8"]), restart_only: false, tag: None, impact: imp(0, 0, 3, 0) },
-    SettingSpec { section: Advanced, group: "Performance", key: "prepareMode", label: "Shader preparation", hint: "Full prevents the most stutter. Balanced is quicker. Fast starts sooner.", default_val: "balanced", kind: Choice(&["full", "balanced", "fast"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Performance", key: "subrenderWorkers", label: "Rendering threads", hint: "How many CPU threads prepare frames for the GPU. Leave on auto unless testing.", default_val: "auto", kind: Choice(&["auto", "5", "6", "7", "8", "10", "12"]), restart_only: false, tag: None, impact: imp(0, 0, 3, 0) },
     SettingSpec { section: Advanced, group: "Performance", key: "lazyPipelines", label: "Compile shaders on demand", hint: "Starts faster, but each new area stutters the first time you see it.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Performance", key: "gpuCrashDiagnostics", label: "GPU crash diagnostics", hint: "Records extra detail for crash reports. Slightly lowers the frame rate.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
 
     // Memory
-    SettingSpec { section: Advanced, group: "Memory", key: "cardBudget", label: "VRAM limit", hint: "VRAM budget cap in MB (min 512, e.g. 8192 for 8 GB). Leave blank for Default.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
+    SettingSpec { section: Advanced, group: "Memory", key: "cardBudget", label: "VRAM limit", hint: "VRAM budget cap in MB (min 512, e.g. 8192 for 8 GB). Leave blank for default.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
     SettingSpec { section: Advanced, group: "Memory", key: "streamBudget", label: "Texture streaming budget", hint: "Caps texture streaming memory in MB (min 512, e.g. 4096 for 4 GB). Leave blank for best quality.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
-    SettingSpec { section: Advanced, group: "Memory", key: "keptMipsMb", label: "Texture cache", hint: "Extra VRAM reserved for textures in MiB. Leave blank for Auto.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 2, 0, 0) },
+    SettingSpec { section: Advanced, group: "Memory", key: "keptMipsMb", label: "Texture cache", hint: "Extra VRAM reserved for textures in MiB. Leave blank for auto.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 2, 0, 0) },
     SettingSpec { section: Advanced, group: "Memory", key: "mipBias", label: "Texture LOD bias", hint: "Negative values (-0.5 to -1.0) sharpen distant textures. Too low causes shimmer.", default_val: "", kind: Text, restart_only: false, tag: None, impact: NONE },
-    SettingSpec { section: Advanced, group: "Memory", key: "dstorageCacheGb", label: "DirectStorage cache size", hint: "Disk space (GB) for decompressed game data, speeding up loading.", default_val: "16", kind: Text, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Memory", key: "dstorageCacheGb", label: "DirectStorage cache size", hint: "Disk space (GB) for decompressed game data, speeding up loading.", default_val: "", kind: Text, restart_only: false, tag: None, impact: NONE },
 
     // Presentation
     SettingSpec { section: Advanced, group: "Presentation", key: "allowTearing", label: "Allow tearing", hint: "With VSync off, shows frames immediately for lowest latency. Needed for G-SYNC / FreeSync.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: imp(0, 0, 0, 2) },
-    SettingSpec { section: Advanced, group: "Presentation", key: "sync_interval", label: "Sync interval", hint: "With VSync on, 2 shows a new frame every second refresh.", default_val: "0", kind: Choice(&["0", "1", "2"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Presentation", key: "sync_interval", label: "Sync interval", hint: "Display refreshes per frame; sets the frame rate only while the frame-rate cap is 0.", default_val: "default", kind: Choice(&["default", "1", "2", "3", "4"]), restart_only: false, tag: None, impact: NONE },
 
     // Overrides
-    SettingSpec { section: Advanced, group: "Overrides", key: "experimental", label: "Engine overrides", hint: "Console engine settings never tested on PC. They can cause rendering errors.", default_val: "", kind: Subview(SettingsSubview::Experimental), restart_only: false, tag: Some("48 keys"), impact: NONE },
+    SettingSpec { section: Advanced, group: "Overrides", key: "experimental", label: "Engine overrides", hint: "Console engine settings untested on PC. They can cause rendering errors.", default_val: "", kind: Subview(SettingsSubview::Experimental), restart_only: false, tag: Some("51 keys"), impact: NONE },
     SettingSpec { section: Advanced, group: "Overrides", key: "mfgUnlocker", label: "Frame generation unlocker DLL", hint: "Leave blank to use the built-in file.", default_val: "", kind: Path, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Overrides", key: "shaderReplace", label: "Shader replacements folder", hint: "Leave blank to use bundled shader-replace/.", default_val: "", kind: Path, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Overrides", key: "driverProfile", label: "NVIDIA driver profile", hint: "Applies recommended 2048 MB shader heap to the NVIDIA driver (asks for admin approval).", default_val: "", kind: Action, restart_only: false, tag: None, impact: NONE },
 ];
 
-/// Exact 5 groups + 48 console engine override keys from Vodka's `graphics-presets.ts` `proDetail`.
+/// 5 groups + 51 console engine override keys matching `victory-game::settings::SETTINGS`.
 pub struct EngineOverrideSpec {
     pub group: &'static str,
     pub key: &'static str,
@@ -304,9 +481,11 @@ pub struct EngineOverrideSpec {
 const Q_ALL: &[&str] = &["default", "low", "medium", "high", "ultra"];
 const SW: &[&str] = &["default", "off", "on"];
 const NUM_03: &[&str] = &["default", "0", "1", "2", "3"];
+const DIST_SCALE: &[&str] = &["default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"];
+const HD_VEHICLES: &[&str] = &["default", "0", "1", "2", "3", "4", "6", "8"];
 
 pub const ENGINE_OVERRIDES: &[EngineOverrideSpec] = &[
-    // Shadows and ray tracing
+    // Shadows and ray tracing (13)
     EngineOverrideSpec { group: "Shadows and ray tracing", key: "bvh_quality", label: "BVH quality", choices: Q_ALL },
     EngineOverrideSpec { group: "Shadows and ray tracing", key: "rt_directional_shadows", label: "RT directional shadows", choices: Q_ALL },
     EngineOverrideSpec { group: "Shadows and ray tracing", key: "rt_lod_light_shadows", label: "RT LOD light shadows", choices: SW },
@@ -321,7 +500,7 @@ pub const ENGINE_OVERRIDES: &[EngineOverrideSpec] = &[
     EngineOverrideSpec { group: "Shadows and ray tracing", key: "shadow_long_shadows", label: "Long shadows", choices: SW },
     EngineOverrideSpec { group: "Shadows and ray tracing", key: "shadow_particle_shadows", label: "Particle shadows", choices: SW },
 
-    // Lighting and fog
+    // Lighting and fog (7)
     EngineOverrideSpec { group: "Lighting and fog", key: "global_illumination_quality", label: "Global illumination", choices: Q_ALL },
     EngineOverrideSpec { group: "Lighting and fog", key: "lighting_quality", label: "Lighting quality", choices: Q_ALL },
     EngineOverrideSpec { group: "Lighting and fog", key: "subsurface_scatter_quality", label: "Subsurface scattering", choices: Q_ALL },
@@ -330,7 +509,7 @@ pub const ENGINE_OVERRIDES: &[EngineOverrideSpec] = &[
     EngineOverrideSpec { group: "Lighting and fog", key: "volumetrics_raymarch_resolution_unclamped", label: "Unclamped raymarch res", choices: SW },
     EngineOverrideSpec { group: "Lighting and fog", key: "timecycle_quality", label: "Timecycle quality", choices: Q_ALL },
 
-    // Water and reflections
+    // Water and reflections (6)
     EngineOverrideSpec { group: "Water and reflections", key: "water_quality", label: "Water", choices: Q_ALL },
     EngineOverrideSpec { group: "Water and reflections", key: "water_lighting_quality", label: "Water lighting", choices: Q_ALL },
     EngineOverrideSpec { group: "Water and reflections", key: "water_simulation_quality", label: "Water simulation", choices: Q_ALL },
@@ -338,15 +517,15 @@ pub const ENGINE_OVERRIDES: &[EngineOverrideSpec] = &[
     EngineOverrideSpec { group: "Water and reflections", key: "reflection_quality", label: "Reflections", choices: Q_ALL },
     EngineOverrideSpec { group: "Water and reflections", key: "mirror_quality", label: "Mirrors", choices: Q_ALL },
 
-    // Textures and distance
+    // Textures and distance (6)
     EngineOverrideSpec { group: "Textures and distance", key: "texture_quality", label: "Engine texture quality", choices: Q_ALL },
     EngineOverrideSpec { group: "Textures and distance", key: "texture_streaming_quality", label: "Texture streaming quality", choices: Q_ALL },
     EngineOverrideSpec { group: "Textures and distance", key: "decoration_resolution_shift", label: "Decoration texture res", choices: NUM_03 },
-    EngineOverrideSpec { group: "Textures and distance", key: "lod_scale", label: "Object distance", choices: &["default", "0.5", "0.75", "1.0", "1.25"] },
-    EngineOverrideSpec { group: "Textures and distance", key: "tex_lod_scale_global", label: "Texture distance", choices: &["default", "0.5", "0.75", "1.0", "1.25"] },
-    EngineOverrideSpec { group: "Textures and distance", key: "grass_lod", label: "Grass distance", choices: Q_ALL },
+    EngineOverrideSpec { group: "Textures and distance", key: "lod_scale", label: "Object distance", choices: DIST_SCALE },
+    EngineOverrideSpec { group: "Textures and distance", key: "tex_lod_scale_global", label: "Texture distance", choices: DIST_SCALE },
+    EngineOverrideSpec { group: "Textures and distance", key: "grass_lod", label: "Grass distance", choices: DIST_SCALE },
 
-    // World, vehicles and people
+    // World, vehicles and people (19)
     EngineOverrideSpec { group: "World, vehicles and people", key: "particle_quality", label: "Particles", choices: Q_ALL },
     EngineOverrideSpec { group: "World, vehicles and people", key: "tessellation", label: "Tessellation", choices: Q_ALL },
     EngineOverrideSpec { group: "World, vehicles and people", key: "tree_quality", label: "Trees", choices: Q_ALL },
@@ -362,13 +541,14 @@ pub const ENGINE_OVERRIDES: &[EngineOverrideSpec] = &[
     EngineOverrideSpec { group: "World, vehicles and people", key: "ped_max_texture_quality", label: "Pedestrian max textures", choices: Q_ALL },
     EngineOverrideSpec { group: "World, vehicles and people", key: "ped_prop_max_texture_quality", label: "Pedestrian prop textures", choices: Q_ALL },
     EngineOverrideSpec { group: "World, vehicles and people", key: "vehicle_max_texture_quality", label: "Vehicle max textures", choices: Q_ALL },
-    EngineOverrideSpec { group: "World, vehicles and people", key: "vehicle_hd_count", label: "HD vehicle count", choices: NUM_03 },
+    EngineOverrideSpec { group: "World, vehicles and people", key: "vehicle_hd_count", label: "HD vehicle count", choices: HD_VEHICLES },
     EngineOverrideSpec { group: "World, vehicles and people", key: "weapon_max_texture_quality", label: "Weapon max textures", choices: Q_ALL },
     EngineOverrideSpec { group: "World, vehicles and people", key: "map_msaa", label: "Map MSAA", choices: SW },
     EngineOverrideSpec { group: "World, vehicles and people", key: "vrs_enabled", label: "Variable rate shading", choices: SW },
 ];
 
-/// Exact 6 keybind groups from Vodka's `controls.ts` `keybindGroups`.
+/// 6 keybind groups covering all 39 `CONTROLS` actions from
+/// `crates/victory-hle/src/modules/gameinput/mnk.rs`.
 pub struct KeybindActionSpec {
     pub key: &'static str,
     pub label: &'static str,
@@ -392,22 +572,19 @@ pub const KEYBIND_GROUPS: &[KeybindGroupSpec] = &[
             KeybindActionSpec { key: "SwitchShoulder", label: "Switch shoulder", pad: "PC key", default_bind: "X" },
             KeybindActionSpec { key: "Dive", label: "Dive underwater", pad: "PC key", default_bind: "Ctrl" },
             KeybindActionSpec { key: "VehicleAim", label: "Aim from vehicle", pad: "PC key", default_bind: "Mouse2" },
-            KeybindActionSpec { key: "Focus", label: "Focus / Special ability", pad: "LS+RS", default_bind: "CapsLock" },
+            KeybindActionSpec { key: "Focus", label: "Focus / Special ability", pad: "LS+RS", default_bind: "CapsLock, Mouse4" },
         ],
     },
     KeybindGroupSpec {
         title: "Vehicles and aircraft",
         collapsible: false,
         actions: &[
-            KeybindActionSpec { key: "Horn", label: "Horn", pad: "LS", default_bind: "E" },
+            KeybindActionSpec { key: "Horn", label: "Horn", pad: "LS", default_bind: "N" },
             KeybindActionSpec { key: "Handbrake", label: "Handbrake", pad: "Car A", default_bind: "Space" },
             KeybindActionSpec { key: "AircraftYawLeft", label: "Aircraft yaw left", pad: "Air X", default_bind: "Q" },
             KeybindActionSpec { key: "AircraftYawRight", label: "Aircraft yaw right", pad: "Air B", default_bind: "E" },
-            KeybindActionSpec { key: "AircraftRollLeft", label: "Aircraft Roll Left", pad: "LS Left", default_bind: "" },
-            KeybindActionSpec { key: "AircraftRollRight", label: "Aircraft Roll Right", pad: "LS Right", default_bind: "" },
-            KeybindActionSpec { key: "AircraftFire", label: "Aircraft Fire Override", pad: "Air RB", default_bind: "" },
-            KeybindActionSpec { key: "AircraftPitchForward", label: "Aircraft pitch forward", pad: "LS Up", default_bind: "" },
-            KeybindActionSpec { key: "AircraftPitchBack", label: "Aircraft pitch back", pad: "LS Down", default_bind: "" },
+            KeybindActionSpec { key: "AircraftPitchForward", label: "Aircraft pitch forward", pad: "LS Up", default_bind: "Shift" },
+            KeybindActionSpec { key: "AircraftPitchBack", label: "Aircraft pitch back", pad: "LS Down", default_bind: "Ctrl" },
             KeybindActionSpec { key: "AircraftGear", label: "Landing gear", pad: "LS", default_bind: "G" },
         ],
     },
@@ -419,7 +596,7 @@ pub const KEYBIND_GROUPS: &[KeybindGroupSpec] = &[
             KeybindActionSpec { key: "MoveDown", label: "Move backward / Brake", pad: "LS Down", default_bind: "S" },
             KeybindActionSpec { key: "MoveLeft", label: "Move left / Steer left", pad: "LS Left", default_bind: "A" },
             KeybindActionSpec { key: "MoveRight", label: "Move right / Steer right", pad: "LS Right", default_bind: "D" },
-            KeybindActionSpec { key: "Sprint", label: "Auto-sprint (optional)", pad: "Sprint", default_bind: "" },
+            KeybindActionSpec { key: "Sprint", label: "Auto-sprint (optional)", pad: "Sprint", default_bind: "none" },
         ],
     },
     KeybindGroupSpec {
@@ -428,14 +605,14 @@ pub const KEYBIND_GROUPS: &[KeybindGroupSpec] = &[
         actions: &[
             KeybindActionSpec { key: "RT", label: "Fire / Attack", pad: "RT", default_bind: "Mouse1" },
             KeybindActionSpec { key: "LT", label: "Aim / Brake", pad: "LT", default_bind: "Mouse2" },
-            KeybindActionSpec { key: "A", label: "Run / Sprint / Confirm", pad: "A", default_bind: "Shift" },
-            KeybindActionSpec { key: "B", label: "Reload / Cancel / Melee", pad: "B", default_bind: "R" },
-            KeybindActionSpec { key: "X", label: "Jump / Climb / Boat jump", pad: "X", default_bind: "Space" },
+            KeybindActionSpec { key: "A", label: "Run / Sprint / Confirm", pad: "A", default_bind: "Shift, Enter" },
+            KeybindActionSpec { key: "B", label: "Reload / Cancel / Melee", pad: "B", default_bind: "R, Backspace" },
+            KeybindActionSpec { key: "X", label: "Jump / Climb / Boat jump", pad: "X", default_bind: "Space, X" },
             KeybindActionSpec { key: "Y", label: "Enter / Exit vehicle", pad: "Y", default_bind: "F" },
             KeybindActionSpec { key: "LB", label: "Weapon wheel", pad: "LB", default_bind: "Tab" },
-            KeybindActionSpec { key: "RB", label: "Take cover / Fire from vehicle", pad: "RB", default_bind: "Q" },
+            KeybindActionSpec { key: "RB", label: "Take cover / Fire from vehicle", pad: "RB", default_bind: "Q, Mouse5" },
             KeybindActionSpec { key: "LS", label: "Crouch / Gear", pad: "LS", default_bind: "Ctrl" },
-            KeybindActionSpec { key: "RS", label: "Look behind", pad: "RS", default_bind: "C" },
+            KeybindActionSpec { key: "RS", label: "Look behind", pad: "RS", default_bind: "C, Mouse3" },
         ],
     },
     KeybindGroupSpec {
@@ -443,11 +620,11 @@ pub const KEYBIND_GROUPS: &[KeybindGroupSpec] = &[
         collapsible: false,
         actions: &[
             KeybindActionSpec { key: "Menu", label: "Pause menu", pad: "Menu", default_bind: "Esc" },
-            KeybindActionSpec { key: "View", label: "Map / View", pad: "View", default_bind: "M" },
+            KeybindActionSpec { key: "View", label: "Map / View", pad: "View", default_bind: "V" },
             KeybindActionSpec { key: "DpadUp", label: "D-Pad Up / Phone", pad: "D-Up", default_bind: "Up" },
             KeybindActionSpec { key: "DpadDown", label: "D-Pad Down", pad: "D-Down", default_bind: "Down" },
             KeybindActionSpec { key: "DpadLeft", label: "D-Pad Left", pad: "D-Left", default_bind: "Left" },
-            KeybindActionSpec { key: "DpadRight", label: "Interact / D-Pad Right", pad: "D-Right", default_bind: "E" },
+            KeybindActionSpec { key: "DpadRight", label: "Interact / D-Pad Right", pad: "D-Right", default_bind: "E, Right" },
         ],
     },
     KeybindGroupSpec {
@@ -466,32 +643,44 @@ pub const KEYBIND_GROUPS: &[KeybindGroupSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn covers_all_six_vodka_sections_and_subviews() {
+    fn covers_all_six_settings_sections_and_subviews() {
         for sec in SettingsSection::ALL {
             assert!(
-                VODKA_SETTINGS.iter().any(|s| s.section == sec),
+                ALL_SETTINGS.iter().any(|s| s.section == sec),
                 "missing settings for {:?}",
                 sec
             );
         }
-        let mut keys = std::collections::HashSet::new();
-        for s in VODKA_SETTINGS {
+        let mut keys = HashSet::new();
+        for s in ALL_SETTINGS {
             assert!(keys.insert(s.key), "duplicate setting key: {}", s.key);
+            if let SettingKind::Choice(opts) = s.kind {
+                assert!(
+                    opts.contains(&s.default_val),
+                    "default {:?} not in choices for {}",
+                    s.default_val,
+                    s.key
+                );
+            }
         }
         for must_have in [
+            "preset",
             "console",
             "upscaler",
             "frame_generation",
+            "frame_generator",
             "neural_rendering",
+            "neural_rendering_scale",
             "reflex",
+            "frame_warp",
+            "frame_warp_reach",
             "resolution",
             "hdr",
             "keybinds",
             "dsTriggers",
-            "skipIntro",
-            "rainFix",
             "rain_fix",
             "dlssInt8",
             "streamBudget",
@@ -500,10 +689,173 @@ mod tests {
             "experimental",
             "driverProfile",
             "version",
+            "autoCheckUpdates",
+            "useVise",
+            "rpcDiscordAppId",
+            "rpcLocalApi",
         ] {
             assert!(keys.contains(must_have), "missing key: {must_have}");
         }
-        assert!(ENGINE_OVERRIDES.len() >= 48);
+        for omitted in [
+            "useMfgUnlocker",
+            "skipIntro",
+            "rainFix",
+            "color_filter",
+            "aspectRatio",
+            "noLetterbox",
+            "frame_pacing",
+            "panel_key",
+            "perf_alerts",
+            "viceCityPack",
+            "aircraftBumperYaw",
+            "aircraftTenkeyless",
+            "desktopShortcut",
+            "prepareMode",
+            "language",
+            "gameDir",
+            "victoryExe",
+            "neural_rendering_passes",
+            "neural_rendering_style",
+            "neural_rendering_strength",
+            "neural_rendering_detail",
+            "neural_rendering_local_tone",
+            "neural_rendering_skin_detail",
+            "neural_rendering_auto_mask",
+            "neural_rendering_preset",
+        ] {
+            assert!(!keys.contains(omitted), "omitted key still present: {omitted}");
+        }
+    }
+
+    #[test]
+    fn engine_settings_keys_count_and_overrides_valid() {
+        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 128);
+        let engine_set: HashSet<&str> = ENGINE_SETTINGS_KEYS.iter().copied().collect();
+        assert_eq!(engine_set.len(), 128, "duplicate key in ENGINE_SETTINGS_KEYS");
+
+        let top_keys: HashSet<&str> = ALL_SETTINGS.iter().map(|s| s.key).collect();
+        let mut override_keys = HashSet::new();
+        for o in ENGINE_OVERRIDES {
+            assert!(
+                engine_set.contains(o.key),
+                "override key not in ENGINE_SETTINGS_KEYS: {}",
+                o.key
+            );
+            assert!(override_keys.insert(o.key), "duplicate override key: {}", o.key);
+            assert!(!top_keys.contains(o.key), "override duplicated in ALL_SETTINGS: {}", o.key);
+            assert_eq!(o.choices.first(), Some(&"default"));
+        }
+        assert_eq!(ENGINE_OVERRIDES.len(), 51);
+        let exp = ALL_SETTINGS.iter().find(|s| s.key == "experimental").unwrap();
+        assert_eq!(exp.tag, Some(format!("{} keys", ENGINE_OVERRIDES.len()).as_str()));
+    }
+
+    #[test]
+    fn keybind_groups_match_39_defaults() {
         assert_eq!(KEYBIND_GROUPS.len(), 6);
+        let mut seen = HashSet::new();
+        let expected: &[(&str, &str)] = &[
+            ("MoveUp", "W"),
+            ("MoveDown", "S"),
+            ("MoveLeft", "A"),
+            ("MoveRight", "D"),
+            ("Sprint", "none"),
+            ("RT", "Mouse1"),
+            ("LT", "Mouse2"),
+            ("A", "Shift, Enter"),
+            ("B", "R, Backspace"),
+            ("X", "Space, X"),
+            ("Y", "F"),
+            ("LB", "Tab"),
+            ("RB", "Q, Mouse5"),
+            ("LS", "Ctrl"),
+            ("RS", "C, Mouse3"),
+            ("Focus", "CapsLock, Mouse4"),
+            ("Menu", "Esc"),
+            ("View", "V"),
+            ("DpadUp", "Up"),
+            ("DpadDown", "Down"),
+            ("DpadLeft", "Left"),
+            ("DpadRight", "E, Right"),
+            ("Horn", "N"),
+            ("Handbrake", "Space"),
+            ("AircraftYawLeft", "Q"),
+            ("AircraftYawRight", "E"),
+            ("AircraftPitchForward", "Shift"),
+            ("AircraftPitchBack", "Ctrl"),
+            ("AircraftGear", "G"),
+            ("Headlights", "H"),
+            ("QuickThrow", "G"),
+            ("SwitchShoulder", "X"),
+            ("Dive", "Ctrl"),
+            ("VehicleAim", "Mouse2"),
+            ("RightStickMouse", "Alt"),
+            ("LookUp", "I"),
+            ("LookDown", "K"),
+            ("LookLeft", "J"),
+            ("LookRight", "L"),
+        ];
+        assert_eq!(expected.len(), 39);
+        let expected_map: std::collections::HashMap<&str, &str> =
+            expected.iter().copied().collect();
+
+        for g in KEYBIND_GROUPS {
+            for a in g.actions {
+                assert!(seen.insert(a.key), "duplicate keybind action: {}", a.key);
+                assert_eq!(
+                    expected_map.get(a.key).copied(),
+                    Some(a.default_bind),
+                    "default bind mismatch for {}",
+                    a.key
+                );
+            }
+        }
+        assert_eq!(seen.len(), 39);
+        assert_eq!(BINDINGS_PREF_KEYS.len(), 12);
+    }
+
+    #[test]
+    fn zero_forbidden_names() {
+        let forbidden: &[&str] = &[
+            concat!("vo", "dka"),
+            concat!("sk", "uza"),
+            concat!("la", "rp"),
+            concat!("dar", "ner"),
+        ];
+        let check = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            for term in forbidden {
+                assert!(!lower.contains(term), "forbidden name found in: {text}");
+            }
+        };
+        for s in ALL_SETTINGS {
+            check(s.group);
+            check(s.key);
+            check(s.label);
+            check(s.hint);
+            check(s.default_val);
+            if let Some(tag) = s.tag {
+                check(tag);
+            }
+        }
+        for o in ENGINE_OVERRIDES {
+            check(o.group);
+            check(o.key);
+            check(o.label);
+        }
+        for g in KEYBIND_GROUPS {
+            check(g.title);
+            for a in g.actions {
+                check(a.key);
+                check(a.label);
+                check(a.default_bind);
+            }
+        }
+        for k in ENGINE_SETTINGS_KEYS {
+            check(k);
+        }
+        for k in BINDINGS_PREF_KEYS {
+            check(k);
+        }
     }
 }

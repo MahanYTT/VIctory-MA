@@ -29,8 +29,12 @@ walkdir.workspace = true
 victory-tracy.workspace = true
 victory-ultrawide.workspace = true
 tracing.workspace = true
+victory-deck = { path = "../../launcher/apps/victory-deck", optional = true }
 
 [features]
+default = ["launcher"]
+# Built-in VIctory-MA Deck GUI launcher opened when `victory.exe` runs with no arguments.
+launcher = ["dep:victory-deck"]
 replay = ["victory-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

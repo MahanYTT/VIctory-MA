@@ -1,7 +1,14 @@
-//! `victory`: the command-line front end.
+//! `victory`: VIctory-MA launcher and command-line front end.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! Running with no arguments opens the VIctory-MA Deck launcher; passing a
+//! subcommand runs the CLI or title runtime directly. Every command reads the
+//! user's own files and writes only to stdout or to the user's cache directory
+//! (outside the repository).
+
+#![cfg_attr(
+    all(windows, not(debug_assertions), feature = "launcher"),
+    windows_subsystem = "windows"
+)]
 
 mod agility;
 mod census;
@@ -356,10 +363,46 @@ fn play_console(console: Option<Console>, series_s: bool) -> Option<Console> {
     console.or_else(|| series_s.then_some(Console::SeriesS))
 }
 
+#[cfg(all(windows, not(debug_assertions), feature = "launcher"))]
+fn attach_parent_console_if_needed() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(std_handle: u32) -> isize;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    // SAFETY: read-only std-handle checks; AttachConsole only runs when the
+    // GUI-subsystem process has neither a redirected stdout nor stderr handle.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        if (out == 0 || out == -1) && (err == 0 || err == -1) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    let has_cli_args = std::env::args_os().len() > 1;
+    #[cfg(all(windows, not(debug_assertions), feature = "launcher"))]
+    if has_cli_args {
+        attach_parent_console_if_needed();
+    }
     #[cfg(windows)]
     tune_allocator();
     agility::choose();
+    #[cfg(feature = "launcher")]
+    if !has_cli_args {
+        victory_deck::run_with_host(victory_deck::LaunchHost {
+            embedded_build: Some(env!("VICTORY_BUILD").to_owned()),
+            nv_heap_mb: None,
+            query_nv_heap: Some(victory_gpu::nvprofile::current_heap_mb),
+        })
+        .map_err(|e| anyhow::anyhow!("launcher failed: {e}"))?;
+        return Ok(());
+    }
     victory_core::logging::init();
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
@@ -402,7 +445,7 @@ fn main() -> Result<()> {
             title_args: Vec::new(),
         },
     };
-    match command {
+    let result = match command {
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {
             victory_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
@@ -505,7 +548,7 @@ fn main() -> Result<()> {
             no_auto_fetch,
             no_vise,
             title_args,
-        } => {
+        } => (|| -> Result<()> {
             victory_core::logging::start_play_log(BUILD_ID);
             sdks::apply_play_flags(&sdks::PlayFlags {
                 res,
@@ -533,7 +576,7 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
-        }
+        })(),
         Command::Preload {
             paths,
             jobs,
@@ -552,7 +595,12 @@ fn main() -> Result<()> {
         Command::GetVise => sdks::get_vise(),
         Command::Vise { action } => vise::run_command(action),
         Command::ClearShaders => sdks::clear_shaders(),
+    };
+    if let Err(ref e) = result {
+        tracing::error!(error = %e, "victory exited with error");
+        victory_core::logging::shutdown();
     }
+    result
 }
 
 fn show_config() -> Result<()> {

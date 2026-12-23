@@ -8,7 +8,6 @@ license.workspace = true
 deck-core.workspace = true
 deck-config.workspace = true
 deck-hw.workspace = true
-deck-fps.workspace = true
 deck-updater.workspace = true
 deck-platform.workspace = true
 deck-rpc.workspace = true

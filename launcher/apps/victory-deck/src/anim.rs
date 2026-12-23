@@ -1,7 +1,7 @@
-//! Frame-rate-independent animation engine (exponential damping + easing).
+//! Frame-rate-independent GPU animation state (exponential damping).
 //!
-//! Drives button hover blends, rolling FPS counters, smooth VRAM bars,
-//! sliding preset indicator, tab entrance transitions, and theme cross-fades.
+//! Drives button hover/press blends, smooth toggle flips, sliding preset pill,
+//! download progress smoothing, and palette cross-fades with zero fake metrics.
 
 use deck_core::palette::Palette;
 use std::collections::{HashMap, HashSet};
@@ -10,16 +10,11 @@ use std::collections::{HashMap, HashSet};
 pub fn damp(current: f32, target: f32, lambda: f32, dt: f32) -> f32 {
     let alpha = 1.0 - (-lambda * dt.clamp(0.0, 0.05)).exp();
     let next = current + (target - current) * alpha;
-    if (next - target).abs() < 0.0005 {
+    if (next - target).abs() < 0.001 {
         target
     } else {
         next
     }
-}
-
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let x = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - x * x * x
 }
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -40,9 +35,10 @@ pub fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 }
 
 pub fn lerp_palette(cur: Palette, tgt: Palette, alpha: f32) -> Palette {
+    let next_canvas = lerp_rgb(cur.bg_canvas, tgt.bg_canvas, alpha);
     Palette {
         bg_void: lerp_rgb(cur.bg_void, tgt.bg_void, alpha),
-        bg_canvas: lerp_rgb(cur.bg_canvas, tgt.bg_canvas, alpha),
+        bg_canvas: next_canvas,
         bg_surface: lerp_rgb(cur.bg_surface, tgt.bg_surface, alpha),
         bg_elevated: lerp_rgb(cur.bg_elevated, tgt.bg_elevated, alpha),
         bg_panel: lerp_rgb(cur.bg_panel, tgt.bg_panel, alpha),
@@ -60,28 +56,20 @@ pub fn lerp_palette(cur: Palette, tgt: Palette, alpha: f32) -> Palette {
         partner_deep: lerp_rgb(cur.partner_deep, tgt.partner_deep, alpha),
         partner_ink: lerp_rgb(cur.partner_ink, tgt.partner_ink, alpha),
         amber: lerp_rgb(cur.amber, tgt.amber, alpha),
-        is_dark: tgt.is_dark,
+        is_dark: if cur.is_dark == tgt.is_dark {
+            tgt.is_dark
+        } else {
+            let lum = 0.2126 * next_canvas[0] + 0.7152 * next_canvas[1] + 0.0722 * next_canvas[2];
+            lum < 0.5
+        },
     }
 }
 
 pub struct AnimState {
     pub phase: f32,
     pub palette: Palette,
-    pub fps_mid: f32,
-    pub base_low: f32,
-    pub base_high: f32,
-    pub shown_low: f32,
-    pub shown_high: f32,
-    pub vram_ratio: f32,
-    pub warn_mix: f32,
-    pub speed_s_hi: f32,
-    pub speed_x_hi: f32,
     pub dl_progress: f32,
     pub preset_pos: f32,
-    pub tab_enter: f32,
-    pub settings_tab_pos: f32,
-    pub settings_enter: f32,
-    pub mode_pos: f32,
     hovered: HashSet<&'static str>,
     hover_t: HashMap<&'static str, f32>,
     pressed: HashSet<&'static str>,
@@ -90,25 +78,12 @@ pub struct AnimState {
 }
 
 impl AnimState {
-    pub fn new(initial_palette: Palette) -> Self {
+    pub fn new(initial_palette: Palette, initial_preset_pos: f32) -> Self {
         Self {
             phase: 0.0,
             palette: initial_palette,
-            fps_mid: 0.0,
-            base_low: 0.0,
-            base_high: 0.0,
-            shown_low: 0.0,
-            shown_high: 0.0,
-            vram_ratio: 0.0,
-            warn_mix: 0.0,
-            speed_s_hi: 0.0,
-            speed_x_hi: 0.0,
             dl_progress: 0.0,
-            preset_pos: 1.0,
-            tab_enter: 0.0,
-            settings_tab_pos: 0.0,
-            settings_enter: 1.0,
-            mode_pos: 0.0,
+            preset_pos: initial_preset_pos.clamp(0.0, 3.0),
             hovered: HashSet::new(),
             hover_t: HashMap::new(),
             pressed: HashSet::new(),
@@ -135,6 +110,10 @@ impl AnimState {
         }
     }
 
+    pub fn snap_preset(&mut self, pos: f32) {
+        self.preset_pos = pos.clamp(0.0, 3.0);
+    }
+
     /// Clears stuck hover/press states when the window loses focus or minimizes.
     pub fn clear_pointer(&mut self) {
         self.hovered.clear();
@@ -149,14 +128,6 @@ impl AnimState {
         self.press_t.get(id).copied().unwrap_or(0.0)
     }
 
-    pub fn trigger_tab_enter(&mut self) {
-        self.tab_enter = 0.0;
-    }
-
-    pub fn trigger_settings_enter(&mut self) {
-        self.settings_enter = 0.0;
-    }
-
     pub fn toggle_val(&self, key: &'static str, on: bool) -> f32 {
         self.toggle_t
             .get(key)
@@ -167,69 +138,94 @@ impl AnimState {
     pub fn step_toggle(&mut self, key: &'static str, on: bool, dt: f32) {
         let tgt = if on { 1.0 } else { 0.0 };
         let entry = self.toggle_t.entry(key).or_insert(tgt);
-        *entry = damp(*entry, tgt, 18.0, dt);
+        *entry = damp(*entry, tgt, 24.0, dt);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn palette_close(a: Palette, b: Palette) -> bool {
+        let rgb_close = |x: [f32; 3], y: [f32; 3]| {
+            (x[0] - y[0]).abs() < 0.002
+                && (x[1] - y[1]).abs() < 0.002
+                && (x[2] - y[2]).abs() < 0.002
+        };
+        a.is_dark == b.is_dark
+            && rgb_close(a.bg_canvas, b.bg_canvas)
+            && rgb_close(a.bg_surface, b.bg_surface)
+            && rgb_close(a.green, b.green)
+            && rgb_close(a.partner, b.partner)
+            && rgb_close(a.ink_1, b.ink_1)
+    }
+
+    pub fn is_settling(
+        &self,
+        target_palette: Palette,
+        dl_progress: f32,
+        preset_pos: f32,
+        toggles: &[(&'static str, bool)],
+    ) -> bool {
+        if !Self::palette_close(self.palette, target_palette)
+            || (self.dl_progress - dl_progress.clamp(0.0, 1.0)).abs() > 0.002
+            || (self.preset_pos - preset_pos).abs() > 0.002
+        {
+            return true;
+        }
+        for (&id, &val) in &self.hover_t {
+            let tgt = if self.hovered.contains(id) { 1.0 } else { 0.0 };
+            if (val - tgt).abs() > 0.004 {
+                return true;
+            }
+        }
+        for &id in &self.hovered {
+            if self.hover_t.get(id).copied().unwrap_or(0.0) < 0.996 {
+                return true;
+            }
+        }
+        for (&id, &val) in &self.press_t {
+            let tgt = if self.pressed.contains(id) { 1.0 } else { 0.0 };
+            if (val - tgt).abs() > 0.004 {
+                return true;
+            }
+        }
+        for &(key, on) in toggles {
+            let tgt = if on { 1.0 } else { 0.0 };
+            if let Some(&cur) = self.toggle_t.get(key)
+                && (cur - tgt).abs() > 0.003
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn step(
         &mut self,
         dt: f32,
         target_palette: Palette,
-        base_low: u32,
-        base_high: u32,
-        shown_low: u32,
-        shown_high: u32,
-        vram_ratio: f32,
-        is_warn: bool,
-        speed_s_hi: u32,
-        speed_x_hi: u32,
         dl_progress: f32,
         preset_pos: f32,
-        settings_tab_pos: f32,
-        pro_mode: bool,
     ) {
         let dt = dt.clamp(0.001, 0.05);
-        self.phase = (self.phase + dt * 1.45) % (std::f32::consts::TAU * 200.0);
+        self.phase = (self.phase + dt * 1.15) % (std::f32::consts::TAU * 200.0);
 
-        // Smooth palette cross-fade (~180ms settle).
-        let pal_alpha = 1.0 - (-11.0 * dt).exp();
-        self.palette = lerp_palette(self.palette, target_palette, pal_alpha);
+        if Self::palette_close(self.palette, target_palette) {
+            self.palette = target_palette;
+        } else {
+            let pal_alpha = 1.0 - (-14.0 * dt).exp();
+            self.palette = lerp_palette(self.palette, target_palette, pal_alpha);
+        }
 
-        // Smooth rolling FPS counters & VRAM bar (~220ms settle, counts cleanly from 0 on boot!).
-        let mid_target = (shown_low + shown_high) as f32 * 0.5;
-        self.fps_mid = damp(self.fps_mid, mid_target, 9.5, dt);
-        self.base_low = damp(self.base_low, base_low as f32, 10.5, dt);
-        self.base_high = damp(self.base_high, base_high as f32, 10.5, dt);
-        self.shown_low = damp(self.shown_low, shown_low as f32, 9.5, dt);
-        self.shown_high = damp(self.shown_high, shown_high as f32, 9.5, dt);
-        self.vram_ratio = damp(self.vram_ratio, vram_ratio.clamp(0.0, 1.0), 8.5, dt);
-        self.warn_mix = damp(self.warn_mix, if is_warn { 1.0 } else { 0.0 }, 10.0, dt);
+        self.dl_progress = damp(self.dl_progress, dl_progress.clamp(0.0, 1.0), 14.0, dt);
+        self.preset_pos = damp(self.preset_pos, preset_pos, 20.0, dt);
 
-        // FPS Lab comparison bars.
-        self.speed_s_hi = damp(self.speed_s_hi, speed_s_hi as f32, 8.5, dt);
-        self.speed_x_hi = damp(self.speed_x_hi, speed_x_hi as f32, 8.5, dt);
-
-        // Liquid download progress bar.
-        self.dl_progress = damp(self.dl_progress, dl_progress.clamp(0.0, 1.0), 10.0, dt);
-
-        // Sliding preset pill + settings category rail + tab entrance reveals.
-        self.preset_pos = damp(self.preset_pos, preset_pos, 14.0, dt);
-        self.settings_tab_pos = damp(self.settings_tab_pos, settings_tab_pos, 15.0, dt);
-        self.mode_pos = damp(self.mode_pos, if pro_mode { 1.0 } else { 0.0 }, 14.0, dt);
-        self.tab_enter = damp(self.tab_enter, 1.0, 11.5, dt);
-        self.settings_enter = damp(self.settings_enter, 1.0, 13.0, dt);
-
-        // Smooth per-button hover & press blends.
         for (&id, val) in self.hover_t.iter_mut() {
             let tgt = if self.hovered.contains(id) { 1.0 } else { 0.0 };
-            *val = damp(*val, tgt, 16.0, dt);
+            *val = damp(*val, tgt, 22.0, dt);
         }
-        self.hover_t.retain(|_, v| *v > 0.002);
+        self.hover_t.retain(|_, v| *v > 0.003);
 
         for (&id, val) in self.press_t.iter_mut() {
             let tgt = if self.pressed.contains(id) { 1.0 } else { 0.0 };
-            *val = damp(*val, tgt, 24.0, dt);
+            *val = damp(*val, tgt, 30.0, dt);
         }
-        self.press_t.retain(|_, v| *v > 0.002);
+        self.press_t.retain(|_, v| *v > 0.003);
     }
 }

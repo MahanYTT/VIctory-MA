@@ -147,11 +147,8 @@ fn detect_windows(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Har
 
     let (cpu_brand, cpu_mhz) = read_win_cpu_info();
     let cpu_brand = cpu_brand.unwrap_or_else(|| format!("{logical_cpus}-thread x86-64"));
-    let nvidia_shader_heap_mb = if best_vendor == GpuVendor::Nvidia {
-        Some(512) // Conservative prompt until `victory.exe nv-profile --status` verifies live DRS.
-    } else {
-        None
-    };
+    // Left unknown until the host supplies a live DRS query via `LaunchHost::nv_heap_mb`.
+    let nvidia_shader_heap_mb = None;
 
     HardwareSpecs {
         gpu_name: best_name,

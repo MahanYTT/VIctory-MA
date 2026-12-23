@@ -17,8 +17,8 @@ use iced::window;
 use iced::{Background, Border, Element, Event, Length, Point, Rectangle, Size, Vector};
 use std::time::Instant;
 
-const WHEEL_LINE_PX: f32 = 88.0;
-const DAMP_RATE: f32 = 15.0;
+const WHEEL_LINE_PX: f32 = 96.0;
+const DAMP_RATE: f32 = 18.0;
 const THUMB_WIDTH: f32 = 5.0;
 const THUMB_MARGIN_RIGHT: f32 = 2.0;
 const THUMB_MIN_HEIGHT: f32 = 28.0;
@@ -61,6 +61,7 @@ impl<'a, Message> SmoothScroll<'a, Message> {
 struct State {
     current_y: f32,
     target_y: f32,
+    last_max_scroll: f32,
     last_frame: Option<Instant>,
     last_scrolled: Option<Instant>,
     grabbed_at: Option<f32>,
@@ -75,6 +76,7 @@ impl Default for State {
         Self {
             current_y: 0.0,
             target_y: 0.0,
+            last_max_scroll: 0.0,
             last_frame: None,
             last_scrolled: None,
             grabbed_at: None,
@@ -102,6 +104,7 @@ impl State {
     }
 
     fn clamp_to(&mut self, max_scroll: f32) {
+        self.last_max_scroll = max_scroll;
         self.target_y = self.target_y.clamp(0.0, max_scroll);
         self.current_y = self.current_y.clamp(0.0, max_scroll);
     }
@@ -143,6 +146,43 @@ impl State {
             width: track.width + THUMB_HIT_PAD + THUMB_MARGIN_RIGHT,
             height: track.height,
         }
+    }
+}
+
+impl iced::advanced::widget::operation::Scrollable for State {
+    fn snap_to(
+        &mut self,
+        offset: iced::advanced::widget::operation::scrollable::RelativeOffset<Option<f32>>,
+    ) {
+        if let Some(y) = offset.y {
+            let next = (self.last_max_scroll * y.clamp(0.0, 1.0)).clamp(0.0, self.last_max_scroll);
+            self.target_y = next;
+            self.current_y = next;
+        }
+    }
+
+    fn scroll_to(
+        &mut self,
+        offset: iced::advanced::widget::operation::scrollable::AbsoluteOffset<Option<f32>>,
+    ) {
+        if let Some(y) = offset.y {
+            let next = y.clamp(0.0, self.last_max_scroll);
+            self.target_y = next;
+            self.current_y = next;
+        }
+    }
+
+    fn scroll_by(
+        &mut self,
+        offset: iced::advanced::widget::operation::scrollable::AbsoluteOffset,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) {
+        let max_scroll = (content_bounds.height - bounds.height).max(0.0);
+        self.last_max_scroll = max_scroll;
+        let next = (self.target_y + offset.y).clamp(0.0, max_scroll);
+        self.target_y = next;
+        self.current_y = next;
     }
 }
 
@@ -200,7 +240,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
         let content_layout = layout.children().next().unwrap();
+        let content_bounds = content_layout.bounds();
+        let max_scroll = (content_bounds.height - bounds.height).max(0.0);
+        state.clamp_to(max_scroll);
+        let translation = Vector::new(0.0, state.current_y);
+
+        operation.scrollable(None, bounds, content_bounds, translation, state);
+
         operation.traverse(&mut |op| {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -295,7 +344,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
             state.last_frame = Some(*now);
 
             let diff = state.target_y - state.current_y;
-            if diff.abs() > 0.2 {
+            if diff.abs() > 0.3 {
                 let k = 1.0 - (-DAMP_RATE * dt).exp();
                 state.current_y = (state.current_y + diff * k).clamp(0.0, max_scroll);
                 shell.request_redraw();
@@ -306,7 +355,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
 
             let active_recently = state
                 .last_scrolled
-                .is_some_and(|t| t.elapsed().as_secs_f32() < 0.75);
+                .is_some_and(|t| t.elapsed().as_secs_f32() < 0.65);
             let target_mix = if state.grabbed_at.is_some() || state.thumb_hover {
                 1.0
             } else if active_recently {
@@ -317,8 +366,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
                 0.0
             };
             let mix_diff = target_mix - state.thumb_mix;
-            if mix_diff.abs() > 0.01 {
-                let k = 1.0 - (-10.0 * dt).exp();
+            if mix_diff.abs() > 0.015 {
+                let k = 1.0 - (-12.0 * dt).exp();
                 state.thumb_mix += mix_diff * k;
                 shell.request_redraw();
             } else {
@@ -399,7 +448,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
 
         let child_cursor = match cursor.position_over(bounds) {
             Some(pos) if !hit_bar => mouse::Cursor::Available(pos + offset),
-            _ => mouse::Cursor::Unavailable,
+            _ => cursor.levitate() + offset,
         };
         let child_viewport = Rectangle {
             x: visible_bounds.x,
@@ -467,14 +516,17 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
         let bounds = layout.bounds();
         let content_layout = layout.children().next().unwrap();
         let content_bounds = content_layout.bounds();
-        if let Some((track, _, _)) = state.thumb_rect(bounds, content_bounds.height)
-            && cursor.position_over(State::hit_rect(track)).is_some()
-        {
+        let hit_bar = state
+            .thumb_rect(bounds, content_bounds.height)
+            .map(|(track, _, _)| State::hit_rect(track))
+            .is_some_and(|hr| cursor.position_over(hr).is_some());
+        if hit_bar {
             return mouse::Interaction::Pointer;
         }
+        let offset = Vector::new(0.0, state.current_y);
         let child_cursor = match cursor.position_over(bounds) {
-            Some(pos) => mouse::Cursor::Available(pos + Vector::new(0.0, state.current_y)),
-            None => mouse::Cursor::Unavailable,
+            Some(pos) => mouse::Cursor::Available(pos + offset),
+            None => cursor.levitate() + offset,
         };
         let child_viewport = Rectangle {
             x: viewport.x,

@@ -1,14 +1,13 @@
 use crate::anim::{lerp_rgb, lerp_rgba};
 use deck_core::palette::Palette;
-use iced::widget::{button, container, slider, text_input};
+use iced::overlay::menu;
+use iced::widget::{button, container, pick_list, slider, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Vector};
 
 pub const PIXEL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/PixelifySans-SemiBold.ttf");
-pub const BODY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf");
 pub const BODY_MED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Medium.ttf");
 pub const BODY_SEMI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-SemiBold.ttf");
 pub const BODY_BOLD_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf");
-pub const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 pub const MONO_MED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
 pub const MONO_BOLD_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 
@@ -52,8 +51,7 @@ pub fn c4(rgba: [f32; 4]) -> Color {
 }
 
 /// On Windows 11 with hardware DWM rounding (`dwm_rounded == true`), DWM owns the
-/// exact 8px outer curve and 1px optical bezel — eliminating double borders and
-/// transparent-swapchain corner wedges completely!
+/// exact 8px outer curve and 1px optical bezel — zero double borders.
 pub fn window_shell(p: Palette, maximized: bool, dwm_rounded: bool) -> container::Style {
     let radius = if maximized || dwm_rounded {
         0.0
@@ -111,32 +109,52 @@ pub fn dock_style(p: Palette) -> container::Style {
     }
 }
 
-/// Smoothly animated PLAY button with breathing glow + hover color lift + press dip.
+/// GPU-native soft glowing PLAY button with breathing ambience + hover lift + press dip.
 pub fn btn_play_anim(
     p: Palette,
     hover: f32,
     press: f32,
     pulse: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let lift = (hover - press * 0.65).clamp(-0.4, 1.0);
-    let bg = lerp_rgb(p.green, p.green_soft, (lift * 0.85).clamp(0.0, 1.0));
-    let glow_a = 0.14 + 0.06 * pulse + 0.14 * hover - 0.08 * press;
-    let blur = 18.0 + 6.0 * pulse + 10.0 * hover - 6.0 * press;
-    let off_y = (5.0 - 2.0 * hover + 3.0 * press).max(1.0);
-    move |_, _| button::Style {
-        background: Some(Background::Color(c3(bg))),
-        text_color: c3(p.green_ink),
-        border: Border {
-            color: c3a(p.green_soft, 0.25 * hover),
-            width: if hover > 0.05 { 1.0 } else { 0.0 },
-            radius: 14.0.into(),
-        },
-        shadow: Shadow {
-            color: c3a(p.green, glow_a.clamp(0.05, 0.36)),
-            offset: Vector::new(0.0, off_y),
-            blur_radius: blur,
-        },
-        ..Default::default()
+    move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.ink_1, 0.06))),
+                text_color: c3(p.ink_3),
+                border: Border {
+                    color: c4(p.line_subtle),
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                shadow: Shadow::default(),
+                ..Default::default()
+            };
+        }
+        let eff_press = if status == button::Status::Pressed {
+            press.max(0.85)
+        } else {
+            press
+        };
+        let lift = (hover - eff_press * 0.65).clamp(-0.4, 1.0);
+        let bg = lerp_rgb(p.green, p.green_soft, (lift * 0.55).clamp(0.0, 1.0));
+        let glow_a = (0.14 + 0.06 * pulse + 0.14 * hover - 0.09 * eff_press).clamp(0.05, 0.34);
+        let blur = 16.0 + 6.0 * pulse + 10.0 * hover - 6.0 * eff_press;
+        let off_y = (4.0 - 1.5 * hover + 2.5 * eff_press).max(1.0);
+        button::Style {
+            background: Some(Background::Color(c3(bg))),
+            text_color: c3(p.green_ink),
+            border: Border {
+                color: c3a(p.green_soft, 0.32 * hover),
+                width: if hover > 0.04 { 1.0 } else { 0.0 },
+                radius: 12.0.into(),
+            },
+            shadow: Shadow {
+                color: c3a(p.green, glow_a),
+                offset: Vector::new(0.0, off_y),
+                blur_radius: blur,
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -145,20 +163,40 @@ pub fn btn_partner_anim(
     hover: f32,
     press: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let bg = lerp_rgb(p.partner, p.partner_soft, (hover * 0.45 - press * 0.2).clamp(0.0, 1.0));
-    move |_, _| button::Style {
-        background: Some(Background::Color(c3(bg))),
-        text_color: c3(p.partner_ink),
-        border: Border {
-            radius: 11.0.into(),
+    move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.partner, 0.16))),
+                text_color: c3a(p.ink_1, 0.50),
+                border: Border {
+                    color: c3a(p.partner, 0.22),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: Shadow::default(),
+                ..Default::default()
+            };
+        }
+        let eff_press = if status == button::Status::Pressed {
+            press.max(0.85)
+        } else {
+            press
+        };
+        let bg = lerp_rgb(p.partner, p.partner_soft, (hover * 0.40 - eff_press * 0.20).clamp(0.0, 1.0));
+        button::Style {
+            background: Some(Background::Color(c3(bg))),
+            text_color: c3(p.partner_ink),
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow {
+                color: c3a(p.partner, 0.12 + 0.14 * hover),
+                offset: Vector::new(0.0, 3.0 + 1.5 * eff_press),
+                blur_radius: 12.0 + 6.0 * hover,
+            },
             ..Default::default()
-        },
-        shadow: Shadow {
-            color: c3a(p.partner, 0.12 + 0.14 * hover),
-            offset: Vector::new(0.0, 4.0 + 2.0 * press),
-            blur_radius: 14.0 + 8.0 * hover,
-        },
-        ..Default::default()
+        }
     }
 }
 
@@ -168,9 +206,9 @@ pub fn btn_tab_anim(
     hover: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     let bg = if active {
-        c3(lerp_rgb(p.green, p.green_soft, hover * 0.35))
+        c3(lerp_rgb(p.green, p.green_soft, hover * 0.28))
     } else {
-        c3a(p.ink_1, hover * 0.085)
+        c3a(p.ink_1, hover * 0.08)
     };
     let fg = if active {
         c3(p.green_ink)
@@ -188,7 +226,7 @@ pub fn btn_tab_anim(
     }
 }
 
-/// Transparent hit target for presets rendered over the sliding `PresetRail` canvas.
+/// Transparent hit target rendered over the sliding `PresetRail` canvas.
 pub fn btn_preset_clear(
     p: Palette,
     active: bool,
@@ -220,9 +258,9 @@ pub fn btn_seg_anim(
     hover: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     let bg = if active {
-        c3(lerp_rgb(p.green, p.green_soft, hover * 0.35))
+        c3(lerp_rgb(p.green, p.green_soft, hover * 0.25))
     } else {
-        c3a(p.ink_1, 0.035 + hover * 0.075)
+        c3a(p.ink_1, 0.035 + hover * 0.07)
     };
     let fg = if active {
         c3(p.green_ink)
@@ -234,27 +272,53 @@ pub fn btn_seg_anim(
     } else {
         c4(lerp_rgba(p.line_subtle, p.line_default, hover))
     };
-    move |_, _| button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: fg,
-        border: Border {
-            color: border_c,
-            width: 1.0,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
+    move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.ink_1, 0.04))),
+                text_color: c3a(p.ink_3, 0.55),
+                border: Border {
+                    color: c4(p.line_subtle),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            };
+        }
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: border_c,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
 pub fn btn_seg(p: Palette, active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.ink_1, 0.04))),
+                text_color: c3a(p.ink_3, 0.55),
+                border: Border {
+                    color: c4(p.line_subtle),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            };
+        }
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let (bg, fg, border_c) = if active {
             (c3(p.green), c3(p.green_ink), c3(p.green))
         } else if hovered {
             (c3a(p.ink_1, 0.09), c3(p.ink_1), c4(p.line_default))
         } else {
-            (c3a(p.ink_1, 0.035), c3(p.ink_2), c4(p.line_subtle))
+            (c3a(p.ink_1, 0.03), c3(p.ink_2), c4(p.line_subtle))
         };
         button::Style {
             background: Some(Background::Color(bg)),
@@ -262,9 +326,44 @@ pub fn btn_seg(p: Palette, active: bool) -> impl Fn(&iced::Theme, button::Status
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 9.0.into(),
+                radius: 8.0.into(),
             },
             ..Default::default()
+        }
+    }
+}
+
+/// Compact pill-style segmented button inside a shared bordered track (`Series S | Series X | PS5 Pro`).
+pub fn btn_seg_inner(
+    p: Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        if active {
+            button::Style {
+                background: Some(Background::Color(c3(p.green))),
+                text_color: c3(p.green_ink),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        } else {
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    c3a(p.ink_1, 0.08)
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: c3(if hovered { p.ink_1 } else { p.ink_2 }),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
         }
     }
 }
@@ -289,14 +388,27 @@ pub fn btn_wc_anim(
     } else {
         c3(lerp_rgb(p.ink_2, p.ink_1, hover))
     };
-    move |_, _| button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: fg,
-        border: Border {
-            radius: 6.0.into(),
+    move |_, status| {
+        if status == button::Status::Disabled || disabled {
+            return button::Style {
+                background: Some(Background::Color(Color::TRANSPARENT)),
+                text_color: c3a(p.ink_3, 0.35),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        }
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
+        }
     }
 }
 
@@ -304,15 +416,33 @@ pub fn btn_ghost_anim(
     p: Palette,
     hover: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_, _| button::Style {
-        background: Some(Background::Color(c3a(p.ink_1, 0.04 + hover * 0.065))),
-        text_color: c3(p.ink_1),
-        border: Border {
-            color: c4(lerp_rgba(p.line_default, [p.green_soft[0], p.green_soft[1], p.green_soft[2], 0.34], hover)),
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
+    move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.ink_1, 0.025))),
+                text_color: c3a(p.ink_3, 0.50),
+                border: Border {
+                    color: c4(p.line_subtle),
+                    width: 1.0,
+                    radius: 9.0.into(),
+                },
+                ..Default::default()
+            };
+        }
+        button::Style {
+            background: Some(Background::Color(c3a(p.ink_1, 0.04 + hover * 0.06))),
+            text_color: c3(p.ink_1),
+            border: Border {
+                color: c4(lerp_rgba(
+                    p.line_default,
+                    [p.green_soft[0], p.green_soft[1], p.green_soft[2], 0.36],
+                    hover,
+                )),
+                width: 1.0,
+                radius: 9.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -321,15 +451,27 @@ pub fn btn_alert_anim(
     active: bool,
     hover: f32,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_, _| {
+    move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                background: Some(Background::Color(c3a(p.ink_1, 0.03))),
+                text_color: c3a(p.ink_3, 0.55),
+                border: Border {
+                    color: c4(p.line_subtle),
+                    width: 1.0,
+                    radius: 9.0.into(),
+                },
+                ..Default::default()
+            };
+        }
         if active {
             button::Style {
-                background: Some(Background::Color(c3a(p.partner, 0.11 + hover * 0.12))),
+                background: Some(Background::Color(c3a(p.partner, 0.12 + hover * 0.12))),
                 text_color: c3(p.partner_soft),
                 border: Border {
-                    color: c3a(p.partner, 0.42 + hover * 0.25),
+                    color: c3a(p.partner, 0.44 + hover * 0.25),
                     width: 1.0,
-                    radius: 10.0.into(),
+                    radius: 9.0.into(),
                 },
                 ..Default::default()
             }
@@ -340,7 +482,7 @@ pub fn btn_alert_anim(
                 border: Border {
                     color: c4(p.line_default),
                     width: 1.0,
-                    radius: 10.0.into(),
+                    radius: 9.0.into(),
                 },
                 ..Default::default()
             }
@@ -354,19 +496,67 @@ pub fn input_style(p: Palette) -> impl Fn(&iced::Theme, text_input::Status) -> t
         text_input::Style {
             background: Background::Color(c3(p.bg_elevated)),
             border: Border {
-                color: if focused { c3a(p.green, 0.55) } else { c4(p.line_default) },
+                color: if focused {
+                    c3a(p.green, 0.60)
+                } else {
+                    c4(p.line_default)
+                },
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 8.0.into(),
             },
             icon: c3(p.ink_3),
             placeholder: c3(p.ink_3),
             value: c3(p.ink_1),
-            selection: c3a(p.green, 0.3),
+            selection: c3a(p.green, 0.30),
         }
     }
 }
 
-/// Custom Victory Green slider matching the dot-matrix obsidian palette (replaces default blue).
+/// Obsidian-green dropdown matching the launcher design (replaces default blue).
+pub fn pick_list_style(p: Palette) -> impl Fn(&iced::Theme, pick_list::Status) -> pick_list::Style {
+    move |_, status| {
+        let active = matches!(status, pick_list::Status::Hovered | pick_list::Status::Opened { .. });
+        let opened = matches!(status, pick_list::Status::Opened { .. });
+        pick_list::Style {
+            text_color: c3(p.ink_1),
+            placeholder_color: c3(p.ink_3),
+            handle_color: c3(if active { p.green } else { p.ink_3 }),
+            background: Background::Color(c3(if active { p.bg_elevated } else { p.bg_surface })),
+            border: Border {
+                color: if opened {
+                    c3a(p.green, 0.60)
+                } else if active {
+                    c4(p.line_default)
+                } else {
+                    c4(p.line_subtle)
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+        }
+    }
+}
+
+pub fn pick_menu_style(p: Palette) -> impl Fn(&iced::Theme) -> menu::Style {
+    move |_| menu::Style {
+        background: Background::Color(c3(p.bg_elevated)),
+        border: Border {
+            color: c4(p.line_default),
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        text_color: c3(p.ink_1),
+        selected_text_color: c3(p.green_ink),
+        selected_background: Background::Color(c3(p.green)),
+        shadow: Shadow {
+            color: c3a([0.0, 0.0, 0.0], 0.45),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+    }
+}
+
+/// Custom Victory Green slider matching the obsidian palette.
 pub fn slider_style(p: Palette) -> impl Fn(&iced::Theme, slider::Status) -> slider::Style {
     move |_, status| {
         let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
@@ -400,6 +590,18 @@ pub fn tag_style(p: Palette, warn: bool) -> container::Style {
         background: Some(Background::Color(c3a(tint, if warn { 0.14 } else { 0.10 }))),
         border: Border {
             color: c3a(tint, if warn { 0.42 } else { 0.24 }),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn tag_tinted(tint: [f32; 3], bg_a: f32, border_a: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(c3a(tint, bg_a))),
+        border: Border {
+            color: c3a(tint, border_a),
             width: 1.0,
             radius: 6.0.into(),
         },

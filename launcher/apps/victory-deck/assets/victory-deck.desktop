@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=VIctory-MA Deck
-Comment=Simple pure-Rust launcher for VIctory-MA
-Exec=victory-deck
-Icon=victory-deck
+Name=VIctory-MA
+Comment=Run an Xbox Series title natively with VIctory-MA
+Exec=victory
+Icon=victory
 Terminal=false
 Categories=Game;Utility;

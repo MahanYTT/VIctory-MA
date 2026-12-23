@@ -106,7 +106,7 @@ jobs:
               $prevCommit = (git rev-parse -q --verify "refs/tags/$prevTag^{commit}" 2>$null)
               if ($LASTEXITCODE -eq 0 -and $prevCommit) {
                 $prevCommit = $prevCommit.Trim()
-                git diff --quiet "$prevCommit..$sha" -- apps crates shaders Cargo.toml Cargo.lock
+                git diff --quiet "$prevCommit..$sha" -- apps crates shaders launcher Cargo.toml Cargo.lock
                 if ($LASTEXITCODE -eq 0) {
                   Write-Host "No runtime/code changes since release '$prevTag' ($prevCommit..$sha); skipping automatic release."
                   "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -319,4 +319,6 @@ jobs:
 
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           [System.IO.File]::WriteAllText($notesFile, ($out -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-          gh release create $version $exe --target $sha --title $title --notes-file $notesFile --latest
+          $shaSumsPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($shaSumsPath, "$sha256  victory.exe`n", [System.Text.UTF8Encoding]::new($false))
+          gh release create $version $exe $shaSumsPath --target $sha --title $title --notes-file $notesFile --latest

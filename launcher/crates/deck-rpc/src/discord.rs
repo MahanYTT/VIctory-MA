@@ -8,10 +8,37 @@ use crate::{REPO_URL, RpcConfig, RpcSnapshot};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
 const OP_CLOSE: u32 = 2;
+
+const IPC_READ_TIMEOUT: Duration = Duration::from_millis(1500);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(1000);
+const IPC_CLOSE_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[cfg(target_os = "windows")]
+const PIPE_NOWAIT: u32 = 0x0000_0001;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetNamedPipeHandleState(
+        h_named_pipe: *mut std::ffi::c_void,
+        lp_mode: *const u32,
+        lp_max_collection_count: *const u32,
+        lp_collect_data_timeout: *const u32,
+    ) -> i32;
+    fn PeekNamedPipe(
+        h_named_pipe: *mut std::ffi::c_void,
+        lp_buffer: *mut std::ffi::c_void,
+        n_buffer_size: u32,
+        lp_bytes_read: *mut u32,
+        lp_total_bytes_avail: *mut u32,
+        lp_bytes_left_this_message: *mut u32,
+    ) -> i32;
+}
 
 pub struct DiscordIpc {
     #[cfg(target_os = "windows")]
@@ -92,11 +119,30 @@ impl DiscordIpc {
 
             match opened {
                 Ok(pipe) => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::io::AsRawHandle;
+                        let mode = PIPE_NOWAIT;
+                        // SAFETY: valid opened named pipe handle; `mode` outlives call.
+                        unsafe {
+                            let _ = SetNamedPipeHandleState(
+                                pipe.as_raw_handle(),
+                                &mode,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                            );
+                        }
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = pipe.set_read_timeout(Some(IPC_READ_TIMEOUT));
+                        let _ = pipe.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
+                    }
                     let mut client = Self { pipe, nonce: 1 };
                     let hs = json!({ "v": 1, "client_id": app_id });
-                    client.write_packet(OP_HANDSHAKE, &hs)?;
-                    // Consume READY frame (wait briefly on Unix).
-                    let _ = client.read_packet();
+                    client.write_packet(OP_HANDSHAKE, &hs, IPC_WRITE_TIMEOUT)?;
+                    // Consume READY frame (bounded wait so a stalled client never hangs).
+                    let _ = client.read_packet(IPC_READ_TIMEOUT);
                     return Ok(client);
                 }
                 Err(err) => last_err = err,
@@ -117,36 +163,134 @@ impl DiscordIpc {
             },
             "nonce": nonce
         });
-        self.write_packet(OP_FRAME, &payload)?;
-        let _ = self.read_packet();
+        self.write_packet(OP_FRAME, &payload, IPC_WRITE_TIMEOUT)?;
+        let _ = self.read_packet(IPC_READ_TIMEOUT);
         Ok(())
     }
 
-    fn write_packet(&mut self, op: u32, payload: &Value) -> io::Result<()> {
+    fn write_packet(&mut self, op: u32, payload: &Value, timeout: Duration) -> io::Result<()> {
         let bytes = serde_json::to_vec(payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let frame = encode_frame(op, &bytes);
-        self.pipe.write_all(&frame)?;
+        self.write_all_timeout(&frame, timeout)?;
         self.pipe.flush()
     }
 
-    fn read_packet(&mut self) -> io::Result<(u32, Vec<u8>)> {
+    fn read_packet(&mut self, timeout: Duration) -> io::Result<(u32, Vec<u8>)> {
+        let deadline = Instant::now() + timeout;
         let mut hdr = [0u8; 8];
-        self.pipe.read_exact(&mut hdr)?;
+        self.read_exact_timeout(&mut hdr, deadline)?;
         let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         if len > 1024 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC frame too large"));
         }
         let mut body = vec![0u8; len];
-        self.pipe.read_exact(&mut body)?;
+        self.read_exact_timeout(&mut body, deadline)?;
         Ok((op, body))
+    }
+
+    fn write_all_timeout(&mut self, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            let deadline = Instant::now() + timeout;
+            while !buf.is_empty() {
+                match self.pipe.write(buf) {
+                    Ok(0) => {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Discord IPC pipe write timed out",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(n) => buf = &buf[n..],
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Discord IPC pipe write timed out",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = timeout;
+            self.pipe.write_all(buf)
+        }
+    }
+
+    fn read_exact_timeout(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::io::AsRawHandle;
+            while !buf.is_empty() {
+                let mut avail: u32 = 0;
+                // SAFETY: valid named pipe handle; output pointer valid for call.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.pipe.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if avail == 0 {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Discord IPC pipe read timed out",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let to_read = buf.len().min(avail as usize);
+                match self.pipe.read(&mut buf[..to_read]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Discord IPC pipe closed",
+                        ));
+                    }
+                    Ok(n) => buf = &mut buf[n..],
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Discord IPC pipe read timed out",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = deadline;
+            self.pipe.read_exact(buf)
+        }
     }
 }
 
 impl Drop for DiscordIpc {
     fn drop(&mut self) {
-        let _ = self.write_packet(OP_CLOSE, &json!({}));
+        let _ = self.write_packet(OP_CLOSE, &json!({}), IPC_CLOSE_TIMEOUT);
     }
 }
 
@@ -189,10 +333,10 @@ pub fn build_activity(snap: &RpcSnapshot, cfg: &RpcConfig) -> Value {
     } else {
         cfg.large_image.trim()
     };
-    let large_text = if cfg.show_gpu && !snap.gpu.is_empty() {
-        sanitize_text(&format!("{} · {}", snap.gpu, snap.preset))
-    } else {
+    let large_text = if snap.preset.trim().is_empty() {
         sanitize_text(&format!("VIctory-MA · {}", snap.console))
+    } else {
+        sanitize_text(&format!("{} · {}", snap.console, snap.preset))
     };
 
     let mut assets = serde_json::Map::new();
@@ -245,6 +389,7 @@ mod tests {
         };
         let act = build_activity(&snap, &cfg);
         assert!(act["details"].as_str().unwrap().contains("RTX 4070"));
+        assert!(!act["assets"]["large_text"].as_str().unwrap().contains("RTX 4070"));
         assert_eq!(act["buttons"][0]["url"].as_str(), Some(REPO_URL));
 
         cfg.show_gpu = false;

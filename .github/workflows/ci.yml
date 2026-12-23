@@ -43,6 +43,7 @@ jobs:
         with:
           shared-key: test
           cache-all-crates: true
-      # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --lib --bins --tests --locked
+      # Note: `launcher/` is a separate Cargo workspace with its own Cargo.lock; add
+      # clippy/test steps for it once its lockfile and warnings are kept green in CI.

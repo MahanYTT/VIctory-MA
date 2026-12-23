@@ -1259,11 +1259,11 @@ struct LiveStore {
 }
 
 /// Resolves an existing `bindings.ini` (env override -> package root -> exe dir ->
-/// `%LOCALAPPDATA%\victory`), or picks where to auto-create one when none exists.
+/// `fallback_dir`), or picks where to auto-create one when none exists.
 fn resolve_bindings_path(
     env_path: Option<PathBuf>,
     exe_dir: Option<&Path>,
-    local_app_data: Option<&Path>,
+    fallback_dir: Option<&Path>,
 ) -> (PathBuf, bool) {
     if let Some(p) = env_path
         && !p.as_os_str().is_empty()
@@ -1282,8 +1282,8 @@ fn resolve_bindings_path(
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("bindings.ini"));
     }
-    if let Some(lad) = local_app_data {
-        candidates.push(lad.join("victory").join("bindings.ini"));
+    if let Some(dir) = fallback_dir {
+        candidates.push(dir.join("bindings.ini"));
     }
     for cand in &candidates {
         if cand.is_file() {
@@ -1291,7 +1291,7 @@ fn resolve_bindings_path(
         }
     }
     // None exist yet: prefer package root if `victory.exe` lives in `bin\` beside
-    // `options.ini` or `series-x.cmd`, else beside `victory.exe`, else `%LOCALAPPDATA%\victory`.
+    // `options.ini` or `series-x.cmd`, else beside `victory.exe`, else `fallback_dir`.
     if let Some(root) = parent_root
         && (root.join("options.ini").is_file() || root.join("series-x.cmd").is_file())
     {
@@ -1300,16 +1300,21 @@ fn resolve_bindings_path(
     if let Some(dir) = exe_dir {
         return (dir.join("bindings.ini"), false);
     }
-    if let Some(lad) = local_app_data {
-        return (lad.join("victory").join("bindings.ini"), false);
+    if let Some(dir) = fallback_dir {
+        return (dir.join("bindings.ini"), false);
     }
     (PathBuf::from("bindings.ini"), false)
 }
 
+fn fallback_base_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let non_empty = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    non_empty("VICTORY_HOME")
+        .or_else(|| non_empty("VICTORY_DATA_DIR"))
+        .or_else(|| non_empty("LOCALAPPDATA").map(|p| p.join("victory")))
+}
+
 fn fallback_base() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+    fallback_base_from(|k| std::env::var_os(k))
 }
 
 fn configured_path() -> (PathBuf, bool) {
@@ -1351,7 +1356,7 @@ fn store() -> Option<&'static LiveStore> {
                 // without a pre-copied bindings.ini.
                 if let Err(e) = save_atomic(&path, DEFAULT_BINDINGS_INI) {
                     if let Some(base) = fallback_base() {
-                        let fallback = base.join("victory").join("bindings.ini");
+                        let fallback = base.join("bindings.ini");
                         if save_atomic(&fallback, DEFAULT_BINDINGS_INI).is_ok() {
                             path = fallback;
                             tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
@@ -5148,6 +5153,49 @@ mod tests {
             resolve_bindings_path(None, Some(&bin), Some(&lad)),
             (tmp.join("bindings.ini"), true)
         );
+        // fallback_dir is used directly (no extra victory\ segment appended).
+        assert_eq!(
+            resolve_bindings_path(None, None, Some(&lad)),
+            (lad.join("bindings.ini"), false)
+        );
+        std::fs::create_dir_all(&lad).unwrap();
+        std::fs::write(lad.join("bindings.ini"), "A = Shift\n").unwrap();
+        assert_eq!(
+            resolve_bindings_path(None, None, Some(&lad)),
+            (lad.join("bindings.ini"), true)
+        );
+        fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        }
+        assert_eq!(
+            fallback_base_from(lookup(&[
+                ("VICTORY_HOME", r"D:\home"),
+                ("VICTORY_DATA_DIR", r"D:\data"),
+                ("LOCALAPPDATA", r"C:\lad"),
+            ])),
+            Some(PathBuf::from(r"D:\home"))
+        );
+        assert_eq!(
+            fallback_base_from(lookup(&[
+                ("VICTORY_HOME", ""),
+                ("VICTORY_DATA_DIR", r"D:\data"),
+                ("LOCALAPPDATA", r"C:\lad"),
+            ])),
+            Some(PathBuf::from(r"D:\data"))
+        );
+        assert_eq!(
+            fallback_base_from(lookup(&[
+                ("VICTORY_DATA_DIR", ""),
+                ("LOCALAPPDATA", r"C:\lad"),
+            ])),
+            Some(PathBuf::from(r"C:\lad").join("victory"))
+        );
+        assert_eq!(fallback_base_from(lookup(&[("LOCALAPPDATA", "")])), None);
         // Default bindings include IJKL right-stick minigame fallback without polluting R-stick prompts.
         assert_eq!(parsed.axes[6], vec![b'J']);
         assert_eq!(parsed.axes[7], vec![b'L']);

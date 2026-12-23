@@ -1,10 +1,10 @@
 //! Platform integration for Windows (focus) and Linux (X11/Wayland/Proton).
 //!
 //! - Applies rounded DWM frame corners & crisp optical border on Windows 11.
-//! - Spawns `victory.exe` directly on Windows or via `umu-run` / Wine on Linux.
-//! - Checks single-instance guard safely.
+//! - Spawns `victory.exe play ...` directly on Windows or via `umu-run` / Wine on Linux.
+//! - Elevates `victory.exe nv-profile --mb 2048` cleanly via UAC `runas` on Windows.
 
-use deck_core::{DeckConfig, DeckError};
+use deck_core::{ConsoleProfile, DeckConfig, DeckError};
 use raw_window_handle::WindowHandle;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -52,8 +52,10 @@ pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool) -> bo
     false
 }
 
-/// Builds and spawns `victory.exe` with the user's selected settings.
-/// Returns the live child handle so RPC switches cleanly between Launcher and Playing.
+/// Builds and spawns `victory.exe play ...` with the user's selected settings.
+/// Graphics knobs live in `<title>/settings.ini` and `menu_style.ini` so the
+/// in-game F10 menu stays unlocked and live-editable; CLI-only / env-backed
+/// options are forwarded explicitly.
 pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Child, DeckError> {
     if !exe.is_file() {
         return Err(DeckError::Process(format!(
@@ -63,16 +65,22 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
     }
 
     let mut args = vec!["play".to_string()];
-    if cfg.console == deck_core::ConsoleProfile::SeriesS {
-        args.push("--series-s".into());
+    if let Some(ref game_dir) = cfg.game_dir {
+        args.push(game_dir.to_string_lossy().into_owned());
     }
-    args.push("--res".into());
-    args.push(format!("{}x{}", cfg.output_width, cfg.output_height));
-    args.push("--upscaler".into());
-    args.push(cfg.upscaler.ini_value().into());
-    if cfg.frame_gen_mult > 1 {
-        args.push("--framegen".into());
-        args.push(format!("{}x", cfg.frame_gen_mult));
+    if cfg.console == ConsoleProfile::Ps5Pro {
+        args.push("--console".into());
+        args.push("ps5-pro".into());
+    }
+    // Never pass `--framegen 6x`: engine settings cap frame generation at 4x
+    // (handled via `settings.ini` so F10 stays live-editable).
+    if let Some(mb) = extra_positive_u64(cfg, "cardBudget") {
+        args.push("--card-budget".into());
+        args.push(mb.to_string());
+    }
+    if let Some(mb) = extra_positive_u64(cfg, "streamBudget") {
+        args.push("--stream-budget".into());
+        args.push(mb.to_string());
     }
     if !cfg.use_vise {
         args.push("--no-vise".into());
@@ -83,8 +91,11 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new(exe);
         c.args(&args);
+        // CREATE_NO_WINDOW keeps GUI launches free of a stray console window.
+        c.creation_flags(0x0800_0000);
         c
     };
 
@@ -111,6 +122,18 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
         cmd.current_dir(game_dir);
         cmd.env("VICTORY_GAME_DIR", game_dir);
     }
+    if let Some(ref data_dir) = cfg.data_dir {
+        cmd.env("VICTORY_DATA_DIR", data_dir);
+    }
+    if let Some(ref cache_dir) = cfg.cache_dir {
+        cmd.env("VICTORY_CACHE_DIR", cache_dir);
+    }
+    if let Some(ref bindings) = cfg.bindings_path {
+        cmd.env("VICTORY_MNK_BINDINGS", bindings);
+    }
+
+    apply_backed_env(&mut cmd, cfg);
+
     for (k, v) in &cfg.env_overrides {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v);
@@ -124,16 +147,402 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
         .map_err(|e| DeckError::Process(e.to_string()))
 }
 
-/// Runs `victory.exe nv-profile --mb 2048` only when the user explicitly clicks Fix.
+fn extra_trimmed<'a>(cfg: &'a DeckConfig, key: &str) -> Option<&'a str> {
+    cfg.extra_ini
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn extra_positive_u64(cfg: &DeckConfig, key: &str) -> Option<u64> {
+    extra_trimmed(cfg, key)?
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+fn is_on(val: &str) -> bool {
+    matches!(val.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn is_off(val: &str) -> bool {
+    matches!(val.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn is_auto(val: &str) -> bool {
+    matches!(val.to_ascii_lowercase().as_str(), "auto" | "default")
+}
+
+fn map_dlss_int8(val: &str) -> Option<String> {
+    let lower = val.trim().to_ascii_lowercase();
+    if is_auto(&lower) || lower.is_empty() {
+        return None;
+    }
+    if is_off(&lower) {
+        return Some("off".into());
+    }
+    if is_on(&lower) {
+        return Some("auto-precision".into());
+    }
+    match lower.as_str() {
+        "auto-precision" | "auto-int8" | "auto-performance" | "auto-perf" | "m-int8"
+        | "preset-m-precision" | "m-perf" | "preset-m-performance" | "l-int8"
+        | "preset-l-precision" | "l-perf" | "preset-l-performance" => Some(lower),
+        _ => None,
+    }
+}
+
+fn map_trigger_strength(val: &str) -> Option<&'static str> {
+    let lower = val.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_auto(&lower) {
+        return None;
+    }
+    match lower.as_str() {
+        "off" | "0" | "false" | "none" => Some("off"),
+        "weak" | "low" => Some("weak"),
+        "medium" | "mid" => Some("medium"),
+        "strong" | "high" => Some("strong"),
+        _ => {
+            let pct = lower.trim_end_matches('%').parse::<u32>().ok()?;
+            Some(match pct {
+                0 => "off",
+                1..=40 => "weak",
+                41..=75 => "medium",
+                _ => "strong",
+            })
+        }
+    }
+}
+
+fn map_perf_overlay(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some("off"),
+        "1" | "mini" | "small" | "on" | "true" | "yes" => Some("small"),
+        "2" | "medium" | "full" => Some("medium"),
+        _ => None,
+    }
+}
+
+fn apply_backed_env(cmd: &mut Command, cfg: &DeckConfig) {
+    if extra_trimmed(cfg, "vsync").is_some_and(is_on) {
+        cmd.env("VICTORY_VSYNC", "1");
+    }
+    if extra_trimmed(cfg, "allowTearing").is_some_and(is_off) {
+        cmd.env("VICTORY_NO_TEARING", "1");
+    }
+    if extra_trimmed(cfg, "ultrawide").is_some_and(is_on) {
+        cmd.env("VICTORY_ULTRAWIDE", "1");
+    }
+    if cfg.weather_fix {
+        cmd.env("VICTORY_WEATHER_FIX", "1");
+    }
+    if let Some(lang) = extra_trimmed(cfg, "gameLanguage").filter(|v| !is_auto(v)) {
+        cmd.env("VICTORY_GAME_LANGUAGE", lang);
+    }
+    if extra_trimmed(cfg, "ultimateEdition").is_some_and(is_on) {
+        cmd.env("VICTORY_OWNED", "9PN4LLBR8RCH");
+    }
+    if let Some(prompts) = extra_trimmed(cfg, "prompts").filter(|v| !is_auto(v)) {
+        cmd.env("VICTORY_PROMPTS", prompts.to_ascii_lowercase());
+    }
+    if let Some(preset) = extra_trimmed(cfg, "dlssPreset").filter(|v| !is_auto(v)) {
+        cmd.env("VICTORY_DLSS_PRESET", preset);
+    }
+    if let Some(mode) = extra_trimmed(cfg, "dlssInt8").and_then(map_dlss_int8) {
+        cmd.env("VICTORY_DLSS_INT8", mode);
+    }
+    if let Some(val) = extra_trimmed(cfg, "asyncCompute") {
+        if is_on(val) {
+            cmd.env("VICTORY_ASYNC_COMPUTE", "1");
+        } else if is_off(val) {
+            cmd.env("VICTORY_ASYNC_COMPUTE", "0");
+        }
+    }
+    if let Some(workers) = extra_trimmed(cfg, "subrenderWorkers")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 5)
+    {
+        cmd.env("VICTORY_SUBRENDER_WORKERS", workers.to_string());
+    }
+    if extra_trimmed(cfg, "lazyPipelines").is_some_and(is_on) {
+        cmd.env("VICTORY_LAZY_PIPELINES", "1");
+    }
+    if extra_trimmed(cfg, "gpuCrashDiagnostics").is_some_and(is_on) {
+        cmd.env("VICTORY_D3D12_DRED", "1");
+    }
+    if let Some(mb) = extra_positive_u64(cfg, "keptMipsMb") {
+        cmd.env("VICTORY_KEPT_MIPS_MB", mb.to_string());
+    }
+    if let Some(bias) = extra_trimmed(cfg, "mipBias") {
+        let lower = bias.to_ascii_lowercase();
+        if lower == "auto" || lower == "auto-soft" {
+            cmd.env("VICTORY_MIP_BIAS", lower);
+        } else if let Ok(v) = bias.parse::<f32>()
+            && v.is_finite()
+            && v != 0.0
+        {
+            cmd.env("VICTORY_MIP_BIAS", bias);
+        }
+    }
+    if let Some(gb) = extra_positive_u64(cfg, "dstorageCacheGb") {
+        cmd.env("VICTORY_DSTORAGE_CACHE_GB", gb.to_string());
+    }
+    if extra_trimmed(cfg, "hidePipelineBanner").is_some_and(is_on) {
+        cmd.env("VICTORY_HIDE_PIPELINE_BANNER", "1");
+    }
+    if let Some(ds) = extra_trimmed(cfg, "dsInput") {
+        let lower = ds.to_ascii_lowercase();
+        if is_off(&lower) {
+            cmd.env("VICTORY_DUALSENSE", "0");
+        } else if lower == "native" {
+            cmd.env("VICTORY_DUALSENSE", "native");
+        } else if lower == "sdl" {
+            cmd.env("VICTORY_DS_SDL", "1");
+        } else if is_on(&lower) || lower == "both" {
+            cmd.env("VICTORY_DUALSENSE", "1");
+        }
+    }
+    if extra_trimmed(cfg, "dsSdl").is_some_and(is_on) {
+        cmd.env("VICTORY_DS_SDL", "1");
+    }
+    if let Some(triggers) = extra_trimmed(cfg, "dsTriggers") {
+        if is_off(triggers) {
+            cmd.env("VICTORY_DS_TRIGGERS", "0");
+        } else if is_on(triggers) {
+            cmd.env("VICTORY_DS_TRIGGERS", "1");
+        } else if matches!(triggers, "2" | "3") {
+            cmd.env("VICTORY_DS_TRIGGERS", triggers);
+        }
+    }
+    if let Some(strength) = extra_trimmed(cfg, "dsTriggerStrength").and_then(map_trigger_strength) {
+        cmd.env("VICTORY_DS_TRIGGER_STRENGTH", strength);
+    }
+    if let Some(haptics) = extra_trimmed(cfg, "dsHaptics") {
+        if is_off(haptics) {
+            cmd.env("VICTORY_DS_HAPTICS", "0");
+        } else if is_on(haptics) {
+            cmd.env("VICTORY_DS_HAPTICS", "1");
+        }
+    }
+    if let Some(lb) = extra_trimmed(cfg, "dsLightbar") {
+        cmd.env("VICTORY_DS_LIGHTBAR", lb);
+    } else if cfg.dualsense_color != [155, 240, 106] {
+        let [r, g, b] = cfg.dualsense_color;
+        cmd.env("VICTORY_DS_LIGHTBAR", format!("#{r:02x}{g:02x}{b:02x}"));
+    }
+    if let Some(ref unlocker) = cfg.mfg_unlocker_path
+        && unlocker.is_file()
+    {
+        cmd.env("VICTORY_MFG_UNLOCKER", unlocker);
+    }
+    if let Some(ref replace_dir) = cfg.shader_replace_dir
+        && replace_dir.is_dir()
+    {
+        cmd.env("VICTORY_SHADER_REPLACE", replace_dir);
+    }
+    if let Some(overlay) = extra_trimmed(cfg, "perfOverlay").and_then(map_perf_overlay) {
+        cmd.env("VICTORY_PERF_OVERLAY", overlay);
+    }
+}
+
+/// Runs `victory.exe nv-profile --mb 2048 --allow-existing-profile` elevated via UAC,
+/// waits up to 30 seconds for completion, and maps exit codes 1/2/3 to clear errors.
 pub fn run_nv_heap_fix(exe: &Path) -> Result<(), DeckError> {
     if !exe.is_file() {
         return Err(DeckError::Process("Download victory.exe first.".into()));
     }
-    Command::new(exe)
-        .args(["nv-profile", "--mb", "2048"])
-        .spawn()
-        .map_err(|e| DeckError::Process(e.to_string()))?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ShellExecuteInfoW {
+            cbSize: u32,
+            fMask: u32,
+            hwnd: *mut c_void,
+            lpVerb: *const u16,
+            lpFile: *const u16,
+            lpParameters: *const u16,
+            lpDirectory: *const u16,
+            nShow: i32,
+            hInstApp: *mut c_void,
+            lpIDList: *mut c_void,
+            lpClass: *const u16,
+            hkeyClass: *mut c_void,
+            dwHotKey: u32,
+            hIconOrMonitor: *mut c_void,
+            hProcess: *mut c_void,
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        }
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide("runas");
+        let file = wide(&exe.to_string_lossy());
+        let params = wide("nv-profile --mb 2048 --allow-existing-profile");
+        let mut info = ShellExecuteInfoW {
+            cbSize: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: std::ptr::null_mut(),
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: params.as_ptr(),
+            lpDirectory: std::ptr::null(),
+            nShow: 0, // SW_HIDE
+            hInstApp: std::ptr::null_mut(),
+            lpIDList: std::ptr::null_mut(),
+            lpClass: std::ptr::null(),
+            hkeyClass: std::ptr::null_mut(),
+            dwHotKey: 0,
+            hIconOrMonitor: std::ptr::null_mut(),
+            hProcess: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` has exact `cbSize` and all UTF-16 buffers outlive `ShellExecuteExW`.
+        if unsafe { ShellExecuteExW(&raw mut info) } == 0 {
+            return Err(DeckError::Process(format!(
+                "Administrator prompt was cancelled or refused ({}).",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if info.hProcess.is_null() {
+            return Err(DeckError::Process("Elevated nv-profile helper returned no process handle.".into()));
+        }
+        // SAFETY: `hProcess` is a valid owned process handle from `SEE_MASK_NOCLOSEPROCESS`.
+        let wait = unsafe { WaitForSingleObject(info.hProcess, 30_000) };
+        let mut exit_code: u32 = 1;
+        // SAFETY: `hProcess` remains valid until `CloseHandle` below.
+        let got_code = wait == WAIT_OBJECT_0
+            && unsafe { GetExitCodeProcess(info.hProcess, &raw mut exit_code) } != 0;
+        // SAFETY: closed exactly once here.
+        unsafe { CloseHandle(info.hProcess) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(DeckError::Process(
+                "Timed out waiting for elevated nv-profile helper.".into(),
+            ));
+        }
+        if !got_code {
+            return Err(DeckError::Process(
+                "Could not read exit code from elevated nv-profile helper.".into(),
+            ));
+        }
+        match exit_code {
+            0 => Ok(()),
+            1 => Err(DeckError::Process("NVIDIA shader heap update failed (code 1).".into())),
+            2 => Err(DeckError::Process(
+                "NVIDIA shader heap update needs administrator rights (code 2).".into(),
+            )),
+            3 => Err(DeckError::Process(
+                "No NVIDIA driver profile settings to update on this system (code 3).".into(),
+            )),
+            code => Err(DeckError::Process(format!("nv-profile exited with code {code}."))),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let status = Command::new(exe)
+            .args(["nv-profile", "--mb", "2048", "--allow-existing-profile"])
+            .status()
+            .map_err(|e| DeckError::Process(e.to_string()))?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(1) => Err(DeckError::Process("NVIDIA shader heap update failed (code 1).".into())),
+            Some(2) => Err(DeckError::Process(
+                "NVIDIA shader heap update needs administrator rights (code 2).".into(),
+            )),
+            Some(3) => Err(DeckError::Process(
+                "No NVIDIA driver profile settings to update on this system (code 3).".into(),
+            )),
+            Some(code) => Err(DeckError::Process(format!("nv-profile exited with code {code}."))),
+            None => Err(DeckError::Process("nv-profile terminated by signal.".into())),
+        }
+    }
+}
+
+/// Relaunches `exe` with no arguments, detached cleanly in its parent directory.
+pub fn relaunch_self(exe: &Path) -> Result<(), DeckError> {
+    let mut cmd = Command::new(exe);
+    if let Some(parent) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(parent);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| DeckError::Process(format!("relaunching {}: {e}", exe.display())))
+}
+
+/// Process-lifetime guard holding the single-instance launcher mutex.
+pub struct LauncherMutex {
+    #[cfg(target_os = "windows")]
+    handle: *mut std::ffi::c_void,
+}
+
+// SAFETY: Win32 mutex handles are process-scoped kernel handles safe to move between threads.
+#[cfg(target_os = "windows")]
+unsafe impl Send for LauncherMutex {}
+
+impl Drop for LauncherMutex {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if !self.handle.is_null() {
+            // SAFETY: handle is owned by this guard and closed once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Acquires `Local\VictoryMA_Launcher_v1` so double-clicking twice does not open
+/// duplicate launcher windows. Returns `None` only on `ERROR_ALREADY_EXISTS`.
+pub fn try_acquire_launcher_mutex() -> Option<LauncherMutex> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *const std::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+        }
+        let name: Vec<u16> = "Local\\VictoryMA_Launcher_v1"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: NUL-terminated UTF-16 buffer lives for the duration of the call.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Some(LauncherMutex {
+                handle: std::ptr::null_mut(),
+            });
+        }
+        // SAFETY: queried immediately after `CreateMutexW` on the same thread.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: duplicate handle must be released once.
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(LauncherMutex { handle })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(LauncherMutex {})
+    }
 }
 
 #[cfg(target_os = "linux")]

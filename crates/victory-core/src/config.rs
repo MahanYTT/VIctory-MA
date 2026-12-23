@@ -72,6 +72,9 @@ fn load_victory_toml() -> TomlPaths {
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         candidates.push(exe_dir.join("victory.toml"));
     }
+    if let Ok(home) = default_home() {
+        candidates.push(home.join("victory.toml"));
+    }
     for path in candidates {
         if path.is_file()
             && let Ok(text) = std::fs::read_to_string(&path)

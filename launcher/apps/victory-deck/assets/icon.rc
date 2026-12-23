@@ -10,11 +10,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "MahanYTT"
-      VALUE "FileDescription", "VIctory-MA Deck Launcher"
+      VALUE "FileDescription", "VIctory-MA"
       VALUE "FileVersion", "0.1.0"
-      VALUE "InternalName", "victory-deck"
-      VALUE "OriginalFilename", "victory-deck.exe"
-      VALUE "ProductName", "VIctory-MA Deck"
+      VALUE "InternalName", "victory"
+      VALUE "OriginalFilename", "victory.exe"
+      VALUE "ProductName", "VIctory-MA"
       VALUE "ProductVersion", "0.1.0"
     END
   END

@@ -50,6 +50,25 @@ opus-pure = "0.2.4"
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 
+# Built-in VIctory-MA Deck launcher crates (`launcher/`).
+deck-core = { path = "launcher/crates/deck-core" }
+deck-config = { path = "launcher/crates/deck-config" }
+deck-hw = { path = "launcher/crates/deck-hw" }
+deck-fps = { path = "launcher/crates/deck-fps" }
+deck-updater = { path = "launcher/crates/deck-updater" }
+deck-platform = { path = "launcher/crates/deck-platform" }
+deck-rpc = { path = "launcher/crates/deck-rpc" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "6.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "fs", "macros", "sync", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+sha2 = "0.10"
+rfd = "0.15"
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "crisp", "advanced", "canvas", "tokio", "x11", "wayland", "linux-theme-detection"] }
+raw-window-handle = "0.6"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"

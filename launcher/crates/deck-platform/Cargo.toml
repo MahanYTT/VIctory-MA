@@ -9,4 +9,4 @@ deck-core.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading"] }

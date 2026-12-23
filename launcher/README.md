@@ -1,19 +1,21 @@
-# VIctory-MA Deck
+# VIctory-MA Launcher
 
-Pure-Rust desktop launcher (`iced` + `wgpu`) for [MahanYTT/VIctory-MA](https://github.com/MahanYTT/VIctory-MA).
+Built-in pure-Rust launcher (`iced` + `wgpu`) embedded directly into `victory.exe` for [MahanYTT/VIctory-MA](https://github.com/MahanYTT/VIctory-MA).
 
-- **Simple, zero-clutter UI:** 4 tabs (`PLAY`, `FPS LAB`, `DOWNLOADS`, `SETTINGS`), zero AI features, zero decorative status dots.
-- **Dot-matrix halftone identity:** Victory Green (`#9BF06A`) + Vice Coral (`#FF5D4D`) on obsidian, with `MA Light Mist` and `Green + Amber` theme switches.
-- **100% custom frameless window:** MA Music-inspired hanging top-right notch (`— □ ×`), drag band, double-click maximize, edge/corner resize, Windows 11 DWM rounding, Linux Wayland/X11 & Hyprland guard.
-- **100% Vodka settings parity:** 6-card picture-tile `SIMPLE` view + searchable `PRO` view covering every key from `skuza-oss/vodka` written losslessly to `settings.ini` and `bindings.ini`.
-- **Calibrated FPS & VRAM estimator:** CPU-bound baseline grounded in `VIctory-MA/docs/recommended-settings.md` and Vodka's `vram-model.json`.
-- **GitHub auto-updater (no game files):** Downloads and atomically swaps only open-source `victory.exe` releases from `MahanYTT/VIctory-MA`, with SHA-256 verification and 1-click rollback.
+Drop the single `victory.exe` beside `game_scarlett_master.exe` and launch it — no separate launcher install and no game-folder picker needed.
 
-## Build & Run
+- **Simple, zero-clutter UI:** 4 tabs (`PLAY`, `FPS LAB`, `DOWNLOADS`, `SETTINGS`), dot-matrix halftone identity (`Victory Green` + `Vice Coral` with `MA Light Mist` and `Green + Amber` themes), and a custom frameless window with a hanging top-right notch.
+- **Exact VIctory-MA settings parity:** Covers all 128 engine keys from `victory-game::settings::SETTINGS` (Picture options plus the 51-key Engine Overrides subview), all 39 `bindings.ini` actions, and all 12 binding preference keys, persisted losslessly to `settings.ini` and `bindings.ini`.
+- **Calibrated FPS & VRAM estimator:** Dual-bottleneck CPU/GPU roofline and memory model anchored to `VIctory-MA/docs/recommended-settings.md`, respecting the active `frame_rate` cap and Series X / PS5 Pro shared memory budgets.
+- **Self-replacing auto-updater (no game files):** Downloads and atomically swaps only open-source `victory.exe` releases from `MahanYTT/VIctory-MA` with SHA-256 verification and rollback.
+
+## Build & Test
+
+Run from `launcher/`:
 
 ```powershell
 cargo test --workspace
 cargo run --release -p victory-deck
 ```
 
-On Linux, install `libxkbcommon-dev libwayland-dev libgtk-3-dev libfontconfig1-dev`, then run `cargo build --release -p victory-deck` (launches `victory.exe` via `umu-run`, Proton, or Wine).
+On Linux, install `libxkbcommon-dev libwayland-dev libgtk-3-dev libfontconfig1-dev`, then build with `cargo build --release -p victory-deck` (launches `victory.exe` via `umu-run`, Proton, or Wine).

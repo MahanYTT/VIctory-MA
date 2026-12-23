@@ -541,7 +541,18 @@ fn query_effective_heap(api: &Api) -> Result<Option<u32>, Refused> {
     let mut app = zeroed::<Application>();
     app.version = crate::reflex::version::<Application>();
     // SAFETY: valid session, NUL-terminated buffer, and out structs.
-    let found = unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *app) };
+    let mut found =
+        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *app) };
+    if found == EXECUTABLE_NOT_FOUND
+        && let Some(file) = path.file_name().and_then(|n| n.to_str())
+        && let Some(mut name) = text(file)
+    {
+        profile = std::ptr::null_mut();
+        app = zeroed::<Application>();
+        app.version = crate::reflex::version::<Application>();
+        // SAFETY: valid session, NUL-terminated basename buffer, and out structs.
+        found = unsafe { (api.find_application_by_name)(session.handle, name.as_mut_ptr(), &mut profile, &mut *app) };
+    }
     if found == EXECUTABLE_NOT_FOUND {
         return Ok(None);
     }

@@ -22,6 +22,12 @@ fn run_embedded_ps1(name: &str, script: &str, args: &[(&str, &str)]) -> Result<(
     let tmp = std::env::temp_dir().join(format!("victory-sdk-{name}-{}.ps1", std::process::id()));
     std::fs::write(&tmp, script).with_context(|| format!("writing {}", tmp.display()))?;
     let mut cmd = Command::new("powershell");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&tmp);
     for (flag, value) in args {
@@ -102,16 +108,56 @@ fn find_dir_with(candidates: &[PathBuf], marker: &str) -> Option<PathBuf> {
     candidates.iter().find(|d| d.join(marker).is_file()).cloned()
 }
 
-/// Populates `VICTORY_DLSS_PATH`, `VICTORY_STREAMLINE_DIR`, and `VICTORY_FSR_PATH`
-/// from `%LOCALAPPDATA%\victory` or folders beside `victory.exe` / title exe when
+fn find_dir_with_any(candidates: &[PathBuf], markers: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|d| markers.iter().any(|m| d.join(m).is_file()))
+        .cloned()
+}
+
+fn find_single_dll(candidates: &[PathBuf]) -> Option<PathBuf> {
+    for dir in candidates {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut found = None;
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                found = Some(path);
+                count += 1;
+                if count > 1 {
+                    break;
+                }
+            }
+        }
+        if count == 1 {
+            return found;
+        }
+    }
+    None
+}
+
+/// Populates `VICTORY_DLSS_PATH`, `VICTORY_STREAMLINE_DIR`, `VICTORY_FSR_PATH`,
+/// `VICTORY_XESS_PATH`, and `VICTORY_MFG_UNLOCKER` from `VICTORY_HOME` (else
+/// `%LOCALAPPDATA%\victory`) or folders beside `victory.exe` / title exe when
 /// the user did not explicitly set them, so standalone `victory.exe` discovers
-/// installed NVIDIA Streamline/DLSS and AMD FidelityFX runtimes automatically.
+/// installed NVIDIA Streamline/DLSS, AMD FidelityFX, Intel XeSS, and MFG Unlocker
+/// runtimes automatically.
 pub fn auto_wire_runtime_paths(title_dir: &Path) {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     let home = victory_core::config::default_home().ok();
 
     let mut nv_candidates = Vec::new();
     let mut fsr_candidates = Vec::new();
+    let mut xess_candidates = Vec::new();
+    let mut mfg_candidates = Vec::new();
     if let Some(d) = &exe_dir {
         nv_candidates.push(d.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         nv_candidates.push(d.join("streamline"));
@@ -120,11 +166,16 @@ pub fn auto_wire_runtime_paths(title_dir: &Path) {
         fsr_candidates.push(d.join("amd-fidelityfx"));
         fsr_candidates.push(d.join("fsr"));
         fsr_candidates.push(d.clone());
+        xess_candidates.push(d.join("xess"));
+        xess_candidates.push(d.clone());
+        mfg_candidates.push(d.join("mfg-unlocker"));
     }
     if let Some(h) = &home {
         nv_candidates.push(h.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         nv_candidates.push(h.join("nvidia-sdk"));
         fsr_candidates.push(h.join("amd-fidelityfx"));
+        xess_candidates.push(h.join("xess"));
+        mfg_candidates.push(h.join("mfg-unlocker"));
     }
     nv_candidates.push(title_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
     fsr_candidates.push(title_dir.join("amd-fidelityfx"));
@@ -146,6 +197,18 @@ pub fn auto_wire_runtime_paths(title_dir: &Path) {
     {
         // SAFETY: runs single-threaded at startup before title or GPU worker threads spawn.
         unsafe { std::env::set_var("VICTORY_FSR_PATH", &dir) };
+    }
+    if std::env::var_os("VICTORY_XESS_PATH").is_none_or(|v| v.is_empty())
+        && let Some(dir) = find_dir_with_any(&xess_candidates, &["libxess.dll", "libxess_fg.dll"])
+    {
+        // SAFETY: runs single-threaded at startup before title or GPU worker threads spawn.
+        unsafe { std::env::set_var("VICTORY_XESS_PATH", &dir) };
+    }
+    if std::env::var_os("VICTORY_MFG_UNLOCKER").is_none_or(|v| v.is_empty())
+        && let Some(dll) = find_single_dll(&mfg_candidates)
+    {
+        // SAFETY: runs single-threaded at startup before title or GPU worker threads spawn.
+        unsafe { std::env::set_var("VICTORY_MFG_UNLOCKER", &dll) };
     }
 }
 
@@ -171,8 +234,8 @@ pub fn ensure_for_play(title_exe: &Path) {
     crate::vise::ensure_for_play(title_dir);
 }
 
-/// Locates `game_scarlett_master.exe` from an explicit path, `VICTORY_GAME_DIR`,
-/// the folder beside `victory.exe`, or the current working directory.
+/// Locates `game_scarlett_master.exe` from an explicit path, the folder beside
+/// `victory.exe`, `VICTORY_GAME_DIR`, or the current working directory.
 pub fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if p.is_file() {
@@ -185,15 +248,15 @@ pub fn find_game_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
         bail!("title executable not found at {}", p.display());
     }
     let mut dirs = Vec::new();
-    if let Ok(cfg) = victory_core::Config::load()
-        && let Some(g) = cfg.game_dir
-    {
-        dirs.push(g);
-    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(p) = exe.parent()
     {
         dirs.push(p.to_path_buf());
+    }
+    if let Ok(cfg) = victory_core::Config::load()
+        && let Some(g) = cfg.game_dir
+    {
+        dirs.push(g);
     }
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd);

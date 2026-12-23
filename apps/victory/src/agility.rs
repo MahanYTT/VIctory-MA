@@ -507,13 +507,13 @@ pub fn sync_after_device() {
     }
 }
 
-/// Checks `%LOCALAPPDATA%\victory\D3D12\D3D12Core.dll` and `.vault\bin\D3D12\D3D12Core.dll`
-/// for a previously verified Agility SDK 1.620 `D3D12Core.dll` (and matching
-/// `d3d12SDKLayers.dll`, if present) so a standalone `victory.exe` dropped into any
-/// game folder automatically inherits `ID3D12Device15` byte-offset SRVs.
+/// Checks `VICTORY_HOME` (else `%LOCALAPPDATA%\victory`) `D3D12\D3D12Core.dll` and
+/// `.vault\bin\D3D12\D3D12Core.dll` for a previously verified Agility SDK 1.620
+/// `D3D12Core.dll` (and matching `d3d12SDKLayers.dll`, if present) so a standalone
+/// `victory.exe` dropped into any game folder automatically inherits `ID3D12Device15`
+/// byte-offset SRVs.
 fn find_cached_agility_620() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
-    let root = local.join("victory");
+    let root = victory_core::config::default_home().ok()?;
     for dir in [
         root.join("D3D12"),
         root.join(".vault").join("bin").join("D3D12"),

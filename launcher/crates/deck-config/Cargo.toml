@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 deck-core.workspace = true
 dirs.workspace = true
+flate2 = "1.1"
+serde.workspace = true
 serde_json.workspace = true

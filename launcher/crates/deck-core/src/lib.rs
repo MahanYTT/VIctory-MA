@@ -8,17 +8,38 @@ pub const VICTORY_REPO: &str = "MahanYTT/VIctory-MA";
 pub const VICTORY_ASSET_NAME: &str = "victory.exe";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
+/// Valid `crowd_density` / `traffic_density` percentages accepted by `victory.exe`.
+pub const VALID_DENSITY_STEPS: [u8; 11] = [0, 10, 25, 40, 50, 65, 75, 85, 100, 125, 150];
+/// Valid `draw_scale` percentages accepted by `victory.exe`.
+pub const VALID_DRAW_SCALE_STEPS: [u8; 11] = [20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150];
+
+pub fn snap_to_step(pct: u8, steps: &[u8]) -> u8 {
+    steps
+        .iter()
+        .copied()
+        .min_by_key(|&s| (i16::from(s) - i16::from(pct)).abs())
+        .unwrap_or(100)
+}
+
+pub fn snap_density(pct: u8) -> u8 {
+    snap_to_step(pct, &VALID_DENSITY_STEPS)
+}
+
+pub fn snap_draw_scale(pct: u8) -> u8 {
+    snap_to_step(pct, &VALID_DRAW_SCALE_STEPS)
+}
+
 /// High-level tabs kept intentionally minimal (4 destinations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeckTab {
     #[default]
     Play,
-    Speed,
+    Saves,
     Downloads,
     Settings,
 }
 
-/// 1-click kid-friendly presets matching Vodka / VIctory-MA balance tiers.
+/// 1-click presets matching VIctory-MA balance tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum QualityPreset {
@@ -45,11 +66,11 @@ impl QualityPreset {
 
     pub fn short_hint(self) -> &'static str {
         match self {
-            Self::Fast => "720p · 8 GB best",
-            Self::Good => "1080p · smooth",
+            Self::Fast => "720p · low VRAM",
+            Self::Good => "1080p · balanced",
             Self::Pretty => "1080p · sharp",
             Self::Max => "1440p · full detail",
-            Self::Custom => "your own mix",
+            Self::Custom => "custom settings",
         }
     }
 }
@@ -88,6 +109,7 @@ pub enum Upscaler {
     Dlss,
     Fsr,
     Xess,
+    /// Kept for `deck.json` backwards compatibility; `upscaler_sharpener` selects NIS.
     Nis,
     Off,
 }
@@ -211,7 +233,7 @@ pub struct DeckConfig {
     pub proton_path: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
     pub window: WindowGeometry,
-    /// Arbitrary Vodka-parity keys mirrored cleanly to `settings.ini`.
+    /// Arbitrary VIctory-MA engine keys mirrored cleanly to `settings.ini`.
     pub extra_ini: std::collections::BTreeMap<String, String>,
     /// Arbitrary `VICTORY_*` overrides written only when set.
     pub env_overrides: std::collections::BTreeMap<String, String>,
@@ -221,17 +243,6 @@ pub struct DeckConfig {
 
 impl Default for DeckConfig {
     fn default() -> Self {
-        let mut keybinds = std::collections::BTreeMap::new();
-        keybinds.insert("Headlights".into(), "H".into());
-        keybinds.insert("QuickThrow".into(), "G".into());
-        keybinds.insert("SwitchShoulder".into(), "X".into());
-        keybinds.insert("Dive".into(), "Ctrl".into());
-        keybinds.insert("FirstPerson".into(), "F7".into());
-        keybinds.insert("ForceOnFoot".into(), "F5".into());
-        keybinds.insert("CursorLock".into(), "F6".into());
-        keybinds.insert("MenuOverlay".into(), "F10".into());
-        keybinds.insert("StatsOverlay".into(), "F9".into());
-
         Self {
             game_dir: None,
             victory_exe: None,
@@ -274,7 +285,7 @@ impl Default for DeckConfig {
             window: WindowGeometry::default(),
             extra_ini: std::collections::BTreeMap::new(),
             env_overrides: std::collections::BTreeMap::new(),
-            keybinds,
+            keybinds: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -299,10 +310,10 @@ impl DeckConfig {
                 self.upscaler_mode = UpscalerMode::Balanced;
                 self.output_width = 1920;
                 self.output_height = 1080;
-                self.draw_scale_pct = 75;
-                self.crowd_density_pct = 65;
-                self.traffic_density_pct = 65;
-                self.texture_detail_drop = 1;
+                self.draw_scale_pct = 80;
+                self.crowd_density_pct = 75;
+                self.traffic_density_pct = 75;
+                self.texture_detail_drop = 0;
                 self.frame_gen_mult = 2;
             }
             QualityPreset::Pretty => {

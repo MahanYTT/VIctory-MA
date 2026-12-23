@@ -8,5 +8,5 @@ license.workspace = true
 serde.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
-windows-sys.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_SystemInformation"] }

@@ -5,8 +5,7 @@
 //! soft-max sync term to produce calibrated real and Frame-Gen FPS bands.
 //!
 //! Anchored to `VIctory-MA/docs/recommended-settings.md` (CPU-bound ~20-30 FPS
-//! across RTX 2070 to RTX 4090, severe 2-12 FPS thrash when VRAM overflows) and
-//! Vodka's `launcher/src/vram-model.json`.
+//! across RTX 2070 to RTX 4090, severe 2-12 FPS thrash when VRAM overflows).
 
 use deck_core::{ConsoleProfile, DeckConfig, QualityPreset};
 use deck_hw::{GpuVendor, HardwareSpecs};
@@ -100,8 +99,22 @@ impl FpsEstimate {
 pub fn score_cpu(brand: &str, logical_cpus: usize, mhz: Option<u32>, has_avx2: bool) -> f32 {
     let s = brand.to_lowercase();
     let is_x3d = s.contains("x3d");
-    let is_laptop_low = s.contains("u ") || s.ends_with('u') || s.contains(" p ") || s.ends_with('p');
-    let is_laptop_hi = s.contains("hx") || s.contains("hs") || s.contains('h') && (s.contains("i5-") || s.contains("i7-") || s.contains("i9-") || s.contains("ryzen"));
+    let is_laptop_word = s.contains("laptop") || s.contains("mobile") || s.contains("max-q");
+    let is_model_suffix = |tok: &str, suffixes: &[&str]| {
+        suffixes.iter().any(|suf| {
+            tok.strip_suffix(suf)
+                .is_some_and(|num| num.len() >= 3 && num.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    let tokens: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_laptop_low = tokens.iter().any(|t| is_model_suffix(t, &["u", "p"]));
+    let is_laptop_hi = is_laptop_word
+        || tokens
+            .iter()
+            .any(|t| is_model_suffix(t, &["hx3d", "hx", "hs", "hk", "hq", "h"]));
 
     let mut ipc: f32 = if s.contains("9950") || s.contains("9900") || s.contains("9800") || s.contains("9700") || s.contains("9600") {
         1.14
@@ -185,6 +198,8 @@ pub fn score_gpu(name: &str, vram_mb: u64, vendor: GpuVendor) -> f32 {
         2.95
     } else if s.contains("4080") {
         2.35
+    } else if s.contains("4070 ti super") {
+        2.12
     } else if s.contains("4070 ti") {
         1.92
     } else if s.contains("4070 super") {
@@ -227,6 +242,8 @@ pub fn score_gpu(name: &str, vram_mb: u64, vendor: GpuVendor) -> f32 {
         1.80
     } else if s.contains("9060 xt") {
         1.15
+    } else if s.contains("9060") {
+        0.95
     } else if s.contains("7900 xtx") {
         2.25
     } else if s.contains("7900 xt") {
@@ -262,7 +279,25 @@ pub fn score_gpu(name: &str, vram_mb: u64, vendor: GpuVendor) -> f32 {
     } else if s.contains("a750") {
         0.74
     } else if s.contains("gtx") {
-        0.48
+        if s.contains("1080 ti") {
+            0.70
+        } else if s.contains("1080") {
+            0.56
+        } else if s.contains("1660 super") || s.contains("1660 ti") || s.contains("1070 ti") {
+            0.50
+        } else if s.contains("1070") {
+            0.46
+        } else if s.contains("1660") {
+            0.44
+        } else if s.contains("1650 super") {
+            0.40
+        } else if s.contains("1060") {
+            0.36
+        } else if s.contains("1650") {
+            0.34
+        } else {
+            0.32
+        }
     } else {
         // VRAM fallback estimate when GPU name is generic (e.g. Linux sysfs).
         let base = (vram_mb as f32 / 8192.0).powf(0.75).clamp(0.45, 2.2);
@@ -277,15 +312,14 @@ pub fn score_gpu(name: &str, vram_mb: u64, vendor: GpuVendor) -> f32 {
 
 pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
     let vram_mb = hw.vram_mb as i64;
-    // Mirrors Vodka vram-model.json reserve (12%, clamped 960..1600 MB).
+    // Driver and desktop VRAM reserve (12%, clamped 960..1600 MB).
     let reserve = ((vram_mb * 12) / 100).clamp(960, 1600);
     let usable_vram = (vram_mb - reserve).max(2048);
     let hi_tier = usize::from(vram_mb >= 10240);
 
     let base_console = match cfg.console {
         ConsoleProfile::SeriesS => [5650i64, 6150][hi_tier],
-        ConsoleProfile::SeriesX => [6100i64, 7200][hi_tier],
-        ConsoleProfile::Ps5Pro => [6100i64, 7200][hi_tier] + [950, 1100][hi_tier],
+        ConsoleProfile::SeriesX | ConsoleProfile::Ps5Pro => [6100i64, 7200][hi_tier],
     };
     let vendor_adj = if hw.gpu_vendor == GpuVendor::Amd {
         [260i64, 120][hi_tier]
@@ -304,17 +338,16 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
     let out_term = (((out_px / 2_073_600.0) - 1.0) * 105.0).round() as i64;
     let in_term = (((in_px / 921_600.0) - 1.0) * 260.0).round() as i64;
 
-    let fg_mb = match cfg.frame_gen_mult {
-        0 | 1 => 0,
+    let fg = cfg.frame_gen_mult.clamp(1, 4);
+    let fg_mb = match fg {
+        1 => 0,
         2 => 290,
-        3 | 4 => 340,
-        _ => 390,
+        _ => 340,
     };
     let kept_mb = (vram_mb / 24).clamp(128, 512);
     let stream_pressure_mb = match cfg.console {
         ConsoleProfile::SeriesS => 0,
-        ConsoleProfile::SeriesX => 920,
-        ConsoleProfile::Ps5Pro => 1250,
+        ConsoleProfile::SeriesX | ConsoleProfile::Ps5Pro => 920,
     };
 
     let used = (base_console
@@ -364,11 +397,10 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
         deck_core::Upscaler::Nis => 0.96,
         _ => 1.0,
     };
-    let fg_overhead_ms = match cfg.frame_gen_mult {
-        0 | 1 => 0.0,
+    let fg_overhead_ms = match fg {
+        1 => 0.0,
         2 => 1.6,
-        3 | 4 => 2.5,
-        _ => 3.4,
+        _ => 2.5,
     };
     let gpu_ms = (22.5 / gpu_index) * (pixel_load as f32) * console_gpu * tex_gpu * upscaler_cost
         + fg_overhead_ms;
@@ -393,8 +425,20 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
 
     // --- 4. Roofline combine (soft-max accounts for CPU/GPU sync waits) ---
     let dominant_ms = cpu_ms.max(gpu_ms) + 0.14 * cpu_ms.min(gpu_ms);
-    let total_ms = (dominant_ms + vram_stall_ms + ram_stall_ms).max(16.0);
-    let raw_fps = (1000.0 / total_ms).clamp(2.0, 62.0);
+    let total_ms = (dominant_ms + vram_stall_ms + ram_stall_ms).max(7.0);
+    let fps_cap = cfg.extra_ini.get("frame_rate").and_then(|v| {
+        let t = v.trim().to_ascii_lowercase();
+        if t.is_empty() || matches!(t.as_str(), "default" | "unlimited" | "uncapped" | "0" | "1000")
+        {
+            None
+        } else {
+            t.parse::<f32>().ok().filter(|&n| (1.0..1000.0).contains(&n))
+        }
+    });
+    let mut raw_fps = (1000.0 / total_ms).clamp(2.0, 140.0);
+    if let Some(cap) = fps_cap {
+        raw_fps = raw_fps.min(cap);
+    }
 
     let bottleneck = if vram_overflow_mb > 0.0 {
         Bottleneck::Vram
@@ -404,10 +448,15 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
         Bottleneck::Cpu
     };
 
-    let base_low = (raw_fps * 0.90).floor().max(2.0) as u32;
-    let base_high = (raw_fps * 1.10).ceil().max(base_low as f32 + 2.0) as u32;
+    let mut base_low = (raw_fps * 0.90).floor().max(2.0) as u32;
+    let mut base_high = (raw_fps * 1.10).ceil().max(base_low as f32 + 2.0) as u32;
+    if let Some(cap) = fps_cap {
+        let cap_u = cap.round().max(2.0) as u32;
+        base_high = base_high.min(cap_u);
+        base_low = base_low.min(base_high);
+    }
 
-    let fg = cfg.frame_gen_mult.max(1) as u32;
+    let fg = fg as u32;
     let (shown_low, shown_high) = if bottleneck == Bottleneck::Vram {
         (base_low.min(10), base_high.min(12))
     } else {
@@ -415,6 +464,9 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
     };
 
     let summary = match bottleneck {
+        Bottleneck::Vram if cfg.console == ConsoleProfile::SeriesS => {
+            "Video memory is full. Lower resolution, texture detail, or draw distance to stop freezing.".into()
+        }
         Bottleneck::Vram => {
             "Video memory is full. Switch to Series S to stop heavy freezing.".into()
         }
@@ -429,7 +481,11 @@ pub fn estimate(hw: &HardwareSpecs, cfg: &DeckConfig) -> FpsEstimate {
     };
 
     let hint = if bottleneck == Bottleneck::Vram {
-        Some("Switch to Series S to avoid 2–12 FPS paging stalls.".into())
+        if cfg.console == ConsoleProfile::SeriesS {
+            Some("Lower resolution, texture detail, or draw distance to avoid paging stalls.".into())
+        } else {
+            Some("Switch to Series S to avoid 2–12 FPS paging stalls.".into())
+        }
     } else if fit == FitStatus::Tight {
         Some("Close to VRAM limit. Drop Texture Detail by 1.".into())
     } else if hw.needs_nv_heap_fix() {
@@ -549,5 +605,60 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(estimate(&hw, &cfg).breakdown.bottleneck, Bottleneck::Gpu);
+    }
+
+    #[test]
+    fn desktop_ryzen_with_igpu_avoids_laptop_penalty() {
+        let plain = score_cpu("AMD Ryzen 5 7600 6-Core Processor", 12, Some(3800), true);
+        let with_igpu = score_cpu("AMD Ryzen 5 7600 with Radeon Graphics", 12, Some(3800), true);
+        let laptop = score_cpu("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", 16, Some(3800), true);
+        assert!((plain - with_igpu).abs() < 1e-4);
+        assert!(laptop < with_igpu);
+    }
+
+    #[test]
+    fn ps5_pro_shares_series_x_vram_budget_and_caps_frame_rate() {
+        let hw = spec("NVIDIA GeForce RTX 5090", 32768, "AMD Ryzen 7 9800X3D", 16, GpuVendor::Nvidia);
+        let sx = DeckConfig {
+            console: ConsoleProfile::SeriesX,
+            ..Default::default()
+        };
+        let mut p5 = sx.clone();
+        p5.console = ConsoleProfile::Ps5Pro;
+        assert_eq!(estimate(&hw, &sx).vram_used_mb, estimate(&hw, &p5).vram_used_mb);
+
+        let mut capped = sx.clone();
+        capped.extra_ini.insert("frame_rate".into(), "30".into());
+        assert!(estimate(&hw, &capped).base_high <= 30);
+    }
+
+    #[test]
+    fn series_s_overflow_advises_lowering_settings() {
+        let hw = spec("NVIDIA GeForce RTX 3050", 4096, "AMD Ryzen 5 5600", 12, GpuVendor::Nvidia);
+        let cfg = DeckConfig {
+            console: ConsoleProfile::SeriesS,
+            output_width: 3840,
+            output_height: 2160,
+            ..Default::default()
+        };
+        let est = estimate(&hw, &cfg);
+        assert_eq!(est.breakdown.bottleneck, Bottleneck::Vram);
+        assert!(!est.summary.contains("Switch to Series S"));
+        assert!(!est.hint.as_deref().unwrap_or("").contains("Switch to Series S"));
+    }
+
+    #[test]
+    fn fg_over_4x_is_clamped_to_4x() {
+        let hw = spec("NVIDIA GeForce RTX 4060", 16384, "AMD Ryzen 5 5600", 12, GpuVendor::Nvidia);
+        let fg4 = DeckConfig {
+            frame_gen_mult: 4,
+            ..Default::default()
+        };
+        let mut fg6 = fg4.clone();
+        fg6.frame_gen_mult = 6;
+        let e4 = estimate(&hw, &fg4);
+        let e6 = estimate(&hw, &fg6);
+        assert_eq!(e4.vram_used_mb, e6.vram_used_mb);
+        assert_eq!(e4.shown_high, e6.shown_high);
     }
 }

@@ -16,7 +16,7 @@ pub mod local_api;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -146,6 +146,7 @@ enum RpcCmd {
 pub struct RpcService {
     tx: Sender<RpcCmd>,
     status: Arc<Mutex<RpcStatus>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -163,17 +164,28 @@ impl RpcService {
             local_endpoint: None,
             status_file: status_file.clone(),
         }));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let st_clone = Arc::clone(&status);
         let shared_clone = Arc::clone(&shared);
+        let done_clone = Arc::clone(&done);
         let worker = thread::Builder::new()
             .name("victory-rpc".into())
             .spawn(move || {
                 run_worker(rx, cfg, status_file, logo_svg, shared_clone, st_clone);
+                let (lock, cvar) = &*done_clone;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *finished = true;
+                cvar.notify_all();
             })
             .ok();
 
-        Self { tx, status, worker }
+        Self {
+            tx,
+            status,
+            done,
+            worker,
+        }
     }
 
     pub fn publish(&self, snap: RpcSnapshot) {
@@ -201,7 +213,26 @@ impl Drop for RpcService {
     fn drop(&mut self) {
         let _ = self.tx.send(RpcCmd::Shutdown);
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let (lock, cvar) = &*self.done;
+            let deadline = Instant::now() + Duration::from_millis(400);
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, res) = cvar
+                    .wait_timeout(finished, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            if *finished {
+                let _ = h.join();
+            }
+            // Otherwise detach so a stalled Discord named pipe cannot hang exit.
         }
     }
 }
@@ -249,7 +280,7 @@ fn run_worker(
     };
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(RpcCmd::Update(snap)) => {
                 let snap = *snap;
                 let changed = snap.state != latest.state
@@ -351,8 +382,8 @@ fn run_worker(
             set_status(false, &latest.discord_status, endpoint.clone());
         }
 
-        // Update shared snapshot, status.json, and SSE listeners.
-        if dirty_local || last_file_write.elapsed() >= Duration::from_secs(5) {
+        // Update shared snapshot, status.json, and SSE listeners on change (or 30s heartbeat).
+        if dirty_local || last_file_write.elapsed() >= Duration::from_secs(30) {
             latest.updated_unix = unix_now();
             if let Ok(mut guard) = shared.lock() {
                 *guard = latest.clone();
