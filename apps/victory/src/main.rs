@@ -12,8 +12,10 @@
 
 mod agility;
 mod census;
+mod constant_heap;
 mod copyback;
 mod first_person_fov;
+mod first_person_suite;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -24,6 +26,7 @@ mod pieces;
 mod rain;
 mod record_room;
 mod run;
+mod scene_pool;
 mod sdks;
 mod shader;
 mod spin_fixes;

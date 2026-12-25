@@ -157,7 +157,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     let Some(horizontal) = victory_hle::settings::first_person_fov() else {
         return;
     };
-    if !victory_hle::firstperson::on() {
+    if !victory_hle::firstperson::on() && !crate::first_person_suite::active() {
         return;
     }
     let base = BASE.load(Ordering::Acquire);

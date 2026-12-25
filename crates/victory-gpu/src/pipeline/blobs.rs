@@ -47,14 +47,17 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+#[path = "pack.rs"]
+mod pack;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -64,6 +67,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+    crate::host::register_tdr_recorder(record_tdr_marker);
 }
 
 /// The folder they are kept in, if any.
@@ -166,6 +170,178 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    maybe_compact_pack();
+}
+
+const TDR_MARKER_FILE: &str = "tdr-recovery.marker";
+const DEFAULT_TDR_PURGE_SECS: u64 = 1800;
+
+fn parse_tdr_purge_secs(val: Option<&str>) -> Duration {
+    let secs = val
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TDR_PURGE_SECS);
+    Duration::from_secs(secs)
+}
+
+fn tdr_purge_window() -> Duration {
+    parse_tdr_purge_secs(std::env::var("VICTORY_TDR_PURGE_SECS").ok().as_deref())
+}
+
+fn tdr_purge_enabled() -> bool {
+    crate::enabled_by_default("VICTORY_TDR_PURGE")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TdrRecoveryOutcome {
+    consumed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    purged: usize,
+}
+
+fn record_tdr_marker_in(cache_dir: &Path, reason_hr: i32) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(cache_dir)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let payload = format!("timestamp={now_secs}\nhresult={:#010x}\n", reason_hr as u32);
+    let mut file = std::fs::File::create(cache_dir.join(TDR_MARKER_FILE))?;
+    file.write_all(payload.as_bytes())?;
+    file.sync_all()
+}
+
+/// Persists `<cache_dir>/tdr-recovery.marker` with the current UNIX timestamp
+/// and hex HRESULT so the next launch can purge recently compiled blobs and
+/// activate one-shot auto-DRED.
+pub(crate) fn record_tdr_marker(reason_hr: i32) {
+    let Some(cache_dir) = dir() else { return };
+    match record_tdr_marker_in(cache_dir, reason_hr) {
+        Ok(()) => tracing::info!(
+            hr = format_args!("{:#010x}", reason_hr as u32),
+            path = %cache_dir.join(TDR_MARKER_FILE).display(),
+            "tdr recovery: recorded marker for next launch"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            hr = format_args!("{:#010x}", reason_hr as u32),
+            "tdr recovery: could not write marker"
+        ),
+    }
+}
+
+fn is_modified_within(modified: SystemTime, now: SystemTime, window: Duration) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age <= window,
+        Err(_) => true,
+    }
+}
+
+fn purge_recent_in_entries_dir(entries_dir: &Path, now: SystemTime, window: Duration) -> usize {
+    let mut purged = 0usize;
+    for pack_name in [pack::PACK_FILE, pack::PACK_NEXT, pack::PACK_TMP] {
+        let path = entries_dir.join(pack_name);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta
+                .modified()
+                .is_ok_and(|mtime| is_modified_within(mtime, now, window))
+            && std::fs::remove_file(&path).is_ok()
+        {
+            purged += 1;
+        }
+    }
+    let Ok(buckets) = std::fs::read_dir(entries_dir) else {
+        return purged;
+    };
+    for bucket in buckets.flatten() {
+        if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name_os = bucket.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(bucket.path()) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|mtime| is_modified_within(mtime, now, window))
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                purged += 1;
+            }
+        }
+    }
+    purged
+}
+
+fn consume_tdr_marker_in(
+    cache_dir: &Path,
+    purge_enabled: bool,
+    window: Duration,
+) -> TdrRecoveryOutcome {
+    let marker = cache_dir.join(TDR_MARKER_FILE);
+    let contents = match std::fs::read_to_string(&marker) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return TdrRecoveryOutcome { consumed: false, purged: 0 };
+        }
+        Err(_) => String::new(),
+    };
+    // Remove immediately so recovery is strictly one-shot.
+    let _ = std::fs::remove_file(&marker);
+
+    let mut purged = 0usize;
+    if purge_enabled && !window.is_zero() {
+        let now = SystemTime::now();
+        if let Ok(subdirs) = std::fs::read_dir(cache_dir) {
+            for entry in subdirs.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name_os = entry.file_name();
+                let Some(name) = name_os.to_str() else {
+                    continue;
+                };
+                if name == "blobs" || name.starts_with("blobs-") {
+                    purged += purge_recent_in_entries_dir(&entry.path(), now, window);
+                }
+            }
+        }
+        tracing::info!(
+            purged,
+            window_secs = window.as_secs(),
+            marker = %contents.trim().replace('\n', " "),
+            "tdr recovery: consumed marker and purged recently modified pipeline blobs"
+        );
+    } else {
+        tracing::info!(
+            purge_enabled,
+            marker = %contents.trim().replace('\n', " "),
+            "tdr recovery: consumed marker (recent-blob purge disabled)"
+        );
+    }
+    TdrRecoveryOutcome { consumed: true, purged }
+}
+
+/// Consumes `<cache_dir>/tdr-recovery.marker` once at early startup (before
+/// DRED setup in `host.rs` and before `pack-v1.bin` opens). When present and
+/// `VICTORY_TDR_PURGE` is enabled (default on), removes recently modified
+/// loose blobs and pack files so a newly compiled bad PSO cannot trigger a
+/// repeat TDR boot-loop.
+pub(crate) fn consume_tdr_marker() -> bool {
+    let Some(cache_dir) = dir() else {
+        return false;
+    };
+    consume_tdr_marker_in(cache_dir, tdr_purge_enabled(), tdr_purge_window()).consumed
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -195,6 +371,10 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
+    crate::host::register_tdr_recorder(record_tdr_marker);
+    if consume_tdr_marker() {
+        crate::host::note_tdr_recovery_consumed();
+    }
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }
@@ -447,15 +627,115 @@ impl DiskIndex {
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
     }
+
+    fn len(&self) -> usize {
+        self.0
+            .iter()
+            .map(|bucket| bucket.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
 }
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
+static PACK: OnceLock<Option<pack::BlobPack>> = OnceLock::new();
+static COMPACTED_AT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static COMPACT_COUNT: AtomicU64 = AtomicU64::new(0);
+static COMPACT_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
 }
 
+fn pack_store(dir: &Path) -> Option<&'static pack::BlobPack> {
+    if !pack::enabled() {
+        return None;
+    }
+    PACK.get_or_init(|| pack::BlobPack::open(dir)).as_ref()
+}
+
+fn loaded_pack() -> Option<&'static pack::BlobPack> {
+    PACK.get().and_then(Option::as_ref)
+}
+
+fn trim_pack_working_set_async() {
+    let Some(pack) = loaded_pack() else {
+        return;
+    };
+    if !pack.claim_trim() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory-pack-trim".into())
+        .spawn(move || {
+            pack.trim_working_set();
+            tracing::debug!(
+                entries = pack.len(),
+                pack_mb = format_args!("{:.1}", pack.byte_len() as f64 / 1e6),
+                "pipeline blob pack: trimmed mapped working set after startup"
+            );
+        });
+}
+
+fn maybe_compact_pack() {
+    if !pack::enabled() {
+        return;
+    }
+    let Some(dir) = entries() else {
+        return;
+    };
+    let written = COUNTS.written.load(Relaxed);
+    let last = COMPACTED_AT_WRITTEN.load(Relaxed);
+    let delta = written.saturating_sub(last);
+    let threshold = pack::compact_threshold(COMPACT_COUNT.load(Relaxed) > 0);
+    let loose_unpacked = if loaded_pack().is_none()
+        && COMPACT_COUNT.load(Relaxed) == 0
+        && !dir.join(pack::PACK_FILE).exists()
+        && !dir.join(pack::PACK_NEXT).exists()
+    {
+        DISK_INDEX.get().map_or(0, DiskIndex::len) as u64
+    } else {
+        0
+    };
+    if threshold == 0 || delta.max(loose_unpacked) < threshold {
+        return;
+    }
+    if COMPACT_BUSY.swap(true, AcqRel) {
+        return;
+    }
+    // Always stage into `pack-v1.next` during a live session so neither an
+    // active Windows mmap nor mid-gameplay loose reads are disrupted.
+    let result = pack::compact_loose(dir, true);
+    COMPACT_BUSY.store(false, Release);
+    match result {
+        Ok(stats) if stats.entries > 0 => {
+            COMPACTED_AT_WRITTEN.store(written, Relaxed);
+            COMPACT_COUNT.fetch_add(1, Relaxed);
+            tracing::info!(
+                entries = stats.entries,
+                from_pack = stats.from_pack,
+                from_loose = stats.from_loose,
+                loose_removed = stats.loose_removed,
+                deferred_to_next = stats.deferred_to_next,
+                pack_mb = format_args!("{:.1}", stats.bytes as f64 / 1e6),
+                "pipeline blob pack: staged compacted pack for next launch"
+            );
+        }
+        Ok(_) => {
+            COMPACTED_AT_WRITTEN.store(written, Relaxed);
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "pipeline blob pack: compaction failed; loose files remain intact"
+            );
+        }
+    }
+}
+
 fn invalidate_indexed(name: &str) {
+    if let Some(pack) = loaded_pack() {
+        pack.invalidate(name);
+    }
     if let (Some(dir), Some(key)) = (entries(), parse_hex(name)) {
         disk_index(dir).remove(&key);
     }
@@ -522,6 +802,9 @@ pub(crate) fn on_disk(name: &str) -> bool {
         return true;
     }
     let Some(dir) = entries() else { return false };
+    if pack_store(dir).is_some_and(|pack| pack.contains(name)) {
+        return true;
+    }
     if let Some(key) = parse_hex(name) {
         return disk_index(dir).contains(&key);
     }
@@ -553,7 +836,8 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the memory-mapped
+/// pack, or in the loose-file fallback store.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone(), BlobSource::Queued);
@@ -561,6 +845,10 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = victory_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(blob) = pack_store(dir).and_then(|pack| pack.lookup(name)) {
+        COUNTS.read.add(began.elapsed());
+        return Found::Blob(Arc::from(blob), BlobSource::Disk);
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -575,9 +863,12 @@ fn read(name: &str) -> Found {
 /// The offline preparation hint needs a valid payload, not just a filename.
 /// Never use this as a substitute for driver validation when loading a PSO.
 pub(super) fn valid_payload(name: &str) -> bool {
-    // Check the file in place without building a second, resident PSO.
+    // Check the pack or loose file in place without building a second, resident PSO.
     use std::io::Read;
     let Some(dir) = entries() else { return false };
+    if pack_store(dir).is_some_and(|pack| pack.valid_entry(name)) {
+        return true;
+    }
     let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
     let mut header = [0u8; HEADER];
     if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
@@ -1168,6 +1459,11 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
+            if replace
+                && let Some(pack) = loaded_pack()
+            {
+                pack.invalidate(name);
+            }
             if let Some(key) = key {
                 index.insert(key);
             }
@@ -1235,6 +1531,9 @@ pub(super) fn uncached_creations() -> u64 {
 /// The first drain may occur either before or after the render-phase fence.
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {
+    if checkpoint == "render phases" {
+        trim_pack_working_set_async();
+    }
     let (shader_hits, shader_misses) = crate::shader_cache::counts();
     let summary = COUNTS.cache_summary(
         (shader_hits, shader_misses, crate::shader_cache::store_failures()),
@@ -1269,6 +1568,7 @@ pub(super) fn startup_drained() {
     if metadata_pending() {
         request_save();
     }
+    trim_pack_working_set_async();
     report_cache_reuse("startup");
 }
 
@@ -1683,5 +1983,90 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn tdr_marker_write_and_one_shot_consumption() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "victory-tdr-marker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+
+        let hr = 0x887a_0006_u32 as i32;
+        record_tdr_marker_in(&root, hr)?;
+        let marker = root.join(TDR_MARKER_FILE);
+        assert!(marker.is_file());
+        let text = std::fs::read_to_string(&marker)?;
+        assert!(text.contains("timestamp="));
+        assert!(text.contains("hresult=0x887a0006"));
+
+        let first = consume_tdr_marker_in(&root, true, Duration::from_secs(1800));
+        assert_eq!(first, TdrRecoveryOutcome { consumed: true, purged: 0 });
+        assert!(!marker.exists(), "marker must be deleted immediately on first consume");
+
+        let second = consume_tdr_marker_in(&root, true, Duration::from_secs(1800));
+        assert_eq!(second, TdrRecoveryOutcome { consumed: false, purged: 0 });
+
+        std::fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn tdr_purge_removes_recent_blobs_and_packs_but_keeps_old_files() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "victory-tdr-purge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let blobs_dir = root.join("blobs");
+        let pix_dir = root.join("blobs-pix");
+        std::fs::create_dir_all(blobs_dir.join("0a"))?;
+        std::fs::create_dir_all(blobs_dir.join("0b"))?;
+        std::fs::create_dir_all(&pix_dir)?;
+
+        let recent_loose = blobs_dir.join("0a").join("000000000000000000000000000001");
+        let old_loose = blobs_dir.join("0b").join("000000000000000000000000000002");
+        let recent_pack = blobs_dir.join(pack::PACK_FILE);
+        let recent_next = blobs_dir.join(pack::PACK_NEXT);
+        let old_pix_pack = pix_dir.join(pack::PACK_FILE);
+        let unrelated = root.join("created.txt");
+
+        let old_time = SystemTime::now() - Duration::from_secs(7200);
+        std::fs::write(&recent_loose, b"recent-loose")?;
+        std::fs::write(&old_loose, b"old-loose")?;
+        std::fs::File::options().write(true).open(&old_loose)?.set_modified(old_time)?;
+        std::fs::write(&recent_pack, b"recent-pack")?;
+        std::fs::write(&recent_next, b"recent-next")?;
+        std::fs::write(&old_pix_pack, b"old-pix-pack")?;
+        std::fs::File::options().write(true).open(&old_pix_pack)?.set_modified(old_time)?;
+        std::fs::write(&unrelated, b"keep-me")?;
+
+        record_tdr_marker_in(&root, 0x887a_0005_u32 as i32)?;
+        let outcome = consume_tdr_marker_in(&root, true, Duration::from_secs(1800));
+        assert_eq!(outcome, TdrRecoveryOutcome { consumed: true, purged: 3 });
+        assert!(!recent_loose.exists());
+        assert!(!recent_pack.exists());
+        assert!(!recent_next.exists());
+        assert!(old_loose.exists(), "old loose blob outside window must be preserved");
+        assert!(old_pix_pack.exists(), "old pack outside window must be preserved");
+        assert!(unrelated.exists(), "non-blob metadata files must not be touched");
+
+        // When VICTORY_TDR_PURGE is disabled, marker is still consumed one-shot
+        // without deleting recent blobs.
+        let kept_recent = blobs_dir.join("0a").join("000000000000000000000000000003");
+        std::fs::write(&kept_recent, b"keep-when-disabled")?;
+        record_tdr_marker_in(&root, 0x887a_0007_u32 as i32)?;
+        let disabled = consume_tdr_marker_in(&root, false, Duration::from_secs(1800));
+        assert_eq!(disabled, TdrRecoveryOutcome { consumed: true, purged: 0 });
+        assert!(kept_recent.exists());
+        assert!(!root.join(TDR_MARKER_FILE).exists());
+
+        assert_eq!(parse_tdr_purge_secs(None), Duration::from_secs(1800));
+        assert_eq!(parse_tdr_purge_secs(Some("900")), Duration::from_secs(900));
+        assert_eq!(parse_tdr_purge_secs(Some("invalid")), Duration::from_secs(1800));
+        assert_eq!(parse_tdr_purge_secs(Some("0")), Duration::from_secs(0));
+
+        std::fs::remove_dir_all(&root)
     }
 }

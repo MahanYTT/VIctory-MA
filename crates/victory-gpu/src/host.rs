@@ -2193,29 +2193,62 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     fail_hr(windows::Win32::Foundation::S_OK, what)
 }
 
+/// Callback registered by `pipeline::blobs` to persist `tdr-recovery.marker`
+/// before aborting on GPU device loss (`DXGI_ERROR_DEVICE_*`).
+static TDR_RECORDER: OnceLock<fn(i32)> = OnceLock::new();
+static TDR_RECORDED: AtomicBool = AtomicBool::new(false);
+static TDR_RECOVERY_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn register_tdr_recorder(record: fn(i32)) {
+    let _ = TDR_RECORDER.set(record);
+}
+
+pub(crate) fn note_tdr_recovery_consumed() {
+    TDR_RECOVERY_CONSUMED.store(true, Ordering::Release);
+}
+
+fn is_tdr_removal_hr(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+fn record_tdr_if_registered(reason_hr: i32) {
+    if !TDR_RECORDED.swap(true, Ordering::AcqRel)
+        && let Some(record) = TDR_RECORDER.get()
+    {
+        record(reason_hr);
+    }
+}
+
 /// Like [`fail`], preferring `GetDeviceRemovedReason` and falling back to
 /// `code` when a fence or DXGI call reports removal before the device query.
 #[cold]
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
+        if is_tdr_removal_hr(code) {
+            record_tdr_if_registered(code.0);
+        }
         finish_failure(None, (what.to_string(), false));
     };
     // SAFETY: plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
-    let reason = status.err().or_else(|| {
-        use windows::Win32::Graphics::Dxgi::{
-            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-        };
-        matches!(
-            code,
-            DXGI_ERROR_DEVICE_REMOVED
-                | DXGI_ERROR_DEVICE_HUNG
-                | DXGI_ERROR_DEVICE_RESET
-                | DXGI_ERROR_DRIVER_INTERNAL_ERROR
-        )
-        .then(|| windows::core::Error::from_hresult(code))
-    });
+    let reason = status
+        .err()
+        .or_else(|| is_tdr_removal_hr(code).then(|| windows::core::Error::from_hresult(code)));
+    if let Some(err) = &reason
+        && is_tdr_removal_hr(err.code())
+    {
+        record_tdr_if_registered(err.code().0);
+    }
     finish_failure(Some(host), failure_details(what.to_string(), reason, || host.removal_data(&[])))
 }
 
@@ -2836,24 +2869,35 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed. Said in the log either
         // way it goes, so a crash report shows whether it was on.
+        let auto_dred = auto_dred_active();
         if dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            let auto_only = auto_dred && !dred_hw_env_on();
             match D3D12GetDebugInterface(&mut dred).map(|()| dred) {
                 Ok(Some(dred)) => {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                    tracing::info!(
-                        "device-removed data (DRED) on (VICTORY_D3D12_DRED): auto-breadcrumbs and page faults \
-                         are recorded for a GPU crash's report, at a little GPU and CPU time"
-                    );
+                    if auto_only {
+                        tracing::info!(
+                            "device-removed data (DRED): one-shot auto-DRED activated after prior GPU TDR \
+                             (VICTORY_AUTO_DRED): auto-breadcrumbs and page faults enabled for this run"
+                        );
+                    } else {
+                        tracing::info!(
+                            "device-removed data (DRED) on (VICTORY_D3D12_DRED): auto-breadcrumbs and page faults \
+                             are recorded for a GPU crash's report, at a little GPU and CPU time"
+                        );
+                    }
                 }
                 Ok(None) => tracing::warn!(
-                    "device-removed data (DRED): this D3D12 gave no settings (VICTORY_D3D12_DRED); a GPU crash's \
+                    auto_dred = auto_only,
+                    "device-removed data (DRED): this D3D12 gave no settings; a GPU crash's \
                      report will have no breadcrumbs or faulting address"
                 ),
                 Err(e) => tracing::warn!(
                     error = %e,
-                    "device-removed data (DRED): not available from this D3D12 (VICTORY_D3D12_DRED); a GPU \
+                    auto_dred = auto_only,
+                    "device-removed data (DRED): not available from this D3D12; a GPU \
                      crash's report will have no breadcrumbs or faulting address"
                 ),
             }
@@ -4290,12 +4334,26 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| dred_env().is_some_and(|v| v != "hw"))
 }
 
-/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
-/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
-/// enabled by either `VICTORY_D3D12_DRED=1` or `VICTORY_D3D12_DRED=hw`.
-pub(crate) fn dred_hw_on() -> bool {
+fn auto_dred_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("VICTORY_AUTO_DRED"))
+}
+
+fn auto_dred_active() -> bool {
+    TDR_RECOVERY_CONSUMED.load(Ordering::Acquire) && auto_dred_enabled()
+}
+
+fn dred_hw_env_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| dred_env().is_some())
+}
+
+/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
+/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
+/// enabled by `VICTORY_D3D12_DRED=1`, `VICTORY_D3D12_DRED=hw`, or one-shot
+/// post-TDR auto-DRED (`VICTORY_AUTO_DRED`, default on).
+pub(crate) fn dred_hw_on() -> bool {
+    dred_hw_env_on() || auto_dred_active()
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -13651,8 +13709,16 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = signal_result(
                 signalled,
-                // SAFETY: a plain query on the device that submitted these runs.
-                || unsafe { self.device.GetDeviceRemovedReason() }.err(),
+                || {
+                    // SAFETY: a plain query on the device that submitted these runs.
+                    let err = unsafe { self.device.GetDeviceRemovedReason() }.err();
+                    if let Some(e) = &err
+                        && is_tdr_removal_hr(e.code())
+                    {
+                        record_tdr_if_registered(e.code().0);
+                    }
+                    err
+                },
                 || format!("{}{}", self.removal_data(runs), last_notes(runs)),
                 |details| finish_failure(Some(self), details),
             );
@@ -22366,5 +22432,21 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+
+    #[test]
+    fn tdr_removal_hresult_filter_matches_device_loss_codes_only() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        assert!(is_tdr_removal_hr(DXGI_ERROR_DEVICE_HUNG));
+        assert!(is_tdr_removal_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_tdr_removal_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_tdr_removal_hr(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert!(!is_tdr_removal_hr(S_OK));
+        assert!(!is_tdr_removal_hr(E_INVALIDARG));
+        assert!(!is_tdr_removal_hr(E_OUTOFMEMORY));
     }
 }

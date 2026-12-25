@@ -369,6 +369,9 @@ pub fn run(
         crate::spin_fixes::install(&hash, image.base(), image_size, crate::heap_events::flip_hooked());
         crate::stability::install(&hash, image.base(), image_size);
         crate::visual_fixes::install(&hash, image.base(), image_size);
+        crate::constant_heap::install(&hash, image.base(), image_size);
+        crate::scene_pool::install(&hash, image.base(), image_size);
+        crate::first_person_suite::install(&hash, image.base(), image_size);
         crate::hooks::console_preset(&hash, image.base(), image_size);
         crate::hooks::hold_watchdog(&hash, image.base(), image_size);
     }

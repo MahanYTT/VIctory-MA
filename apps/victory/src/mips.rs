@@ -71,6 +71,9 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use victory_game::hooks::Function;
 use victory_hle::mips::{self as layer, Kind, Range};
 
+#[path = "mips_pace.rs"]
+mod mips_pace;
+
 /// The table of the build and where the image is.
 struct At {
     m: &'static victory_game::mips::Mips,
@@ -225,6 +228,7 @@ impl At {
     #[allow(clippy::too_many_arguments)]
     fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
         if wants {
+            mips_pace::note_read_issued(handle, u64::from(size));
             self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
         } else {
             layer::not_read(u64::from(size));
@@ -571,6 +575,7 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
+    mips_pace::note_read_completed(handle);
     let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
@@ -594,6 +599,7 @@ fn release_in_place(handle: u64) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
+    mips_pace::note_read_completed(handle);
     CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
 }
@@ -615,7 +621,18 @@ fn set_levels(handle: u64, first: u32) {
 extern "system" fn residency_update(job: u64) -> u64 {
     let t = at();
     lod_scale::apply(t.base);
-    let job = job as usize;
+    let pace_timer = mips_pace::pace_active().then(|| {
+        // SAFETY: `job` is the title's mip job struct (`+0x70` = entry count), under `g_tex_mip_lock`.
+        (unsafe { mips_pace::job_changes(job as usize) }, std::time::Instant::now())
+    });
+    let seq = residency_update_body(t, job as usize);
+    if let Some((changes, began)) = pace_timer {
+        mips_pace::on_residency_update(t.base, t.m.globals.jobs_pending, began.elapsed(), changes);
+    }
+    seq
+}
+
+fn residency_update_body(t: &At, job: usize) -> u64 {
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the
     // title's lock.
@@ -934,7 +951,15 @@ fn free_texture_va(texture: u64) {
 /// swap-in; the slot's counters and view as the title's.
 extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let t = at();
-    let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
+    let began = mips_pace::pace_active().then(std::time::Instant::now);
+    let result = release_levels_body(t, texinfo as usize, Entry(entry as usize));
+    if let Some(began) = began {
+        mips_pace::on_work_spent(t.base, began.elapsed());
+    }
+    result
+}
+
+fn release_levels_body(t: &At, texinfo: usize, entry: Entry) -> u64 {
     let cur = entry.cur();
     if cur == 0 {
         return 0;
@@ -1041,10 +1066,15 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// old one for its release (the title rounded an old in-place address down
 /// to 64 KiB; a handle is kept as it is). The view as the title's.
 extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
+    let t = at();
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
-    swap_levels(at(), texinfo, entry);
+    let began = mips_pace::pace_active().then(std::time::Instant::now);
+    swap_levels(t, texinfo, entry);
+    if let Some(began) = began {
+        mips_pace::on_work_spent(t.base, began.elapsed());
+    }
     #[cfg(feature = "diagnostics")]
     if texinfo != 0 {
         victory_hle::texevents::mips::swapped(texinfo, w as u8);
@@ -1062,7 +1092,12 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
-    if cur != 0 && (n >= cur || n >= w) {
+    let moves = cur != 0 && (n >= cur || n >= w);
+    let next = if moves { entry.memory() } else { memory(texture) };
+    if next != 0 {
+        mips_pace::note_read_completed(next);
+    }
+    if moves {
         let old = memory(texture);
         let pitch = if n >= cur {
             // 0x1443C4C78
@@ -2802,6 +2837,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    mips_pace::install(blake3_hex, base);
     Ok(())
 }
 
