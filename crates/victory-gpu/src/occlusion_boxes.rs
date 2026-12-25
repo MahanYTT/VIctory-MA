@@ -1337,6 +1337,11 @@ impl Batcher {
         Some((Arc::clone(&active.lease), base))
     }
 
+    /// Whether any queued box draw targets `answer_ptr`.
+    pub(crate) fn contains_answer(&self, answer_ptr: usize) -> bool {
+        answer_ptr != 0 && self.draws.iter().any(|d| d.answer_ptr == answer_ptr)
+    }
+
     /// Emits conservative visible (`crate::query::OLD`) answers for every draw
     /// in a batch that failed host setup or allocation, preventing false-zero
     /// occlusion culling.

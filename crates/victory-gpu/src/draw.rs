@@ -9757,11 +9757,6 @@ impl State {
         let view = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4)?;
         let (addr, size) = match &view {
             View::Constant(addr, size) => (*addr, u64::from(*size)),
-            View::Placed(_, resource, desc) if resource[0] == 1 => {
-                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
-                let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-                (addr, size)
-            }
             _ => crate::descriptor::host::buffer_range(&view)?,
         };
         if byte_offset.checked_add(64).is_none_or(|end| end > size) {
@@ -9936,6 +9931,8 @@ impl State {
         {
             return false;
         }
+        // Keep depth texture lifetime retained and synchronized across queues just like `prepare_with`.
+        self.targets_used(list);
         let Some(p) = Self::direct_pipeline(self.pipeline as This, false) else {
             return false;
         };

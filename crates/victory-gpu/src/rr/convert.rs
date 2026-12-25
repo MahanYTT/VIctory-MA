@@ -488,6 +488,10 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
     }
 }
 
+pub(super) fn is_ready(device: &ID3D12Device, kinds: Kinds) -> bool {
+    made(device, kinds).is_ok()
+}
+
 pub(super) fn made_for_map(device: &ID3D12Device) -> Result<&'static Made, String> {
     match super::map() {
         Some(Ok(map)) if map.converts() => made(device, Kinds::of(map)),

@@ -251,13 +251,21 @@ unsafe impl Sync for MappedFile {}
 #[cfg(windows)]
 impl MappedFile {
     fn open(path: &Path) -> io::Result<Self> {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
         };
 
-        let file = File::open(path)?;
+        // Exclude writers and deleters for the mapping lifetime so concurrent
+        // truncation or in-place mutation cannot invalidate the live slice.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
             return Err(io::Error::new(
@@ -268,17 +276,19 @@ impl MappedFile {
         let len = usize::try_from(file_len).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "blob pack exceeds address space")
         })?;
+        let max_hi = (file_len >> 32) as u32;
+        let max_lo = file_len as u32;
 
-        // SAFETY: `file` is a valid non-empty read-only file handle kept alive
-        // inside `MappedFile` for the duration of the mapping; passing 0/0 maps
-        // the full file size with default security attributes and no object name.
+        // SAFETY: `file` is opened read-only with `FILE_SHARE_READ` (no writers)
+        // and kept alive inside `MappedFile` for the duration of the mapping;
+        // `max_hi`/`max_lo` lock the section to the verified `file_len`.
         let mapping = unsafe {
             CreateFileMappingW(
                 file.as_raw_handle(),
                 std::ptr::null(),
                 PAGE_READONLY,
-                0,
-                0,
+                max_hi,
+                max_lo,
                 std::ptr::null(),
             )
         };
@@ -286,9 +296,8 @@ impl MappedFile {
             return Err(io::Error::last_os_error());
         }
 
-        // SAFETY: `mapping` is a live read-only section handle; passing 0 maps
-        // the entire section from offset 0 with `FILE_MAP_READ`.
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+        // SAFETY: `mapping` is a live read-only section of `len` bytes.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
             let err = io::Error::last_os_error();
             // SAFETY: `mapping` was created by `CreateFileMappingW` above.
@@ -453,15 +462,18 @@ impl BlobPack {
             trimmed: AtomicBool::new(false),
         };
 
-        if promoted {
-            let (removed, overridden) = reconcile_loose_after_promote(entries_dir, &pack);
-            if removed > 0 || overridden > 0 {
-                tracing::debug!(
-                    removed,
-                    overridden,
-                    "pipeline blob pack: reconciled loose files after pack-v1.next promotion"
-                );
-            }
+        // Always reconcile loose files against the mapped pack so newer loose
+        // replacement blobs written after driver refusals are never shadowed by
+        // stale entries in `pack-v1.bin` across launches; only prune exact
+        // duplicate loose files when `pack-v1.next` was just promoted.
+        let (removed, overridden) = reconcile_loose_files(entries_dir, &pack, promoted);
+        if removed > 0 || overridden > 0 {
+            tracing::debug!(
+                removed,
+                overridden,
+                promoted,
+                "pipeline blob pack: reconciled loose files against pack-v1.bin"
+            );
         }
 
         tracing::info!(
@@ -644,7 +656,7 @@ fn loose_header_is_valid(path: &Path) -> bool {
     len > 0 && meta.len().checked_sub(super::HEADER as u64) == Some(len)
 }
 
-fn reconcile_loose_after_promote(entries_dir: &Path, pack: &BlobPack) -> (usize, usize) {
+fn reconcile_loose_files(entries_dir: &Path, pack: &BlobPack, prune_matching: bool) -> (usize, usize) {
     let mut removed = 0usize;
     let mut overridden = 0usize;
     for (key, path) in scan_loose_files(entries_dir) {
@@ -652,12 +664,12 @@ fn reconcile_loose_after_promote(entries_dir: &Path, pack: &BlobPack) -> (usize,
             continue;
         };
         if loose_header_matches(&path, u64::from(entry.len), &entry.blake3) {
-            if std::fs::remove_file(&path).is_ok() {
+            if prune_matching && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         } else if loose_header_is_valid(&path) {
-            // A newer replacement loose blob was written after `pack-v1.next`
-            // was staged; preserve it and shadow the stale pack record.
+            // A newer replacement loose blob was written after this pack was
+            // built; preserve it and shadow the stale pack record.
             pack.invalidate_key(key);
             overridden += 1;
         }
@@ -697,46 +709,15 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
         writer.write_all(&[0u8; HEADER_LEN])?;
 
         let mut records: Vec<([u8; 32], PackEntry)> = Vec::new();
+        let mut written_loose: HashSet<[u8; 32]> = HashSet::with_capacity(loose.len());
         let mut folded_loose: Vec<(PathBuf, u64, [u8; 32])> = Vec::new();
         let mut offset = HEADER_LEN as u64;
         let mut from_pack = 0usize;
         let mut from_loose = 0usize;
         let mut copy_buf = Vec::new();
 
-        if let Some((base_path, mut base_entries)) = base_pack {
-            // Retain base entries not superseded by a loose file, streaming in
-            // ascending file offset order for sequential disk reads.
-            base_entries.retain(|(key, _)| !loose.contains_key(key));
-            base_entries.sort_unstable_by_key(|(_, entry)| entry.offset);
-            if let Ok(mut base_file) = File::open(&base_path) {
-                for (key, entry) in base_entries {
-                    if base_file.seek(SeekFrom::Start(entry.offset)).is_err() {
-                        continue;
-                    }
-                    copy_buf.resize(entry.len as usize, 0);
-                    if base_file.read_exact(&mut copy_buf).is_err() {
-                        continue;
-                    }
-                    if blake3::hash(&copy_buf).as_bytes() != &entry.blake3 {
-                        continue;
-                    }
-                    writer.write_all(&copy_buf)?;
-                    records.push((
-                        key,
-                        PackEntry {
-                            offset,
-                            len: entry.len,
-                            blake3: entry.blake3,
-                        },
-                    ));
-                    offset = offset.checked_add(u64::from(entry.len)).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "pack offset overflow")
-                    })?;
-                    from_pack += 1;
-                }
-            }
-        }
-
+        // Write validated loose blobs first so a corrupt or unreadable loose
+        // file never discards a valid entry in the base pack.
         for (key, path) in loose {
             let Ok(raw) = std::fs::read(&path) else {
                 continue;
@@ -756,8 +737,39 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
             offset = offset.checked_add(u64::from(len)).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "pack offset overflow")
             })?;
+            written_loose.insert(key);
             folded_loose.push((path, u64::from(len), hash));
             from_loose += 1;
+        }
+
+        if let Some((base_path, mut base_entries)) = base_pack {
+            // Retain base entries not superseded by a validated loose file,
+            // propagating I/O errors so transient locks abort compaction instead
+            // of publishing a truncated pack.
+            base_entries.retain(|(key, _)| !written_loose.contains(key));
+            base_entries.sort_unstable_by_key(|(_, entry)| entry.offset);
+            let mut base_file = File::open(&base_path)?;
+            for (key, entry) in base_entries {
+                base_file.seek(SeekFrom::Start(entry.offset))?;
+                copy_buf.resize(entry.len as usize, 0);
+                base_file.read_exact(&mut copy_buf)?;
+                if blake3::hash(&copy_buf).as_bytes() != &entry.blake3 {
+                    continue;
+                }
+                writer.write_all(&copy_buf)?;
+                records.push((
+                    key,
+                    PackEntry {
+                        offset,
+                        len: entry.len,
+                        blake3: entry.blake3,
+                    },
+                ));
+                offset = offset.checked_add(u64::from(entry.len)).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "pack offset overflow")
+                })?;
+                from_pack += 1;
+            }
         }
 
         if records.is_empty() {
@@ -1055,7 +1067,11 @@ mod tests {
         let p4 = write_loose_blob(&dir, k4, b"blob-four")?;
         {
             let live_pack = BlobPack::open(&dir).expect("initial pack opens");
-            assert_eq!(live_pack.lookup(k1).as_deref(), Some(b"blob-one".as_slice()));
+            assert_eq!(
+                live_pack.lookup(k1),
+                None,
+                "newer loose replacement blob must shadow stale pack-v1.bin entry"
+            );
 
             let staged = compact_loose(&dir, true)?;
             assert_eq!(staged.entries, 4);

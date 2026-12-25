@@ -234,52 +234,27 @@ fn is_op_clean(op: &Operand, state: &FwdState, wave64: bool) -> bool {
     }
 }
 
-/// f32 VALU instructions whose outputs cannot be f32 denormals under RDNA2's
-/// default FTZ mode and DXIL lowering.
+/// f32 VALU instructions whose exact IEEE-754 outputs mathematically cannot be
+/// f32 subnormals even on non-FTZ host GPUs / WARP.
 ///
-/// Deliberately excludes instructions whose lowering constructs or forwards
-/// bit-level subnormals (`v_cvt_f32_f64`, `v_div_scale_f32`, `v_div_fixup_f32`,
-/// `v_ldexp_f32`) and min/max/med3 (which are handled with explicit operand
-/// checks so host GPUs / WARP that forward subnormals through `FMin`/`FMax`
-/// stay exact).
+/// Deliberately excludes arithmetic ops that can underflow to subnormals when
+/// DXIL runs without hardware FTZ (`v_add_f32`, `v_sub_f32`, `v_mul_f32`,
+/// `v_fma_f32`, `v_mad_f32`, `v_rcp_f32`, `v_exp_f32`, `v_fract_f32`,
+/// `v_div_fmas_f32`, `v_cubema_f32`), bit-level subnormal constructors
+/// (`v_cvt_f32_f64`, `v_div_scale_f32`, `v_div_fixup_f32`, `v_ldexp_f32`), and
+/// min/max/med3 (which are checked against operands/constants separately).
 fn is_always_clean_f32_valu(name: &str) -> bool {
     matches!(
         name,
-        "v_add_f32"
-            | "v_sub_f32"
-            | "v_subrev_f32"
-            | "v_mul_f32"
-            | "v_mul_legacy_f32"
-            | "v_fma_f32"
-            | "v_mad_f32"
-            | "v_mad_legacy_f32"
-            | "v_fma_legacy_f32"
-            | "v_fmac_f32"
-            | "v_mac_f32"
-            | "v_mac_legacy_f32"
-            | "v_fmac_legacy_f32"
-            | "v_fmamk_f32"
-            | "v_madmk_f32"
-            | "v_fmaak_f32"
-            | "v_madak_f32"
-            | "v_fma_mix_f32"
-            | "v_rcp_f32"
-            | "v_rcp_iflag_f32"
-            | "v_exp_f32"
-            | "v_div_fmas_f32"
-            | "v_dot2_f32_f16"
-            | "v_dot2c_f32_f16"
-            | "v_rsq_f32"
+        "v_rsq_f32"
             | "v_sqrt_f32"
             | "v_log_f32"
             | "v_floor_f32"
             | "v_ceil_f32"
             | "v_trunc_f32"
             | "v_rndne_f32"
-            | "v_fract_f32"
             | "v_frexp_mant_f32"
             | "v_cubeid_f32"
-            | "v_cubema_f32"
             | "v_cvt_f32_i32"
             | "v_cvt_f32_u32"
             | "v_cvt_f32_f16"
@@ -289,6 +264,20 @@ fn is_always_clean_f32_valu(name: &str) -> bool {
             | "v_cvt_f32_ubyte3"
             | "v_cvt_off_f32_i4"
     )
+}
+
+fn is_pos_finite_ge_two_flt_min_bits(bits: u32) -> bool {
+    (bits & 0x8000_0000) == 0 && {
+        let exp = (bits >> 23) & 0xff;
+        exp >= 2 && exp < 0xff
+    }
+}
+
+fn is_neg_finite_le_neg_two_flt_min_bits(bits: u32) -> bool {
+    (bits & 0x8000_0000) != 0 && {
+        let exp = (bits >> 23) & 0xff;
+        exp >= 2 && exp < 0xff
+    }
 }
 
 fn exec_unmasks(inst: &Inst) -> bool {
@@ -502,65 +491,79 @@ fn step_fwd(state: &mut FwdState, inst: &Inst, exec_all: bool, wave64: bool) -> 
                     && v.sdwa.is_none_or(|s| s.dst_sel == 6)
                     && name != "v_writelane_b32"
                     && !name.starts_with("v_permlane");
+                let no_div2 = v.omod != 3;
+                let pos_bound = |bits: u32| {
+                    if no_div2 {
+                        is_pos_finite_normal_f32_bits(bits)
+                    } else {
+                        is_pos_finite_ge_two_flt_min_bits(bits)
+                    }
+                };
+                let neg_bound = |bits: u32| {
+                    if no_div2 {
+                        is_neg_finite_normal_f32_bits(bits)
+                    } else {
+                        is_neg_finite_le_neg_two_flt_min_bits(bits)
+                    }
+                };
                 let produces_clean = if single_full {
-                    if is_always_clean_f32_valu(name) {
+                    if is_always_clean_f32_valu(name) && no_div2 {
                         true
                     } else if v.sdwa.is_none() {
                         match name {
                             "v_mov_b32" if !v.src.is_empty() => {
-                                is_op_clean(&v.src[0], state, wave64)
+                                no_div2 && is_op_clean(&v.src[0], state, wave64)
                             }
                             "v_cndmask_b32" if v.src.len() >= 2 => {
-                                is_op_clean(&v.src[0], state, wave64)
+                                no_div2
+                                    && is_op_clean(&v.src[0], state, wave64)
                                     && is_op_clean(&v.src[1], state, wave64)
                             }
                             "v_and_b32" if v.src.len() >= 2 => {
-                                (const_operand_bits(&v.src[0]) == Some(0x7fff_ffff)
-                                    && is_op_clean(&v.src[1], state, wave64))
-                                    || (const_operand_bits(&v.src[1]) == Some(0x7fff_ffff)
-                                        && is_op_clean(&v.src[0], state, wave64))
+                                no_div2
+                                    && ((const_operand_bits(&v.src[0]) == Some(0x7fff_ffff)
+                                        && is_op_clean(&v.src[1], state, wave64))
+                                        || (const_operand_bits(&v.src[1]) == Some(0x7fff_ffff)
+                                            && is_op_clean(&v.src[0], state, wave64)))
                             }
                             "v_xor_b32" | "v_or_b32" if v.src.len() >= 2 => {
-                                (const_operand_bits(&v.src[0]) == Some(0x8000_0000)
-                                    && is_op_clean(&v.src[1], state, wave64))
-                                    || (const_operand_bits(&v.src[1]) == Some(0x8000_0000)
-                                        && is_op_clean(&v.src[0], state, wave64))
+                                no_div2
+                                    && ((const_operand_bits(&v.src[0]) == Some(0x8000_0000)
+                                        && is_op_clean(&v.src[1], state, wave64))
+                                        || (const_operand_bits(&v.src[1]) == Some(0x8000_0000)
+                                            && is_op_clean(&v.src[0], state, wave64)))
                             }
                             "v_max_f32" if v.src.len() >= 2 => {
-                                (is_op_clean(&v.src[0], state, wave64)
+                                (no_div2
+                                    && is_op_clean(&v.src[0], state, wave64)
                                     && is_op_clean(&v.src[1], state, wave64))
-                                    || const_operand_f32_bits(v, 0)
-                                        .is_some_and(is_pos_finite_normal_f32_bits)
-                                    || const_operand_f32_bits(v, 1)
-                                        .is_some_and(is_pos_finite_normal_f32_bits)
+                                    || const_operand_f32_bits(v, 0).is_some_and(pos_bound)
+                                    || const_operand_f32_bits(v, 1).is_some_and(pos_bound)
                             }
                             "v_min_f32" if v.src.len() >= 2 => {
-                                (is_op_clean(&v.src[0], state, wave64)
+                                (no_div2
+                                    && is_op_clean(&v.src[0], state, wave64)
                                     && is_op_clean(&v.src[1], state, wave64))
-                                    || const_operand_f32_bits(v, 0)
-                                        .is_some_and(is_neg_finite_normal_f32_bits)
-                                    || const_operand_f32_bits(v, 1)
-                                        .is_some_and(is_neg_finite_normal_f32_bits)
+                                    || const_operand_f32_bits(v, 0).is_some_and(neg_bound)
+                                    || const_operand_f32_bits(v, 1).is_some_and(neg_bound)
                             }
                             "v_max3_f32" if v.src.len() >= 3 => {
-                                (0..3).all(|k| is_op_clean(&v.src[k], state, wave64))
+                                (no_div2 && (0..3).all(|k| is_op_clean(&v.src[k], state, wave64)))
                                     || (0..3).any(|k| {
-                                        const_operand_f32_bits(v, k)
-                                            .is_some_and(is_pos_finite_normal_f32_bits)
+                                        const_operand_f32_bits(v, k).is_some_and(pos_bound)
                                     })
                             }
                             "v_min3_f32" if v.src.len() >= 3 => {
-                                (0..3).all(|k| is_op_clean(&v.src[k], state, wave64))
+                                (no_div2 && (0..3).all(|k| is_op_clean(&v.src[k], state, wave64)))
                                     || (0..3).any(|k| {
-                                        const_operand_f32_bits(v, k)
-                                            .is_some_and(is_neg_finite_normal_f32_bits)
+                                        const_operand_f32_bits(v, k).is_some_and(neg_bound)
                                     })
                             }
                             "v_med3_f32" if v.src.len() >= 3 => {
-                                (0..3).all(|k| is_op_clean(&v.src[k], state, wave64))
+                                no_div2 && (0..3).all(|k| is_op_clean(&v.src[k], state, wave64))
                             }
                             "v_div_fixup_f32" if !v.src.is_empty() => {
-                                is_op_clean(&v.src[0], state, wave64)
+                                no_div2 && is_op_clean(&v.src[0], state, wave64)
                             }
                             _ => false,
                         }
@@ -791,10 +794,9 @@ fn step_bwd(p: &Program, state: &mut BwdState, inst: &Inst, exec_all: bool) -> (
                     "v_mul_f32" if idx < 2 => {
                         let other = 1 - idx;
                         let ob = const_operand_f32_bits(v, other);
-                        let nfm = ob.is_some_and(is_finite_lt_one)
-                            || (dst_nfm
-                                && omod_preserves_small
-                                && ob.is_some_and(is_finite_le_one));
+                        let nfm = omod_preserves_small
+                            && (ob.is_some_and(is_finite_lt_one)
+                                || (dst_nfm && ob.is_some_and(is_finite_le_one)));
                         (nfm, eff_d_nzs)
                     }
                     "v_mul_legacy_f32" if idx < 2 => {
@@ -803,10 +805,9 @@ fn step_bwd(p: &Program, state: &mut BwdState, inst: &Inst, exec_all: bool) -> (
                         let is_zero = ob.is_some_and(|k| (k & 0x7fff_ffff) == 0);
                         let nfm = is_zero
                             || (eff_d_nzs
+                                && omod_preserves_small
                                 && (ob.is_some_and(is_finite_lt_one)
-                                    || (dst_nfm
-                                        && omod_preserves_small
-                                        && ob.is_some_and(is_finite_le_one))));
+                                    || (dst_nfm && ob.is_some_and(is_finite_le_one))));
                         (nfm, eff_d_nzs || is_zero)
                     }
                     "v_fma_f32"
@@ -864,8 +865,12 @@ fn step_bwd(p: &Program, state: &mut BwdState, inst: &Inst, exec_all: bool) -> (
                         let prop = dst_nfm && eff_d_nzs && omod_preserves_small;
                         (prop, eff_d_nzs)
                     }
-                    "v_mov_b32" if idx == 0 => (dst_nfm, dst_nzs || abs_src),
-                    "v_cndmask_b32" if idx < 2 => (dst_nfm, dst_nzs || abs_src),
+                    "v_mov_b32" if idx == 0 => {
+                        (dst_nfm && omod_preserves_small, eff_d_nzs || abs_src)
+                    }
+                    "v_cndmask_b32" if idx < 2 => {
+                        (dst_nfm && omod_preserves_small, eff_d_nzs || abs_src)
+                    }
                     "v_and_b32" if idx < 2 && v.src.len() >= 2 => {
                         let other = 1 - idx;
                         if const_operand_bits(&v.src[other]) == Some(0x7fff_ffff) {
@@ -937,13 +942,25 @@ fn step_bwd(p: &Program, state: &mut BwdState, inst: &Inst, exec_all: bool) -> (
         }
         _ => {
             let op_reads = crate::ir::operand_reads(p, inst);
-            if exec_all {
+            let preserves_dst = (matches!(&inst.fields, Fields::Ds { .. })
+                && (name.ends_with("_d16") || name.ends_with("_d16_hi")))
+                || (matches!(&inst.fields, Fields::Vintrp { .. })
+                    && name.starts_with("v_interp_p2"));
+            if exec_all && !preserves_dst {
                 for &(r, _) in &inst.writes {
                     if let Reg::V(reg) = r
                         && !op_reads.contains(&Reg::V(reg))
                     {
                         state.no_flt_min.insert(reg);
                         state.no_zero_sign.insert(reg);
+                    }
+                }
+            }
+            if preserves_dst {
+                for &(r, _) in &inst.writes {
+                    if let Reg::V(reg) = r {
+                        state.no_flt_min.clear(reg);
+                        state.no_zero_sign.clear(reg);
                     }
                 }
             }
@@ -1169,33 +1186,37 @@ mod tests {
 
     #[test]
     fn clean_valu_output_and_sign_mask_prove_v_log_f32_clean() {
-        // v_add_f32 v1, v0, 1.0        ; VOP2 op 0x03, vdst=1, vsrc1=0, src0=242 (1.0)
+        // v_cvt_f32_u32 v1, v0         ; VOP1 op 0x06 (exact IEEE output never subnormal)
         // v_and_b32 v2, 0x7fffffff, v1 ; VOP2 op 0x1b, vdst=2, vsrc1=1, src0=255 + lit
         // v_log_f32 v3, v2             ; VOP1 op 0x27, vdst=3, src0=256+2
+        // v_mul_f32 v4, 0.5, v0        ; VOP2 op 0x08 (may underflow on non-FTZ host -> dirty)
+        // v_log_f32 v5, v4             ; must stay dirty
         // s_endpgm
         let words = [
-            (0x03 << 25) | (1 << 17) | (0 << 9) | 242,
+            (0x3f << 25) | (1 << 17) | (0x06 << 9) | (256 + 0),
             (0x1b << 25) | (2 << 17) | (1 << 9) | 0xff,
             0x7fff_ffff,
             (0x3f << 25) | (3 << 17) | (0x27 << 9) | (256 + 2),
+            (0x08 << 25) | (4 << 17) | (0 << 9) | 240,
+            (0x3f << 25) | (5 << 17) | (0x27 << 9) | (256 + 4),
             0xbf81_0000,
         ];
         let (_, fp) = build_and_analyze(&words);
         assert!(
-            !fp.src_is_clean(0, 0, 1),
+            !fp.src_is_clean(0, 0, 0),
             "entry VGPR v0 is unknown and must start dirty"
         );
         assert!(
-            fp.src_is_clean(0, 0, 0),
-            "inline 1.0 constant is provably non-denormal"
-        );
-        assert!(
             fp.src_is_clean(0, 1, 1),
-            "v_add_f32 output v1 is clean non-denormal under FTZ"
+            "v_cvt_f32_u32 output v1 is mathematically non-denormal on all hosts"
         );
         assert!(
             fp.src_is_clean(0, 2, 0),
             "sign-bit mask 0x7fffffff preserves non-denormal cleanliness into v_log_f32"
+        );
+        assert!(
+            !fp.src_is_clean(0, 4, 0),
+            "v_mul_f32 can underflow to a subnormal on non-FTZ hosts and must stay dirty"
         );
     }
 

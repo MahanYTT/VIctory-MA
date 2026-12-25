@@ -370,10 +370,12 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
-pub(crate) fn prepare_host() {
-    crate::host::register_tdr_recorder(record_tdr_marker);
-    if consume_tdr_marker() {
-        crate::host::note_tdr_recovery_consumed();
+pub(crate) fn prepare_host(gameplay: bool) {
+    if gameplay {
+        crate::host::register_tdr_recorder(record_tdr_marker);
+        if consume_tdr_marker() {
+            crate::host::note_tdr_recovery_consumed();
+        }
     }
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
@@ -687,11 +689,7 @@ fn maybe_compact_pack() {
     let last = COMPACTED_AT_WRITTEN.load(Relaxed);
     let delta = written.saturating_sub(last);
     let threshold = pack::compact_threshold(COMPACT_COUNT.load(Relaxed) > 0);
-    let loose_unpacked = if loaded_pack().is_none()
-        && COMPACT_COUNT.load(Relaxed) == 0
-        && !dir.join(pack::PACK_FILE).exists()
-        && !dir.join(pack::PACK_NEXT).exists()
-    {
+    let loose_unpacked = if COMPACT_COUNT.load(Relaxed) == 0 && !dir.join(pack::PACK_NEXT).exists() {
         DISK_INDEX.get().map_or(0, DiskIndex::len) as u64
     } else {
         0

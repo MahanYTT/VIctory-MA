@@ -2260,6 +2260,10 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
         if kind == crate::query::OCCLUSION {
             if host.queries().open() {
                 host.flush_occlusion_boxes();
+            } else if host.has_occlusion_boxes()
+                && let Some(ptr) = crate::query::occlusion_answer_ptr(heap, kind, index)
+            {
+                host.flush_occlusion_boxes_for_answer(ptr);
             }
             host.note_gpu_work();
         }

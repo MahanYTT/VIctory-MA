@@ -1129,7 +1129,9 @@ impl App {
                         return Task::none();
                     }
                     let rpc_dirty = apply_setting_value(&mut self.cfg, key, spec.default_val);
-                    if key != "rain_fix" {
+                    if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&key) {
+                        self.cfg.extra_ini.insert(key.to_string(), "default".to_string());
+                    } else {
                         self.cfg.extra_ini.remove(key);
                     }
                     if rpc_dirty {
@@ -1153,7 +1155,13 @@ impl App {
                             }
                             rpc_dirty |=
                                 apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            self.cfg.extra_ini.remove(spec.key);
+                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
+                                self.cfg
+                                    .extra_ini
+                                    .insert(spec.key.to_string(), "default".to_string());
+                            } else {
+                                self.cfg.extra_ini.remove(spec.key);
+                            }
                         }
                         self.cfg.apply_preset(QualityPreset::Good);
                     }
@@ -1192,7 +1200,13 @@ impl App {
                             }
                             rpc_dirty |=
                                 apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            self.cfg.extra_ini.remove(spec.key);
+                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
+                                self.cfg
+                                    .extra_ini
+                                    .insert(spec.key.to_string(), "default".to_string());
+                            } else {
+                                self.cfg.extra_ini.remove(spec.key);
+                            }
                         }
                     }
                     SettingsSection::Display | SettingsSection::Game => {
@@ -1202,7 +1216,11 @@ impl App {
                             }
                             rpc_dirty |=
                                 apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            if spec.key != "rain_fix" {
+                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
+                                self.cfg
+                                    .extra_ini
+                                    .insert(spec.key.to_string(), "default".to_string());
+                            } else {
                                 self.cfg.extra_ini.remove(spec.key);
                             }
                         }

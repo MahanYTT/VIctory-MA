@@ -90,6 +90,25 @@ impl Noted {
         name: &str,
         held: &mut Vec<crate::resource::Held>,
     ) -> Result<ID3D12Resource, String> {
+        self.texture_checked(list, name, held, false)
+    }
+
+    fn readable_texture(
+        &self,
+        list: &HostList,
+        name: &str,
+        held: &mut Vec<crate::resource::Held>,
+    ) -> Result<ID3D12Resource, String> {
+        self.texture_checked(list, name, held, true)
+    }
+
+    fn texture_checked(
+        &self,
+        list: &HostList,
+        name: &str,
+        held: &mut Vec<crate::resource::Held>,
+        strict_readable: bool,
+    ) -> Result<ID3D12Resource, String> {
         let texture = prepared_texture(list, self.resource, name, held, [1, 1])?;
         let copy = self
             .copy
@@ -98,7 +117,10 @@ impl Noted {
             .ok_or_else(|| format!("{name}: another texture now"))?;
         let layout = list.layout_of_now(&copy, 0);
         let readable = |layout| crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE);
-        if copy.rest().is_some() || layout == copy.layout_of(0) || layout.is_some_and(readable) {
+        if copy.rest().is_some()
+            || (!strict_readable && layout == copy.layout_of(0))
+            || layout.is_some_and(readable)
+        {
             Ok(texture)
         } else {
             Err(format!("{name}: in layout {layout:?}, not readable"))
@@ -558,6 +580,7 @@ pub(crate) struct Guides {
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
+    pub color: Option<ID3D12Resource>,
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
@@ -640,7 +663,6 @@ fn glass_inputs(
     list: &HostList,
     taken: Option<water::TakenGlass>,
     bound_frame: u64,
-    fresh: &std::ops::RangeInclusive<u64>,
     render: [u32; 2],
     has_scene_depth: bool,
     held: &mut Vec<crate::resource::Held>,
@@ -651,8 +673,13 @@ fn glass_inputs(
     if let Some(water::TakenGlass { guide, turn, .. }) = taken.filter(|g| g.frame >= bound_frame) {
         return Some(convert::Glass { guide, turn });
     }
-    let bound_glass = gbuffer::latest_glass_for(render).filter(|g| fresh.contains(&g.frame))?;
-    if bound_glass.noted.texture(list, "glass surface", held).map_err(said_once).is_err() {
+    let bound_glass = gbuffer::latest_glass_for(render).filter(|g| g.frame >= bound_frame)?;
+    if bound_glass
+        .noted
+        .readable_texture(list, "glass surface", held)
+        .map_err(said_once)
+        .is_err()
+    {
         return None;
     }
     if !water::keep_glass(list, water::GlassBound { surface: bound_glass.resource, hit: None }) {
@@ -765,10 +792,16 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let kinds = convert::Kinds::of(map);
+        let Some(host) = crate::host::host() else {
+            return fallback("no host device");
+        };
+        if !convert::is_ready(&host.device, kinds) {
+            return fallback("G-buffer conversion pass still compiling");
+        }
         let scene_depth = scene_depth_input(flags, render, depth);
         let water = water_inputs(list, taken_water, bound.frame, scene_depth.is_some());
-        let glass = glass_inputs(list, taken_glass, bound.frame, &fresh, render, scene_depth.is_some(), &mut held);
-        let kinds = convert::Kinds::of(map);
+        let glass = glass_inputs(list, taken_glass, bound.frame, render, scene_depth.is_some(), &mut held);
         let damped_color = color.and_then(|color_tex| {
             raw::damp_hdr(
                 list,
@@ -805,6 +838,7 @@ pub(crate) fn gather(
             albedo,
             specular,
             normals,
+            color: damped_color,
             roughness: None,
             hit,
             reactive,
@@ -844,6 +878,7 @@ pub(crate) fn gather(
         albedo,
         specular,
         normals,
+        color: None,
         roughness,
         hit,
         reactive: None,

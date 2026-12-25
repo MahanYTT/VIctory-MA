@@ -743,6 +743,17 @@ impl Plan {
                     }
                     named[k].get_or_insert(u.kind);
                 }
+                for v in host
+                    .slot_views
+                    .iter()
+                    .filter(|v| v.0 == slot && v.1 != victory_shader::emit::EVERY_ENTRY)
+                {
+                    let k = v.1 as usize;
+                    if named.len() <= k {
+                        named.resize(k + 1, None);
+                    }
+                    named[k].get_or_insert(victory_shader::ResourceType::Srv);
+                }
                 let mut named_bits = vec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);

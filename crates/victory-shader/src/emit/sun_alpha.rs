@@ -687,9 +687,6 @@ impl<'a> Lower<'a> {
             debug_note(hash, s.site, "fail-closed: sun-cone penumbra width pattern not matched");
             return None;
         };
-        if walk == SunWalk::Continuation {
-            return Some(SiteSunAlpha::Continuation);
-        }
         // Verify required root bindings before mutating any Lower/Shader state.
         let user_first = self.user_first();
         let Some(table_param_idx) = self.x.native.layout.iter().position(|rp| {
@@ -709,6 +706,22 @@ impl<'a> Lower<'a> {
         {
             debug_note(hash, s.site, "fail-closed: missing ResourceHeap root binding");
             return None;
+        }
+        if walk == SunWalk::Continuation {
+            let near_ok = s
+                .site
+                .checked_sub(1)
+                .and_then(|near_site| self.ray_queries.get(&near_site))
+                .is_some_and(|q| matches!(q.sun_alpha, Some(SiteSunAlpha::Near(_))));
+            if !near_ok {
+                debug_note(
+                    hash,
+                    s.site,
+                    "fail-closed: continuation walk skipped because paired near site did not enable sun_alpha",
+                );
+                return None;
+            }
+            return Some(SiteSunAlpha::Continuation);
         }
         let Some(half_val) = trace.cone_value_at(self.x.p, b, i) else {
             debug_note(hash, s.site, "fail-closed: no dominating cone-width SSA value at trace site");

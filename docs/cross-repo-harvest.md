@@ -238,12 +238,62 @@ All code adheres strictly to `docs/asset-policy.md` Rule #1: zero game assets, z
 
 ---
 
+## Wave 3 — Cold-Boot Packs, TDR Resilience, First-Person, Multi-Layer RR, XOR Detiling, Shader IR, Radiance Cache & Launcher/F10 Integration
+
+48. **Single-File Memory-Mapped PSO Blob Pack (`VICTORY_BLOB_PACK`, default `1`)**
+    - `crates/victory-gpu/src/pipeline/pack.rs`, `crates/victory-gpu/src/pipeline/blobs.rs`
+    - Folds loose `blobs/<xx>/<rest>` pipeline blobs into a self-verifying `pack-v1.bin` mapped read-only (`FILE_SHARE_READ`) with atomic `pack-v1.next` staging/promotion, loose-override reconciliation, and async `VirtualUnlock` working-set trimming (`VICTORY_BLOB_PACK_THRESHOLD`).
+
+49. **Post-TDR Recent-Blob Auto-Purge & One-Shot Auto-DRED (`VICTORY_TDR_PURGE`, `VICTORY_AUTO_DRED`, default `1`)**
+    - `crates/victory-gpu/src/pipeline/blobs.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/pipeline.rs`
+    - Writes a `tdr-recovery.marker` on `DXGI_ERROR_DEVICE_REMOVED`/`HUNG`/`RESET`/`DRIVER_INTERNAL_ERROR` and consumes it once on the next gameplay launch to purge recently modified PSO blobs (`VICTORY_TDR_PURGE_SECS`, default `1800` s) and auto-enable DRED breadcrumbs + page-fault diagnostics.
+
+50. **4M-Entry Scene Queue Relocation (`VICTORY_SCENE_POOL_4M`, default `1`) & Opt-In 256 MiB Constant-Heap Overflow (`VICTORY_CONSTANT_HEAP_OVERFLOW`, default `0`)**
+    - `apps/victory/src/scene_pool.rs`, `apps/victory/src/constant_heap.rs`, `apps/victory/src/run.rs`
+    - Relocates the 47,500-entry scene queue (`+0x940_BFF0`) to a 4,194,304-entry `VirtualAlloc` buffer within ±1.75 GiB (retargeting all 47 sites), and adds an opt-in 256 MiB demand-committed constant-heap overflow tail in 4 MiB chunks.
+
+51. **Polished Native First-Person Suite (`VICTORY_FIRST_PERSON_SUITE`, default `1`)**
+    - `apps/victory/src/first_person_suite.rs`, `apps/victory/src/first_person_fov.rs`, `apps/victory/src/run.rs`
+    - Integrates View-button 4th-step first-person cycling, Camera menu `1 / 2 / 3 / 4` entry, sub-camera black-fade suppression, pool cue aiming, radio-dancing eye/body animation fixes, two-wheeler shoulder look lift, gas-can pour/throw fix, phone put-away ease-out, and live FOV hook compatibility.
+
+52. **Adaptive Mip-Streaming Pacer, Pressure-Aware Holder & Aim-Ahead Prefetcher (`VICTORY_MIP_PACE`, `VICTORY_MIP_HOLD`, `VICTORY_MIP_AHEAD`, default `1`)**
+    - `apps/victory/src/mips_pace.rs`, `apps/victory/src/mips.rs`
+    - Measures render-thread headroom to pace mip-upgrade bursts, holds unreferenced texture groups across a sliding 2 s surge window under low memory pressure, and pre-raises aim-zoom detail when calm on foot.
+
+53. **DLSS-RR Multi-Layer Guide Merging & 9x9 Karis Firefly Damper (`VICTORY_RR_GLASS_GUIDES`, `VICTORY_RR_FIREFLY_DAMPER`, default `1`)**
+    - `crates/victory-gpu/src/rr.rs`, `crates/victory-gpu/src/rr/{convert,gbuffer,raw,water}.rs`, `crates/victory-gpu/src/dlss.rs`
+    - Adds front-to-back reverse-Z Opaque + Water + Glass guide merging (`keep_glass` / `merge_glass`) and a 9x9 surface-aware Karis spatial firefly damper wired directly into `DLSS.Input.Color`.
+
+54. **Full GFX10.3 RB+ XOR + Packed Mip-Tail GPU Detiler (`VICTORY_DETILE_GPU_XOR`, default `1`)**
+    - `crates/victory-gpu/src/detile_gpu.rs`
+    - Extends GPU detiling to all 8 GFX10.3 XOR swizzle modes (`SW_64KB_*_X/T`, `SW_4KB_*_X`) with `pipe_bank_xor` and packed 4/64 KiB mip-tails, 4-element coalesced vector strips, and 6-mip single-dispatch batching.
+
+55. **Opt-In PS5-Pro-Style Alpha-Tested Foliage RT Sun Shadows (`VICTORY_SUN_ALPHA_RT`, default `0`)**
+    - `crates/victory-shader/src/emit/{sun_alpha,rayquery,sites}.rs`, `crates/victory-shader/src/lib.rs`, `crates/victory-gpu/src/pipeline/host.rs`
+    - Pattern-matches sun-cone penumbra width in near RT sun-trace shaders and injects SM 6.6 `ResourceDescriptorHeap` barycentric UV + cone-LOD alpha testing (including layer-2 palette tests) inside the lifted RayQuery candidate callback.
+
+56. **Bidirectional F32 Cleanliness (`VICTORY_FP_CLEAN`), BDD Acyclic Lane-Demand (`VICTORY_LANE_DEMAND`) & Dual-Waterfall Fusion (`VICTORY_FUSE_WATERFALLS`, default `1`)**
+    - `crates/victory-shader/src/emit/{fp_clean,lane_values,fuse_waterfalls,lower,mod}.rs`, `crates/victory-shader/src/lib.rs`
+    - Proves host-safe non-denormal / `no_flt_min` / `no_zero_sign` properties to elide redundant software FP guards, collapses redundant EXEC/cndmask selects via node-budgeted ROBDD lane demand, and fuses paired wide+narrow compute waterfalls into one loop.
+
+57. **Opt-In & Live-Toggleable World-Space GPU Radiance Cache (`VICTORY_LIGHT_CACHE`, default `0`)**
+    - `crates/victory-gpu/src/light_cache.rs`, `crates/victory-gpu/src/{draw,host,lib}.rs`
+    - 6-pass FXC `cs_5_1` 4-way spatial-hash radiance cache (`524,288` slots, `16,384` regions) wired into GI and rough-reflection compute dispatches with Enhanced Global Barriers and zero overhead when off.
+
+58. **Opt-In & Live-Toggleable Instanced Early-Z Occlusion-Query Box Batcher (`VICTORY_OCCLUSION_BATCH`, default `0`)**
+    - `crates/victory-gpu/src/occlusion_boxes.rs`, `crates/victory-gpu/src/{draw,query,host,list,lib}.rs`
+    - Coalesces up to 256 consecutive early-Z occlusion visibility boxes into one instanced `DrawInstanced` + striped atomic compute resolve into `query::Answers`.
+
+59. **Embedded Deck Launcher & In-Game F10 / F3-F9 Overlay Integration**
+    - `launcher/crates/deck-{core,config}/src/*.rs`, `launcher/apps/victory-deck/src/{lib,views/settings}.rs`, `crates/victory-game/src/settings.rs`, `crates/victory-hle/src/settings{,/menu}.rs`, `crates/victory-gpu/src/overlay/painted.rs`
+    - Exposes 26 curated Wave 1–3 controls in the Deck Launcher (4 live `settings.ini` keys synced with the in-game F10 overlay: `colour_filter`, `rt_parts_off`, `light_cache`, `occlusion_batch`, plus 22 backwards-compatible launch-env toggles/pills) and surfaces live `GPU PACER` and `RCache` status in the Medium F3/F9 HUD.
+
+---
+
 ## Remaining Tier-2 Experimental Roadmap
 
-Five large architectural features were intentionally deferred from Wave 1 due to multi-thousand-line invasive scope or cross-vendor D3D12 validation requirements:
+Three larger optional items remain deferred:
 
-1. **World-Space GPU Radiance Cache (`light_cache`)** — persistent 6-pass HLSL spatial hash radiance cache shortcutting secondary RT GI/reflection bounces.
-2. **Additional Native HLSL Compute Shader Replacements** — porting remaining hot compute shaders (`final_gather`, `primary_shade`, `probe_gather`, `ped_skinning`, `cloud_density`, `material_queue`, `ray_binning`) from GLSL/Vulkan BDA to SM 6.6 `ResourceDescriptorHeap` HLSL under `shaders/replace/`.
-3. **Single-File Memory-Mapped PSO Pack (`pack-v1.bin`)** — coalescing loose `blobs/` files into a single memory-mapped arena with index compaction to reduce cold-boot filesystem I/O.
-4. **Offline Shipped-Shader PSO Synthesis (`victory warm --shipped`)** — extracting shader layouts offline to pre-compile D3D12 PSOs before first play.
-5. **D3D12 Tier-2 Sparse 2D Mip-Tail Tile Residency** — sub-resource 64 KiB tile mapping for packed mip tails alongside placed heap aliasing.
+1. **Additional Native HLSL Compute Shader Replacements** — porting remaining hot compute shaders (`final_gather`, `primary_shade`, `probe_gather`, `ped_skinning`, `cloud_density`, `material_queue`, `ray_binning`) to SM 6.6 `ResourceDescriptorHeap` HLSL under `shaders/replace/`.
+2. **Offline Shipped-Shader PSO Synthesis (`victory warm --shipped`)** — extracting shader layouts offline to pre-compile D3D12 PSOs before first play.
+3. **D3D12 Tier-2 Sparse 2D Mip-Tail Tile Residency** — sub-resource 64 KiB tile mapping for packed mip tails alongside placed heap aliasing.

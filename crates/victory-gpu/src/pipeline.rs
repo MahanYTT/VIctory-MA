@@ -1579,8 +1579,8 @@ fn worker_stack_override_preserves_zero_and_caps_large_requests() {
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
-pub(crate) fn prepare_host() {
-    blobs::prepare_host();
+pub(crate) fn prepare_host(gameplay: bool) {
+    blobs::prepare_host(gameplay);
 }
 
 /// At the end of a run: the pipelines' blobs still queued are written

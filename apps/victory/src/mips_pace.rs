@@ -411,23 +411,24 @@ pub(super) fn on_work_spent(base: usize, took: Duration) {
     PACE.spent(read_tick(base), took, 0);
 }
 
-extern "system" fn frame_trace_mark(frame: u64, phase: u8, value: u64) {
-    const RECORDING_START: u8 = 3;
-    const RECORDING_END: u8 = 4;
+extern "system" fn frame_trace_mark(frame: u64, phase: u64, value: u64, extra: u64) -> u64 {
+    const RECORDING_START: u32 = 3;
+    const RECORDING_END: u32 = 4;
     if PACE_ACTIVE.load(Ordering::Relaxed) {
-        match phase {
+        match phase as u32 {
             RECORDING_START => RENDER_WINDOW.drawing_began(monotonic_ns()),
             RECORDING_END => RENDER_WINDOW.drawing_ended(monotonic_ns()),
             _ => {}
         }
     }
-    // SAFETY: `install` populated `FRAME_TRACE_ORIG` before placing this detour, with this ABI.
-    let original: extern "system" fn(u64, u8, u64) =
+    // SAFETY: `install` populated `FRAME_TRACE_ORIG` before placing this detour; forwarding full
+    // 64-bit Win64 register widths preserves any upper bits / 4th arg / return value.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(FRAME_TRACE_ORIG.load(Ordering::Acquire)) };
-    original(frame, phase, value);
+    original(frame, phase, value, extra)
 }
 
-extern "system" fn append_change(job: u64, texinfo: u64, wanted: u8, group: u8) -> u32 {
+extern "system" fn append_change(job: u64, texinfo: u64, wanted: u64, group: u64) -> u64 {
     let base = BASE.load(Ordering::Acquire);
     if PACE_ACTIVE.load(Ordering::Acquire) && job != 0 {
         // SAFETY: `job` is the title's mip job struct (`+0x70` = entry count), under `g_tex_mip_lock`.
@@ -438,11 +439,11 @@ extern "system" fn append_change(job: u64, texinfo: u64, wanted: u8, group: u8) 
         }
         if PACE.full(changes) {
             PACED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-            return LIST_FULL;
+            return u64::from(LIST_FULL);
         }
     }
-    // SAFETY: verified call target `tex_mip_job_add_entry_q` (`+0xF_CFB0`) with identical Win64 ABI.
-    let append: extern "system" fn(u64, u64, u8, u8) -> u32 =
+    // SAFETY: verified call target `tex_mip_job_add_entry_q` (`+0xF_CFB0`) with full Win64 register widths.
+    let append: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(base + APPEND_CHANGE_TARGET) };
     append(job, texinfo, wanted, group)
 }
@@ -647,6 +648,9 @@ extern "system" fn group_tier(group: u64) -> u8 {
 
 const STALE_READ_AGE: Duration = Duration::from_secs(5);
 
+const IN_FLIGHT_PRUNE_AT: usize = 1024;
+const IN_FLIGHT_CAP: usize = 4096;
+
 #[derive(Default)]
 struct InFlightReads {
     by_handle: HashMap<u64, (u64, Instant)>,
@@ -657,6 +661,26 @@ impl InFlightReads {
     fn issued(&mut self, handle: u64, bytes: u64, now: Instant) {
         if bytes == 0 {
             return;
+        }
+        if self.by_handle.len() >= IN_FLIGHT_PRUNE_AT {
+            let _ = self.bytes_at(now);
+            if self.by_handle.len() >= IN_FLIGHT_CAP {
+                let mut oldest: Vec<(Instant, u64)> = self
+                    .by_handle
+                    .iter()
+                    .map(|(&h, &(_, at))| (at, h))
+                    .collect();
+                oldest.sort_unstable_by_key(|&(at, _)| at);
+                let drop_n = self.by_handle.len() - (IN_FLIGHT_CAP / 2);
+                for &(_, h) in oldest.iter().take(drop_n) {
+                    if let Some((b, _)) = self.by_handle.remove(&h) {
+                        self.total = self.total.saturating_sub(b);
+                    }
+                }
+            }
+            if self.by_handle.capacity() > IN_FLIGHT_CAP && self.by_handle.len() <= 512 {
+                self.by_handle.shrink_to(IN_FLIGHT_PRUNE_AT);
+            }
         }
         let entry = self.by_handle.entry(handle).or_insert((0, now));
         entry.0 = entry.0.saturating_add(bytes);
@@ -985,28 +1009,29 @@ fn install_pace(base: usize) {
         );
         return;
     }
-    // SAFETY: exact verified retail bytes in idle mapped image; detour preserves original.
+    // Hook `append_change` first so a detour failure cleanly rolls back the 5-byte call site.
+    // SAFETY: exact verified 5-byte direct call site in idle mapped image.
     if let Err(e) = unsafe {
+        victory_loader::call_site(
+            base + APPEND_CHANGE_RVA,
+            &APPEND_CHANGE_BYTES,
+            append_change as *const () as usize,
+        )
+    } {
+        tracing::warn!(
+            error = %e,
+            "mips_pace: could not hook append_change at title+{APPEND_CHANGE_RVA:#x}, failing closed"
+        );
+        return;
+    }
+    // SAFETY: exact verified retail bytes in idle mapped image; detour preserves original.
+    match unsafe {
         victory_loader::detour(
             base + FRAME_TRACE_MARK_RVA,
             &FRAME_TRACE_MARK_ENTRY,
             &[],
             frame_trace_mark as *const () as usize,
             &FRAME_TRACE_ORIG,
-        )
-    } {
-        tracing::warn!(
-            error = %e,
-            "mips_pace: could not detour gfxFrameTrace_Mark at title+{FRAME_TRACE_MARK_RVA:#x}, failing closed"
-        );
-        return;
-    }
-    // SAFETY: exact verified 5-byte direct call site in idle mapped image.
-    match unsafe {
-        victory_loader::call_site(
-            base + APPEND_CHANGE_RVA,
-            &APPEND_CHANGE_BYTES,
-            append_change as *const () as usize,
         )
     } {
         Ok(()) => {
@@ -1018,9 +1043,20 @@ fn install_pace(base: usize) {
             );
         }
         Err(e) => {
+            // SAFETY: idle image; read back the 5 patched call bytes and restore original retail bytes.
+            let written = unsafe {
+                std::slice::from_raw_parts(
+                    (base + APPEND_CHANGE_RVA) as *const u8,
+                    APPEND_CHANGE_BYTES.len(),
+                )
+            };
+            // SAFETY: rolling back the 5-byte call site we just wrote on idle code.
+            let _ = unsafe {
+                victory_loader::patch(base + APPEND_CHANGE_RVA, written, &APPEND_CHANGE_BYTES)
+            };
             tracing::warn!(
                 error = %e,
-                "mips_pace: could not hook append_change at title+{APPEND_CHANGE_RVA:#x}, failing closed"
+                "mips_pace: could not detour gfxFrameTrace_Mark at title+{FRAME_TRACE_MARK_RVA:#x}, rolled back and failed closed"
             );
         }
     }

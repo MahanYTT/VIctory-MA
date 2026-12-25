@@ -2834,7 +2834,8 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
 
 fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
     // Before the device: vkd3d-proton reads its options when it is made.
-    crate::pipeline::prepare_host();
+    // Only gameplay runs consume the one-shot post-TDR auto-DRED marker.
+    crate::pipeline::prepare_host(usage == HostUse::Gameplay);
     // And PIX's capture libraries hook its making.
     crate::pix::load();
     // SAFETY: plain D3D12 object creation with valid descriptions.
@@ -13715,6 +13716,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
+            let signal_err_code = signalled.as_ref().err().map(|e| e.code());
             let (marks, fence) = signal_result(
                 signalled,
                 || {
@@ -13724,6 +13726,10 @@ impl Host {
                         && is_tdr_removal_hr(e.code())
                     {
                         record_tdr_if_registered(e.code().0);
+                    } else if let Some(code) = signal_err_code
+                        && is_tdr_removal_hr(code)
+                    {
+                        record_tdr_if_registered(code.0);
                     }
                     err
                 },
@@ -14716,6 +14722,22 @@ impl HostList {
             self.pass_state.store(true, Ordering::Relaxed);
         }
         flushed
+    }
+
+    /// Flushes queued occlusion boxes only when `answer_ptr` is already pending
+    /// in the batch, preventing stale batched writes from clobbering a reused slot.
+    pub(crate) fn flush_occlusion_boxes_for_answer(&self, answer_ptr: usize) {
+        if !self.has_occlusion_boxes.load(Ordering::Relaxed) || answer_ptr == 0 {
+            return;
+        }
+        let needs_flush = self
+            .occlusion_boxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_answer(answer_ptr);
+        if needs_flush {
+            self.flush_occlusion_boxes();
+        }
     }
 
     /// Enqueues a verified occlusion-box draw onto this list's batcher.

@@ -120,10 +120,18 @@ pub(super) fn latest_glass_for(render: [u32; 2]) -> Option<BoundGlass> {
     LATEST_GLASS.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
 }
 
-fn glass_candidate(slots: &[(usize, u32)]) -> Option<usize> {
-    slots
-        .iter()
-        .find_map(|&(resource, format)| (resource != 0 && format == GLASS_SURFACE_FORMAT).then_some(resource))
+fn glass_candidate(slots: &[(usize, u32)], depth_resource: usize) -> Option<usize> {
+    // Glass surface passes always bind a depth buffer alongside the single
+    // R32G32_UINT surface target (never an unrelated depthless or multi-MRT pass).
+    if depth_resource == 0 || slots.len() != 1 {
+        return None;
+    }
+    let (resource, format) = slots[0];
+    if resource != 0 && (format == GLASS_SURFACE_FORMAT || format == 0) {
+        Some(resource)
+    } else {
+        None
+    }
 }
 
 fn record_glass(resource: usize) {
@@ -178,7 +186,7 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
     probe_frames().is_some()
         || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
-        || (targets > 0 && super::wants_glass())
+        || (has_depth && targets == 1 && super::wants_glass())
 }
 
 // Only the parsed layout is fixed for the run. Recheck readiness at each
@@ -349,7 +357,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
     if complete
         && super::wants_glass()
-        && let Some(resource) = glass_candidate(slots)
+        && let Some(resource) = glass_candidate(slots, depth_resource)
     {
         record_glass(resource);
     }
@@ -554,9 +562,12 @@ mod tests {
 
     #[test]
     fn glass_candidate_picks_r32g32_uint_rtv_and_ignores_ordinary_passes() {
-        assert_eq!(glass_candidate(&[(0x100, 28), (0x200, 17), (0x300, 34)]), Some(0x200));
-        assert_eq!(glass_candidate(&[(0, 17), (0x200, 28)]), None);
-        assert_eq!(glass_candidate(&[(0x100, 29), (0x200, 28), (0x300, 28)]), None);
+        assert_eq!(glass_candidate(&[(0x200, 17)], 0x900), Some(0x200));
+        assert_eq!(glass_candidate(&[(0x200, 0)], 0x900), Some(0x200));
+        assert_eq!(glass_candidate(&[(0x200, 17)], 0), None);
+        assert_eq!(glass_candidate(&[(0x100, 28), (0x200, 17)], 0x900), None);
+        assert_eq!(glass_candidate(&[(0, 17)], 0x900), None);
+        assert_eq!(glass_candidate(&[(0x100, 29)], 0x900), None);
     }
 
     #[test]

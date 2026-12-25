@@ -1087,6 +1087,10 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
     let texture = slot.texture();
     if texture == 0 {
+        let orphan = entry.memory();
+        if orphan != 0 {
+            mips_pace::note_read_completed(orphan);
+        }
         return;
     }
     let (cur, w) = (entry.cur(), entry.wanted());

@@ -262,3 +262,23 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `VICTORY_FIX_CCD_PAIR_LOOKUP` | `0`, `1` | `1` (on) | Adds sentinel, bounds, generation, and null guards to the physics CCD active-pair worker pass (requires `VICTORY_STABILITY_FIXES=1`). |
 | `VICTORY_FIX_SECMO_COLLIDERS` | `0`, `1` | `1` (on) | Rebuilds dirty SecMo collider Swiss tables on overlap and marks them dirty across pre-reserve reallocs and `add_*` helpers (requires `VICTORY_STABILITY_FIXES=1`). |
 | `VICTORY_FIX_LEG_IK_BOUND` | `0`, `1` | `1` (on) | Null-checks `[comp_32 + 0x928]` physics bounds across all six Leg/Foot IK solver functions (requires `VICTORY_STABILITY_FIXES=1`). |
+| `VICTORY_BLOB_PACK` | `0`, `1` | `1` (on) | Enables single-file memory-mapped PSO cache pack (`pack-v1.bin`) with atomic `pack-v1.next` promotion and `VirtualUnlock` working-set trimming. |
+| `VICTORY_BLOB_PACK_THRESHOLD` | positive integer | `64` / `512` | Overrides the loose-blob compaction threshold for staging `pack-v1.next` (`0` disables automatic compaction). |
+| `VICTORY_TDR_PURGE` | `0`, `1` | `1` (on) | Automatically purges recently compiled PSO blobs after a GPU TDR (`DXGI_ERROR_DEVICE_REMOVED`/`HUNG`/`RESET`) on the next gameplay launch. |
+| `VICTORY_TDR_PURGE_SECS` | positive integer | `1800` | Lookback window in seconds for post-TDR recent-blob purging. |
+| `VICTORY_AUTO_DRED` | `0`, `1` | `1` (on) | Automatically enables one-shot D3D12 DRED breadcrumbs and page-fault diagnostics on the gameplay launch immediately following a GPU TDR. |
+| `VICTORY_CONSTANT_HEAP_OVERFLOW` | `0`, `1` | `0` (off) | Opt-in 256 MiB demand-committed constant-heap overflow tail on retail `1.0.2.1` (off by default to preserve `heapfeed`). |
+| `VICTORY_SCENE_POOL_4M` | `0`, `1` | `1` (on) | Relocates the retail `1.0.2.1` 47,500-entry scene queue to a 4,194,304-entry buffer within ±1.75 GiB (auto-defers if `VICTORY_INSTANCE_LIST_GUARD=1`). |
+| `VICTORY_FIRST_PERSON_SUITE` | `0`, `1` | `1` (on) | Enables the native retail `1.0.2.1` First-Person suite (View-button 4th step, Camera menu `1/2/3/4`, sub-camera no-fade, pool cue aim, dance eye/body fixes, two-wheeler shoulder lift, gas-can fix, and phone ease-out). |
+| `VICTORY_MIP_PACE` | `0`, `1` | `1` (on) | Paces mip-upgrade bursts to measured render-thread headroom to reduce streaming micro-stutters. |
+| `VICTORY_MIP_HOLD` | `0`, `1` | `1` (on) | Holds recently unreferenced texture groups across a 2 s surge window under low memory pressure. |
+| `VICTORY_MIP_AHEAD` | `0`, `1` | `1` (on) | Pre-raises aim-zoom texture detail while stationary on foot under zero memory pressure. |
+| `VICTORY_RR_GLASS_GUIDES` | `0`, `1` | `1` (on) | Enables front-to-back Opaque + Water + Glass guide merging for DLSS Ray Reconstruction. |
+| `VICTORY_RR_FIREFLY_DAMPER` | `0`, `1` | `1` (on) | Enables the 9x9 surface-aware Karis spatial firefly damper on HDR input fed to DLSS Ray Reconstruction. |
+| `VICTORY_DETILE_GPU_XOR` | `0`, `1` | `1` (on) | Enables GPU detiling of GFX10.3 RB+ XOR swizzles and packed 4/64 KiB mip-tails with 4-element strips and 6-mip batching. |
+| `VICTORY_SUN_ALPHA_RT` | `0`, `1` | `0` (off) | Opt-in PS5-Pro-style alpha-tested foliage shadows in near RT sun-trace shaders (re-keys shader cache). |
+| `VICTORY_FP_CLEAN` | `0`, `1` | `1` (on) | Enables bidirectional f32 cleanliness / `no_flt_min` / `no_zero_sign` dataflow analysis in `victory-shader`. |
+| `VICTORY_LANE_DEMAND` | `0`, `1` | `1` (on) | Enables BDD-based acyclic lane-demand pass to elide redundant EXEC/`v_cndmask_b32` selects in `victory-shader`. |
+| `VICTORY_FUSE_WATERFALLS` | `0`, `1` | `1` (on) | Fuses paired wide+narrow compute buffer waterfalls into a single waterfall loop in `victory-shader`. |
+| `VICTORY_LIGHT_CACHE` | `0`, `1` | `0` (off) | Opt-in (also live in F10) 6-pass GPU world-space radiance cache skipping converged RT GI and rough reflection shading. |
+| `VICTORY_OCCLUSION_BATCH` | `0`, `1` | `0` (off) | Opt-in (also live in F10) instanced early-Z occlusion-query box batcher coalescing up to 256 visibility boxes per draw. |

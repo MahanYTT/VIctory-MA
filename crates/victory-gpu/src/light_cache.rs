@@ -2594,6 +2594,7 @@ impl Table {
 }
 
 struct PendingTraced {
+    list_id: u64,
     probes: BufSlice,
     probe_count: u32,
     rays: u32,
@@ -2612,6 +2613,7 @@ struct PendingTraced {
 }
 
 struct PendingReflected {
+    list_id: u64,
     hits: BufSlice,
     rays: u32,
     bins: BufSlice,
@@ -2632,13 +2634,14 @@ struct PendingReflected {
 }
 
 struct KeptGi {
-    list_ptr: usize,
+    list_id: u64,
     now: u32,
     traced: PendingTraced,
     mirrored: bool,
 }
 
 struct PendingMirrored {
+    list_id: u64,
     global_key: u64,
     now: u32,
     width: u32,
@@ -2698,7 +2701,7 @@ fn take_recent<T>(queue: &mut VecDeque<T>, wanted: impl Fn(&T) -> bool) -> Optio
     queue.drain(..=at).next_back()
 }
 
-fn capture_traced(inputs: TracedInputs) -> Option<PendingTraced> {
+fn capture_traced(list_id: u64, inputs: TracedInputs) -> Option<PendingTraced> {
     if inputs.probe_count == 0 || inputs.probe_count > MAX_PROBES || inputs.bin_count == 0 {
         return None;
     }
@@ -2716,6 +2719,7 @@ fn capture_traced(inputs: TracedInputs) -> Option<PendingTraced> {
     align_raw_slice(&inputs.sun, MIN_VEC3_BYTES, 4, false)?;
 
     Some(PendingTraced {
+        list_id,
         probes: inputs.probes,
         probe_count: inputs.probe_count,
         rays,
@@ -2734,7 +2738,7 @@ fn capture_traced(inputs: TracedInputs) -> Option<PendingTraced> {
     })
 }
 
-fn capture_reflected(inputs: ReflectedInputs) -> Option<PendingReflected> {
+fn capture_reflected(list_id: u64, inputs: ReflectedInputs) -> Option<PendingReflected> {
     if inputs.layer != 0 || inputs.hit_count < 3 || inputs.bin_count == 0 || inputs.special_count == 0 {
         return None;
     }
@@ -2769,6 +2773,7 @@ fn capture_reflected(inputs: ReflectedInputs) -> Option<PendingReflected> {
     align_raw_slice(&inputs.screen, MIN_SCREEN_BYTES, 4, false)?;
 
     Some(PendingReflected {
+        list_id,
         hits: inputs.hits,
         rays,
         bins: inputs.bins,
@@ -2813,6 +2818,25 @@ fn dispatch_direct(
 /// so `stream.counters` is never bound simultaneously as `INDIRECT_ARGUMENT` and `UNORDERED_ACCESS`.
 /// When `keep_counters_uav` is true, `stream.counters` remains in `UNORDERED_ACCESS` on return
 /// (for `regions_main`); otherwise it is transitioned back to `COMMON`.
+/// Emits an Enhanced Global Barrier ordering compute UAV writes before
+/// subsequent compute UAV and SRV reads without mixing legacy `ResourceBarrier`
+/// onto Enhanced-Barrier title textures.
+fn emit_compute_global_barrier(list: &HostList) {
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+    };
+    // SAFETY: open D3D12 GraphicsCommandList7 with valid global barrier descriptor.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 fn run_learn_and_settle(
     list: &HostList,
     cache: &Cache,
@@ -2899,6 +2923,8 @@ fn run_learn_and_settle(
                 crate::host::uav_barrier_for(&cache.slots),
                 crate::host::uav_barrier_for(&cache.cells),
                 crate::host::uav_barrier_for(&cache.pasts),
+                crate::host::uav_barrier_for(&cache.sides),
+                crate::host::uav_barrier_for(&cache.sums),
                 crate::host::uav_barrier_for(&cache.regions),
                 crate::host::uav_barrier_for(&stream.counters),
                 crate::host::transition(
@@ -2912,6 +2938,8 @@ fn run_learn_and_settle(
                 crate::host::uav_barrier_for(&cache.slots),
                 crate::host::uav_barrier_for(&cache.cells),
                 crate::host::uav_barrier_for(&cache.pasts),
+                crate::host::uav_barrier_for(&cache.sides),
+                crate::host::uav_barrier_for(&cache.sums),
                 crate::host::uav_barrier_for(&cache.regions),
                 crate::host::transition(
                     &stream.counters,
@@ -3068,22 +3096,12 @@ fn record_gi_lookup(
     cache.reset_stream_counters(list, &cache.gi);
     dispatch_direct(list, made, &made.lookup, &table, params, [traced.probe_count, 2, 1]);
 
-    // Order cache lookup writes before the title's subsequent sort/shading passes.
-    let mut barriers = smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
-    barriers.push(crate::host::uav_barrier_for(&cache.slots));
-    barriers.push(crate::host::uav_barrier_for(&cache.gi.queue));
-    barriers.push(crate::host::uav_barrier_for(&traced.distances.resource));
-    barriers.push(crate::host::uav_barrier_for(&traced.materials.resource));
-    barriers.push(crate::host::uav_barrier_for(&traced.bins.resource));
-    if let Some((slice, _)) = &radiance_v {
-        barriers.push(crate::host::uav_barrier_for(&slice.resource));
-    }
-    // SAFETY: open command list; all referenced resources are kept alive on `list`.
-    unsafe { list.list.ResourceBarrier(&barriers) };
+    // Order cache lookup UAV writes before the title's subsequent sort/shading UAV & SRV reads.
+    emit_compute_global_barrier(list);
     cache.finish_lookup_counters(list, &cache.gi);
 
-    let list_ptr = list.list.as_raw() as usize;
-    held(&PENDING).kept = Some(KeptGi { list_ptr, now, traced, mirrored: false });
+    let list_id = list.id();
+    held(&PENDING).kept = Some(KeptGi { list_id, now, traced, mirrored: false });
     STATS_GI_LOOKUPS.fetch_add(1, Ordering::Relaxed);
     STATS_DISPATCHES.fetch_add(1, Ordering::Relaxed);
     Some(())
@@ -3226,29 +3244,23 @@ fn record_refl_lookup(
     cache.reset_stream_counters(list, &cache.refl);
     dispatch_direct(list, made, &made.reflect, &table, params, [width.div_ceil(8), height.div_ceil(8), 1]);
 
-    // SAFETY: open command list; all referenced resources are kept alive on `list`.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            crate::host::uav_barrier_for(&cache.slots),
-            crate::host::uav_barrier_for(&cache.refl.queue),
-            crate::host::uav_barrier_for(&lit),
-            crate::host::uav_barrier_for(&rays.bins.resource),
-            crate::host::uav_barrier_for(&rays.special.resource),
-            crate::host::uav_barrier_for(&rays.materials_tex.resource),
-        ]);
-    }
+    // Enhanced global barrier avoids mixing legacy ResourceBarrier onto
+    // Enhanced-Barrier title textures (`rays.materials_tex`) while ordering
+    // both UAV and SRV reads for `Step::Sorted`.
+    emit_compute_global_barrier(list);
     cache.finish_lookup_counters(list, &cache.refl);
 
-    let list_ptr = list.list.as_raw() as usize;
+    let list_id = list.id();
     let mut pending = held(&PENDING);
     if let Some(kept) = pending.kept.as_mut()
-        && kept.list_ptr == list_ptr
+        && kept.list_id == list_id
     {
         kept.mirrored = true;
     }
     keep_recent(
         &mut pending.mirrored,
         PendingMirrored {
+            list_id,
             global_key: rays.global_key,
             now,
             width,
@@ -3272,20 +3284,20 @@ fn record_sorted(list: &HostList, inputs: SortedInputs) -> bool {
     let Some(cache) = cache_get(host) else { return false };
     cache.drain_telemetry();
 
+    let list_id = list.id();
     let maybe_traced = {
         let mut p = held(&PENDING);
-        p.traced.take_if(|t| t.bins_key == inputs.bins_key)
+        p.traced.take_if(|t| t.list_id == list_id && t.bins_key == inputs.bins_key)
     };
     if let Some(traced) = maybe_traced {
         return record_gi_lookup(list, host, &cache, made, traced, &inputs).is_some();
     }
 
-    let list_ptr = list.list.as_raw() as usize;
     let maybe_refl = {
         let mut p = held(&PENDING);
-        let allow_refl = p.kept.as_ref().is_none_or(|k| k.list_ptr != list_ptr || !k.mirrored);
+        let allow_refl = p.kept.as_ref().is_none_or(|k| k.list_id != list_id || !k.mirrored);
         if allow_refl {
-            take_recent(&mut p.rays, |r| r.bins_key == inputs.bins_key)
+            take_recent(&mut p.rays, |r| r.list_id == list_id && r.bins_key == inputs.bins_key)
         } else {
             None
         }
@@ -3300,7 +3312,10 @@ fn record_missed(list: &HostList, inputs: MissedInputs) -> bool {
     if inputs.layer != 0 {
         return false;
     }
-    let Some(mirrored) = take_recent(&mut held(&PENDING).mirrored, |m| m.global_key == inputs.global_key) else {
+    let list_id = list.id();
+    let Some(mirrored) = take_recent(&mut held(&PENDING).mirrored, |m| {
+        m.list_id == list_id && m.global_key == inputs.global_key
+    }) else {
         return false;
     };
     let Some(host) = crate::host::host() else { return false };
@@ -3385,13 +3400,9 @@ fn record_missed(list: &HostList, inputs: MissedInputs) -> bool {
 
     list.note_gpu_work();
     list.flush_pending_barriers();
-    // SAFETY: order prior title shading writes to `lit_tex` before `fill_main` reads/writes it.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            crate::host::uav_barrier_for(&inputs.lit_tex.resource),
-            crate::host::uav_barrier_for(&mirrored.lit),
-        ]);
-    }
+    // Order prior title shading writes to `lit_tex` before `fill_main` reads/writes it
+    // without mixing legacy ResourceBarrier onto Enhanced-Barrier title textures.
+    emit_compute_global_barrier(list);
     dispatch_direct(
         list,
         made,
@@ -3400,13 +3411,8 @@ fn record_missed(list: &HostList, inputs: MissedInputs) -> bool {
         params,
         [mirrored.width.div_ceil(8), mirrored.height.div_ceil(8), 1],
     );
-    // SAFETY: order `fill_main` writes to `mirrored.lit` before `learn_main` reads them.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            crate::host::uav_barrier_for(&mirrored.lit),
-            crate::host::uav_barrier_for(&inputs.lit_tex.resource),
-        ]);
-    }
+    // Order `fill_main` writes to `mirrored.lit` and `lit_tex` before `learn_main` and later passes.
+    emit_compute_global_barrier(list);
     run_learn_and_settle(list, &cache, made, &cache.refl, &table, params, false);
 
     STATS_REFL_LEARNS.fetch_add(1, Ordering::Relaxed);
@@ -3418,7 +3424,11 @@ fn record_missed(list: &HostList, inputs: MissedInputs) -> bool {
 }
 
 fn record_shaded(list: &HostList, inputs: ShadedInputs) -> bool {
-    let Some(kept) = held(&PENDING).kept.take_if(|k| k.traced.requests_key == inputs.requests_key) else {
+    let list_id = list.id();
+    let Some(kept) = held(&PENDING)
+        .kept
+        .take_if(|k| k.list_id == list_id && k.traced.requests_key == inputs.requests_key)
+    else {
         return false;
     };
     let Some(host) = crate::host::host() else { return false };
@@ -3543,9 +3553,10 @@ pub(crate) enum SortedMatch {
 
 /// Peeks whether `bins_key` matches a pending GI or reflection trace on `list`.
 pub(crate) fn peek_sorted(list: &HostList, bins_key: u64) -> Option<SortedMatch> {
-    let list_ptr = list.list.as_raw() as usize;
+    let list_id = list.id();
     let p = held(&PENDING);
     if let Some(traced) = p.traced.as_ref()
+        && traced.list_id == list_id
         && traced.bins_key == bins_key
     {
         let radiance = p
@@ -3557,8 +3568,8 @@ pub(crate) fn peek_sorted(list: &HostList, bins_key: u64) -> Option<SortedMatch>
             objects: p.last_objects,
         });
     }
-    let allow_refl = p.kept.as_ref().is_none_or(|k| k.list_ptr != list_ptr || !k.mirrored);
-    if allow_refl && p.rays.iter().any(|r| r.bins_key == bins_key) {
+    let allow_refl = p.kept.as_ref().is_none_or(|k| k.list_id != list_id || !k.mirrored);
+    if allow_refl && p.rays.iter().any(|r| r.list_id == list_id && r.bins_key == bins_key) {
         return Some(SortedMatch::Reflected {
             objects: p.last_objects,
         });
@@ -3591,12 +3602,12 @@ pub(crate) fn record_step(list: &HostList, step: Step, bindings: StepBindings) -
     }
     match (step, bindings) {
         (Step::Traced { .. }, StepBindings::Traced(inputs)) => {
-            held(&PENDING).traced = capture_traced(*inputs);
+            held(&PENDING).traced = capture_traced(list.id(), *inputs);
             false
         }
         (Step::Reflected { .. }, StepBindings::Reflected(inputs)) => {
             if inputs.layer == 0 {
-                match capture_reflected(*inputs) {
+                match capture_reflected(list.id(), *inputs) {
                     Some(rays) => keep_recent(&mut held(&PENDING).rays, rays),
                     None => {
                         static REFUSED: std::sync::Once = std::sync::Once::new();

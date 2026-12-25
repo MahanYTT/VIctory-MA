@@ -304,7 +304,9 @@ fn is_pure_per_lane_vgpr_def(inst: &Inst) -> bool {
                 && matches!(v.dst, Some(Operand::Vector { .. }))
         }
         Fields::Buffer { lds: false, tfe: false, .. } => name.contains("_load_"),
-        Fields::Flat { lds: false, .. } => name.starts_with("global_load_"),
+        // `global_load_*` calls `Lower::memory`, which stores page-fault metadata
+        // into `SLOT_FAULTS` on active lanes; keep its address operands demanded on
+        // every active lane of `guard` instead of treating it as pure.
         Fields::Image { tfe: false, lwe: false, .. } => {
             name.starts_with("image_load")
                 || name.starts_with("image_sample_lz")

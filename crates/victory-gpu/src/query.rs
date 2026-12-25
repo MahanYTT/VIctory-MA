@@ -138,6 +138,15 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Returns the answer-slot address for a single valid occlusion query without
+/// mutating state (used to flush any pending occlusion-box batch reusing this slot).
+pub(crate) fn occlusion_answer_ptr(heap: This, kind: u32, index: u32) -> Option<usize> {
+    if kind != OCCLUSION {
+        return None;
+    }
+    occlusion(heap, index).map(|h| h.answers.answer(index))
+}
+
 /// The title's `ResolveQueryData(heap, OCCLUSION, first, n)` with the
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
