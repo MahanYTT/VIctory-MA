@@ -1,0 +1,818 @@
+//! Vendor-agnostic title-frame GPU timestamp pacer (`VICTORY_GPU_PACER`,
+//! default `auto`).
+//!
+//! Brings Anti-Lag-2-style GPU-timed input pacing to AMD Radeon, Intel Arc,
+//! and NVIDIA GPUs whenever NVIDIA Reflex and Intel XeLL are inactive:
+//! - Wraps graphics-queue `ExecuteCommandLists` batches with lightweight
+//!   pre-recorded `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` begin/end +
+//!   `ResolveQueryData` command lists (zero per-frame command-list recording,
+//!   zero extra `ExecuteCommandLists` calls).
+//! - Calibrates GPU timestamps against host QPC via
+//!   `ID3D12CommandQueue::GetClockCalibration` with 25% EMA drift tracking
+//!   every 500 ms.
+//! - Runs the Anti-Lag 2 control law (`Controller`) on completed title frames'
+//!   merged GPU busy span and minimum submission queuing delay, sleeping before
+//!   each game tick (`reflex::tick_begin`) using the high-resolution waitable
+//!   timer while honoring any configured FPS cap.
+//! - Strictly mutually exclusive with active NVIDIA Reflex and Intel XeLL.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use smallvec::SmallVec;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+const ONE_MS_NS: u64 = 1_000_000;
+const MAX_FRAME_TIME_NS: u64 = 200 * ONE_MS_NS;
+const MAX_SLEEP_NS: u64 = 100 * ONE_MS_NS;
+const RECALIBRATE_INTERVAL_NS: u64 = 500 * ONE_MS_NS;
+
+const MAX_FRAMES: usize = 4;
+const MAX_SUBMISSIONS: usize = 64;
+const MAX_QUERIES: usize = MAX_SUBMISSIONS * 2;
+
+/// User configuration for `VICTORY_GPU_PACER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Auto,
+    On,
+}
+
+pub(crate) fn parse_mode(val: Option<&str>) -> Mode {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::On,
+        Some("auto" | "") | None => Mode::Auto,
+        Some(other) => {
+            tracing::warn!(value = other, "VICTORY_GPU_PACER: unrecognized value, using auto");
+            Mode::Auto
+        }
+    }
+}
+
+fn configured_mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = parse_mode(std::env::var("VICTORY_GPU_PACER").ok().as_deref());
+        if m == Mode::Off {
+            tracing::info!("GPU pacer: disabled by VICTORY_GPU_PACER=0");
+        }
+        m
+    })
+}
+
+/// Fast-path atomic checked by `Host::send_lists`/`send_groups` on every graphics submit.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_active() -> bool {
+    RECORDING.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn qpc_freq() -> u64 {
+    static FREQ: OnceLock<u64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: valid out-pointer for `QueryPerformanceFrequency`.
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
+        }
+        u64::try_from(f).ok().filter(|&v| v > 0).unwrap_or(10_000_000)
+    })
+}
+
+#[cfg(windows)]
+fn qpc_to_ns(qpc: u64, freq: u64) -> u64 {
+    ((u128::from(qpc) * 1_000_000_000u128) / u128::from(freq.max(1))) as u64
+}
+
+#[cfg(windows)]
+fn monotonic_ns() -> u64 {
+    let mut counter = 0i64;
+    // SAFETY: valid out-pointer for `QueryPerformanceCounter`.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut counter);
+    }
+    qpc_to_ns(counter.max(0) as u64, qpc_freq())
+}
+
+#[cfg(not(windows))]
+fn monotonic_ns() -> u64 {
+    0
+}
+
+/// Maps GPU device timestamps to monotonic host nanoseconds with 25% EMA drift tracking.
+#[derive(Clone, Copy, Debug)]
+struct Calibration {
+    base_device_ts: u64,
+    base_host_ns: u64,
+    timestamp_period_ns: f64,
+}
+
+impl Calibration {
+    fn new(device_ts: u64, host_ns: u64, timestamp_period_ns: f64) -> Self {
+        Self {
+            base_device_ts: device_ts,
+            base_host_ns: host_ns,
+            timestamp_period_ns,
+        }
+    }
+
+    fn predicted_ticks(&self, host_ns: u64) -> u64 {
+        let elapsed = host_ns.saturating_sub(self.base_host_ns);
+        let ticks = (elapsed as f64 / self.timestamp_period_ns).round() as u64;
+        self.base_device_ts.wrapping_add(ticks)
+    }
+
+    /// Update calibration anchor with 25% EMA error correction; snaps cleanly after pauses/wraps.
+    fn update(&mut self, device_ts: u64, host_ns: u64) {
+        let predicted = self.predicted_ticks(host_ns);
+        let error = device_ts.wrapping_sub(predicted) as i64;
+        let stopped = error.unsigned_abs() as f64 * self.timestamp_period_ns > MAX_FRAME_TIME_NS as f64;
+        self.base_host_ns = host_ns;
+        self.base_device_ts = if stopped {
+            device_ts
+        } else {
+            predicted.wrapping_add_signed(error / 4)
+        };
+    }
+
+    fn device_to_host_ns(&self, device_ts: u64) -> i64 {
+        let delta_ticks = device_ts.wrapping_sub(self.base_device_ts) as i64;
+        let delta_ns = (delta_ticks as f64 * self.timestamp_period_ns) as i128;
+        (self.base_host_ns as i128).saturating_add(delta_ns) as i64
+    }
+}
+
+/// Pure Anti-Lag 2 control law isolated for deterministic testing.
+#[derive(Clone, Copy, Debug, Default)]
+struct Controller {
+    avg_frame_time: u64,
+    deviation: u64,
+    prev_input_begin: u64,
+    queuing_delay: i64,
+    recalibrate_when: u64,
+}
+
+impl Controller {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn on_frame(&mut self, frame_time: u64, min_delay: u64) {
+        if frame_time > 0 {
+            let expected_total = self.queuing_delay + self.avg_frame_time as i64;
+            let current_total = min_delay as i64 + frame_time as i64;
+            let deviation = (expected_total - current_total).unsigned_abs();
+            let diff = deviation as i64 - self.deviation as i64;
+            self.deviation = (self.deviation as i64 + diff / 8).max(0) as u64;
+            self.avg_frame_time = if self.avg_frame_time == 0 {
+                frame_time
+            } else {
+                (self.avg_frame_time + frame_time) / 2
+            };
+        }
+        self.queuing_delay = -self.queuing_delay / 4 + (min_delay as i64) / 2;
+    }
+
+    fn wait_time(&self, interval_ns: u64) -> u64 {
+        let slack = self.deviation.min(ONE_MS_NS) as i64;
+        let delay = (self.avg_frame_time as i64 + self.queuing_delay - slack).max(0) as u64;
+        delay.max(interval_ns)
+    }
+
+    fn next_deadline(&mut self, now: u64, interval_ns: u64) -> (u64, bool) {
+        let delay = self.wait_time(interval_ns);
+        let next_deadline = if self.prev_input_begin == 0 {
+            now
+        } else {
+            self.prev_input_begin.saturating_add(delay)
+        };
+        let should_recalibrate = next_deadline > self.recalibrate_when;
+        if should_recalibrate {
+            self.recalibrate_when = next_deadline.saturating_add(RECALIBRATE_INTERVAL_NS);
+        }
+        self.prev_input_begin = now.max(next_deadline);
+        (next_deadline, should_recalibrate)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QuerySlot {
+    slot: usize,
+    submit_ts: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameRecord {
+    signal_value: u64,
+    pairs: usize,
+    incomplete: bool,
+}
+
+struct PacerState {
+    enabled: bool,
+    frames: VecDeque<FrameRecord>,
+    active_frame: Option<FrameRecord>,
+    queries: VecDeque<QuerySlot>,
+    next_slot: usize,
+    slot_fence: [u64; MAX_SUBMISSIONS],
+    fence_value: u64,
+    calibration: Calibration,
+}
+
+#[derive(Default)]
+struct TelemetryWindow {
+    started_ns: u64,
+    inputs: u64,
+    evaluated: u64,
+    sleep_ns_sum: u64,
+    max_queuing_ns: u64,
+}
+
+struct GpuPacer {
+    queue: ID3D12CommandQueue,
+    _allocator: ID3D12CommandAllocator,
+    _query_heap: ID3D12QueryHeap,
+    _readback: ID3D12Resource,
+    readback_ptr: *const u64,
+    begin_lists: [ID3D12CommandList; MAX_SUBMISSIONS],
+    end_lists: [ID3D12CommandList; MAX_SUBMISSIONS],
+    fence: ID3D12Fence,
+    timestamp_period_ns: f64,
+    state: Mutex<PacerState>,
+    controller: Mutex<Controller>,
+    stats: Mutex<TelemetryWindow>,
+}
+
+// SAFETY: D3D12 COM objects and readback mapping live for the process lifetime;
+// every access to `readback_ptr` reads only slots whose GPU fence has completed.
+unsafe impl Send for GpuPacer {}
+// SAFETY: all mutable state is guarded by internal mutexes.
+unsafe impl Sync for GpuPacer {}
+
+impl GpuPacer {
+    fn create(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<Self> {
+        // SAFETY: live graphics queue.
+        let freq = unsafe { queue.GetTimestampFrequency() }.ok().filter(|&f| f > 0)?;
+        let timestamp_period_ns = 1_000_000_000.0 / (freq as f64);
+        let (dev_ts, host_ns) = read_calibrated_pair(queue)?;
+
+        // SAFETY: plain D3D12 query heap, readback buffer, allocator, and fence creation.
+        unsafe {
+            let mut query_heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: MAX_QUERIES as u32,
+                        NodeMask: 0,
+                    },
+                    &mut query_heap,
+                )
+                .ok()?;
+            let query_heap = query_heap?;
+
+            let buf_bytes = (MAX_QUERIES * size_of::<u64>()) as u64;
+            let heap_props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .ok()?;
+            let readback = readback?;
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).ok()?;
+            if mapped.is_null() {
+                return None;
+            }
+            let readback_ptr = mapped.cast::<u64>();
+
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let mut begin_vec: Vec<ID3D12CommandList> = Vec::with_capacity(MAX_SUBMISSIONS);
+            let mut end_vec: Vec<ID3D12CommandList> = Vec::with_capacity(MAX_SUBMISSIONS);
+            for slot in 0..MAX_SUBMISSIONS {
+                let q0 = (slot * 2) as u32;
+                let q1 = q0 + 1;
+                let begin: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                begin.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q0);
+                begin.Close().ok()?;
+                begin_vec.push(begin.cast().ok()?);
+
+                let end: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                end.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
+                end.ResolveQueryData(
+                    &query_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    q0,
+                    2,
+                    &readback,
+                    u64::from(q0) * 8,
+                );
+                end.Close().ok()?;
+                end_vec.push(end.cast().ok()?);
+            }
+            let begin_lists: [ID3D12CommandList; MAX_SUBMISSIONS] = begin_vec.try_into().ok()?;
+            let end_lists: [ID3D12CommandList; MAX_SUBMISSIONS] = end_vec.try_into().ok()?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+
+            Some(Self {
+                queue: queue.clone(),
+                _allocator: allocator,
+                _query_heap: query_heap,
+                _readback: readback,
+                readback_ptr,
+                begin_lists,
+                end_lists,
+                fence,
+                timestamp_period_ns,
+                state: Mutex::new(PacerState {
+                    enabled: false,
+                    frames: VecDeque::with_capacity(MAX_FRAMES),
+                    active_frame: None,
+                    queries: VecDeque::with_capacity(MAX_SUBMISSIONS),
+                    next_slot: 0,
+                    slot_fence: [0; MAX_SUBMISSIONS],
+                    fence_value: 0,
+                    calibration: Calibration::new(dev_ts, host_ns, timestamp_period_ns),
+                }),
+                controller: Mutex::new(Controller::default()),
+                stats: Mutex::new(TelemetryWindow::default()),
+            })
+        }
+    }
+
+    fn enable(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.enabled {
+            return true;
+        }
+        let Some((dev_ts, host_ns)) = read_calibrated_pair(&self.queue) else {
+            return false;
+        };
+        st.calibration = Calibration::new(dev_ts, host_ns, self.timestamp_period_ns);
+        st.frames.clear();
+        st.queries.clear();
+        st.active_frame = Some(FrameRecord::default());
+        st.enabled = true;
+        RECORDING.store(true, Ordering::Release);
+        tracing::info!(
+            period_ns = format_args!("{:.3}", self.timestamp_period_ns),
+            "GPU pacer: pacing title frames from D3D12 graphics timestamps (VICTORY_GPU_PACER)"
+        );
+        true
+    }
+
+    fn disable(&self) {
+        let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.enabled && !RECORDING.load(Ordering::Relaxed) {
+            return;
+        }
+        RECORDING.store(false, Ordering::Release);
+        st.enabled = false;
+        st.active_frame = None;
+        st.frames.clear();
+        st.queries.clear();
+        ctrl.reset();
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
+    }
+
+    fn end_frame(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.enabled {
+            return;
+        }
+        if let Some(finished) = st.active_frame.take()
+            && finished.pairs > 0
+        {
+            st.frames.push_back(finished);
+        }
+        if st.frames.len() < MAX_FRAMES {
+            st.active_frame = Some(FrameRecord::default());
+        }
+    }
+
+    /// Wraps one graphics-queue submission with begin/end timestamp lists.
+    ///
+    /// # Safety
+    /// Same as `crate::residency::execute`.
+    unsafe fn execute_wrapped(&self, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+        if lists.is_empty() {
+            return;
+        }
+        // SAFETY: plain fence query on live fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            // SAFETY: forwarded from caller.
+            unsafe { crate::residency::execute(queue, lists) };
+            return;
+        }
+        let reserved = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.enabled {
+                None
+            } else if let Some(mut frame) = st.active_frame {
+                let slot = st.next_slot;
+                if frame.incomplete
+                    || frame.pairs >= MAX_SUBMISSIONS / 2
+                    || st.queries.len() >= MAX_SUBMISSIONS
+                    || st.slot_fence[slot] > completed
+                {
+                    frame.incomplete = true;
+                    st.active_frame = Some(frame);
+                    None
+                } else {
+                    let signal_value = st.fence_value + 1;
+                    st.fence_value = signal_value;
+                    st.next_slot = (slot + 1) % MAX_SUBMISSIONS;
+                    st.slot_fence[slot] = signal_value;
+                    Some((
+                        slot,
+                        signal_value,
+                        self.begin_lists[slot].clone(),
+                        self.end_lists[slot].clone(),
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((slot, signal_value, begin_cl, end_cl)) = reserved else {
+            // SAFETY: forwarded from caller.
+            unsafe { crate::residency::execute(queue, lists) };
+            return;
+        };
+
+        let mut wrapped: SmallVec<[Option<ID3D12CommandList>; 16]> = SmallVec::with_capacity(lists.len() + 2);
+        wrapped.push(Some(begin_cl));
+        wrapped.extend(lists.iter().cloned());
+        wrapped.push(Some(end_cl));
+
+        let submit_ts = monotonic_ns();
+        // SAFETY: `begin_cl` and `end_cl` are closed static lists whose prior
+        // fence completed above; `lists` satisfy caller contract.
+        let signalled = unsafe {
+            crate::residency::execute(queue, &wrapped);
+            queue.Signal(&self.fence, signal_value).is_ok()
+        };
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if signalled && st.enabled {
+            if let Some(mut frame) = st.active_frame {
+                st.queries.push_back(QuerySlot { slot, submit_ts });
+                frame.signal_value = signal_value;
+                frame.pairs += 1;
+                st.active_frame = Some(frame);
+            }
+        } else {
+            st.slot_fence[slot] = 0;
+            if let Some(mut frame) = st.active_frame {
+                frame.incomplete = true;
+                st.active_frame = Some(frame);
+            }
+        }
+    }
+
+    fn evaluate(&self, ctrl: &mut Controller) -> bool {
+        loop {
+            let (frame, calibration, slots) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.enabled {
+                    return false;
+                }
+                let Some(&frame) = st.frames.front() else {
+                    return true;
+                };
+                // SAFETY: plain query on live fence.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    return false;
+                }
+                if completed < frame.signal_value {
+                    return true;
+                }
+                let slots: SmallVec<[QuerySlot; 32]> = st.queries.iter().take(frame.pairs).copied().collect();
+                (frame, st.calibration, slots)
+            };
+
+            let mut pairs: SmallVec<[(u64, u64); 32]> = SmallVec::with_capacity(slots.len());
+            if !frame.incomplete {
+                for slot in &slots {
+                    let q0 = slot.slot * 2;
+                    // SAFETY: `fence.GetCompletedValue() >= frame.signal_value` guarantees GPU
+                    // `ResolveQueryData` for `q0..q0 + 2` has finished writing into the
+                    // persistently-mapped readback buffer.
+                    let (t0, t1) = unsafe {
+                        (
+                            std::ptr::read_volatile(self.readback_ptr.add(q0)),
+                            std::ptr::read_volatile(self.readback_ptr.add(q0 + 1)),
+                        )
+                    };
+                    pairs.push((t0, t1));
+                }
+            }
+
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.frames.pop_front();
+                let drain_n = frame.pairs.min(st.queries.len());
+                st.queries.drain(..drain_n);
+                if st.active_frame.is_none() && st.frames.len() < MAX_FRAMES && st.enabled {
+                    st.active_frame = Some(FrameRecord::default());
+                }
+            }
+
+            if frame.incomplete {
+                continue;
+            }
+            if let Some((duration, delay)) = compute_frame_metrics(&slots, &pairs, &calibration) {
+                ctrl.on_frame(duration, delay);
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.evaluated += 1;
+                stats.max_queuing_ns = stats.max_queuing_ns.max(delay);
+            }
+        }
+    }
+
+    fn tick_and_sleep(&self, interval_ns: u64) {
+        let (next_deadline, snap) = {
+            let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.evaluate(&mut ctrl) {
+                drop(ctrl);
+                self.disable();
+                return;
+            }
+            let now = monotonic_ns();
+            let (deadline, recal) = ctrl.next_deadline(now, interval_ns);
+            if recal && let Some((dev_ts, host_ns)) = read_calibrated_pair(&self.queue) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.calibration.update(dev_ts, host_ns);
+            }
+            (deadline, *ctrl)
+        };
+
+        let before = monotonic_ns();
+        let wait_ns = next_deadline.saturating_sub(before).min(MAX_SLEEP_NS);
+        if wait_ns > 0 {
+            crate::frame::sleep_for(Duration::from_nanos(wait_ns));
+        }
+        let after = monotonic_ns();
+        let slept_ns = after.saturating_sub(before);
+
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if stats.started_ns == 0 {
+            stats.started_ns = after;
+        }
+        stats.inputs += 1;
+        stats.sleep_ns_sum = stats.sleep_ns_sum.saturating_add(slept_ns);
+        if after.saturating_sub(stats.started_ns) >= 5_000_000_000 && stats.evaluated > 0 {
+            let avg_sleep_ms = (stats.sleep_ns_sum as f64 / stats.inputs as f64) / 1e6;
+            tracing::debug!(
+                evaluated = stats.evaluated,
+                avg_gpu_ms = format_args!("{:.2}", snap.avg_frame_time as f64 / 1e6),
+                queuing_delay_ms = format_args!("{:.2}", snap.queuing_delay as f64 / 1e6),
+                max_min_delay_ms = format_args!("{:.2}", stats.max_queuing_ns as f64 / 1e6),
+                deviation_ms = format_args!("{:.2}", snap.deviation as f64 / 1e6),
+                avg_sleep_ms = format_args!("{:.2}", avg_sleep_ms),
+                "GPU pacer: 5s summary"
+            );
+            stats.started_ns = after;
+            stats.inputs = 0;
+            stats.evaluated = 0;
+            stats.sleep_ns_sum = 0;
+            stats.max_queuing_ns = 0;
+        }
+    }
+}
+
+fn read_calibrated_pair(queue: &ID3D12CommandQueue) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        let mut gpu_ts = 0u64;
+        let mut cpu_qpc = 0u64;
+        // SAFETY: live graphics queue and valid out-pointers.
+        unsafe { queue.GetClockCalibration(&mut gpu_ts, &mut cpu_qpc) }.ok()?;
+        Some((gpu_ts, qpc_to_ns(cpu_qpc, qpc_freq())))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = queue;
+        None
+    }
+}
+
+fn compute_frame_metrics(
+    slots: &[QuerySlot],
+    pairs: &[(u64, u64)],
+    calibration: &Calibration,
+) -> Option<(u64, u64)> {
+    let mut intervals: SmallVec<[(u64, u64); 32]> = SmallVec::with_capacity(slots.len());
+    let mut min_delay = i64::MAX;
+
+    for (slot, &(begin_gpu, end_gpu)) in slots.iter().zip(pairs.iter()) {
+        if end_gpu > begin_gpu {
+            intervals.push((begin_gpu, end_gpu));
+        }
+        let begin_host_ns = calibration.device_to_host_ns(begin_gpu);
+        let submission_delay = begin_host_ns.saturating_sub(slot.submit_ts as i64);
+        min_delay = min_delay.min(submission_delay);
+    }
+
+    if intervals.is_empty() {
+        return None;
+    }
+
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut busy_ticks = 0u64;
+    let (mut cur_start, mut cur_end) = intervals[0];
+    for &(start, end) in &intervals[1..] {
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            busy_ticks = busy_ticks.saturating_add(cur_end - cur_start);
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    busy_ticks = busy_ticks.saturating_add(cur_end - cur_start);
+
+    let frame_time = ((busy_ticks as f64) * calibration.timestamp_period_ns) as u64;
+    Some((
+        frame_time.min(MAX_FRAME_TIME_NS),
+        (min_delay.max(0) as u64).min(MAX_FRAME_TIME_NS),
+    ))
+}
+
+static PACER: OnceLock<Option<GpuPacer>> = OnceLock::new();
+
+fn pacer() -> Option<&'static GpuPacer> {
+    if configured_mode() == Mode::Off {
+        return None;
+    }
+    PACER
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let created = GpuPacer::create(&host.device, host.graphics_queue());
+            if created.is_none() {
+                tracing::info!("GPU pacer: D3D12 clock calibration or timestamp queries unavailable");
+            }
+            created
+        })
+        .as_ref()
+}
+
+/// Disables the GPU timestamp pacer (called when NVIDIA Reflex or Intel XeLL takes over).
+pub(crate) fn suspend() {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(Some(p)) = PACER.get() {
+        p.disable();
+    } else {
+        RECORDING.store(false, Ordering::Release);
+    }
+}
+
+/// Runs one tick of the vendor-agnostic GPU timestamp pacer when NVIDIA Reflex
+/// and Intel XeLL are inactive.
+pub(crate) fn tick_sleep() {
+    if configured_mode() == Mode::Off || crate::xefg::reserves_latency() {
+        suspend();
+        return;
+    }
+    let Some(p) = pacer() else { return };
+    if !RECORDING.load(Ordering::Acquire) && !p.enable() {
+        return;
+    }
+    p.tick_and_sleep(crate::frame::current_interval_ns());
+}
+
+/// Closes the active title frame's GPU timestamp record at `Present`.
+pub(crate) fn end_frame() {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(Some(p)) = PACER.get() {
+        p.end_frame();
+    }
+}
+
+/// Executes a graphics-queue batch, wrapping it with timestamp queries when
+/// the pacer is active; zero-overhead direct pass-through otherwise.
+///
+/// # Safety
+/// Same as `crate::residency::execute`.
+pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    if !RECORDING.load(Ordering::Relaxed) {
+        // SAFETY: forwarded from caller.
+        unsafe { crate::residency::execute(queue, lists) };
+        return;
+    }
+    if let Some(Some(p)) = PACER.get() {
+        // SAFETY: forwarded from caller.
+        unsafe { p.execute_wrapped(queue, lists) };
+    } else {
+        // SAFETY: forwarded from caller.
+        unsafe { crate::residency::execute(queue, lists) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_parses_auto_on_off() {
+        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(Some("")), Mode::Auto);
+        assert_eq!(parse_mode(Some("auto")), Mode::Auto);
+        assert_eq!(parse_mode(Some("1")), Mode::On);
+        assert_eq!(parse_mode(Some("on")), Mode::On);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("off")), Mode::Off);
+    }
+
+    #[test]
+    fn calibration_tracks_ema_drift_and_snaps_after_pause() {
+        // 10 ns per GPU tick (100 MHz).
+        let mut cal = Calibration::new(1_000, 1_000_000, 10.0);
+        // 10 ms later, predicted ticks = 1_000 + 1_000_000 = 1_001_000; drift = +400 ticks -> EMA adds +100.
+        cal.update(1_001_400, 11_000_000);
+        assert_eq!(cal.base_device_ts, 1_001_100);
+        assert_eq!(cal.device_to_host_ns(1_001_100), 11_000_000);
+        assert_eq!(cal.device_to_host_ns(1_001_200), 11_001_000);
+
+        // After a long GPU pause (>200 ms discrepancy), snap straight to observed tick.
+        cal.update(5_000, 500_000_000);
+        assert_eq!(cal.base_device_ts, 5_000);
+    }
+
+    #[test]
+    fn compute_frame_metrics_merges_overlapping_intervals_and_min_delay() {
+        let cal = Calibration::new(0, 0, 10.0);
+        let slots = [
+            QuerySlot { slot: 0, submit_ts: 1_000_000 },
+            QuerySlot { slot: 1, submit_ts: 3_000_000 },
+            QuerySlot { slot: 2, submit_ts: 5_000_000 },
+        ];
+        // Interval 0: [2ms, 5ms], Interval 1: [4ms, 7ms] (overlaps -> [2ms, 7ms] = 5ms),
+        // Interval 2: [8ms, 10ms] (+2ms -> total 7ms).
+        // Queuing delays: 1ms, 1ms, 3ms -> min = 1ms.
+        let pairs = [
+            (200_000, 500_000),
+            (400_000, 700_000),
+            (800_000, 1_000_000),
+        ];
+        let (busy, min_delay) = compute_frame_metrics(&slots, &pairs, &cal).unwrap();
+        assert_eq!(busy, 7 * ONE_MS_NS);
+        assert_eq!(min_delay, ONE_MS_NS);
+    }
+
+    #[test]
+    fn controller_converges_and_honors_fps_cap_interval() {
+        let mut ctrl = Controller::default();
+        for _ in 0..8 {
+            ctrl.on_frame(12 * ONE_MS_NS, 2 * ONE_MS_NS);
+        }
+        let uncapped = ctrl.wait_time(0);
+        assert!(uncapped >= 11 * ONE_MS_NS && uncapped <= 14 * ONE_MS_NS, "got {uncapped}");
+        // 60 FPS cap (16.667 ms) dominates when GPU frame time is 12 ms.
+        assert_eq!(ctrl.wait_time(16_667_000), 16_667_000);
+
+        let (d0, recal0) = ctrl.next_deadline(1_000_000_000, 0);
+        assert_eq!(d0, 1_000_000_000);
+        assert!(recal0);
+        let (d1, recal1) = ctrl.next_deadline(1_005_000_000, 0);
+        assert_eq!(d1, 1_000_000_000 + uncapped);
+        assert!(!recal1);
+    }
+}

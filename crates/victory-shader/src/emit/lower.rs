@@ -14323,6 +14323,18 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    23 if !self.fast_fp() => {
+                        // RDNA2 flushes f32 subnormals to zero on `v_log_f32`,
+                        // yielding -inf instead of IEEE-denorm host GPUs' -127..-149.
+                        let bits = self.as_int(a);
+                        let mask = self.s.m.i32(0x7FFF_FFFF);
+                        let min_normal = self.s.m.i32(0x0080_0000);
+                        let zero = self.s.m.f32(0);
+                        let mag = self.s.m.bin(c, Bin::And, bits, mask);
+                        let sub = self.s.m.cmp(c, pred::IULT, mag, min_normal);
+                        let flushed = self.s.m.select(c, sub, zero, a);
+                        self.unary(23, flushed)
+                    }
                     _ => self.unary(op, a),
                 };
                 float(self, r)

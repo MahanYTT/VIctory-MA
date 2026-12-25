@@ -29,6 +29,9 @@
 
 use crate::patch_util::{env_enabled_by_default, is_retail_1021};
 
+#[path = "stability_extra.rs"]
+mod extra;
+
 /// Installs all enabled Tier-1 stability fixes on the verified retail `1.0.2.1` image.
 ///
 /// # Safety
@@ -66,6 +69,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) {
         if env_enabled_by_default("VICTORY_FIX_PAGE_TRANSITIONS") {
             page_transitions::install(base, size);
         }
+        extra::install(base, size);
     }
 }
 

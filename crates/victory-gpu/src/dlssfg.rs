@@ -77,6 +77,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "dlssfg_edge.rs"]
+mod edge;
 #[path = "dlssfg_rain.rs"]
 mod rain;
 
@@ -1374,6 +1376,8 @@ struct Presenting {
     field_refused: bool,
     rain_pass: Option<rain::Pass>,
     rain_refused: bool,
+    edge_pass: Option<edge::Pass>,
+    edge_refused: bool,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
@@ -1416,6 +1420,8 @@ impl Presenting {
             field_refused: false,
             rain_pass: None,
             rain_refused: false,
+            edge_pass: None,
+            edge_refused: false,
             stretched: None,
             retiring: Vec::new(),
             waiting: None,
@@ -1448,6 +1454,7 @@ impl Presenting {
         self.pictures = None;
         self.warp_field = None;
         self.rain_pass = None;
+        self.edge_pass = None;
         self.stretched = None;
     }
 
@@ -1460,6 +1467,7 @@ impl Presenting {
         self.release_images();
         self.field_refused = false;
         self.rain_refused = false;
+        self.edge_refused = false;
         self.feature = None;
         self.refused = None;
     }
@@ -1624,6 +1632,9 @@ impl Presenting {
     fn cut(&mut self) {
         self.earlier = None;
         self.anew = true;
+        if let Some(edge_pass) = self.edge_pass.as_mut() {
+            edge_pass.discard_history();
+        }
     }
 
     fn reset_cadence(&mut self) {
@@ -2106,6 +2117,30 @@ pub(crate) fn present(
     let mut rain_pass = p.rain_pass.take();
     let mut rain_held: Option<(ID3D12Resource, ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap)> = None;
     let mut rain_failed = false;
+    let edge_mode = edge::mode();
+    let edge_params = if edge_mode != edge::Mode::Off && !p.edge_refused && each == 1 {
+        let alloc_d = [depth_desc.Width as u32, depth_desc.Height];
+        let alloc_m = [mv_desc.Width as u32, mv_desc.Height];
+        edge::Params::new(
+            size,
+            format,
+            crate::hdr::hdr_active(),
+            inputs.render,
+            alloc_d,
+            alloc_m,
+            mv_desc.Format,
+            inputs.vectors_scale,
+            inputs.planes,
+            inputs.depth_inverted,
+            inputs.vectors_at_output,
+        )
+        .map(|params| (alloc_m, mv_desc.Format, params))
+    } else {
+        None
+    };
+    let mut edge_pass = p.edge_pass.take();
+    let mut edge_held: Option<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, Option<ID3D12Resource>)> = None;
+    let mut edge_failed = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -2197,6 +2232,42 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
+                if failure.is_none()
+                    && let Some((mv_alloc, mv_fmt, params)) = edge_params
+                {
+                    let edge_depth_fmt = if cleaned.is_some() {
+                        Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT)
+                    } else {
+                        rain::depth_srv_format(depth_desc.Format)
+                    };
+                    if let Some(edge_depth_fmt) = edge_depth_fmt {
+                        match edge::Pass::ensure(&mut edge_pass, &host.device) {
+                            Ok(pass) => {
+                                edge_held = pass.record(
+                                    &host.device,
+                                    list,
+                                    &pictures.generated[0],
+                                    &pictures.kept,
+                                    format,
+                                    fg_depth,
+                                    edge_depth_fmt,
+                                    fg_vectors,
+                                    mv_alloc,
+                                    mv_fmt,
+                                    params,
+                                    edge_mode == edge::Mode::Adaptive,
+                                    reset,
+                                );
+                            }
+                            Err(why) => {
+                                tracing::warn!(%why, "FSR frame generation: edge guard unavailable, leaving midpoint untouched");
+                                edge_failed = true;
+                            }
+                        }
+                    }
+                } else if let Some(pass) = edge_pass.as_mut() {
+                    pass.discard_history();
+                }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2213,6 +2284,14 @@ pub(crate) fn present(
         p.rain_pass = rain_pass;
     }
     if let Some(held) = rain_held {
+        p.retire(Box::new(held));
+    }
+    if edge_failed {
+        p.edge_refused = true;
+    } else {
+        p.edge_pass = edge_pass;
+    }
+    if let Some(held) = edge_held {
         p.retire(Box::new(held));
     }
     // What the list names, until it has run.

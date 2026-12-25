@@ -396,6 +396,54 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     original(allocator, at)
 }
 
+/// Expands the title's main heap table entries (`+0x618_6258` Series S `1162 -> 1674 MiB`,
+/// `+0x618_62A8` Series X `1172 -> 1684 MiB`) by `+512 MiB` on retail `1.0.2.1`
+/// (`VICTORY_MAIN_HEAP_GROW`, default ON), preventing out-of-main-heap traps during long
+/// high-density / high-FPS sessions.
+///
+/// # Safety
+/// `base..base + size` must be the mapped image for `hash` before any title thread runs.
+pub unsafe fn main_heap_grow(hash: &str, base: usize, size: usize) {
+    if !crate::patch_util::env_enabled_by_default("VICTORY_MAIN_HEAP_GROW") {
+        tracing::info!("hook: main heap expansion disabled by VICTORY_MAIN_HEAP_GROW=0");
+        return;
+    }
+    if !crate::patch_util::is_retail_1021(hash) {
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    const EXTRA_MIB: u64 = 512;
+    const ROWS: [(&str, usize, u64); 2] = [
+        ("Series S", 0x618_6258, 1162),
+        ("Series X", 0x618_62A8, 1172),
+    ];
+    let mut patched = 0usize;
+    for (label, rva, old_mib) in ROWS {
+        if !crate::patch_util::within(size, rva, 8) {
+            continue;
+        }
+        let old_bytes = (old_mib * MIB).to_le_bytes();
+        let new_bytes = ((old_mib + EXTRA_MIB) * MIB).to_le_bytes();
+        // SAFETY: bounds checked above; `patch` compares exact 8-byte retail value before writing.
+        match unsafe { victory_loader::patch(base + rva, &old_bytes, &new_bytes) } {
+            Ok(()) => patched += 1,
+            Err(error) => tracing::warn!(
+                label,
+                rva = format_args!("{rva:#x}"),
+                %error,
+                "hook: main heap size entry not patched"
+            ),
+        }
+    }
+    if patched != 0 {
+        tracing::info!(
+            patched,
+            extra_mb = EXTRA_MIB,
+            "hook: expanded main heap table by +{EXTRA_MIB} MiB (VICTORY_MAIN_HEAP_GROW)"
+        );
+    }
+}
+
 /// Gives the title's write-combined heap and its alias pool room past the
 /// console's (`victory_game::hooks::Capacities`), in the image at `base`,
 /// if it is a build we have them for. Both are sized for the console's

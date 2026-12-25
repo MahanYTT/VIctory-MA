@@ -1560,10 +1560,10 @@ impl<'a> Lanes<'a> {
     }
 
     /// Whether SCC value `scc` is clear wherever it is read: the instruction before an
-    /// `s_cbranch_execnz` that closes a loop wrote it as "the EXEC it leaves is not
-    /// empty" (`s_andn2_wrexec`, say), and the wave leaves `do { .. } while (EXEC)`
-    /// with EXEC empty. A read inside the loop or behind another way out of it sees a
-    /// join of this value, not the value itself.
+    /// `s_cbranch_execnz` or `s_cbranch_scc1` that closes a loop wrote it as "the EXEC
+    /// it leaves is not empty" (`s_andn2_wrexec`, say), and the wave leaves
+    /// `do { .. } while (EXEC)` with EXEC empty. A read inside the loop or behind
+    /// another way out of it sees a join of this value, not the value itself.
     fn clear_after_loop(&self, scc: Value) -> bool {
         let Some(&(b, i)) = self.defs.get(&scc) else {
             return false;
@@ -1577,11 +1577,11 @@ impl<'a> Lanes<'a> {
             Exit::Branch { taken, .. } => self.index[taken] <= self.index[b],
             _ => false,
         };
-        back && i + 2 == block.insts.len()
-            && exec.is_some()
-            && last.name() == "s_cbranch_execnz"
+        let closes_on_exec = last.name() == "s_cbranch_execnz"
             && last.read(Reg::S(EXEC)) == exec
-            && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)))
+            && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)));
+        let closes_on_scc = last.name() == "s_cbranch_scc1" && last.read(Reg::Scc) == Some(scc);
+        back && i + 2 == block.insts.len() && exec.is_some() && (closes_on_exec || closes_on_scc)
     }
 
     fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {

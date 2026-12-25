@@ -1984,7 +1984,6 @@ impl<'a> Tracer<'a> {
         let lanes = self.lanes.ok_or(LOOP)?;
         let exit = block.insts.last().ok_or(LOOP)?;
         if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
-            || exit.name() != "s_cbranch_execnz"
         {
             return Err(LOOP);
         }
@@ -1993,6 +1992,35 @@ impl<'a> Tracer<'a> {
             lanes.mask_bits(low?, high)
         };
         let exec = |inst: &Inst| mask(inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
+        let retry = match exit.name() {
+            "s_cbranch_execnz" => exec(exit).ok_or(RETRY)?,
+            // Compute buffer waterfalls commonly close with `s_andn2_wrexec_b32/b64` +
+            // `s_cbranch_scc1`, where SCC is `(new_EXEC != 0)`.
+            "s_cbranch_scc1" => {
+                let scc = exit.read(Reg::Scc).ok_or(LOOP)?;
+                let (wb, wi) = self.defs[scc.0 as usize].ok_or(LOOP)?;
+                if wb != b {
+                    return Err(LOOP);
+                }
+                let writer = &block.insts[wi];
+                let suffix = if self.p.wave64 {
+                    "_wrexec_b64"
+                } else {
+                    "_wrexec_b32"
+                };
+                if !writer.name().ends_with(suffix)
+                    || block.insts[wi + 1..block.insts.len() - 1].iter().any(|i| {
+                        i.write(Reg::S(EXEC)).is_some()
+                            || i.write(Reg::S(EXEC + 1)).is_some()
+                            || i.write(Reg::Scc).is_some()
+                    })
+                {
+                    return Err(RETRY);
+                }
+                mask(writer.write(Reg::S(EXEC)), writer.write(Reg::S(EXEC + 1))).ok_or(RETRY)?
+            }
+            _ => return Err(LOOP),
+        };
         // The reads belong to this loop's own block: a loop around this one
         // (one per operand, as LLVM nests them for a per-lane image and
         // sampler) is not followed.
@@ -2009,7 +2037,6 @@ impl<'a> Tracer<'a> {
         {
             return Err(SELECT);
         }
-        let retry = exec(exit).ok_or(RETRY)?;
         let first = self.defs[reads[0].0 as usize].ok_or(LOOP)?;
         let remaining = exec(self.inst(first)).ok_or(SELECT)?;
         if reads.iter().any(|v| {
@@ -2184,7 +2211,9 @@ impl<'a> Tracer<'a> {
         })
     }
 
-    /// Consecutive dwords of one scalar load.
+    /// Consecutive dwords of one scalar load, or a 4-dword structured buffer
+    /// descriptor patched in-place into raw byte-addressed form (`STRIDE = 0`,
+    /// `NUM_RECORDS *= max(STRIDE, 1)`, `OOB_SELECT = 3`).
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
             return None;
@@ -2200,9 +2229,60 @@ impl<'a> Tracer<'a> {
                 .get(first + k)
                 .is_some_and(|x| *w == Term::Value(x.1))
         });
-        same.then_some(Source::Loaded {
-            load,
-            first: first as u8,
+        if same || self.patched_raw_buffer(load, first, words) {
+            Some(Source::Loaded {
+                load,
+                first: first as u8,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Recognizes the console compiler's 6-op structured-to-byte buffer
+    /// descriptor rewrite so byte-addressed bindless compute buffer fetches
+    /// resolve to the underlying `s_load_dwordx4` descriptor.
+    fn patched_raw_buffer(&self, load: Site, first: usize, words: &[Term]) -> bool {
+        let inst = self.inst(load);
+        if words.len() != 4 || inst.writes.len() < first + 4 {
+            return false;
+        }
+        let d1 = Term::Value(inst.writes[first + 1].1);
+        let d2 = Term::Value(inst.writes[first + 2].1);
+        let d3 = Term::Value(inst.writes[first + 3].1);
+        let matches_comm = |v: Term, op: &str, a: Term, b: Term| -> bool {
+            let Term::Value(v) = v else { return false };
+            self.sop2(v, &[op])
+                .is_some_and(|(_, [x, y])| (x == a && y == b) || (x == b && y == a))
+        };
+        if !matches_comm(words[1], "s_and_b32", d1, Term::Const(0xc000_ffff)) {
+            return false;
+        }
+        let w2_ok = matches!(words[2], Term::Value(v) if self.sop2(v, &["s_mul_i32"]).is_some_and(|(_, [x, y])| {
+            let stride = if x == d2 { y } else if y == d2 { x } else { return false };
+            let Term::Value(s) = stride else { return false };
+            self.sop2(s, &["s_max_u32"]).is_some_and(|(_, [a, b])| {
+                let bfe = if a == Term::Const(1) { b } else if b == Term::Const(1) { a } else { return false };
+                let Term::Value(bf) = bfe else { return false };
+                self.sop2(bf, &["s_bfe_u32"])
+                    .is_some_and(|(_, [src, spec])| src == d1 && spec == Term::Const(0x000e_0010))
+            })
+        }));
+        if !w2_ok {
+            return false;
+        }
+        let Term::Value(w3) = words[3] else {
+            return false;
+        };
+        self.sop2(w3, &["s_or_b32"]).is_some_and(|(_, [a, b])| {
+            let cleared = if a == Term::Const(0x3000_0000) {
+                b
+            } else if b == Term::Const(0x3000_0000) {
+                a
+            } else {
+                return false;
+            };
+            matches_comm(cleared, "s_and_b32", d3, Term::Const(0xcfff_ffff))
         })
     }
 
@@ -2410,6 +2490,71 @@ fn resolved_sampler_waterfall_collapses_only_when_its_words_are_local() {
     let live_words = track_sampler(true);
     assert!(live_words.waterfall.reads.is_empty());
     assert!(live_words.waterfall.compares.is_empty());
+}
+
+#[test]
+fn compute_buffer_waterfall_with_wrexec_scc1_and_stride_patchup_is_proven() {
+    for patched in [false, true] {
+        // Wave32 compute waterfall:
+        //   s_mov_b32 s2, exec_lo
+        // head:
+        //   v_readfirstlane_b32 s4, v0
+        //   v_cmpx_eq_u32 s4, v0
+        //   s_add_u32 s6, s0, s4
+        //   s_mov_b32 s7, 0
+        //   s_load_dwordx4 s[8:11], s[6:7], 0
+        //   s_waitcnt lgkmcnt(0)
+        //   [optional 6-op structured-to-raw-bytes descriptor patchup]
+        //   buffer_load_dword v1, v2, s[8:11], 0 offen
+        //   s_andn2_wrexec_b32 s2, s2
+        //   s_cbranch_scc1 head
+        //   s_endpgm
+        let mut words = vec![
+            0xBE82_037E, // s_mov_b32 s2, exec_lo
+        ];
+        let head = words.len();
+        words.extend_from_slice(&[
+            0x7E08_0500, // v_readfirstlane_b32 s4, v0
+            0x7D24_0004, // v_cmpx_eq_u32 s4, v0
+            0x8006_0400, // s_add_u32 s6, s0, s4
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ]);
+        if patched {
+            words.extend_from_slice(&[
+                0x9384_FF09, 0x000E_0010, // s_bfe_u32 s4, s9, 0x000e0010
+                0x8484_8104,              // s_max_u32 s4, s4, 1
+                0x870B_FF0B, 0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
+                0x930A_040A,              // s_mul_i32 s10, s10, s4
+                0x880B_FF0B, 0x3000_0000, // s_or_b32  s11, s11, 0x30000000
+                0x8709_FF09, 0xC000_FFFF, // s_and_b32 s9, s9, 0xc000ffff
+            ]);
+        }
+        words.extend_from_slice(&[
+            0xE030_1000, 0x8002_0102, // buffer_load_dword v1, v2, s[8:11], 0 offen
+            0xBE82_4702,              // s_andn2_wrexec_b32 s2, s2
+        ]);
+        let rel = (head as i32) - (words.len() as i32 + 1);
+        words.push(0xBF85_0000 | (rel as u16 as u32)); // s_cbranch_scc1 head
+        words.push(0xBF81_0000); // s_endpgm
+
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, false, 16).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let layout = [RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let res = track(&program, &layout, HwStage::Cs, Some(&structured)).unwrap();
+        assert_eq!(res.waterfall.reads.len(), 1, "patched={patched}");
+        assert_eq!(res.waterfall.compares.len(), 1, "patched={patched}");
+        assert_eq!(res.waterfall.loads.len(), 1, "patched={patched}");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

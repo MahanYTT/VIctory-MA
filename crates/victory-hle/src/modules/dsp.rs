@@ -222,15 +222,61 @@ pub mod conv {
     const FFT_LOG2: u32 = N.trailing_zeros();
     const IFFT_SCALE: f32 = 2.0 / N as f32;
 
+    /// Precomputed twiddle tables for one fused radix-4 stage of stride `s`
+    /// (combining radix-2 stages of half-sizes `s` and `2s` into one pass over
+    /// blocks of `4s`).
+    struct Radix4Twiddles {
+        stride: usize,
+        w1_re: Vec<f32>,
+        w1_im: Vec<f32>,
+        w2_re: Vec<f32>,
+        w2_im: Vec<f32>,
+        w3_re: Vec<f32>,
+        w3_im: Vec<f32>,
+    }
+
     struct FftPlan {
         bit_rev: [u16; N],
         fwd_re: Vec<f32>,
         fwd_im: Vec<f32>,
         inv_re: Vec<f32>,
         inv_im: Vec<f32>,
+        r4_fwd: Vec<Radix4Twiddles>,
+        r4_inv: Vec<Radix4Twiddles>,
     }
 
     static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
+
+    fn build_radix4_twiddles(stride: usize, sign: f64) -> Radix4Twiddles {
+        let len = (4 * stride) as f64;
+        let mut w1_re = Vec::with_capacity(stride);
+        let mut w1_im = Vec::with_capacity(stride);
+        let mut w2_re = Vec::with_capacity(stride);
+        let mut w2_im = Vec::with_capacity(stride);
+        let mut w3_re = Vec::with_capacity(stride);
+        let mut w3_im = Vec::with_capacity(stride);
+        for k in 0..stride {
+            let base = 2.0 * std::f64::consts::PI * (k as f64) / len;
+            let (s1, c1) = base.sin_cos();
+            let (s2, c2) = (2.0 * base).sin_cos();
+            let (s3, c3) = (3.0 * base).sin_cos();
+            w1_re.push(c1 as f32);
+            w1_im.push((sign * s1) as f32);
+            w2_re.push(c2 as f32);
+            w2_im.push((sign * s2) as f32);
+            w3_re.push(c3 as f32);
+            w3_im.push((sign * s3) as f32);
+        }
+        Radix4Twiddles {
+            stride,
+            w1_re,
+            w1_im,
+            w2_re,
+            w2_im,
+            w3_re,
+            w3_im,
+        }
+    }
 
     fn fft_plan() -> &'static FftPlan {
         FFT_PLAN.get_or_init(|| {
@@ -256,12 +302,25 @@ pub mod conv {
                     inv_im.push(s);
                 }
             }
+            // Fuse stages (3,4), (5,6), (7,8), (9,10) into four radix-4 passes
+            // (strides 8, 32, 128, 512 — every stride a multiple of AVX2's 8 lanes).
+            let mut r4_fwd = Vec::with_capacity(4);
+            let mut r4_inv = Vec::with_capacity(4);
+            let mut stage = 3u32;
+            while stage + 1 < FFT_LOG2 {
+                let stride = 1usize << stage;
+                r4_fwd.push(build_radix4_twiddles(stride, -1.0));
+                r4_inv.push(build_radix4_twiddles(stride, 1.0));
+                stage += 2;
+            }
             FftPlan {
                 bit_rev,
                 fwd_re,
                 fwd_im,
                 inv_re,
                 inv_im,
+                r4_fwd,
+                r4_inv,
             }
         })
     }
@@ -387,6 +446,79 @@ pub mod conv {
         use std::arch::x86_64::*;
 
         #[target_feature(enable = "avx2,fma")]
+        unsafe fn radix4_stage_avx2<const INVERSE: bool>(
+            re: &mut [f32; N],
+            im: &mut [f32; N],
+            tw: &Radix4Twiddles,
+        ) {
+            let s = tw.stride;
+            let step = 4 * s;
+            let s2 = 2 * s;
+            let s3 = 3 * s;
+            debug_assert!(s >= 8 && s.is_multiple_of(8) && N.is_multiple_of(step));
+            for start in (0..N).step_by(step) {
+                for k in (0..s).step_by(8) {
+                    let i0 = start + k;
+                    let i1 = i0 + s;
+                    let i2 = i0 + s2;
+                    let i3 = i0 + s3;
+                    // SAFETY: `s` is a multiple of 8, `4*s` divides `N`, so
+                    // `i0..i3 + 8 <= N` and each twiddle slice has length `s`.
+                    unsafe {
+                        let x1r = _mm256_loadu_ps(re.as_ptr().add(i1));
+                        let x1i = _mm256_loadu_ps(im.as_ptr().add(i1));
+                        let w2r = _mm256_loadu_ps(tw.w2_re.as_ptr().add(k));
+                        let w2i = _mm256_loadu_ps(tw.w2_im.as_ptr().add(k));
+                        let t1r = _mm256_fmsub_ps(x1r, w2r, _mm256_mul_ps(x1i, w2i));
+                        let t1i = _mm256_fmadd_ps(x1r, w2i, _mm256_mul_ps(x1i, w2r));
+
+                        let x0r = _mm256_loadu_ps(re.as_ptr().add(i0));
+                        let x0i = _mm256_loadu_ps(im.as_ptr().add(i0));
+                        let u0r = _mm256_add_ps(x0r, t1r);
+                        let u0i = _mm256_add_ps(x0i, t1i);
+                        let u1r = _mm256_sub_ps(x0r, t1r);
+                        let u1i = _mm256_sub_ps(x0i, t1i);
+
+                        let x2r = _mm256_loadu_ps(re.as_ptr().add(i2));
+                        let x2i = _mm256_loadu_ps(im.as_ptr().add(i2));
+                        let w1r = _mm256_loadu_ps(tw.w1_re.as_ptr().add(k));
+                        let w1i = _mm256_loadu_ps(tw.w1_im.as_ptr().add(k));
+                        let t2r = _mm256_fmsub_ps(x2r, w1r, _mm256_mul_ps(x2i, w1i));
+                        let t2i = _mm256_fmadd_ps(x2r, w1i, _mm256_mul_ps(x2i, w1r));
+
+                        let x3r = _mm256_loadu_ps(re.as_ptr().add(i3));
+                        let x3i = _mm256_loadu_ps(im.as_ptr().add(i3));
+                        let w3r = _mm256_loadu_ps(tw.w3_re.as_ptr().add(k));
+                        let w3i = _mm256_loadu_ps(tw.w3_im.as_ptr().add(k));
+                        let t3r = _mm256_fmsub_ps(x3r, w3r, _mm256_mul_ps(x3i, w3i));
+                        let t3i = _mm256_fmadd_ps(x3r, w3i, _mm256_mul_ps(x3i, w3r));
+
+                        let u2r = _mm256_add_ps(t2r, t3r);
+                        let u2i = _mm256_add_ps(t2i, t3i);
+                        let u3r = _mm256_sub_ps(t2r, t3r);
+                        let u3i = _mm256_sub_ps(t2i, t3i);
+
+                        _mm256_storeu_ps(re.as_mut_ptr().add(i0), _mm256_add_ps(u0r, u2r));
+                        _mm256_storeu_ps(im.as_mut_ptr().add(i0), _mm256_add_ps(u0i, u2i));
+                        _mm256_storeu_ps(re.as_mut_ptr().add(i2), _mm256_sub_ps(u0r, u2r));
+                        _mm256_storeu_ps(im.as_mut_ptr().add(i2), _mm256_sub_ps(u0i, u2i));
+                        if INVERSE {
+                            _mm256_storeu_ps(re.as_mut_ptr().add(i1), _mm256_sub_ps(u1r, u3i));
+                            _mm256_storeu_ps(im.as_mut_ptr().add(i1), _mm256_add_ps(u1i, u3r));
+                            _mm256_storeu_ps(re.as_mut_ptr().add(i3), _mm256_add_ps(u1r, u3i));
+                            _mm256_storeu_ps(im.as_mut_ptr().add(i3), _mm256_sub_ps(u1i, u3r));
+                        } else {
+                            _mm256_storeu_ps(re.as_mut_ptr().add(i1), _mm256_add_ps(u1r, u3i));
+                            _mm256_storeu_ps(im.as_mut_ptr().add(i1), _mm256_sub_ps(u1i, u3r));
+                            _mm256_storeu_ps(re.as_mut_ptr().add(i3), _mm256_sub_ps(u1r, u3i));
+                            _mm256_storeu_ps(im.as_mut_ptr().add(i3), _mm256_add_ps(u1i, u3r));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
         pub(super) unsafe fn fft_stages(
             re: &mut [f32; N],
             im: &mut [f32; N],
@@ -426,31 +558,17 @@ pub mod conv {
                 let (ai, bi) = i.split_at_mut(4);
                 fft_butterfly_block(ar, ai, br, bi, &tw_re[3..7], &tw_im[3..7]);
             }
-            for stage in 3..FFT_LOG2 {
-                let half = 1usize << stage;
-                let wr = &tw_re[half - 1..2 * half - 1];
-                let wi = &tw_im[half - 1..2 * half - 1];
-                for start in (0..N).step_by(2 * half) {
-                    for k in (0..half).step_by(8) {
-                        let a = start + k;
-                        let b = a + half;
-                        // SAFETY: half is a multiple of eight, 2 * half divides N,
-                        // and both checked twiddle slices have half entries.
-                        unsafe {
-                            let ar = _mm256_loadu_ps(re.as_ptr().add(a));
-                            let ai = _mm256_loadu_ps(im.as_ptr().add(a));
-                            let br = _mm256_loadu_ps(re.as_ptr().add(b));
-                            let bi = _mm256_loadu_ps(im.as_ptr().add(b));
-                            let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
-                            let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
-                            let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
-                            let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
-                            _mm256_storeu_ps(re.as_mut_ptr().add(a), _mm256_add_ps(ar, tr));
-                            _mm256_storeu_ps(im.as_mut_ptr().add(a), _mm256_add_ps(ai, ti));
-                            _mm256_storeu_ps(re.as_mut_ptr().add(b), _mm256_sub_ps(ar, tr));
-                            _mm256_storeu_ps(im.as_mut_ptr().add(b), _mm256_sub_ps(ai, ti));
-                        }
-                    }
+            // Stages 3..11 (8 radix-2 stages) run as 4 fused AVX2+FMA radix-4 passes,
+            // halving full-array memory passes compared to radix-2.
+            if inverse {
+                for tw in &plan.r4_inv {
+                    // SAFETY: caller enabled `avx2,fma`.
+                    unsafe { radix4_stage_avx2::<true>(re, im, tw) };
+                }
+            } else {
+                for tw in &plan.r4_fwd {
+                    // SAFETY: caller enabled `avx2,fma`.
+                    unsafe { radix4_stage_avx2::<false>(re, im, tw) };
                 }
             }
         }
@@ -748,6 +866,60 @@ pub mod conv {
             }
         }
         eprintln!("max absolute PCM error {max_error:e}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_radix4_fft_matches_scalar_forward_and_inverse() {
+        let fast = DspKernels::select(None);
+        if !fast.avx2_fma {
+            return;
+        }
+        let scalar = DspKernels::select(Some("0"));
+        assert!(!scalar.avx2_fma);
+        let plan = fft_plan();
+        assert_eq!(plan.r4_fwd.len(), 4);
+        assert_eq!(plan.r4_inv.len(), 4);
+
+        let mut seed = 0x5A17_2048;
+        // Forward: real zero-padded first half (matching Convolver::process contract).
+        let mut s_re = [0.0f32; N];
+        let mut s_im = [0.0f32; N];
+        for v in &mut s_re[..BLOCK] {
+            *v = noise(&mut seed);
+        }
+        let mut f_re = s_re;
+        let mut f_im = s_im;
+        fft(&mut s_re, &mut s_im, false, scalar);
+        fft(&mut f_re, &mut f_im, false, fast);
+        let mut fwd_rms = 0.0f64;
+        for i in 0..N {
+            let dr = f64::from(s_re[i] - f_re[i]);
+            let di = f64::from(s_im[i] - f_im[i]);
+            fwd_rms += dr * dr + di * di;
+        }
+        fwd_rms = (fwd_rms / (2 * N) as f64).sqrt();
+        assert!(fwd_rms < 1e-4, "forward radix-4 RMS mismatch: {fwd_rms:e}");
+
+        // Inverse: arbitrary complex spectrum.
+        let mut is_re = [0.0f32; N];
+        let mut is_im = [0.0f32; N];
+        for i in 0..N {
+            is_re[i] = noise(&mut seed);
+            is_im[i] = noise(&mut seed);
+        }
+        let mut if_re = is_re;
+        let mut if_im = is_im;
+        fft(&mut is_re, &mut is_im, true, scalar);
+        fft(&mut if_re, &mut if_im, true, fast);
+        let mut inv_rms = 0.0f64;
+        for i in 0..N {
+            let dr = f64::from(is_re[i] - if_re[i]);
+            let di = f64::from(is_im[i] - if_im[i]);
+            inv_rms += dr * dr + di * di;
+        }
+        inv_rms = (inv_rms / (2 * N) as f64).sqrt();
+        assert!(inv_rms < 1e-4, "inverse radix-4 RMS mismatch: {inv_rms:e}");
     }
 
     #[cfg(target_arch = "x86_64")]

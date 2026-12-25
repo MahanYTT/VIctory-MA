@@ -12470,7 +12470,13 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            unsafe {
+                if queue == crate::queues::GRAPHICS {
+                    crate::pacer::execute(&self.queues[queue], lists);
+                } else {
+                    crate::residency::execute(&self.queues[queue], lists);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -12508,7 +12514,13 @@ impl Host {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    unsafe {
+                        if queue == crate::queues::GRAPHICS {
+                            crate::pacer::execute(&self.queues[queue], &lists[a..b]);
+                        } else {
+                            crate::residency::execute(&self.queues[queue], &lists[a..b]);
+                        }
+                    }
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -18461,6 +18473,11 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Graphics queue handle for internal GPU timestamp pacing (`pacer`).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).

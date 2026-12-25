@@ -260,7 +260,11 @@ pub fn status() -> String {
         return "Given to the driver at the title's next frame.".to_owned();
     }
     match API.get() {
+        Some(Err(_)) if crate::pacer::is_active() => "Pacing via D3D12 GPU timestamps.".to_owned(),
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
+        _ if wanted == Mode::Off as u8 && crate::pacer::is_active() => {
+            "Pacing via D3D12 GPU timestamps.".to_owned()
+        }
         _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
         _ => String::new(),
     }
@@ -919,7 +923,11 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::pacer::tick_sleep();
+        return;
+    };
+    crate::pacer::suspend();
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
     let do_sleep = match api {
@@ -1095,6 +1103,7 @@ pub(crate) fn present_call_end() {
 /// returned early or handed presentation off to a background pacer before
 /// [`present_call_end`] ran.
 pub(crate) fn present_end(_frame: u64) {
+    crate::pacer::end_frame();
     let frame = PRESENTING.swap(0, Relaxed);
     if frame == 0 {
         return;

@@ -253,6 +253,20 @@ pub(crate) fn target_fps() -> Option<f64> {
     (us > 0).then(|| 1_000_000.0 / f64::from(us))
 }
 
+/// Latest effective frame interval in nanoseconds (`0` when unlimited or unset).
+pub(crate) fn current_interval_ns() -> u64 {
+    u64::from(INTERVAL_US.load(Ordering::Relaxed)) * 1_000
+}
+
+/// Sleeps for `wait` using the active high-resolution waitable timer + spin tail.
+pub(crate) fn sleep_for(wait: Duration) {
+    if !wait.is_zero()
+        && let Some(deadline) = Instant::now().checked_add(wait)
+    {
+        let _ = wait_until_deadline(deadline);
+    }
+}
+
 /// Remember the effective setting at boot without starting the title's clock.
 pub fn configure_fps(fps: Option<u32>) {
     let mut c = clock();

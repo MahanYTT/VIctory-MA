@@ -194,6 +194,50 @@ All code adheres strictly to `docs/asset-policy.md` Rule #1: zero game assets, z
 
 ---
 
+## Wave 2 — Audio DSP, GPU Visuals/Memory/Pacing, Shader Waterfalls & Full Stability Coverage
+
+39. **AVX2+FMA Radix-4 Partitioned-Convolution FFT**
+    - `crates/victory-hle/src/modules/dsp.rs`
+    - Precomputes four fused radix-4 stage twiddle tables (`s = 8, 32, 128, 512`) in `FftPlan` and replaces the 8-pass radix-2 loop (`stages 3..11`) in `simd::fft_stages` with 4 fused AVX2+FMA radix-4 passes (`radix4_stage_avx2`), halving full-array FFT memory traffic while keeping `VICTORY_DSP_SIMD=0` scalar fallback and matching scalar PCM output within `1.5e-6`.
+
+40. **Depth-Aware Bilateral 3x3 LDS Local RT Shadow Denoiser**
+    - `shaders/replace/b1eb5db361c10621.compute.hlsl`, `shaders/replace/c07823591d4c66c0.compute.hlsl`
+    - Publishes each lane's linear depth into `groupshared float xch_z[64]` (`0.0` for radius-0 early-out lanes) alongside `xch[64]` and gates the 8 stride-2 neighbours on `abs(nz * rcp_z - 1.0) < 0.0025` (plus tile-half matching on the dual-tile variant `c07823591d4c66c0`), normalizing by accepted tap count to eliminate silhouette shadow bleeding.
+
+41. **FSR-FG 2x SDR Midpoint Edge Guard (`VICTORY_FG_EDGE_GUARD`, default `adaptive`)**
+    - `crates/victory-gpu/src/dlssfg_edge.rs`, `crates/victory-gpu/src/dlssfg.rs`
+    - Runs an FXC `cs_5_1` pass in-place on `pictures.generated[0]` right after `fsrfg::generate` (while still in `UNORDERED_ACCESS`, before HUD composition), suppressing fast-motion edge trails, border leaks behind slower foreground layers, and half-frame road seams; maintains a dedicated previous-motion copy texture for adaptive border blending and skips cleanly on HDR/cuts/missing typed UAV load.
+
+42. **512 MiB Connected-Component Alias-Pool Heap Chunking (`VICTORY_ALIAS_HEAP_MAX_MB`, default `512`)**
+    - `crates/victory-gpu/src/poolheap.rs`
+    - Partitions each heap-flags class into connected components under `shares[i][j]` and packs components largest-first into `<= 512 MiB` heap bins for both placed and tiled alias pools, preserving 100% of physical-page aliasing while preventing wholesale WDDM evictions on 8–12 GiB GPUs.
+
+43. **Vendor-Agnostic D3D12 Title-Frame GPU Timestamp Pacer (`VICTORY_GPU_PACER`, default `auto`)**
+    - `crates/victory-gpu/src/pacer.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/reflex.rs`, `crates/victory-gpu/src/frame.rs`
+    - Wraps graphics-queue `ExecuteCommandLists` batches with pre-recorded `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` + `ResolveQueryData` command lists into a persistently-mapped readback ring, calibrates against QPC via `GetClockCalibration` (25% EMA every 500 ms), and runs an Anti-Lag-2-style control law before `reflex::tick_begin` whenever NVIDIA Reflex and Intel XeLL are inactive.
+
+44. **Compute Buffer Waterfall Elimination (`s_andn2_wrexec` + `s_cbranch_scc1`) & Stride-to-Byte Descriptor Unwrapping**
+    - `crates/victory-shader/src/resource.rs`, `crates/victory-shader/src/structure.rs`
+    - Extends `Tracer::waterfall` and `clear_after_loop` to prove single-block compute waterfalls closing on `s_*_wrexec_b32/b64` + `s_cbranch_scc1`, and teaches `Tracer::loaded` to unwrap the 6-op structured-to-raw-bytes buffer descriptor patchup (`s_and_b32 0xc000_ffff`, `s_mul_i32(max(bfe, 1))`, `s_or_b32 0x3000_0000`) so bindless compute buffer fetches lower directly to single-pass SM 6.6 `NonUniformResourceIndex`.
+
+45. **`v_log_f32` RDNA2 Subnormal Flush-to-Zero Guard**
+    - `crates/victory-shader/src/emit/lower.rs`
+    - Flushes f32 subnormal inputs (`|x| < 2^-126`) to `+0.0` before `dx.op.unary.f32(Log)` when `!fast_fp()`, matching RDNA2 FTZ semantics (`-inf`) on IEEE-denorm host GPUs.
+
+46. **5 Additional High-FPS & Session-Teardown Stability Fixes (Retail `1.0.2.1`)**
+    - `apps/victory/src/stability_extra.rs`, `apps/victory/src/stability.rs`
+    - `script_shutdown_gc`: drains `+0x67_1F60` pending async script callbacks and loops `ShutdownGC` (`+0x404_6C20`, up to 64 passes) before custom-pool teardown (`+0x3E0_8E30`).
+    - `world_clear_sync`: defers ambient-entry pool (`+0xA04_EC10`) active-bit publication with `lock or` until after construction and adds the missing simulation DAG dependency (`Node 13 -> Node 18`).
+    - `ccd_pair_lookup`: adds sentinel, bounds, generation, and null guards across the physics CCD pair worker (`+0x573_7D0 -> +0x51C_3480 -> +0x2FE_AC0`).
+    - `secmo_colliders`: rebuilds dirty SecMo Swiss tables on collider overlap (`+0x4F0_14E0`) and marks tables dirty across pre-reserve reallocations and `add_*` helpers.
+    - `leg_ik_bound`: guards all six Leg/Foot IK solver functions against null `[comp_32 + 0x928]` physics bounds.
+
+47. **+512 MiB Main Heap Table Expansion (`VICTORY_MAIN_HEAP_GROW`, default `1`)**
+    - `apps/victory/src/hooks.rs`, `apps/victory/src/run.rs`
+    - Expands retail `1.0.2.1` main heap sizes (`+0x618_6258` Series S `1162 -> 1674 MiB`, `+0x618_62A8` Series X `1172 -> 1684 MiB`) by +512 MiB before title startup.
+
+---
+
 ## Remaining Tier-2 Experimental Roadmap
 
 Five large architectural features were intentionally deferred from Wave 1 due to multi-thousand-line invasive scope or cross-vendor D3D12 validation requirements:

@@ -1000,29 +1000,74 @@ fn try_layout(
     } else {
         Vec::new()
     };
-    let heaps_n = if one_heap { 1 } else { 3 };
+    let class_count = if one_heap { 1 } else { 3 };
+    let class_flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
+        [D3D12_HEAP_FLAG_NONE; 3]
+    } else {
+        [
+            D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        ]
+    };
+    let member_sizes: Vec<u64> = ones.iter().map(|o| o.size).collect();
+    let member_classes: Vec<usize> = ones.iter().map(|o| o.heap).collect();
+    let (bin_of, bin_classes) = chunk_by_components(
+        &member_sizes,
+        &member_classes,
+        &pages_of,
+        &shares,
+        class_count,
+        alias_heap_max_bytes(),
+    );
+    for (one, &bin) in ones.iter_mut().zip(&bin_of) {
+        one.heap = bin;
+    }
+    let heaps_n = bin_classes.len();
+    let bin_flags: Vec<D3D12_HEAP_FLAGS> = bin_classes.iter().map(|&c| class_flags[c]).collect();
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
         // the third tier) is placed whole in the same heap
-        // (upstream/victory#5693).
-        let whole: Vec<bool> = ones
-            .iter()
-            .map(|o| {
-                (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
-                    || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
-            })
-            .collect();
-        let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        let mut placed: Vec<(u64, u64, usize)> =
-            (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
-        for (i, map) in maps.into_iter().enumerate() {
-            tile_maps[i] = map.map(Into::into);
+        // (upstream/victory#5693). Each connected-component bin runs
+        // `tile_layout` independently so individual heaps stay <= the chunk cap.
+        let mut offsets = vec![0u64; ones.len()];
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = Vec::with_capacity(heaps_n);
+        for bin in 0..heaps_n {
+            let idxs: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == bin).collect();
+            if idxs.is_empty() {
+                placed.push(Vec::new());
+                continue;
+            }
+            let whole: Vec<bool> = idxs
+                .iter()
+                .map(|&i| {
+                    let o = &ones[i];
+                    (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+                        || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                            && tier < D3D12_TILED_RESOURCES_TIER_3.0)
+                })
+                .collect();
+            let sizes: Vec<(u64, u64)> = idxs.iter().map(|&i| (ones[i].size, ones[i].alignment)).collect();
+            let sub_pages: Vec<Vec<[usize; 2]>> = idxs.iter().map(|&i| pages_of[i].clone()).collect();
+            let sub_shares: Vec<Vec<bool>> = idxs
+                .iter()
+                .map(|&i| idxs.iter().map(|&j| shares[i][j]).collect())
+                .collect();
+            let (sub_offsets, maps, top) = tile_layout(&sizes, &whole, &sub_pages, &sub_shares);
+            let mut bin_placed: Vec<(u64, u64, usize)> = Vec::new();
+            for (local, (&global, map)) in idxs.iter().zip(maps).enumerate() {
+                offsets[global] = sub_offsets[local];
+                if whole[local] {
+                    bin_placed.push((sub_offsets[local], sub_offsets[local] + ones[global].size, global));
+                }
+                tile_maps[global] = map.map(Into::into);
+            }
+            bin_placed.push((0, top * PAGE as u64, usize::MAX));
+            placed.push(bin_placed);
         }
-        placed.push((0, top * PAGE as u64, usize::MAX));
-        (offsets, vec![placed])
+        (offsets, placed)
     } else if limit_overlap {
         // Largest first, each at the lowest offset (0, or the end of one
         // placed) where everything placed that it would overlap shares a page
@@ -1070,11 +1115,6 @@ fn try_layout(
             .collect();
         pack(&packed, &shares, heaps_n)
     };
-    let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
-        [D3D12_HEAP_FLAG_NONE; 3]
-    } else {
-        [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
-    };
     let heap_size = |there: &[(u64, u64, usize)]| {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment =
@@ -1098,7 +1138,7 @@ fn try_layout(
             SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: bin_flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -1288,6 +1328,109 @@ fn tile_layout(
         }
     }
     (offsets, maps, on.len() as u64)
+}
+
+/// Maximum bytes per alias-pool `ID3D12Heap` (`VICTORY_ALIAS_HEAP_MAX_MB`,
+/// default `512` MiB; `0` disables chunking). Splitting independent connected
+/// components into <=512 MiB heaps preserves 100% of physical-page aliasing while
+/// keeping individual WDDM allocations small enough to avoid wholesale eviction
+/// on 8–12 GiB GPUs.
+fn alias_heap_max_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        const DEFAULT_MB: u64 = 512;
+        let mb = std::env::var("VICTORY_ALIAS_HEAP_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MB);
+        if mb != DEFAULT_MB {
+            tracing::info!(mb, "alias pool: heap chunk cap set via VICTORY_ALIAS_HEAP_MAX_MB");
+        }
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// Partitions members within each heap-flags class (`0..class_count`) into
+/// connected components under `shares[i][j]` and packs those components
+/// largest-first into bins whose estimated byte footprint stays `<= max_bytes`
+/// (a single connected component larger than `max_bytes` receives its own bin
+/// without breaking any aliasing edge). Returns `(bin_of_member, class_of_bin)`.
+fn chunk_by_components(
+    sizes: &[u64],
+    classes: &[usize],
+    pages_of: &[Vec<[usize; 2]>],
+    shares: &[Vec<bool>],
+    class_count: usize,
+    max_bytes: u64,
+) -> (Vec<usize>, Vec<usize>) {
+    let n = sizes.len();
+    if max_bytes == 0 || n == 0 {
+        return (classes.to_vec(), (0..class_count).collect());
+    }
+    let mut visited = vec![false; n];
+    let mut bin_of = vec![0usize; n];
+    let mut bin_classes: Vec<usize> = Vec::new();
+    for class in 0..class_count {
+        let mut comps: Vec<(u64, Vec<usize>)> = Vec::new();
+        for start in 0..n {
+            if visited[start] || classes[start] != class {
+                continue;
+            }
+            let mut stack = vec![start];
+            visited[start] = true;
+            let mut members = Vec::new();
+            while let Some(u) = stack.pop() {
+                members.push(u);
+                for v in 0..n {
+                    if !visited[v] && classes[v] == class && shares[u][v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            let est = if members.len() == 1 {
+                sizes[members[0]]
+            } else {
+                let mut unique_pages: HashSet<[usize; 2]> = HashSet::new();
+                let mut max_member = 0u64;
+                for &m in &members {
+                    max_member = max_member.max(sizes[m]);
+                    for &p in &pages_of[m] {
+                        unique_pages.insert(p);
+                    }
+                }
+                let page_bytes = (unique_pages.len() as u64).saturating_mul(PAGE as u64);
+                page_bytes.max(max_member)
+            };
+            comps.push((est, members));
+        }
+        if comps.is_empty() {
+            continue;
+        }
+        comps.sort_by_key(|(est, members)| (std::cmp::Reverse(*est), members[0]));
+        let mut class_bins: Vec<(usize, u64)> = Vec::new();
+        for (est, members) in comps {
+            let bin = match class_bins.iter_mut().find(|(_, used)| used.saturating_add(est) <= max_bytes) {
+                Some((id, used)) => {
+                    *used = used.saturating_add(est);
+                    *id
+                }
+                None => {
+                    let id = bin_classes.len();
+                    bin_classes.push(class);
+                    class_bins.push((id, est));
+                    id
+                }
+            };
+            for m in members {
+                bin_of[m] = bin;
+            }
+        }
+    }
+    if bin_classes.is_empty() {
+        return (classes.to_vec(), (0..class_count).collect());
+    }
+    (bin_of, bin_classes)
 }
 
 /// A member (or its tiles of its own) as [`pack`] lays it out.
@@ -2038,5 +2181,43 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    #[test]
+    fn chunk_by_components_splits_independent_clusters_under_cap_while_preserving_aliasing() {
+        const MIB: u64 = 1 << 20;
+        // 0 & 1 share physical pages (200 + 200 MiB over 200 MiB unique pages -> 200 MiB component).
+        // 2 is isolated (350 MiB). 3 is isolated (250 MiB).
+        // Under a 512 MiB cap, {0,1} (200 MiB) + 3 (250 MiB) fit together (450 <= 512) while 2 (350 MiB)
+        // moves to its own bin (350 + 250 = 600 > 512; 350 + 200 = 550 > 512).
+        let sizes = [200 * MIB, 200 * MIB, 350 * MIB, 250 * MIB];
+        let classes = [0, 0, 0, 0];
+        let shared_pages: Vec<[usize; 2]> = (0..((200 * MIB) / PAGE as u64) as usize).map(|k| [1, k]).collect();
+        let pages_of = vec![shared_pages.clone(), shared_pages, vec![[2, 0]], vec![[3, 0]]];
+        let mut shares = vec![vec![false; 4]; 4];
+        shares[0][1] = true;
+        shares[1][0] = true;
+
+        let (bins, bin_classes) = chunk_by_components(&sizes, &classes, &pages_of, &shares, 1, 512 * MIB);
+        assert_eq!(bin_classes, vec![0, 0]);
+        assert_eq!(bins[0], bins[1], "sharing members must remain in the same heap");
+        assert_ne!(bins[2], bins[0], "oversized isolated member splits into a second <=512 MiB heap");
+        assert_eq!(bins[3], bins[0], "smaller isolated member packs into the remaining headroom");
+
+        // Cap = 0 disables chunking and returns one bin per class.
+        let (unbounded_bins, unbounded_classes) = chunk_by_components(&sizes, &classes, &pages_of, &shares, 1, 0);
+        assert_eq!(unbounded_bins, vec![0, 0, 0, 0]);
+        assert_eq!(unbounded_classes, vec![0]);
+
+        // An oversized single connected component (>512 MiB) never splits across heaps.
+        let big_sizes = [300 * MIB, 300 * MIB];
+        let big_pages = vec![
+            (0..((600 * MIB) / PAGE as u64) as usize).map(|k| [4, k]).collect(),
+            vec![[4, 0]],
+        ];
+        let big_shares = vec![vec![false, true], vec![true, false]];
+        let (big_bins, big_classes) = chunk_by_components(&big_sizes, &[0, 0], &big_pages, &big_shares, 1, 512 * MIB);
+        assert_eq!(big_bins, vec![0, 0]);
+        assert_eq!(big_classes, vec![0]);
     }
 }

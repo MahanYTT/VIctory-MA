@@ -120,6 +120,7 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint xch[64];
+groupshared float xch_z[64];
 
 void comp_main()
 {
@@ -1470,88 +1471,45 @@ void comp_main()
     uint _4933 = _4913 ? ((int(_4926) > int(_4930)) ? _4926 : _4930) : _4906;
     uint _4935 = _4913 ? ((_4913 ? ((int(_4917) > int(_4921)) ? _4917 : _4921) : _1074) << 3u) : _4803;
     uint _4937 = _4913 ? (_4935 + _4933) : _1074;
-    // 0x2240-0x241c: eight reads of v5 at a lane of the wave's 8 x 8
-    // (v_readlane at 8 clamp(v1 + dy, 0, 7) + clamp(v0 + dx, 0, 7)). v5 is not written in any lane
-    // from before the first read to after the last, so each lane writes it once into its dword, one
-    // barrier, and the lanes of the loops' EXEC read it.
+    // 0x2240-0x241c: depth-aware bilateral 3x3 stride-2 LDS filter over the wave's 8 x 8 tile.
+    // Each lane publishes its filtered shadow value (`_4852`) and linear depth (`_923`, or 0.0 for
+    // radius-0 early-out lanes whose `_4852` holds packed fp16 instead of a float32 shadow). After
+    // one barrier, lanes with `_4913` blend only neighbours within 0.25% relative depth so wide
+    // penumbra smoothing does not bleed across silhouettes or depth edges.
     xch[_335] = _4852;
+    xch_z[_335] = _1102 ? _923 : 0.0f;
     GroupMemoryBarrierWithGroupSync();
-    uint _4941 = _545;
+    float _bilat_sum = asfloat(_4852);
+    float _bilat_cnt = 1.0f;
     if (_4913)
     {
-        _4941 = xch[_4937];
+        int _bx = int(_1069);
+        int _by = int(_1079);
+        uint _bx0 = uint(clamp(_bx - 2, 0, 7));
+        uint _bx1 = uint(clamp(_bx + 2, 0, 7));
+        uint _by0 = uint(clamp(_by - 2, 0, 7)) << 3u;
+        uint _by1 = uint(clamp(_by + 2, 0, 7)) << 3u;
+        uint _byc = uint(clamp(_by, 0, 7)) << 3u;
+        uint _bxc = uint(clamp(_bx, 0, 7));
+        uint _taps[8] = {
+            _byc + _bx0, _byc + _bx1, _by1 + _bxc, _by0 + _bxc,
+            _by0 + _bx0, _by1 + _bx1, _by1 + _bx0, _by0 + _bx1
+        };
+        float _rcp_z = (_923 > 0.0f) ? (1.0f / _923) : 0.0f;
+        [unroll]
+        for (uint _ti = 0u; _ti < 8u; ++_ti)
+        {
+            uint _idx = _taps[_ti];
+            float _nz = xch_z[_idx];
+            if (_nz > 0.0f && abs(_nz * _rcp_z - 1.0f) < 0.0025f)
+            {
+                _bilat_sum += asfloat(xch[_idx]);
+                _bilat_cnt += 1.0f;
+            }
+        }
     }
-    uint _4979 = _4913 ? (2u + _1069) : _1074;
-    float _4981 = asfloat(_4941) + asfloat(_4852);
-    uint _4985 = (int(_4979) < int(0u)) ? _4979 : 0u;
-    uint _4987 = (int(_4979) > int(0u)) ? _4979 : 0u;
-    uint _4989 = (int(_4987) < int(7u)) ? _4987 : 7u;
-    uint _4992 = _4913 ? ((int(_4985) > int(_4989)) ? _4985 : _4989) : _1074;
-    uint _4994 = _4913 ? (_4935 + _4992) : _4803;
-    uint _4998 = _4941;
-    if (_4913)
-    {
-        _4998 = xch[_4994];
-    }
-    uint _5035 = _4913 ? (2u + _1079) : _4803;
-    float _5038 = asfloat(_4998) + asfloat(_4913 ? asuint(_4981) : _4909);
-    uint _5042 = (int(_5035) < int(0u)) ? _5035 : 0u;
-    uint _5044 = (int(_5035) > int(0u)) ? _5035 : 0u;
-    uint _5046 = (int(_5044) < int(7u)) ? _5044 : 7u;
-    uint _5049 = _4913 ? ((int(_5042) > int(_5046)) ? _5042 : _5046) : _4824;
-    uint _5051 = (int(_1069) < int(0u)) ? _1069 : 0u;
-    uint _5053 = (int(_1069) > int(0u)) ? _1069 : 0u;
-    uint _5055 = (int(_5053) < int(7u)) ? _5053 : 7u;
-    uint _5058 = _4913 ? ((int(_5051) > int(_5055)) ? _5051 : _5055) : _4803;
-    uint _5060 = _4913 ? (_5049 << 3u) : _924;
-    uint _5062 = _4913 ? (_5060 + _5058) : _4909;
-    uint _5066 = _5049;
-    if (_4913)
-    {
-        _5066 = xch[_5062];
-    }
-    uint _5103 = _4913 ? (4294967294u + _1079) : _4909;
-    float _5106 = asfloat(_5066) + asfloat(_4913 ? asuint(_5038) : _4998);
-    uint _5110 = (int(_5103) < int(0u)) ? _5103 : 0u;
-    uint _5112 = (int(_5103) > int(0u)) ? _5103 : 0u;
-    uint _5114 = (int(_5112) < int(7u)) ? _5112 : 7u;
-    uint _5119 = _4913 ? ((_4913 ? ((int(_5110) > int(_5114)) ? _5110 : _5114) : _4909) << 3u) : _4909;
-    uint _5121 = _4913 ? (_5119 + _5058) : _4803;
-    uint _5125 = _5066;
-    if (_4913)
-    {
-        _5125 = xch[_5121];
-    }
-    float _5163 = asfloat(_5125) + asfloat(_4913 ? asuint(_5106) : _4998);
-    uint _5167 = _4913 ? (_5119 + _4933) : _4998;
-    uint _5171 = _5125;
-    if (_4913)
-    {
-        _5171 = xch[_5167];
-    }
-    float _5209 = asfloat(_5171) + asfloat(_4913 ? asuint(_5163) : _4803);
-    uint _5213 = _4913 ? (_5060 + _4992) : _4998;
-    uint _5217 = _5171;
-    if (_4913)
-    {
-        _5217 = xch[_5213];
-    }
-    float _5255 = asfloat(_5217) + asfloat(_4913 ? asuint(_5209) : _4803);
-    uint _5259 = _4913 ? (_5060 + _4933) : _1069;
-    uint _5263 = _4933;
-    if (_4913)
-    {
-        _5263 = xch[_5259];
-    }
-    float _5301 = asfloat(_5263) + asfloat(_4913 ? asuint(_5255) : _4803);
-    uint _5303 = _4913 ? asuint(_5301) : _1069;
-    uint _5305 = _4913 ? (_5119 + _4992) : _5263;
-    uint _5309 = _5213;
-    if (_4913)
-    {
-        _5309 = xch[_5305];
-    }
-    float _5347 = (asfloat(_5309) + asfloat(_5303)) * (1.0f / 9.0f);
+    uint _5303 = _4913 ? asuint(_bilat_sum) : _1069;
+    float _5347 = _bilat_sum / _bilat_cnt;
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
