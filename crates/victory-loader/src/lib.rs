@@ -23,6 +23,7 @@
 
 pub mod callhook;
 mod console_insn;
+mod counter_polls;
 mod crash;
 mod parachute_guard;
 mod detour;

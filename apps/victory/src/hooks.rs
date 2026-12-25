@@ -2489,10 +2489,14 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns true once `frame_settings_mgr_update` (`0xCA_B420`) has been detoured.
+pub(crate) fn settings_update_hooked() -> bool {
+    SETTINGS_UPDATE.load(Ordering::Acquire) != 0
+}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`victory_hle::settings`), then the
@@ -2515,16 +2519,20 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     original(manager, settings, flag)
 }
 
-/// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted (`victory_hle::settings`). The function takes its one
-/// argument in rcx and returns in al.
-#[cfg(feature = "diagnostics")]
+/// In place of `frame_settings_mgr_update(manager)`: counts calls in
+/// diagnostics builds and cooperates with `visual_fixes::hdr_calibration` so a
+/// held startup HDR profile keeps its pending flag raised until renderer init
+/// stage 2 has registered its settings listeners. Takes one argument in `rcx`
+/// and returns in `al`.
 extern "system" fn settings_updated(manager: usize) -> u64 {
+    #[cfg(feature = "diagnostics")]
     // SAFETY: the title's settings manager.
     unsafe { victory_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
-    original(manager)
+    let result = original(manager);
+    crate::visual_fixes::hdr_calibration_after_update(manager);
+    result
 }
 
 /// In place of `frame_settings_mgr_needs_update(manager)`, the condition
@@ -2533,9 +2541,11 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`victory_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
-    // SAFETY: the title's settings manager, at the entry of its update's
-    // condition.
-    unsafe { victory_hle::settings::asking(manager) };
+    if !crate::visual_fixes::hdr_calibration_holding() {
+        // SAFETY: the title's settings manager, at the entry of its update's
+        // condition.
+        unsafe { victory_hle::settings::asking(manager) };
+    }
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
@@ -2919,16 +2929,13 @@ pub fn settings(blake3_hex: &str, base: usize) {
             false
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        let f = &m.update;
-        // SAFETY: as above.
-        match unsafe {
-            victory_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
-        } {
-            Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
-            Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
-        }
+    let f = &m.update;
+    // SAFETY: as above.
+    match unsafe {
+        victory_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
+    } {
+        Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x}", f.rva),
+        Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}", f.rva),
     }
     victory_hle::settings::hooked(m, live);
 }

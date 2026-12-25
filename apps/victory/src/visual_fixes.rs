@@ -13,11 +13,28 @@
 //! 4. **`glass_scene`**: fixes the pass-type test at `+0x20_5046` so pass types
 //!    `0xB` and `0x2B` keep the real quarter-size scene copy and depth bound for
 //!    glass refraction instead of overwriting them with the title's black default.
+//! 5. **`hdr_calibration`**: holds a saved startup profile's pending settings
+//!    apply until renderer init stage 2 has registered its HDR calibration
+//!    listener (and clamps saved peak nits to the DXGI display peak), fixing the
+//!    cold-launch HDR calibration race.
 //!
-//! Controlled by `VICTORY_VISUAL_FIXES` (default ON for items 1–3) and
-//! `VICTORY_GLASS_SCENE` (default ON for item 4).
+//! Controlled by `VICTORY_VISUAL_FIXES` (default ON for items 1–3),
+//! `VICTORY_GLASS_SCENE` (default ON for item 4), and
+//! `VICTORY_HDR_CALIBRATION_SYNC` (default ON when HDR10 is active for item 5).
 
 use crate::patch_util::{env_enabled_by_default, is_retail_1021};
+
+/// Returns true while `hdr_calibration` is holding a startup profile block
+/// pending renderer init stage 2.
+pub(crate) fn hdr_calibration_holding() -> bool {
+    hdr_calibration::holding()
+}
+
+/// Re-raises `SettingsManager::pending_flag` after `SettingsManager::update`
+/// when `hdr_calibration` deferred the pending apply in that update.
+pub(crate) fn hdr_calibration_after_update(manager: usize) {
+    hdr_calibration::after_update(manager);
+}
 
 /// Installs the visual fidelity bundle on the verified retail `1.0.2.1` image.
 ///
@@ -46,6 +63,16 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) {
         }
     } else {
         tracing::info!("visual fixes: glass_scene disabled by VICTORY_GLASS_SCENE=0");
+    }
+    if env_enabled_by_default("VICTORY_HDR_CALIBRATION_SYNC") {
+        if let Some([_, max_nits, _]) = victory_gpu::hdr::display_info() {
+            // SAFETY: forwarded from caller; cooperates with `hooks::settings` detour.
+            unsafe {
+                hdr_calibration::install(base, size, max_nits.round().clamp(100.0, 10_000.0) as u32);
+            }
+        }
+    } else {
+        tracing::info!("visual fixes: hdr_calibration disabled by VICTORY_HDR_CALIBRATION_SYNC=0");
     }
 }
 
@@ -463,5 +490,189 @@ mod tests {
         counter.store(0, Ordering::Relaxed);
         phone_exposure::keep_counter(&counter, true, || counter.store(2, Ordering::Relaxed));
         assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn hdr_calibration_clamp_only_copies_when_saved_exceeds_peak() {
+        assert_eq!(hdr_calibration::clamped_peak(1500, 1000), Some(1000));
+        assert_eq!(hdr_calibration::clamped_peak(800, 1000), None);
+        assert_eq!(hdr_calibration::clamped_peak(1000, 1000), None);
+    }
+}
+
+/// 5. HDR launch calibration race sync & display-peak clamping.
+///
+/// Cooperates with `hooks::settings` (which already owns the `0xCA_B420`
+/// `SettingsManager::update` detour) so only a single detour is placed on
+/// `0xCA_B420` in both normal and diagnostics builds.
+mod hdr_calibration {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const FN_PENDING_APPLY_RVA: usize = 0x224_6720;
+    const FN_RENDER_INIT_RVA: usize = 0x1E7_77E0;
+    const FN_CALIBRATION_RVA: usize = 0x25F_3140;
+    const RENDER_INIT_LISTENERS_STAGE: u32 = 2;
+    const OFF_PENDING_FLAG: usize = 0x2488;
+    const OFF_PENDING_BLOCK: usize = 0xF40;
+    const OFF_HDR_CALIBRATION: usize = 0x484;
+    const SETTINGS_BYTES: usize = 0x6F8;
+    const HOLD_LIMIT: Duration = Duration::from_secs(20);
+
+    static DISPLAY_PEAK: OnceLock<u32> = OnceLock::new();
+    static ORIG_PENDING_APPLY: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_RENDER_INIT: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_CALIBRATION: AtomicUsize = AtomicUsize::new(0);
+    static LISTENERS_READY: AtomicBool = AtomicBool::new(false);
+    static HELD_SINCE: OnceLock<Instant> = OnceLock::new();
+    static HELD_NOW: AtomicBool = AtomicBool::new(false);
+    static HELD_APPLIED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn clamped_peak(saved: u32, peak: u32) -> Option<u32> {
+        (saved > peak).then_some(peak)
+    }
+
+    pub(super) fn holding() -> bool {
+        HELD_SINCE.get().is_some() && !LISTENERS_READY.load(Ordering::Acquire)
+    }
+
+    pub(super) fn after_update(manager: usize) {
+        if HELD_NOW.swap(false, Ordering::AcqRel) && manager > 0x10000 {
+            // SAFETY: `manager` is the title's SettingsManager checked in `hk_pending_apply`.
+            unsafe { ((manager + OFF_PENDING_FLAG) as *mut u8).write_volatile(1) };
+        }
+    }
+
+    fn pending_hdr(manager: usize) -> u32 {
+        // SAFETY: `manager` is the title's SettingsManager whose pending block holds the field.
+        unsafe { ((manager + OFF_PENDING_BLOCK + OFF_HDR_CALIBRATION) as *const u32).read_unaligned() }
+    }
+
+    unsafe extern "system" fn hk_pending_apply(manager: usize) -> u64 {
+        // SAFETY: original `SettingsManager::pending_apply` trampoline.
+        let orig: extern "system" fn(usize) -> u64 =
+            unsafe { std::mem::transmute(ORIG_PENDING_APPLY.load(Ordering::Acquire)) };
+        if manager <= 0x10000 {
+            return orig(manager);
+        }
+        if LISTENERS_READY.load(Ordering::Acquire) {
+            if HELD_SINCE.get().is_some() && !HELD_APPLIED.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    hdr_calibration = pending_hdr(manager),
+                    "HDR calibration: applying held startup settings after listener registration"
+                );
+            }
+            return orig(manager);
+        }
+        let since = *HELD_SINCE.get_or_init(|| {
+            tracing::info!(
+                hdr_calibration = pending_hdr(manager),
+                "HDR calibration: holding startup settings until renderer init stage 2 registers listeners"
+            );
+            Instant::now()
+        });
+        if since.elapsed() >= HOLD_LIMIT {
+            LISTENERS_READY.store(true, Ordering::Release);
+            tracing::warn!("HDR calibration: timed out waiting for renderer init; applying held settings");
+            return orig(manager);
+        }
+        HELD_NOW.store(true, Ordering::Release);
+        0
+    }
+
+    unsafe extern "system" fn hk_render_init(stage: u32) -> u64 {
+        // SAFETY: original renderer staged init trampoline.
+        let orig: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute(ORIG_RENDER_INIT.load(Ordering::Acquire)) };
+        let result = orig(stage);
+        if stage == RENDER_INIT_LISTENERS_STAGE && !LISTENERS_READY.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                held = HELD_SINCE.get().is_some(),
+                "HDR calibration: renderer init stage 2 registered listeners"
+            );
+        }
+        result
+    }
+
+    unsafe extern "system" fn hk_calibration(previous: usize, current: usize) {
+        // SAFETY: original renderer HDR calibration listener trampoline.
+        let apply: extern "system" fn(usize, usize) =
+            unsafe { std::mem::transmute(ORIG_CALIBRATION.load(Ordering::Acquire)) };
+        let Some(&peak) = DISPLAY_PEAK.get() else {
+            return apply(previous, current);
+        };
+        if current <= 0x10000 {
+            return apply(previous, current);
+        }
+        // SAFETY: `current` points to the 0x6F8-byte settings block passed by the manager.
+        let saved = unsafe { ((current + OFF_HDR_CALIBRATION) as *const u32).read_unaligned() };
+        let Some(clamped) = clamped_peak(saved, peak) else {
+            return apply(previous, current);
+        };
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(saved, peak = clamped, "HDR calibration: clamping renderer peak to display capability");
+        });
+        let mut block = std::mem::MaybeUninit::<[u32; SETTINGS_BYTES / 4]>::uninit();
+        // SAFETY: stack copy of the 0x6F8-byte settings block with clamped HDR peak field.
+        unsafe {
+            let copy = block.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(current as *const u8, copy, SETTINGS_BYTES);
+            copy.add(OFF_HDR_CALIBRATION).cast::<u32>().write_unaligned(clamped);
+            apply(previous, copy as usize);
+        }
+    }
+
+    pub(super) unsafe fn install(base: usize, size: usize, display_peak_nits: u32) {
+        if !crate::hooks::settings_update_hooked() {
+            tracing::debug!("HDR calibration: SettingsManager::update not hooked; skipping launch hold");
+            return;
+        }
+        let _ = DISPLAY_PEAK.set(display_peak_nits);
+        let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 3] = [
+            (
+                "SettingsManager pending apply",
+                FN_PENDING_APPLY_RVA,
+                &[0x80, 0xB9, 0x8B, 0x24, 0x00, 0x00, 0x00],
+                hk_pending_apply as *const () as usize,
+                &ORIG_PENDING_APPLY,
+            ),
+            (
+                "renderer init",
+                FN_RENDER_INIT_RVA,
+                &[0x41, 0x56, 0x56, 0x57, 0x53],
+                hk_render_init as *const () as usize,
+                &ORIG_RENDER_INIT,
+            ),
+            (
+                "renderer HDR calibration",
+                FN_CALIBRATION_RVA,
+                &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x82, 0x90, 0x04, 0x00, 0x00],
+                hk_calibration as *const () as usize,
+                &ORIG_CALIBRATION,
+            ),
+        ];
+        for (name, rva, displaced, hook, original) in hooks {
+            let placed = if rva + displaced.len() > size {
+                Err(victory_loader::DetourError::OtherCode(base + rva))
+            } else {
+                // SAFETY: verified function prologue inside mapped image before title threads start.
+                unsafe { victory_loader::detour(base + rva, displaced, &[], hook, original) }
+            };
+            if let Err(error) = placed {
+                if rva == FN_CALIBRATION_RVA {
+                    tracing::warn!(%error, "HDR calibration: display peak clamp not hooked");
+                    return;
+                }
+                LISTENERS_READY.store(true, Ordering::Release);
+                tracing::warn!(name, %error, "HDR calibration: launch hold not installed");
+                return;
+            }
+        }
+        tracing::info!(
+            display_peak_nits,
+            "HDR calibration: holding saved launch profile until renderer init stage 2"
+        );
     }
 }

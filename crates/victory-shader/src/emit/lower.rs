@@ -33,6 +33,12 @@ mod halves;
 /// A mesh program's own counts (`VICTORY_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+/// Scalar bitwise packing over reused EXEC mask registers.
+#[path = "packed_mask.rs"]
+mod packed_mask;
+/// Zero-f64 double-single exact trig turns (`VICTORY_EXACT_TRIG`).
+#[path = "turns.rs"]
+mod turns;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -1407,6 +1413,8 @@ struct Lower<'a> {
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
+    /// Numeric phis proven reachable by [`Self::packed_mask_word`].
+    packed_phis: HashSet<Value>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
@@ -4235,6 +4243,7 @@ impl<'a> Lower<'a> {
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
+            packed_phis: HashSet::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
@@ -6221,6 +6230,9 @@ impl<'a> Lower<'a> {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
+            if let Some(word) = self.packed_mask_word(v) {
+                return Ok(word);
+            }
             return Err(MASK_ELSEWHERE);
         }
         let (x, y) = match self.ballots.get(&lo) {
@@ -6981,6 +6993,9 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool, no_zero_sign: bool) -> V {
+        if turns::exact_trig_enabled() {
+            return self.trig_turns_exact(x, cosine, no_zero_sign);
+        }
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -19125,6 +19140,11 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
+                if self.packed_phis.contains(&phi.value) && self.impossible_forward_edge(q, b) {
+                    let ty = if bit { self.s.t.i1 } else { self.s.t.i32 };
+                    incoming.push((self.s.m.undef(ty), qb));
+                    continue;
+                }
                 let read = live.contains(&(phi.value, n));
                 if read && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);
@@ -19140,7 +19160,9 @@ impl<'a> Lower<'a> {
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
-                        if numbers && self.dead(arg, &mut Vec::new()) =>
+                        if numbers
+                            && !self.packed_phis.contains(&phi.value)
+                            && self.dead(arg, &mut Vec::new()) =>
                     {
                         self.s.m.i32(0)
                     }

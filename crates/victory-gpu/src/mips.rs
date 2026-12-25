@@ -2584,14 +2584,116 @@ const GOING_FRAMES: u64 = 3;
 /// Maximum number of recently evicted texture names remembered in [`Store::ghost_set`].
 const GHOST_CAP: usize = 2048;
 
+/// Estimated I/O + decode cost added per texture read when scoring kept cache value.
+const REUSE_READ_COST: u64 = 60 << 10;
+const REUSE_WORTH_SCALE: u64 = 1 << 10;
+const REUSE_MOST_USES: u32 = 255;
+/// Reuse-distance histogram granularity (`128 MiB` per bucket, 64 buckets = `8 GiB` window).
+const REUSE_STEP: u64 = 128 << 20;
+const REUSE_STEPS: usize = 64;
+const REUSE_LEARNT: f64 = REUSE_STEP as f64;
+const REUSE_FADES: f64 = 64.0 * REUSE_STEP as f64;
+const REUSE_TAIL: f64 = 1.0 / 16.0;
+
 /// Priority key in [`Store::kept`]: cold (`reuses == 0`, tier 0) entries sort
-/// strictly before hot (`reuses > 0`, tier 1) entries, with LRU (`tick`)
-/// ordering within each tier.
-type KeptKey = (u8, u64);
+/// strictly before hot (`reuses > 0`, tier 1) entries; within each tier entries
+/// sort by cost-weighted `worth` (aged via monotonic tier floor) then LRU `tick`.
+type KeptKey = (u8, u64, u64);
 
 #[inline]
-fn kept_key(reuses: u32, tick: u64) -> KeptKey {
-    (u8::from(reuses > 0), tick)
+fn kept_worth(reuses: u32, bytes: u64) -> u64 {
+    let uses = u64::from(reuses.clamp(1, REUSE_MOST_USES));
+    uses.saturating_mul(REUSE_READ_COST.saturating_add(bytes))
+        .saturating_mul(REUSE_WORTH_SCALE)
+        / bytes.max(1)
+}
+
+#[derive(Clone, Copy)]
+struct ReuseGone {
+    let_go: u64,
+    uses: u32,
+    bytes: u64,
+}
+
+/// Byte-clock reuse-distance histogram (`VICTORY_ADAPTIVE_KEPT`, default ON).
+///
+/// Measures the distribution of byte distances between a texture entering the
+/// kept cache and being requested again (either as a kept hit or as a post-eviction
+/// reload), returning the working-set ceiling covering `15/16` of observed savings.
+struct Reuse {
+    clock: u64,
+    gone: HashMap<Name, ReuseGone>,
+    order: VecDeque<(u64, Name)>,
+    saved: [f64; REUSE_STEPS],
+    beyond: f64,
+}
+
+impl Default for Reuse {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            gone: HashMap::new(),
+            order: VecDeque::new(),
+            saved: [0.0; REUSE_STEPS],
+            beyond: 0.0,
+        }
+    }
+}
+
+impl Reuse {
+    fn back(&mut self, let_go: u64, bytes: u64) {
+        let cost = (REUSE_READ_COST.saturating_add(bytes)) as f64;
+        let dist = self.clock.saturating_sub(let_go);
+        match self.saved.get_mut((dist / REUSE_STEP) as usize) {
+            Some(bucket) => *bucket += cost,
+            None => self.beyond += cost,
+        }
+        if self.saved.iter().sum::<f64>() + self.beyond > REUSE_FADES {
+            for bucket in &mut self.saved {
+                *bucket *= 0.5;
+            }
+            self.beyond *= 0.5;
+        }
+    }
+
+    fn missed(&mut self, name: Name) -> u32 {
+        let Some(gone) = self.gone.remove(&name) else {
+            return 0;
+        };
+        self.back(gone.let_go, gone.bytes);
+        gone.uses
+    }
+
+    fn dropped(&mut self, name: Name, gone: ReuseGone) {
+        self.gone.insert(name, gone);
+        self.order.push_back((gone.let_go, name));
+        while let Some(&(let_go, old_name)) = self.order.front() {
+            if self.clock.saturating_sub(let_go) < REUSE_STEP * REUSE_STEPS as u64 {
+                break;
+            }
+            self.order.pop_front();
+            if self.gone.get(&old_name).is_some_and(|g| g.let_go == let_go) {
+                self.gone.remove(&old_name);
+            }
+        }
+    }
+
+    /// Working-set bytes covering `15/16` of measured reuse savings, or
+    /// `u64::MAX` before enough reuse data (`REUSE_LEARNT`) has accumulated.
+    fn worth(&self) -> u64 {
+        let all: f64 = self.saved.iter().sum();
+        if all < REUSE_LEARNT {
+            return u64::MAX;
+        }
+        let mut tail = all;
+        for (i, &bucket) in self.saved.iter().enumerate() {
+            tail -= bucket;
+            if tail <= all * REUSE_TAIL {
+                return REUSE_STEP * (i as u64 + 2);
+            }
+        }
+        u64::MAX
+    }
 }
 
 /// A texture of the store.
@@ -2600,9 +2702,10 @@ struct Stored {
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
-    /// kept, at `kept_key(reuses, since)` in [`Store::kept`], of `bytes`.
+    /// kept, at `rank` in [`Store::kept`], of `bytes`.
     users: u32,
-    since: u64,
+    rank: KeptKey,
+    let_go: u64,
     bytes: u64,
     /// Cache hits (or ghost promotions after re-requesting an evicted texture);
     /// `0` = cold (evicted before any hot entry with `reuses > 0`).
@@ -2616,9 +2719,13 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, cold (`reuses == 0`) least recently kept first, then hot
-    /// (`reuses > 0`) least recently kept first.
+    /// The kept side, cold (`reuses == 0`) first, then hot (`reuses > 0`),
+    /// ordered by cost-weighted priority and LRU tick within each tier.
     kept: BTreeMap<KeptKey, Name>,
+    /// Monotonic aging floors for `[cold, hot]` tiers.
+    floors: [u64; 2],
+    /// Byte-clock reuse-distance histogram for adaptive kept-cache sizing.
+    reuse: Reuse,
     /// Compact FIFO ghost table of recently evicted texture names (capped at
     /// [`GHOST_CAP`]): a texture re-entered while still in the ghost table is
     /// promoted directly to hot (`reuses = 1`) to damp load-drop-reload thrashing.
@@ -2686,13 +2793,14 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&kept_key(s.reuses, s.since));
+            self.kept.remove(&s.rank);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.reuse.back(s.let_go, s.bytes);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
-        s.reuses = s.reuses.saturating_add(1);
+        s.reuses = s.reuses.saturating_add(1).min(REUSE_MOST_USES);
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
     }
@@ -2710,16 +2818,26 @@ impl Store {
                 return false;
             }
             initial_reuses = s.reuses;
-            self.kept.remove(&kept_key(s.reuses, s.since));
+            self.kept.remove(&s.rank);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        if self.ghost_set.remove(&name) {
-            initial_reuses = initial_reuses.max(1);
+        let missed_uses = self.reuse.missed(name);
+        if self.ghost_set.remove(&name) || missed_uses > 0 {
+            initial_reuses = initial_reuses.max(missed_uses.max(1)).min(REUSE_MOST_USES);
         }
         self.by_name.insert(
             name,
-            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, reuses: initial_reuses, hashes },
+            Stored {
+                hosted: hosted.clone(),
+                key,
+                users: 1,
+                rank: (0, 0, 0),
+                let_go: 0,
+                bytes: 0,
+                reuses: initial_reuses,
+                hashes,
+            },
         );
         true
     }
@@ -2746,8 +2864,13 @@ impl Store {
     fn keep_idle(&mut self, name: Name, bytes: u64) {
         let Some(s) = self.by_name.get_mut(&name) else { return };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(kept_key(s.reuses, self.tick), name);
+        let tier = u8::from(s.reuses > 0);
+        let score = self.floors[usize::from(tier)].saturating_add(kept_worth(s.reuses, bytes));
+        s.rank = (tier, score, self.tick);
+        s.let_go = self.reuse.clock;
+        s.bytes = bytes;
+        self.reuse.clock = self.reuse.clock.saturating_add(bytes);
+        self.kept.insert(s.rank, name);
         self.kept_bytes += bytes;
     }
 
@@ -2790,7 +2913,14 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = adaptive_kept_limit(
+            f.target(),
+            kept_cap(),
+            self.reuse.worth(),
+            self.kept_bytes,
+            crate::cardmem::kept_growth_room(self.kept_bytes),
+            adaptive_kept_enabled(),
+        );
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2842,7 +2972,8 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let ((tier, score, _), name) = self.kept.pop_first()?;
+        self.floors[usize::from(tier)] = self.floors[usize::from(tier)].max(score);
         self.drop_named(frame, name, why)
     }
 
@@ -2852,6 +2983,14 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.reuse.dropped(
+            name,
+            ReuseGone {
+                let_go: s.let_go,
+                uses: s.reuses,
+                bytes: s.bytes,
+            },
+        );
         self.note_ghost(name);
         self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
@@ -2925,6 +3064,77 @@ fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// `VICTORY_ADAPTIVE_KEPT=0` reverts to the fixed `target / 24` kept ceiling.
+fn adaptive_kept_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_ADAPTIVE_KEPT")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Computes the kept-texture ceiling using the measured reuse-distance cutoff
+/// (`worth`) and hysteresis-damped VRAM growth room (`growth_room`), while
+/// always preserving explicit `VICTORY_KEPT_MIPS_MB` overrides (`cap`).
+fn adaptive_kept_limit(
+    target: u64,
+    cap: Option<u64>,
+    worth: u64,
+    kept_bytes: u64,
+    growth_room: Option<u64>,
+    adaptive: bool,
+) -> u64 {
+    if let Some(explicit) = cap {
+        return explicit;
+    }
+    let baseline = kept_limit(target, None);
+    if !adaptive {
+        return baseline;
+    }
+    // Allow larger cards with genuine reuse to hold up to 2 GiB (1/8 of target),
+    // but clamp down to the learned reuse-distance working set (`worth`) and never
+    // grow faster than the hysteresis-smoothed VRAM headroom permits.
+    let adaptive_max = (target / 8).clamp(baseline, 2048 << 20);
+    let useful = adaptive_max.min(worth);
+    match growth_room {
+        Some(room) => {
+            let damped = room.saturating_sub(kept_bytes / 4);
+            let allowed = kept_bytes.saturating_add(damped).max(baseline.min(useful));
+            useful.min(allowed)
+        }
+        None => useful,
+    }
+}
+
+#[test]
+fn reuse_histogram_learns_working_set_and_adaptive_limit_respects_override() {
+    let mut r = Reuse::default();
+    assert_eq!(r.worth(), u64::MAX);
+    // Simulate repeated reuse within the first 256 MiB window until REUSE_LEARNT is crossed.
+    for _ in 0..8 {
+        r.clock = r.clock.saturating_add(32 << 20);
+        r.back(r.clock.saturating_sub(160 << 20), 32 << 20);
+    }
+    // Bucket 1 (128..256 MiB) holds 100% of savings -> cutoff = (1 + 2) * 128 MiB = 384 MiB.
+    assert_eq!(r.worth(), 384 << 20);
+    // Explicit override always takes precedence.
+    assert_eq!(
+        adaptive_kept_limit(16 << 30, Some(256 << 20), r.worth(), 0, Some(4 << 30), true),
+        256 << 20
+    );
+    // Adaptive mode clamps 16 GiB target (adaptive_max = 2 GiB) down to learned 384 MiB worth.
+    assert_eq!(
+        adaptive_kept_limit(16 << 30, None, r.worth(), 0, Some(4 << 30), true),
+        384 << 20
+    );
+    // With adaptive disabled, falls back to fixed target/24 clamped to 512 MiB.
+    assert_eq!(
+        adaptive_kept_limit(16 << 30, None, r.worth(), 0, Some(4 << 30), false),
+        512 << 20
+    );
 }
 
 /// `VICTORY_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

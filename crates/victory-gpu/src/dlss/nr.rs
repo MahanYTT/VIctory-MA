@@ -620,7 +620,16 @@ struct Constants {
     work: [u32; 2],
     white: f32,
     max_ratio: f32,
-    pad: [f32; 2],
+    hdr_delta: u32,
+    pad1: f32,
+}
+
+fn hdr_delta_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NR_HDR_DELTA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 const CONSTANT_WORDS: u32 = (size_of::<Constants>() / 4) as u32;
@@ -1587,7 +1596,8 @@ fn evaluate(
         work,
         white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
-        pad: [0.0; 2],
+        hdr_delta: u32::from(hdr_delta_enabled()),
+        pad1: 0.0,
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;

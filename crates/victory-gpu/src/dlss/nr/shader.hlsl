@@ -32,7 +32,7 @@ cbuffer Params : register(b0) {
     uint g_work_h;
     float g_white;     // HDR10: the nits that are 1.0 (paper white)
     float g_max_ratio; // HDR10: the most a pixel's light is raised
-    float g_pad0;
+    uint g_hdr_delta;  // HDR10: 1 = quantized-8-bit additive delta restore (VICTORY_NR_HDR_DELTA)
     float g_pad1;
 };
 
@@ -118,6 +118,11 @@ float3 to_proxy(float3 lin) {
         return saturate(lin);
     }
     float m = max(lin.r, max(lin.g, lin.b));
+    if (g_hdr_delta != 0) {
+        // Hue-preserving Reinhard compression `rgb / (1 + peak)` paired with
+        // exact quantized-8-bit additive delta restore in `resolve_pass`.
+        return lin / (1.0 + m);
+    }
     return m > 1e-6 ? lin * rsqrt(m * m + 1.0) : lin;
 }
 
@@ -173,6 +178,21 @@ void resolve_pass(uint2 tid) {
     }
     float3 original = decode(source.rgb);
     float3 before = max(original, 0.0);
+    if (g_hdr != 0 && g_same_size != 0 && g_hdr_delta != 0) {
+        // Reconstruct the exact quantized 8-bit model input under `rgb / (1 + peak)`
+        // and carry the neural correction back as a hue-preserving linear delta.
+        float scale = 1.0 + max(before.r, max(before.g, before.b));
+        float3 input8 = round(linear_to_srgb(before / scale) * 255.0);
+        float3 output8 = round(saturate(given) * 255.0);
+        if (all(input8 == output8)) {
+            g_dst[tid] = source;
+            return;
+        }
+        float3 delta = srgb_to_linear(output8 / 255.0) - srgb_to_linear(input8 / 255.0);
+        float3 corrected = original + delta * scale;
+        g_dst[tid] = float4(encode(finite_or_zero(corrected)), source.a);
+        return;
+    }
     float3 result =
         (before + K) * (srgb_to_linear(given) + K) / (srgb_to_linear(shown) + K) - K;
     if (g_hdr != 0) {

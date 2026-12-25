@@ -290,6 +290,46 @@ All code adheres strictly to `docs/asset-policy.md` Rule #1: zero game assets, z
 
 ---
 
+## Wave 4 — Loader Instruction Patching, QPC Spin Pacing, Adaptive VRAM, Batched RT Decode & Shader Precision
+
+60. **Static Load-Time Patching of `clwb`, `monitorx`, and `mwaitx` (`VICTORY_PATCH_CONSOLE_INSN`, default `1`)**
+    - `crates/victory-loader/src/console_insn.rs`, `crates/victory-loader/src/relocate.rs`, `crates/victory-loader/src/windows.rs`
+    - On CPUs without native `CLWB` or `MONITORX`/`MWAITX`, conservatively decodes `.pdata` functions with `iced-x86` (skipping any function containing invalid bytes) and rewrites `clwb` / `monitorx` to canonical NOPs and `mwaitx` to `pause; nop` in place at load time, eliminating `#UD` VEH traps.
+
+61. **Automatic `QueryPerformanceCounter` Spin-Wait Pacing (`VICTORY_QPC_SPIN_PACE`, default `1`)**
+    - `crates/victory-loader/src/counter_polls.rs`, `crates/victory-loader/src/lib.rs`, `crates/victory-loader/src/windows.rs`
+    - Scans executable sections of mapped title images and DLLs with `iced-x86` for tight `lea rcx, [mem]; call [rip+QPC]; cmp; jl/jg` spin-wait loops whose deadline resides in a callee-saved register, redirecting the IAT call to a near stub backed by a thread-local high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with a 0.4 ms wakeup margin and 50 ms cap.
+
+62. **Subrender Recording Constant-Block Expansion `32 -> 128` (`VICTORY_RECORDING_BLOCKS_128`, auto-ON above 5 threads)**
+    - `apps/victory/src/subrender.rs`
+    - Byte-verifies the retail `1.0.2.1` recording-block reader and share call site (`+0x43C_3A45`), widening the pool from 32 to 128 blocks (`+96` spare blocks) so 6–8 subrender recording workers never starve waiting for constant pages.
+
+63. **HDR Launch Calibration Race Sync & Display-Peak Clamping (`VICTORY_HDR_CALIBRATION_SYNC`, default `1` in HDR10)**
+    - `apps/victory/src/visual_fixes.rs`, `apps/victory/src/hooks.rs`
+    - Cooperates cleanly with the unified `SettingsManager::update` detour (`+0xCA_B420`) to hold a startup saved profile's pending settings apply until renderer init stage 2 has registered its settings listeners (20 s safety timeout) and clamps saved HDR calibration nits to the DXGI display peak.
+
+64. **Reuse-Distance Self-Tuning Kept-Mip Cache & Burst-Dip VRAM Hysteresis (`VICTORY_ADAPTIVE_KEPT`, `VICTORY_VRAM_HYSTERESIS`, default `1`)**
+    - `crates/victory-gpu/src/mips.rs`, `crates/victory-gpu/src/cardmem.rs`
+    - Adds a 64×128 MiB byte-clock reuse-distance histogram (`Reuse`) and cost-weighted `(tier, worth, tick)` ranking (preserving strict cold-before-hot eviction and ghost promotion) so the kept-mip cache scales up to 2 GiB on large cards when reuse warrants it and shrinks automatically to the 93.75% working set, damped by a 50-sample `VramLoad` burst-dip cushion while honoring explicit `VICTORY_KEPT_MIPS_MB` overrides.
+
+65. **2D Bucketed Batched RT Geometry Decode & Opt-In Fast-Build Rehydration (`VICTORY_RT_BATCH_DECODE`, default `1`; `VICTORY_RT_REHYDRATE_FAST_BUILD`, default `0`)**
+    - `crates/victory-gpu/src/rt.rs`
+    - Adds `DECODE_BATCH` and `POSITIONS_BATCH` `cs_5_1` shaders that collapse multiple Meshlet-IB / Quant24-VB decode jobs sharing a source buffer and output buffer into power-of-two width buckets driven by a single per-list scratch upload (`Dispatch(max_groups, count_y, 1)`), preserving `LastDecode` deduplication and single-job fallback, plus opt-in `PREFER_FAST_BUILD` on rehydrated BLASes.
+
+66. **Packed-Mask Scalar Recovery (`crates/victory-shader/src/emit/packed_mask.rs`)**
+    - `crates/victory-shader/src/emit/packed_mask.rs`, `crates/victory-shader/src/emit/lower.rs`, `crates/victory-shader/src/lib.rs`
+    - Recovers exact numeric words packed via `s_and_b32`/`s_or_b32`/`s_xor_b32` from scalar registers reused across EXEC masks in `MaskData::Console` mode and filters impossible forward-branch PHI edges.
+
+67. **Opt-In Zero-`f64` Double-Single Exact Trig-Turns (`VICTORY_EXACT_TRIG`, default `0`)**
+    - `crates/victory-shader/src/emit/turns.rs`, `crates/victory-shader/src/emit/lower.rs`, `crates/victory-shader/src/lib.rs`
+    - Lowers `v_sin_f32`/`v_cos_f32` via quadrant reduction onto `[0, 1/8]` and a pure-`f32` compensated Horner Taylor polynomial (`FMad`, zero `f64`/`u64` ops) within 1 ULP of double precision across all normal angles (keyed into `victory_shader::SWITCHES`).
+
+68. **Opt-In DLSS Neural Rendering Exact-No-Op HDR Delta Restore (`VICTORY_NR_HDR_DELTA`, default `0`)**
+    - `crates/victory-gpu/src/dlss/nr/shader.hlsl`, `crates/victory-gpu/src/dlss/nr.rs`
+    - Pairs hue-preserving `rgb / (1 + peak)` Reinhard proxy compression with exact quantized-8-bit linear BT.709 additive delta restoration in same-size HDR10 mode, keeping untouched pixels bit-exact and avoiding highlight ratio clamping artifacts.
+
+---
+
 ## Remaining Tier-2 Experimental Roadmap
 
 Three larger optional items remain deferred:

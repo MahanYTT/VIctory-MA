@@ -907,6 +907,48 @@ fn host_has_clzero() -> bool {
     }
 }
 
+/// Whether the host processor natively implements `CLWB` (CPUID leaf 7, subleaf 0, EBX bit 24).
+#[cfg(windows)]
+fn host_has_clwb() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_basic = std::arch::x86_64::__cpuid(0).eax;
+        max_basic >= 7 && (std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24)) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether the host processor natively implements AMD `MONITORX`/`MWAITX`
+/// (CPUID leaf `0x8000_0001`, ECX bit 29).
+#[cfg(windows)]
+fn host_has_monitorx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        max_ext >= 0x8000_0001
+            && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether static load-time patching of `clwb` and `monitorx`/`mwaitx` is
+/// enabled (`VICTORY_PATCH_CONSOLE_INSN`, on by default when the host lacks them).
+#[cfg(windows)]
+fn patch_console_insns_enabled() -> bool {
+    std::env::var_os("VICTORY_PATCH_CONSOLE_INSN")
+        .and_then(|v| v.into_string().ok())
+        .is_none_or(|v| {
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+}
+
 /// Whether load-time `clzero` loop patching is enabled (`VICTORY_PATCH_CLZERO`,
 /// on by default when the host CPU lacks `CLZERO`).
 #[cfg(windows)]
@@ -1452,6 +1494,166 @@ fn patch_zero_loop2_sites(
     Ok(sites.len())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticInsnPatch {
+    /// Replace `len` bytes at `offset` with canonical multi-byte NOPs (`clwb` / `monitorx`).
+    Nop { offset: usize, len: usize },
+    /// Replace 3-byte `mwaitx` (`0F 01 FB`) at `offset` with `pause; nop` (`F3 90 90`).
+    Pause3 { offset: usize },
+}
+
+/// Conservatively scans a single `.pdata` function for `clwb`, `monitorx`, and
+/// `mwaitx` instructions. If any instruction in the function fails `iced-x86`
+/// decoding (e.g. inline jump-table data), returns empty rather than risking a
+/// false positive.
+fn find_clwb_monitorx_sites(
+    code: &[u8],
+    patch_clwb: bool,
+    patch_monitorx: bool,
+) -> Vec<StaticInsnPatch> {
+    if (!patch_clwb && !patch_monitorx) || code.len() < 3 {
+        return Vec::new();
+    }
+    // Fast pre-filter: all target opcodes contain `0x0F` followed by `0x01` or `0xAE`.
+    if !code
+        .windows(2)
+        .any(|w| w[0] == 0x0F && (w[1] == 0x01 || w[1] == 0xAE))
+    {
+        return Vec::new();
+    }
+    let mut sites = Vec::new();
+    let mut dec = Decoder::new(64, code, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let insn = dec.decode();
+        if insn.is_invalid() {
+            return Vec::new();
+        }
+        let off = insn.ip() as usize;
+        let len = insn.len();
+        match insn.code() {
+            Code::Clwb_m8 if patch_clwb && insn.op0_kind() == OpKind::Memory => {
+                sites.push(StaticInsnPatch::Nop { offset: off, len });
+            }
+            Code::Monitorxq | Code::Monitorxd if patch_monitorx && len <= 4 => {
+                sites.push(StaticInsnPatch::Nop { offset: off, len });
+            }
+            Code::Mwaitx if patch_monitorx && len == 3 => {
+                sites.push(StaticInsnPatch::Pause3 { offset: off });
+            }
+            _ => {}
+        }
+    }
+    sites
+}
+
+/// On hosts without native `CLWB` or `MONITORX`/`MWAITX`, statically patches
+/// those instructions across `.pdata` functions in executable sections of the
+/// freshly mapped image, eliminating `#UD` VEH exceptions.
+///
+/// # Safety
+/// `base` is the mapped image described by `info`, and no title code is
+/// running in it yet.
+#[cfg(windows)]
+pub(crate) unsafe fn patch_clwb_and_monitorx(
+    base: usize,
+    info: &victory_pe::ImageInfo,
+) -> anyhow::Result<usize> {
+    let patch_clwb = !host_has_clwb();
+    let patch_monitorx = !host_has_monitorx();
+    if (!patch_clwb && !patch_monitorx) || !patch_console_insns_enabled() {
+        return Ok(0);
+    }
+    let image_len = info.size_of_image as usize;
+    // SAFETY: `base` is a mapped PE32+ image of `image_len` bytes.
+    let functions = unsafe { crate::relocate::pdata_functions(base, image_len) };
+    if functions.is_empty() {
+        return Ok(0);
+    }
+    let exec_ranges: Vec<(usize, usize)> = info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+        .filter_map(|s| {
+            let start = s.rva as usize;
+            let len = s.virtual_size.min(s.file_size) as usize;
+            let end = start.checked_add(len)?.min(image_len);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    if exec_ranges.is_empty() {
+        return Ok(0);
+    }
+
+    let mut per_section: Vec<(usize, usize, Vec<(usize, StaticInsnPatch)>)> = exec_ranges
+        .iter()
+        .map(|&(s, e)| (base + s, e - s, Vec::new()))
+        .collect();
+    for (begin, end) in functions {
+        let Some(sec_idx) = exec_ranges.iter().position(|&(s, e)| begin >= s && end <= e) else {
+            continue;
+        };
+        let fn_start = base + begin;
+        // SAFETY: `[fn_start .. fn_start + (end - begin)]` lies inside the mapped executable section.
+        let code = unsafe { std::slice::from_raw_parts(fn_start as *const u8, end - begin) };
+        let found = find_clwb_monitorx_sites(code, patch_clwb, patch_monitorx);
+        if !found.is_empty() {
+            let sec_rva = exec_ranges[sec_idx].0;
+            let base_off = begin - sec_rva;
+            for site in found {
+                per_section[sec_idx].2.push((base_off, site));
+            }
+        }
+    }
+
+    let mut nops = 0usize;
+    let mut pauses = 0usize;
+    for (start, len, patches) in per_section {
+        if patches.is_empty() {
+            continue;
+        }
+        let mut old = 0u32;
+        // SAFETY: executable section of the mapped image; single-threaded before execution.
+        if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            anyhow::bail!(
+                "VirtualProtect(console_insn static) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: made RWX above for patching.
+        let sec_bytes = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+        for (fn_off, site) in patches {
+            match site {
+                StaticInsnPatch::Nop { offset, len: n } => {
+                    fill_nops(&mut sec_bytes[fn_off + offset..fn_off + offset + n]);
+                    nops += 1;
+                }
+                StaticInsnPatch::Pause3 { offset } => {
+                    sec_bytes[fn_off + offset..fn_off + offset + 3]
+                        .copy_from_slice(&[0xF3, 0x90, 0x90]);
+                    pauses += 1;
+                }
+            }
+        }
+        // SAFETY: restore original protection and flush instruction cache.
+        unsafe {
+            VirtualProtect(start as _, len, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), start as _, len);
+        }
+    }
+    let total = nops + pauses;
+    if total > 0 {
+        tracing::info!(
+            patched = total,
+            nops,
+            pauses,
+            clwb = patch_clwb,
+            monitorx = patch_monitorx,
+            "console_insn: statically patched missing clwb/monitorx/mwaitx across .pdata functions"
+        );
+    }
+    Ok(total)
+}
+
 #[cfg(all(test, windows))]
 mod clzero_patch_tests {
     use super::*;
@@ -1778,5 +1980,32 @@ mod clzero_patch_tests {
         retain_non_overlapping_form2_sites(&mut sites2, &sites1);
         let kept: Vec<usize> = sites2.iter().map(|s| s.offset).collect();
         assert_eq!(kept, vec![5, 32]);
+    }
+
+    #[test]
+    fn find_clwb_monitorx_sites_matches_valid_and_rejects_corrupt_functions() {
+        // clwb [rax] (66 0F AE 30, 4 bytes); monitorx (0F 01 FA); mwaitx (0F 01 FB); ret (C3)
+        let func: [u8; 11] = [0x66, 0x0F, 0xAE, 0x30, 0x0F, 0x01, 0xFA, 0x0F, 0x01, 0xFB, 0xC3];
+        let both = find_clwb_monitorx_sites(&func, true, true);
+        assert_eq!(
+            both,
+            vec![
+                StaticInsnPatch::Nop { offset: 0, len: 4 },
+                StaticInsnPatch::Nop { offset: 4, len: 3 },
+                StaticInsnPatch::Pause3 { offset: 7 },
+            ]
+        );
+        // Only monitorx requested -> clwb left untouched.
+        let mon_only = find_clwb_monitorx_sites(&func, false, true);
+        assert_eq!(
+            mon_only,
+            vec![
+                StaticInsnPatch::Nop { offset: 4, len: 3 },
+                StaticInsnPatch::Pause3 { offset: 7 },
+            ]
+        );
+        // Truncated/invalid trailing opcode rejects the entire function conservatively.
+        let corrupt: [u8; 9] = [0x66, 0x0F, 0xAE, 0x30, 0x0F, 0x01, 0xFA, 0x0F, 0xFF];
+        assert!(find_clwb_monitorx_sites(&corrupt, true, true).is_empty());
     }
 }

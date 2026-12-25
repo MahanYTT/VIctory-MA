@@ -165,6 +165,8 @@ struct Ready {
     rt_host: &'static crate::vendor::HostPolicy,
     decode: Pass,
     positions: Pass,
+    decode_batch: Option<Pass>,
+    positions_batch: Option<Pass>,
     /// The empty top level (built and run before anything could bind it),
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
@@ -207,6 +209,27 @@ pub(crate) fn active() -> bool {
 #[allow(dead_code)]
 pub(crate) fn empty_gpu_va() -> Option<u64> {
     made().map(|r| r.empty_gpu)
+}
+
+/// `VICTORY_RT_BATCH_DECODE=0`: disable 2D bucketed batching of RT geometry
+/// decode (`DECODE_BATCH`) and quantised position (`POSITIONS_BATCH`) passes.
+fn batch_decode_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RT_BATCH_DECODE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// `VICTORY_RT_REHYDRATE_FAST_BUILD=1`: opt-in `PREFER_FAST_BUILD` for
+/// rehydrated bottom-level structures to reduce world-streaming build spikes.
+fn rehydrate_fast_build_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RT_REHYDRATE_FAST_BUILD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 /// `VICTORY_RT_NEAR_RADIUS=<meters>`: opt-in GPU culling radius around the
@@ -311,6 +334,8 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
+    let decode_batch = pass(&host.device, "packed indices batch", DECODE_BATCH, &DECODE_BATCH_ROOT);
+    let positions_batch = pass(&host.device, "quantised positions batch", POSITIONS_BATCH, &POSITIONS_BATCH_ROOT);
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -336,6 +361,8 @@ fn make_ready() -> Option<Ready> {
         rt_host: crate::vendor::policy(),
         decode,
         positions,
+        decode_batch,
+        positions_batch,
         empty,
         empty_gpu,
         counts,
@@ -3930,7 +3957,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
+            job.flags = rehydrate_flags(
+                job.flags,
+                job.top,
+                ready.rt_host.compact_prebuilt_rt,
+                rehydrate_fast_build_enabled(),
+            );
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3943,9 +3975,17 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 // Prebuilt compaction adapted from ka1qux's Clancy (0d66ded8f507).
 // A producer's write claim covers every replay. Only after it is gone may
 // we read the final size and protect its range against in-place rebuilds.
-fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
-    let flags = flags & !PERFORM_UPDATE;
-    if enabled && !top && flags & ALLOW_UPDATE == 0 { flags | ALLOW_COMPACTION } else { flags }
+fn rehydrate_flags(flags: u32, top: bool, enabled: bool, fast_build: bool) -> u32 {
+    let mut flags = flags & !PERFORM_UPDATE;
+    if enabled && !top && flags & ALLOW_UPDATE == 0 {
+        flags |= ALLOW_COMPACTION;
+    }
+    if fast_build && !top {
+        let fb = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let ft = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        flags = (flags & !ft) | fb;
+    }
+    flags
 }
 
 fn can_reuse_slab(
@@ -5606,11 +5646,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
-    if has_decodes {
-        ready.decode.bind(l);
-    }
+    let batch_on = batch_decode_enabled();
     let mut call_indices = LastDecode::default();
     let mut own_indices = LastDecode::default();
+    struct PendingDecode {
+        source: u64,
+        out_base: u64,
+        dst_offset: u64,
+        groups: u32,
+        constants: [u32; 5],
+    }
+    let mut pending_decodes: Vec<PendingDecode> = Vec::new();
     for job in &mut jobs {
         if job.kept.is_some() {
             continue;
@@ -5627,15 +5673,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: geometry() produces only triangle descriptions.
             let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
             let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-            let to = *base + *at;
+            let dst_offset = *at;
+            let to = *base + dst_offset;
+            let out_base = *base;
             let gpu = cache.output(source, constants, to, || {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, to);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                }
+                let groups = triangles.div_ceil(2).div_ceil(64).max(1);
+                pending_decodes.push(PendingDecode {
+                    source,
+                    out_base,
+                    dst_offset,
+                    groups,
+                    constants,
+                });
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             });
             job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
@@ -5648,28 +5697,207 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             job.kept = Some(Arc::new(Kept { resource: resource.clone(), at: at_kept }));
         }
     }
-    if let Some((base, at)) = call.as_mut() {
-        if has_positions {
-            ready.positions.bind(l);
+    if !pending_decodes.is_empty() {
+        let mut single_decodes: Vec<usize> = Vec::new();
+        let mut decode_buckets: BTreeMap<(u64, u64, u32), Vec<usize>> = BTreeMap::new();
+        if batch_on && ready.decode_batch.is_some() {
+            for (idx, item) in pending_decodes.iter().enumerate() {
+                let end = item.dst_offset.saturating_add(decoded_indices(item.constants[0]));
+                if end <= u64::from(u32::MAX) {
+                    decode_buckets
+                        .entry((item.source, item.out_base, width_bucket(item.groups)))
+                        .or_default()
+                        .push(idx);
+                } else {
+                    single_decodes.push(idx);
+                }
+            }
+            decode_buckets.retain(|_, list| {
+                if list.len() < 2 {
+                    single_decodes.extend(list.iter().copied());
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            single_decodes.extend(0..pending_decodes.len());
         }
+        let batch_rows: usize = decode_buckets.values().map(Vec::len).sum();
+        if batch_rows > 0
+            && let Some(batch_pass) = &ready.decode_batch
+            && let Some((jobs_gpu, jobs_ptr)) = l.scratch((batch_rows * 24) as u64)
+        {
+            let mut rows = Vec::with_capacity(batch_rows);
+            let mut dispatches: Vec<(u64, u64, u32, u32, u32)> = Vec::with_capacity(decode_buckets.len());
+            for ((source, out_base, _), idxs) in &decode_buckets {
+                for chunk in idxs.chunks(65_535) {
+                    let base_job = rows.len() as u32;
+                    let mut max_groups = 1u32;
+                    for &idx in chunk {
+                        let p = &pending_decodes[idx];
+                        max_groups = max_groups.max(p.groups);
+                        rows.push([
+                            p.constants[0],
+                            p.constants[1],
+                            p.constants[2],
+                            p.constants[3],
+                            p.constants[4],
+                            p.dst_offset as u32,
+                        ]);
+                    }
+                    dispatches.push((*source, *out_base, base_job, max_groups, chunk.len() as u32));
+                }
+            }
+            // SAFETY: `l.scratch` allocated `batch_rows * 24` upload bytes and `rows.len() == batch_rows`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rows.as_ptr(), jobs_ptr.cast::<[u32; 6]>(), rows.len());
+            }
+            batch_pass.bind(l);
+            // SAFETY: an open list; source, jobs upload scratch, and destination buffers stay live on the list.
+            unsafe {
+                l.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                for (source, out_base, base_job, max_groups, count_y) in dispatches {
+                    l.list.SetComputeRoot32BitConstants(0, 1, (&raw const base_job).cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.list.SetComputeRootUnorderedAccessView(3, out_base);
+                    l.list.Dispatch(max_groups, count_y, 1);
+                }
+            }
+        } else {
+            for idxs in decode_buckets.values() {
+                single_decodes.extend(idxs.iter().copied());
+            }
+        }
+        if !single_decodes.is_empty() {
+            ready.decode.bind(l);
+            for idx in single_decodes {
+                let p = &pending_decodes[idx];
+                // SAFETY: an open list, live buffers (held by the list).
+                unsafe {
+                    l.list.SetComputeRoot32BitConstants(0, 5, p.constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, p.source);
+                    l.list.SetComputeRootUnorderedAccessView(2, p.out_base + p.dst_offset);
+                    l.list.Dispatch(p.groups, 1, 1);
+                }
+            }
+        }
+    }
+    if let Some((base, at)) = call.as_mut() {
+        struct PendingPos {
+            source: u64,
+            out_base: u64,
+            dst_offset: u64,
+            groups: u32,
+            constants: [u32; 4],
+        }
+        let mut pending_pos: Vec<PendingPos> = Vec::new();
         let mut positions = LastDecode::default();
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let constants = [vertices, stride, bias as u32, 0];
-                let to = *base + *at;
+                let dst_offset = *at;
+                let out_base = *base;
+                let to = out_base + dst_offset;
                 let gpu = positions.output(source, constants, to, || {
-                    // SAFETY: an open list, live buffers (the copy is held by the list).
-                    unsafe {
-                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                        l.list.SetComputeRootShaderResourceView(1, source);
-                        l.list.SetComputeRootUnorderedAccessView(2, to);
-                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    }
+                    pending_pos.push(PendingPos {
+                        source,
+                        out_base,
+                        dst_offset,
+                        groups: vertices.div_ceil(64).max(1),
+                        constants,
+                    });
                     C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                     C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
+            }
+        }
+        if !pending_pos.is_empty() {
+            let mut single_pos: Vec<usize> = Vec::new();
+            let mut pos_buckets: BTreeMap<(u64, u64, u32), Vec<usize>> = BTreeMap::new();
+            if batch_on && ready.positions_batch.is_some() {
+                for (idx, item) in pending_pos.iter().enumerate() {
+                    let end = item
+                        .dst_offset
+                        .saturating_add((u64::from(item.constants[0]) * 12).next_multiple_of(256));
+                    if end <= u64::from(u32::MAX) {
+                        pos_buckets
+                            .entry((item.source, item.out_base, width_bucket(item.groups)))
+                            .or_default()
+                            .push(idx);
+                    } else {
+                        single_pos.push(idx);
+                    }
+                }
+                pos_buckets.retain(|_, list| {
+                    if list.len() < 2 {
+                        single_pos.extend(list.iter().copied());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            } else {
+                single_pos.extend(0..pending_pos.len());
+            }
+            let batch_rows: usize = pos_buckets.values().map(Vec::len).sum();
+            if batch_rows > 0
+                && let Some(batch_pass) = &ready.positions_batch
+                && let Some((jobs_gpu, jobs_ptr)) = l.scratch((batch_rows * 16) as u64)
+            {
+                let mut rows = Vec::with_capacity(batch_rows);
+                let mut dispatches: Vec<(u64, u64, u32, u32, u32)> = Vec::with_capacity(pos_buckets.len());
+                for ((source, out_base, _), idxs) in &pos_buckets {
+                    for chunk in idxs.chunks(65_535) {
+                        let base_job = rows.len() as u32;
+                        let mut max_groups = 1u32;
+                        for &idx in chunk {
+                            let p = &pending_pos[idx];
+                            max_groups = max_groups.max(p.groups);
+                            rows.push([
+                                p.constants[0],
+                                p.constants[1],
+                                p.constants[2],
+                                p.dst_offset as u32,
+                            ]);
+                        }
+                        dispatches.push((*source, *out_base, base_job, max_groups, chunk.len() as u32));
+                    }
+                }
+                // SAFETY: `l.scratch` allocated `batch_rows * 16` upload bytes and `rows.len() == batch_rows`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rows.as_ptr(), jobs_ptr.cast::<[u32; 4]>(), rows.len());
+                }
+                batch_pass.bind(l);
+                // SAFETY: an open list; source, jobs upload scratch, and destination buffers stay live on the list.
+                unsafe {
+                    l.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                    for (source, out_base, base_job, max_groups, count_y) in dispatches {
+                        l.list.SetComputeRoot32BitConstants(0, 1, (&raw const base_job).cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(3, out_base);
+                        l.list.Dispatch(max_groups, count_y, 1);
+                    }
+                }
+            } else {
+                for idxs in pos_buckets.values() {
+                    single_pos.extend(idxs.iter().copied());
+                }
+            }
+            if !single_pos.is_empty() {
+                ready.positions.bind(l);
+                for idx in single_pos {
+                    let p = &pending_pos[idx];
+                    // SAFETY: an open list, live buffers (held by the list).
+                    unsafe {
+                        l.list.SetComputeRoot32BitConstants(0, 4, p.constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, p.source);
+                        l.list.SetComputeRootUnorderedAccessView(2, p.out_base + p.dst_offset);
+                        l.list.Dispatch(p.groups, 1, 1);
+                    }
+                }
             }
         }
     }
@@ -6900,6 +7128,13 @@ struct RootShape {
 
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_BATCH_ROOT: RootShape = RootShape { constants: 1, srvs: 2, uavs: 1 };
+const POSITIONS_BATCH_ROOT: RootShape = RootShape { constants: 1, srvs: 2, uavs: 1 };
+
+#[inline]
+fn width_bucket(groups: u32) -> u32 {
+    groups.max(1).checked_next_power_of_two().unwrap_or(1 << 31)
+}
 /// [`INSTANCES`]: 5 root constants (count, hash mask, bias, max_probes, near_radius),
 /// the copies' offsets beside the hash table (t2), and the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 5, srvs: 3, uavs: 3 };
@@ -7069,6 +7304,100 @@ void main(uint3 id : SV_DispatchThreadID) {
         u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     outb.Store3(12u * v, u);
+}
+";
+
+/// 2D batched counterpart of [`DECODE`]: `id.y` indexes a 24-byte row in `jobs`
+/// (`[triangles, swap, bias, vertex_count, ib_bytes, dst_offset]`) sharing the
+/// same source buffer `ib` (`t0`) and output buffer `outb` (`u0`).
+const DECODE_BATCH: &str = r"
+cbuffer C : register(b0) { uint base_job; };
+ByteAddressBuffer ib : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer outb : register(u0);
+uint u16at(uint bias, uint o) {
+    uint a = bias + o;
+    uint w = ib.Load(a & ~3u);
+    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+uint3 corners(uint t, uint triangles, uint swap, uint bias, uint vertex_count, uint ib_bytes, uint first, uint words, uint blocks, uint at) {
+    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    uint tri = ib.Load(bias + first + 4u * t);
+    uint id = tri >> 21;
+    if (id >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    uint c0 = tri & 0x7Fu;
+    uint c1 = (tri >> 7) & 0x7Fu;
+    uint c2 = (tri >> 14) & 0x7Fu;
+    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
+    uint max_c = max(c0, max(c1, c2));
+    uint max_off = 2u * (base + max_c);
+    uint stream_bytes = ib_bytes - at;
+    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(bias, at + 2u * (base + c0)), u16at(bias, at + 2u * (base + c1)), u16at(bias, at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
+        return uint3(0u, 0u, 0u);
+    }
+    return v;
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint job_off = 24u * (base_job + id.y);
+    uint4 r0 = jobs.Load4(job_off);
+    uint2 r1 = jobs.Load2(job_off + 16u);
+    uint triangles = r0.x;
+    uint swap = r0.y;
+    uint bias = r0.z;
+    uint vertex_count = r0.w;
+    uint ib_bytes = r1.x;
+    uint dst_offset = r1.y;
+    uint p = id.x;
+    if (2u * p >= triangles) return;
+    uint blocks = ib.Load(bias) & 0x1FFFFu;
+    uint words = ib.Load(bias + 4u);
+    uint first = 12u + 16u * blocks;
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(dst_offset + 12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, triangles, swap, bias, vertex_count, ib_bytes, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, triangles, swap, bias, vertex_count, ib_bytes, first, words, blocks, at);
+    outb.Store3(dst_offset + 12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
+";
+
+/// 2D batched counterpart of [`POSITIONS`]: `id.y` indexes a 16-byte row in
+/// `jobs` (`[vertices, stride, bias, dst_offset]`) sharing `vb` (`t0`) and
+/// `outb` (`u0`).
+const POSITIONS_BATCH: &str = r"
+cbuffer C : register(b0) { uint base_job; };
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer outb : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint4 row = jobs.Load4(16u * (base_job + id.y));
+    uint vertices = row.x;
+    uint stride = row.y;
+    uint bias = row.z;
+    uint dst_offset = row.w;
+    uint v = id.x;
+    if (v >= vertices) return;
+    uint4 head = vb.Load4(bias);
+    float3 offset = asfloat(head.xyz);
+    float3 scale = asfloat(vb.Load3(bias + 16u));
+    uint2 d = vb.Load2(bias + 32u + stride * v);
+    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+    float3 p = q * scale + offset;
+    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(dst_offset + 12u * v, u);
 }
 ";
 
@@ -8372,9 +8701,14 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, DECODE_BATCH, ID3DBlob, PCSTR, POSITIONS, POSITIONS_BATCH, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [
+            ("DECODE", DECODE),
+            ("POSITIONS", POSITIONS),
+            ("DECODE_BATCH", DECODE_BATCH),
+            ("POSITIONS_BATCH", POSITIONS_BATCH),
+        ] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
@@ -8942,11 +9276,20 @@ mod prebuilt_tests {
 
     #[test]
     fn only_immutable_prebuilt_bottoms_gain_the_flag_before_sizing() {
-        assert_eq!(rehydrate_flags(PERFORM_UPDATE, false, true), ALLOW_COMPACTION);
-        assert_eq!(rehydrate_flags(ALLOW_UPDATE | PERFORM_UPDATE, false, true), ALLOW_UPDATE);
-        assert_eq!(rehydrate_flags(0, true, true), 0);
-        assert_eq!(rehydrate_flags(0, false, false), 0);
-        assert_eq!(rehydrate_flags(ALLOW_COMPACTION, false, false), ALLOW_COMPACTION);
+        assert_eq!(rehydrate_flags(PERFORM_UPDATE, false, true, false), ALLOW_COMPACTION);
+        assert_eq!(rehydrate_flags(ALLOW_UPDATE | PERFORM_UPDATE, false, true, false), ALLOW_UPDATE);
+        assert_eq!(rehydrate_flags(0, true, true, false), 0);
+        assert_eq!(rehydrate_flags(0, false, false, false), 0);
+        assert_eq!(rehydrate_flags(ALLOW_COMPACTION, false, false, false), ALLOW_COMPACTION);
+        let fb = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let ft = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        assert_eq!(rehydrate_flags(ft, false, true, true), ALLOW_COMPACTION | fb);
+        assert_eq!(rehydrate_flags(ft, true, true, true), ft);
+        assert_eq!(width_bucket(0), 1);
+        assert_eq!(width_bucket(1), 1);
+        assert_eq!(width_bucket(2), 2);
+        assert_eq!(width_bucket(3), 4);
+        assert_eq!(width_bucket(17), 32);
     }
 
     #[test]

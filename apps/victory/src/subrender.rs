@@ -5210,6 +5210,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(victory_loader::MAX_ADDED)).min(8)) else {
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
+        expand_constant_blocks(blake3_hex, base, BUILT);
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -5247,12 +5248,108 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     match place(s, base, tls, threads) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
+            expand_constant_blocks(blake3_hex, base, threads);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
+}
+
+/// Expands the title's subrender recording constant-buffer block pool from 32
+/// to 128 (`+96` spare blocks) on retail `1.0.2.1` so 6–8 recording workers
+/// never stall waiting for constant pages during dense draw waves.
+///
+/// Controlled by `VICTORY_RECORDING_BLOCKS_128` (default ON whenever more than
+/// `BUILT` recording threads are active; set `0` to disable or `1` to force on).
+mod recording_blocks {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const SHARE_CALL: usize = 0x43C_3A45;
+    const SHARE: usize = 0x7D_1550;
+    const SPARE: usize = 0x9C3_D7EC;
+    const BLOCKS_READ: usize = 0x5C5_FF62;
+    const BLOCKS_READER: [u8; 6] = [0x8B, 0x05, 0xAC, 0x39, 0xCE, 0x04];
+    const BLOCKS: usize = 0xA94_3914;
+    pub(super) const BUILT_BLOCKS: u32 = 32;
+    pub(super) const MORE_BLOCKS: u32 = 96;
+
+    struct State {
+        base: usize,
+        share: extern "system" fn(u32, u32),
+    }
+
+    static STATE: OnceLock<State> = OnceLock::new();
+
+    pub(super) fn expected_share_call() -> [u8; 5] {
+        let [a, b, c, d] = (SHARE as i32 - SHARE_CALL as i32 - 5).to_le_bytes();
+        [0xE8, a, b, c, d]
+    }
+
+    pub(super) fn apply_share(blocks: u32, spare: &AtomicU32, share: impl FnOnce(u32)) {
+        share(blocks.saturating_sub(MORE_BLOCKS));
+        spare.fetch_add(MORE_BLOCKS, Ordering::Relaxed);
+    }
+
+    extern "system" fn share_hook(blocks: u32, workers: u32) {
+        let Some(state) = STATE.get() else { return };
+        // SAFETY: `state.base + SPARE` is the title's atomic spare-block counter.
+        let spare = unsafe { &*((state.base + SPARE) as *const AtomicU32) };
+        apply_share(blocks, spare, |orig_blocks| (state.share)(orig_blocks, workers));
+    }
+
+    pub(super) fn install(blake3_hex: &str, base: usize, threads: usize) {
+        if !blake3_hex.eq_ignore_ascii_case(super::RETAIL_1_0_2_1_BLAKE3) {
+            return;
+        }
+        let enabled = match std::env::var("VICTORY_RECORDING_BLOCKS_128").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => threads > super::BUILT,
+        };
+        if !enabled {
+            return;
+        }
+        // SAFETY: retail 1.0.2.1 image mapped at `base`, single-threaded before execution.
+        let reader = unsafe { ((base + BLOCKS_READ) as *const [u8; 6]).read() };
+        let blocks = (base + BLOCKS) as *mut u32;
+        // SAFETY: `base + BLOCKS` is the title's uninitialised `u32` block count global.
+        if reader != BLOCKS_READER || unsafe { blocks.read() } != 0 {
+            tracing::warn!("recording threads: keeping the title's 32 constant blocks (anchor mismatch)");
+            return;
+        }
+        let expected = expected_share_call();
+        let state = State {
+            base,
+            // SAFETY: `base + SHARE` is the title's block-distribution helper.
+            share: unsafe { std::mem::transmute::<usize, extern "system" fn(u32, u32)>(base + SHARE) },
+        };
+        if STATE.set(state).is_err() {
+            return;
+        }
+        // SAFETY: write the widened block total before hooking its share call, rolling back on error.
+        unsafe { blocks.write(BUILT_BLOCKS + MORE_BLOCKS) };
+        match unsafe {
+            victory_loader::call_site(base + SHARE_CALL, &expected, share_hook as *const () as usize)
+        } {
+            Ok(()) => tracing::info!(
+                blocks = BUILT_BLOCKS + MORE_BLOCKS,
+                spare_added = MORE_BLOCKS,
+                "recording threads: expanded recording constant blocks 32 -> 128"
+            ),
+            Err(e) => {
+                // SAFETY: roll back block count when call site patch fails.
+                unsafe { blocks.write(0) };
+                tracing::warn!("recording threads: keeping 32 constant blocks ({e})");
+            }
+        }
+    }
+}
+
+fn expand_constant_blocks(blake3_hex: &str, base: usize, threads: usize) {
+    recording_blocks::install(blake3_hex, base, threads);
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
@@ -5362,4 +5459,32 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod recording_blocks_tests {
+    use super::recording_blocks;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn recording_blocks_call_encoding_and_spare_math() {
+        let call = recording_blocks::expected_share_call();
+        assert_eq!(call[0], 0xE8);
+        let rel = i32::from_le_bytes(call[1..5].try_into().unwrap());
+        assert_eq!(0x43C_3A45i64 + 5 + i64::from(rel), 0x7D_1550i64);
+
+        let spare = AtomicU32::new(4);
+        let mut passed = 0u32;
+        recording_blocks::apply_share(
+            recording_blocks::BUILT_BLOCKS + recording_blocks::MORE_BLOCKS,
+            &spare,
+            |orig| {
+                // `share` must observe the pre-increment spare counter.
+                assert_eq!(spare.load(Ordering::Relaxed), 4);
+                passed = orig;
+            },
+        );
+        assert_eq!(passed, 32);
+        assert_eq!(spare.load(Ordering::Relaxed), 100);
+    }
 }

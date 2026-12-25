@@ -282,3 +282,13 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `VICTORY_FUSE_WATERFALLS` | `0`, `1` | `1` (on) | Fuses paired wide+narrow compute buffer waterfalls into a single waterfall loop in `victory-shader`. |
 | `VICTORY_LIGHT_CACHE` | `0`, `1` | `0` (off) | Opt-in (also live in F10) 6-pass GPU world-space radiance cache skipping converged RT GI and rough reflection shading. |
 | `VICTORY_OCCLUSION_BATCH` | `0`, `1` | `0` (off) | Opt-in (also live in F10) instanced early-Z occlusion-query box batcher coalescing up to 256 visibility boxes per draw. |
+| `VICTORY_PATCH_CONSOLE_INSN` | `0`, `1` | `1` (on) | Statically patches missing `clwb`, `monitorx`, and `mwaitx` instructions across `.pdata` functions at image-load time on CPUs that lack them. |
+| `VICTORY_QPC_SPIN_PACE` | `0`, `1` | `1` (on) | Automatically detects tight `QueryPerformanceCounter` spin-wait loops via `iced-x86` and paces them with high-resolution waitable timers. |
+| `VICTORY_RECORDING_BLOCKS_128` | `0`, `1` | auto (on when >5 threads) | Expands retail `1.0.2.1` subrender recording constant blocks from 32 to 128 (`+96` spare blocks) to prevent constant-page starvation across 6–8 recording workers. |
+| `VICTORY_HDR_CALIBRATION_SYNC` | `0`, `1` | `1` (on in HDR10) | Holds saved startup HDR profile application until renderer init stage 2 registers its settings listeners and clamps saved peak nits to the DXGI display peak. |
+| `VICTORY_VRAM_HYSTERESIS` | `0`, `1` | `1` (on) | Smooths kept-texture cache growth using a 50-sample sliding burst-dip VRAM cushion to prevent eviction/reload spirals on 8–12 GiB cards. |
+| `VICTORY_ADAPTIVE_KEPT` | `0`, `1` | `1` (on) | Self-tunes the kept-mip texture cache ceiling from a 64×128 MiB reuse-distance histogram (up to 2 GiB when warranted; explicit `VICTORY_KEPT_MIPS_MB` always wins). |
+| `VICTORY_RT_BATCH_DECODE` | `0`, `1` | `1` (on) | Batches compatible Meshlet-IB and Quant24-VB ray-tracing geometry decode dispatches into 2D power-of-two width buckets sharing one scratch upload. |
+| `VICTORY_RT_REHYDRATE_FAST_BUILD` | `0`, `1` | `0` (off) | Opt-in `PREFER_FAST_BUILD` on rehydrated bottom-level acceleration structures to reduce world-streaming build spikes. |
+| `VICTORY_EXACT_TRIG` | `0`, `1` | `0` (off) | Opt-in zero-`f64` double-single compensated Horner lowering for `v_sin_f32`/`v_cos_f32` within 1 ULP across all normal angles. Part of the shader cache key. |
+| `VICTORY_NR_HDR_DELTA` | `0`, `1` | `0` (off) | Opt-in quantized-8-bit linear BT.709 additive delta restoration for same-size HDR10 DLSS Neural Rendering. |

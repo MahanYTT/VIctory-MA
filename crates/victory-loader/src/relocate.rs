@@ -139,6 +139,53 @@ unsafe fn layout(base: usize) -> Option<Layout> {
     }
 }
 
+/// Returns the sorted `(begin_rva, end_rva)` function ranges from the mapped
+/// PE32+ image's `.pdata` exception directory, clamped to `image_len`.
+///
+/// # Safety
+/// `base` is a mapped PE32+ image of at least `image_len` bytes.
+#[cfg(windows)]
+pub(crate) unsafe fn pdata_functions(base: usize, image_len: usize) -> Vec<(usize, usize)> {
+    if image_len < 0x100 {
+        return Vec::new();
+    }
+    // SAFETY: bounds-checked reads inside the mapped PE32+ header and `.pdata` directory.
+    unsafe {
+        let u16_at = |at: usize| ((base + at) as *const u16).read_unaligned();
+        let u32_at = |at: usize| ((base + at) as *const u32).read_unaligned();
+        if u16_at(0) != 0x5A4D {
+            return Vec::new();
+        }
+        let pe = u32_at(0x3C) as usize;
+        if pe.checked_add(24 + 112 + 32).is_none_or(|e| e > image_len) {
+            return Vec::new();
+        }
+        if u32_at(pe) != 0x4550 || u16_at(pe + 24) != 0x20B {
+            return Vec::new();
+        }
+        let optional = pe + 24;
+        let num_dirs = u32_at(optional + 108) as usize;
+        if num_dirs <= 3 {
+            return Vec::new();
+        }
+        let table = u32_at(optional + 112 + 8 * 3) as usize;
+        let size = u32_at(optional + 112 + 8 * 3 + 4) as usize;
+        if table == 0 || size < 12 || table.checked_add(size).is_none_or(|e| e > image_len) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(size / 12);
+        for i in 0..(size / 12) {
+            let b = u32_at(table + 12 * i) as usize;
+            let e = u32_at(table + 12 * i + 4) as usize;
+            if b < e && e <= image_len {
+                out.push((b, e));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 /// The range of `ranges` (sorted by offset) that holds `rva`.
 fn holder(ranges: &[(u32, u32, usize)], rva: u32) -> Option<usize> {
     let i = ranges.partition_point(|&(begin, ..)| begin <= rva);

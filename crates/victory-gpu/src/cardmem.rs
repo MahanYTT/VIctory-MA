@@ -520,6 +520,105 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
+/// Step granularity for VRAM burst hysteresis (`64 MiB`).
+const HYSTERESIS_STEP: u64 = 64 << 20;
+const HYSTERESIS_WINDOW: usize = 50;
+const HYSTERESIS_SETTLE: usize = 20;
+const HYSTERESIS_BURST_FADE: u64 = 512;
+
+/// Burst-dip hysteresis tracker (`VICTORY_VRAM_HYSTERESIS`, default ON).
+///
+/// Tracks a sliding window of `open = free + kept` VRAM bytes so a brief WDDM
+/// allocation spike raises a decaying `burst` cushion rather than letting the
+/// kept-texture cache immediately expand into a fresh dip and trigger an
+/// eviction/reload spiral on 8–12 GiB cards.
+#[derive(Default)]
+pub(crate) struct VramLoad {
+    open: std::collections::VecDeque<u64>,
+    burst: u64,
+}
+
+impl VramLoad {
+    /// Observes one frame's VRAM state and returns the safe kept-cache growth
+    /// headroom (`growth_room`) after subtracting the burst-padded reserve.
+    pub(crate) fn observe(&mut self, free: u64, headroom: u64, kept: u64) -> u64 {
+        let open = free.saturating_add(kept);
+        if self.open.len() == HYSTERESIS_WINDOW {
+            self.open.pop_front();
+        }
+        self.open.push_back(open);
+        self.burst = self
+            .burst
+            .saturating_sub(self.burst / HYSTERESIS_BURST_FADE)
+            .max(self.deepest_dip());
+        let reserve = headroom
+            .saturating_add(self.burst)
+            .clamp(headroom, headroom.saturating_mul(3).max(headroom.saturating_add(HYSTERESIS_STEP)));
+        let seen = if free < headroom {
+            open
+        } else {
+            self.open
+                .iter()
+                .rev()
+                .take(HYSTERESIS_SETTLE)
+                .copied()
+                .max()
+                .unwrap_or(open)
+        };
+        let least = self.open.iter().copied().min().unwrap_or(open);
+        let keep_free = reserve.saturating_add(open.saturating_sub(least));
+        seen.saturating_sub(kept).saturating_sub(keep_free)
+    }
+
+    fn deepest_dip(&self) -> u64 {
+        let n = self.open.len();
+        if n < 3 {
+            return 0;
+        }
+        let mut after = [0u64; HYSTERESIS_WINDOW];
+        let mut most = 0u64;
+        for (i, &v) in self.open.iter().enumerate().rev() {
+            most = most.max(v);
+            after[i] = most;
+        }
+        let mut before = 0u64;
+        let mut deepest = 0u64;
+        for (i, &v) in self.open.iter().enumerate() {
+            before = before.max(v);
+            deepest = deepest.max(before.min(after[i]).saturating_sub(v));
+        }
+        deepest
+    }
+}
+
+static VRAM_LOAD: Mutex<VramLoad> = Mutex::new(VramLoad {
+    open: std::collections::VecDeque::new(),
+    burst: 0,
+});
+
+fn vram_hysteresis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_HYSTERESIS")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Safe growth room (in bytes) above the current `kept_bytes` for the kept-mip
+/// texture cache, damped by recent VRAM burst dips. Returns `None` when
+/// `VICTORY_VRAM_HYSTERESIS=0` or DXGI does not report a card budget.
+pub(crate) fn kept_growth_room(kept_bytes: u64) -> Option<u64> {
+    if !vram_hysteresis_enabled() {
+        return None;
+    }
+    let f = figures().filter(|f| f.budget != 0)?;
+    let free = f.target().saturating_sub(f.used);
+    let headroom = f.reserve();
+    let mut load = VRAM_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    Some(load.observe(free, headroom, kept_bytes))
+}
+
 // Adapted from upstream-lab/Beer-by-upstream 8605958 (GPL-3.0-or-later).
 // Sample only for the periodic summary. Missing counters must not look like
 // zero headroom when a query is unsupported.
@@ -1329,5 +1428,24 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn vram_load_tracks_burst_dip_and_damps_growth_room() {
+        let mib = 1u64 << 20;
+        let mut load = VramLoad::default();
+        // Steady high headroom: 2048 MiB free, 512 MiB headroom, 256 MiB kept.
+        let steady = load.observe(2048 * mib, 512 * mib, 256 * mib);
+        assert_eq!(steady, 1536 * mib);
+        // Transient 1024 MiB dip followed by recovery raises the burst cushion.
+        let _ = load.observe(1024 * mib, 512 * mib, 256 * mib);
+        let after_dip = load.observe(2048 * mib, 512 * mib, 256 * mib);
+        assert!(after_dip < steady, "burst dip must damp post-dip growth room: {after_dip} vs {steady}");
+        assert!(load.burst >= 1024 * mib);
+        // Sustained calm gradually decays the burst cushion once the dip scrolls out.
+        for _ in 0..(HYSTERESIS_WINDOW + 10) {
+            let _ = load.observe(2048 * mib, 512 * mib, 256 * mib);
+        }
+        assert!(load.burst < 1024 * mib);
     }
 }
