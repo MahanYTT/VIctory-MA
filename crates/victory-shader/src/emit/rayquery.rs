@@ -32,6 +32,10 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// PS5-Pro-style foliage alpha testing in RT sun-shadow traces (`VICTORY_SUN_ALPHA_RT=1`).
+#[path = "sun_alpha.rs"]
+pub(in crate::emit) mod sun_alpha;
+
 /// `RAY_FLAG_FORCE_OPAQUE` (`0x1`): skip candidate alpha-test loops when
 /// fast lighting forces GI rays opaque.
 const RAY_FLAG_FORCE_OPAQUE: u32 = 0x1;
@@ -276,6 +280,8 @@ pub(super) struct OpenQuery {
     traced: V,
     /// The ray as traced, as dwords: origin, direction, t min, t max.
     ray: [V; 8],
+    /// Optional sun-trace alpha-test state captured at E (`VICTORY_SUN_ALPHA_RT=1`).
+    sun_alpha: Option<sun_alpha::SiteSunAlpha>,
 }
 
 /// Validate, trace and sample the same interval in both traversal paths.
@@ -497,6 +503,7 @@ impl<'a> Lower<'a> {
         );
         let flags = self.s.m.i32(eff_flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let sun_alpha = self.prepare_sun_alpha(b, i, s);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
@@ -517,7 +524,7 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
-        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
+        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray, sun_alpha });
         Ok(())
     }
 
@@ -687,10 +694,13 @@ impl<'a> Lower<'a> {
     }
 
     /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
-    /// value, under J's guard; diagnostics builds count the commits.
+    /// value, under J's guard; diagnostics builds count the commits. For matched near
+    /// sun-trace sites under `VICTORY_SUN_ALPHA_RT=1`, refines open material decisions
+    /// with the PS5-Pro-style alpha test (continuation walks commit every active hit).
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
+        let sun = self.ray_queries.get(&s.site).and_then(|q| q.sun_alpha);
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
@@ -701,11 +711,31 @@ impl<'a> Lower<'a> {
             sites::Commit::Ne(k) => (pred::NE, k),
         };
         let want = self.s.m.i32(value);
-        let yes = self.s.m.cmp(c, p, d, want);
-        let yes = match guard {
-            Some(g) => self.s.m.bin(c, Bin::And, g, yes),
-            None => yes,
+        let xbox_yes = self.s.m.cmp(c, p, d, want);
+        let yes = match sun {
+            None => match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, xbox_yes),
+                None => xbox_yes,
+            },
+            Some(sun_alpha::SiteSunAlpha::Continuation) => {
+                guard.unwrap_or_else(|| self.s.m.bool(true))
+            }
+            Some(sun_alpha::SiteSunAlpha::Near(params)) => {
+                let gate = self.begin_guarded(guard);
+                let fls = self.s.m.bool(false);
+                let (after, decided) = sun_alpha::emit_sun_alpha_test(
+                    &mut self.s,
+                    self.cur,
+                    rq,
+                    xbox_yes,
+                    params,
+                    self.packed_shifts,
+                );
+                self.cur = after;
+                self.end_guarded(gate, &[(decided, fls)])[0]
+            }
         };
+        let c = self.cur;
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(yes, commit, join));
         self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);

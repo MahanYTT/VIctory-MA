@@ -382,6 +382,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_MIP_PACE",
     "VICTORY_MIP_HOLD",
     "VICTORY_MIP_AHEAD",
+    "VICTORY_RR_GLASS_GUIDES",
+    "VICTORY_RR_FIREFLY_DAMPER",
+    "VICTORY_DETILE_GPU_XOR",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["VICTORY_PRELOAD_", "VICTORY_LOG_", "VICTORY_FRAME_WARP"];

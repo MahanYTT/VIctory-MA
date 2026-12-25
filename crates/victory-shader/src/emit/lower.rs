@@ -627,6 +627,8 @@ struct Shared {
     round16: Vec<Option<u8>>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    fp_clean: super::fp_clean::FpClean,
+    lane_values: super::lane_values::LaneValues,
 }
 
 impl Shared {
@@ -650,13 +652,29 @@ impl Shared {
                     .chain(block.phis.iter().map(move |phi| (phi.value, b)))
             })
             .collect();
+        let whole_blocks = std::cell::OnceCell::new();
+        let fp_clean = if super::fp_clean::enabled() {
+            let whole = whole_blocks
+                .get_or_init(|| all_lane_blocks(x.st))
+                .as_deref();
+            super::fp_clean::analyze(p, x.st, whole)
+        } else {
+            super::fp_clean::FpClean::default()
+        };
+        let lane_values = if super::lane_values::enabled() {
+            super::lane_values::analyze(p, x.st)
+        } else {
+            super::lane_values::LaneValues::default()
+        };
         Shared {
             phi_at,
             readers: Readers::of(p, x.res),
             def_block,
             round16: round16(p),
-            whole_blocks: std::cell::OnceCell::new(),
+            whole_blocks,
             uniform_joins: std::cell::OnceCell::new(),
+            fp_clean,
+            lane_values,
         }
     }
 
@@ -6962,7 +6980,7 @@ impl<'a> Lower<'a> {
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2Ï€ (a last-place difference).
-    fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+    fn trig_turns(&mut self, x: V, cosine: bool, no_zero_sign: bool) -> V {
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -6972,8 +6990,12 @@ impl<'a> Lower<'a> {
             return self.unary(if cosine { 12 } else { 13 }, angle);
         }
         let zero = self.s.m.f32(0);
-        let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
-        let part = self.s.m.select(c, is_zero, x, part);
+        let part = if cosine || no_zero_sign {
+            part
+        } else {
+            let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
+            self.s.m.select(c, is_zero, x, part)
+        };
         let k = self.s.m.f32(TWO_PI.to_bits());
         let angle = self.s.m.bin(c, Bin::Mul, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
@@ -7998,10 +8020,16 @@ impl<'a> Lower<'a> {
             self.free.insert(new, x);
         }
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
-                let old = self.kept(inst, reg, false);
-                self.s.m.select(self.cur, g, x, old)
-            }
+            (Some(g), Reg::V(_)) => match self.shared.lane_values.guard_collapse(new) {
+                super::lane_values::GuardCollapse::TakeNew => x,
+                super::lane_values::GuardCollapse::TakeOld if !free => {
+                    self.kept(inst, reg, false)
+                }
+                _ => {
+                    let old = self.kept(inst, reg, false);
+                    self.s.m.select(self.cur, g, x, old)
+                }
+            },
             _ => x,
         };
         self.free_on = free;
@@ -8105,8 +8133,16 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let picked = match self.shared.lane_values.guard_collapse(new) {
+                    super::lane_values::GuardCollapse::TakeNew => f,
+                    super::lane_values::GuardCollapse::TakeOld if !free => {
+                        self.kept(inst, reg, true)
+                    }
+                    _ => {
+                        let old = self.kept(inst, reg, true);
+                        self.s.m.select(self.cur, g, f, old)
+                    }
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -13702,7 +13738,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, guard, b, i);
         self.free_on = false;
         self.src0 = None;
         r
@@ -13847,7 +13883,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, guard: Option<V>, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -14084,7 +14120,10 @@ impl<'a> Lower<'a> {
                                 };
                                 bits.is_some_and(|bits| f32::from_bits(bits).is_normal())
                             });
-                        if normal_constant {
+                        if normal_constant
+                            || v.clamp
+                            || self.shared.fp_clean.dst_no_zero_sign(b, i)
+                        {
                             self.binary(if max { 35 } else { 36 }, a, bb)
                         } else {
                             self.max_min(max, a, bb)
@@ -14294,10 +14333,19 @@ impl<'a> Lower<'a> {
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let skip_zero_sign = v.clamp || self.shared.fp_clean.dst_no_zero_sign(b, i);
                 let r = match name {
+                    "v_max3_f32" if skip_zero_sign => {
+                        let t = self.binary(35, a, bb);
+                        self.binary(35, t, cc)
+                    }
                     "v_max3_f32" => {
                         let t = self.max_min(true, a, bb);
                         self.max_min(true, t, cc)
+                    }
+                    "v_min3_f32" if skip_zero_sign => {
+                        let t = self.binary(36, a, bb);
+                        self.binary(36, t, cc)
                     }
                     "v_min3_f32" => {
                         let t = self.max_min(false, a, bb);
@@ -14338,19 +14386,27 @@ impl<'a> Lower<'a> {
                     _ => 12,
                 };
                 let r = match op {
-                    12 | 13 => self.trig_turns(a, op == 12),
+                    12 | 13 => self.trig_turns(
+                        a,
+                        op == 12,
+                        v.clamp || self.shared.fp_clean.dst_no_zero_sign(b, i),
+                    ),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     23 => {
-                        // RDNA2 flushes f32 subnormals to zero on `v_log_f32`,
-                        // yielding -inf instead of IEEE-denorm host GPUs' -127..-149.
-                        let bits = self.as_int(a);
-                        let mask = self.s.m.i32(0x7FFF_FFFF);
-                        let min_normal = self.s.m.i32(0x0080_0000);
-                        let zero = self.s.m.f32(0);
-                        let mag = self.s.m.bin(c, Bin::And, bits, mask);
-                        let sub = self.s.m.cmp(c, pred::IULT, mag, min_normal);
-                        let flushed = self.s.m.select(c, sub, zero, a);
-                        self.unary(23, flushed)
+                        if self.shared.fp_clean.src_is_clean(b, i, 0) {
+                            self.unary(23, a)
+                        } else {
+                            // RDNA2 flushes f32 subnormals to zero on `v_log_f32`,
+                            // yielding -inf instead of IEEE-denorm host GPUs' -127..-149.
+                            let bits = self.as_int(a);
+                            let mask = self.s.m.i32(0x7FFF_FFFF);
+                            let min_normal = self.s.m.i32(0x0080_0000);
+                            let zero = self.s.m.f32(0);
+                            let mag = self.s.m.bin(c, Bin::And, bits, mask);
+                            let sub = self.s.m.cmp(c, pred::IULT, mag, min_normal);
+                            let flushed = self.s.m.select(c, sub, zero, a);
+                            self.unary(23, flushed)
+                        }
                     }
                     _ => self.unary(op, a),
                 };
@@ -14413,7 +14469,11 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
-                let bits = self.f64_to_f32_bits(lo, hi);
+                let no_flt_min = v.omod == 0
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && self.shared.fp_clean.dst_no_flt_min(b, i);
+                let bits = self.f64_to_f32_bits(lo, hi, no_flt_min);
                 let r = self.as_float(bits);
                 float(self, r)
             }
@@ -14560,6 +14620,24 @@ impl<'a> Lower<'a> {
                 };
                 if answer.is_none() {
                     self.free_on = false;
+                }
+                if !self.free_on
+                    && !self.unguarded
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && mask.is_some_and(|m| self.x.st.masks.contains_key(&m))
+                {
+                    match self.shared.lane_values.cndmask_collapse(b, i) {
+                        super::lane_values::CndmaskCollapse::TakeTrue => {
+                            let bb = self.modified_src_bits(inst, 1)?;
+                            return write_bits(self, bb);
+                        }
+                        super::lane_values::CndmaskCollapse::TakeFalse => {
+                            let a = self.modified_src_bits(inst, 0)?;
+                            return write_bits(self, a);
+                        }
+                        super::lane_values::CndmaskCollapse::Keep => {}
+                    }
                 }
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     _ if answer.is_some() => answer.expect("checked"),
@@ -14921,7 +14999,7 @@ impl<'a> Lower<'a> {
 
     /// Converts IEEE-754 binary64 `(lo, hi)` to binary32 bits with round-to-nearest-even,
     /// without requiring host `DOUBLES` (`f64`) support.
-    fn f64_to_f32_bits(&mut self, lo: V, hi: V) -> V {
+    fn f64_to_f32_bits(&mut self, lo: V, hi: V, no_flt_min: bool) -> V {
         let c = self.cur;
         let k0 = self.s.m.i32(0);
         let k1 = self.s.m.i32(1);
@@ -14964,8 +15042,27 @@ impl<'a> Lower<'a> {
         let norm_body = self.s.m.bin(c, Bin::Add, norm_body, norm_inc);
         let norm_res = self.s.m.bin(c, Bin::Or, sign, norm_body);
 
-        // Subnormal range: exp64 in [874, 896] -> shift in [1, 23].
+        // Overflow / Inf / NaN: exp64 >= 1151.
+        let is_exp_all = self.s.m.cmp(c, pred::EQ, exp64, k7ff);
+        let is_nan = self.s.m.bin(c, Bin::And, is_exp_all, frac_nz);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let qnan_bits = self.s.m.i32(0x7FC0_0000);
+        let nan_body = self.s.m.bin(c, Bin::Or, qnan_bits, m23);
+        let over_body = self.s.m.select(c, is_nan, nan_body, inf_bits);
+        let over_res = self.s.m.bin(c, Bin::Or, sign, over_body);
+
         let k897 = self.s.m.i32(897);
+        let k1151 = self.s.m.i32(1151);
+        let is_sub = self.s.m.cmp(c, pred::IULT, exp64, k897);
+        let is_over = self.s.m.cmp(c, pred::IUGE, exp64, k1151);
+        let r = self.s.m.select(c, is_over, over_res, norm_res);
+        if no_flt_min {
+            // Every `exp64 < 897` converts to `±0.0` (under FTZ) or `±FLT_MIN` with
+            // the same sign; all reachable consumers are indifferent between them.
+            return self.s.m.select(c, is_sub, sign, r);
+        }
+
+        // Subnormal range: exp64 in [874, 896] -> shift in [1, 23].
         let k32 = self.s.m.i32(32);
         let k31 = self.s.m.i32(31);
         let imp = self.s.m.i32(0x0080_0000);
@@ -15000,22 +15097,9 @@ impl<'a> Lower<'a> {
         let min_bit = self.s.m.select(c, round_min, k1, k0);
         let under_res = self.s.m.bin(c, Bin::Or, sign, min_bit);
 
-        // Overflow / Inf / NaN: exp64 >= 1151.
-        let is_exp_all = self.s.m.cmp(c, pred::EQ, exp64, k7ff);
-        let is_nan = self.s.m.bin(c, Bin::And, is_exp_all, frac_nz);
-        let inf_bits = self.s.m.i32(0x7F80_0000);
-        let qnan_bits = self.s.m.i32(0x7FC0_0000);
-        let nan_body = self.s.m.bin(c, Bin::Or, qnan_bits, m23);
-        let over_body = self.s.m.select(c, is_nan, nan_body, inf_bits);
-        let over_res = self.s.m.bin(c, Bin::Or, sign, over_body);
-
         // Select final result by exponent range.
         let k874 = self.s.m.i32(874);
-        let k1151 = self.s.m.i32(1151);
         let is_under = self.s.m.cmp(c, pred::IULT, exp64, k874);
-        let is_sub = self.s.m.cmp(c, pred::IULT, exp64, k897);
-        let is_over = self.s.m.cmp(c, pred::IUGE, exp64, k1151);
-        let r = self.s.m.select(c, is_over, over_res, norm_res);
         let r = self.s.m.select(c, is_sub, sub_res, r);
         self.s.m.select(c, is_under, under_res, r)
     }
@@ -15325,7 +15409,7 @@ impl<'a> Lower<'a> {
                         _ => 12,
                     };
                     match op {
-                        12 | 13 => self.trig_turns(a, op == 12),
+                        12 | 13 => self.trig_turns(a, op == 12, v.clamp),
                         // Any f16 in (-2^-11, 0) has fract >= 1 - 2^-12; clamp to 0x3bff (1 - 2^-11).
                         22 => self.fract(a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
                         _ => self.unary(op, a),

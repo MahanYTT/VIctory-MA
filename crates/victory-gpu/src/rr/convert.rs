@@ -4,6 +4,7 @@
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
+//! - Multi-layer front-to-back merging of Opaque + Water + Glass reflective surfaces
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -83,6 +84,8 @@ Texture2D<float> transparency_in : register(t7);
 Texture2D<float4> water_in : register(t8);
 Texture2D<float> water_depth_in : register(t9);
 Texture2D<float> depth_in : register(t10);
+// Kept packed glass guide (or raw title R32G32_UINT glass surface during keep_glass).
+Texture2D<uint4> glass_in : register(t11);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -91,16 +94,22 @@ RWTexture2D<unorm float> reactive_out : register(u4);
 // Used by keep_water alone.
 RWTexture2D<float> water_depth_out : register(u5);
 RWTexture2D<unorm float4> water_out : register(u6);
+// Used by keep_glass alone.
+RWTexture2D<uint4> glass_out : register(u7);
 
-float3 oct24(float3 gba) {
-    uint3 b = (uint3)round(saturate(gba) * 255.0);
-    uint p = b.x | (b.y << 8) | (b.z << 16);
+float3 oct24_bits(uint p) {
     float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
     float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
     float t = saturate(-n.z);
     n.x -= n.x >= 0.0 ? t : -t;
     n.y -= n.y >= 0.0 ? t : -t;
     return n;
+}
+
+float3 oct24(float3 gba) {
+    uint3 b = (uint3)round(saturate(gba) * 255.0);
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    return oct24_bits(p);
 }
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
@@ -138,13 +147,13 @@ void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
         // Sky / unwritten G-buffer pixels (and depth == 0 when scene depth is bound) have infinite hit distance.
         float hit_val = 65504.0;
-        bool sky = unwritten || ((flags & 16u) != 0u && depth_in[id.xy] == 0.0);
+        bool sky = unwritten || ((flags & 32u) != 0u && depth_in[id.xy] == 0.0);
         if (!sky) {
             uint2 hit_size;
             hit_in.GetDimensions(hit_size.x, hit_size.y);
             uint2 nearest_hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
             hit_val = hit_in[nearest_hp];
-            if ((flags & 16u) != 0u && (hit_size.x < width || hit_size.y < height)) {
+            if ((flags & 32u) != 0u && (hit_size.x < width || hit_size.y < height)) {
                 // 4-neighbour depth-weighted upsample from half-res hit distance to full render res.
                 float center_d = depth_in[id.xy];
                 float2 fpos = (float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height) - 0.5;
@@ -226,17 +235,25 @@ void scene(uint3 id) {
     normals_out[id.xy] = float4(n, roughness);
 }
 
-void water(uint2 pixel) {
+void merge_water(uint2 pixel, inout float front) {
     float4 texel = water_in[pixel];
     uint bits = (uint)round(saturate(texel.a) * 255.0);
     uint gloss = bits & 63u;
     float depth = water_depth_in[pixel];
-    float behind = depth_in[pixel];
-    bool there = bits >> 6 == flags >> 6 && any(texel.rgb) && gloss != 0u && depth > 0.0 && depth <= 1.0;
-    if (!there || !(behind >= 0.0 && depth >= behind * 0.999)) {
+    bool there = (bits >> 6) == ((flags >> 6) & 3u)
+        && any(texel.rgb)
+        && gloss != 0u
+        && isfinite(depth)
+        && depth > 0.0
+        && depth <= 1.0;
+    [branch]
+    if (!there || depth < front) {
         return;
     }
-    float3 n = normalize(oct24(texel.rgb));
+    front = depth * 0.999;
+    float3 raw_n = oct24(texel.rgb);
+    float n_len2 = dot(raw_n, raw_n);
+    float3 n = n_len2 > 1e-12 ? raw_n * rsqrt(n_len2) : float3(0.0, 0.0, 1.0);
     float roughness = (float)gloss / 63.0;
     float n_dot_v = camera != 0 ? saturate(dot(n, -view_ray(pixel))) : nov;
     albedo_out[pixel] = float4(0.0, 0.0, 0.0, 1.0);
@@ -247,14 +264,57 @@ void water(uint2 pixel) {
     }
 }
 
+void merge_glass(uint2 pixel, inout float front) {
+    uint4 word = glass_in[pixel];
+    uint oct = word.x & 0xffffffu;
+    float depth = asfloat(word.y);
+    bool there = oct != 0u
+        && (word.w & 3u) == ((flags >> 9) & 3u)
+        && isfinite(depth)
+        && depth > 0.0
+        && depth <= 1.0;
+    [branch]
+    if (!there || depth < front) {
+        return;
+    }
+    front = depth * 0.999;
+    float3 raw_n = oct24_bits(oct);
+    float n_len2 = dot(raw_n, raw_n);
+    float3 n = n_len2 > 1e-12 ? raw_n * rsqrt(n_len2) : float3(0.0, 0.0, 1.0);
+    float roughness = saturate((float)(word.x >> 24) / 255.0);
+    float n_dot_v = camera != 0 ? saturate(dot(n, -view_ray(pixel))) : nov;
+    float3 f = EnvBRDFApprox2(float3(0.04, 0.04, 0.04), roughness * roughness, n_dot_v);
+    // Transparent glass preserves underlying diffuse albedo while updating specular,
+    // normal, roughness, and hit-distance guides for the front-most reflective surface.
+    specular_out[pixel] = float4(f, 1.0);
+    normals_out[pixel] = float4(n, roughness);
+    if ((flags & 1u) != 0u) {
+        float h = asfloat(word.z);
+        hit_out[pixel] = ((word.w & 4u) != 0u && isfinite(h) && h >= 0.0) ? min(h, 65504.0) : 0.0;
+    }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
     scene(id);
-    if ((flags & 16u) != 0u) {
-        water(id.xy);
+    [branch]
+    if ((flags & (16u | 256u)) != 0u && (flags & 32u) != 0u) {
+        float behind = depth_in[id.xy];
+        [branch]
+        if (isfinite(behind) && behind >= 0.0) {
+            float front = behind * 0.999;
+            [branch]
+            if ((flags & 16u) != 0u) {
+                merge_water(id.xy, front);
+            }
+            [branch]
+            if ((flags & 256u) != 0u) {
+                merge_glass(id.xy, front);
+            }
+        }
     }
 }
 
@@ -267,11 +327,46 @@ void keep_water(uint3 id : SV_DispatchThreadID) {
         water_depth_out[id.xy] = water_depth_in[id.xy];
     }
 }
+
+[numthreads(8, 8, 1)]
+void keep_glass(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    uint2 layer = glass_in[id.xy].xy;
+    uint oct = layer.x & 0xffffffu;
+    float depth = asfloat(layer.y);
+    bool valid = oct != 0u && isfinite(depth) && depth > 0.0 && depth <= 1.0;
+    [branch]
+    if (!valid) {
+        glass_out[id.xy] = uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    uint rough5 = (layer.x >> 24) & 31u;
+    uint rough8 = (uint)round((float)rough5 * (255.0 / 31.0));
+    uint packed = oct | (rough8 << 24);
+    float hit_val = 0.0;
+    uint has_hit = 0u;
+    [branch]
+    if ((flags & 1u) != 0u) {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        [branch]
+        if (hit_size.x > 0u && hit_size.y > 0u) {
+            uint2 hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1u);
+            float h = hit_in[hp];
+            hit_val = (isfinite(h) && h > 0.0 && h < 65504.0) ? h : 65504.0;
+            has_hit = 4u;
+        }
+    }
+    uint tag = ((flags >> 9) & 3u) | has_hit;
+    glass_out[id.xy] = uint4(packed, layer.y, asuint(hit_val), tag);
+}
 "#;
 
 const CONSTANTS: u32 = 16;
-const SRVS: u32 = 11;
-const UAVS: u32 = 7;
+const SRVS: u32 = 12;
+const UAVS: u32 = 8;
 
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
     let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
@@ -312,9 +407,12 @@ pub(super) struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     keep: Result<ID3D12PipelineState, String>,
+    keep_glass: Result<ID3D12PipelineState, String>,
 }
 
+// SAFETY: D3D12 root signatures and pipeline states are immutable and free-threaded.
 unsafe impl Send for Made {}
+// SAFETY: as above.
 unsafe impl Sync for Made {}
 
 impl Made {
@@ -334,8 +432,10 @@ impl Made {
             }
             .map_err(|e| format!("CreateComputePipelineState: {e}"))
         };
-        let (pso, keep) = (pipeline(windows::core::s!("main"))?, pipeline(windows::core::s!("keep_water")));
-        Ok(Made { root, pso, keep })
+        let pso = pipeline(windows::core::s!("main"))?;
+        let keep = pipeline(windows::core::s!("keep_water"));
+        let keep_glass = pipeline(windows::core::s!("keep_glass"));
+        Ok(Made { root, pso, keep, keep_glass })
     }
 }
 
@@ -406,7 +506,11 @@ pub(super) struct Water {
     pub surface: ID3D12Resource,
     pub depth: ID3D12Resource,
     pub turn: u32,
-    pub scene_depth: (ID3D12Resource, DXGI_FORMAT),
+}
+
+pub(super) struct Glass {
+    pub guide: ID3D12Resource,
+    pub turn: u32,
 }
 
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
@@ -604,12 +708,28 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
 unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
+fn retire_targets(old: Targets<ID3D12Resource>) {
+    for texture in old.guides {
+        crate::host::retire(texture);
+    }
+    if let Some(texture) = old.hit {
+        crate::host::retire(texture);
+    }
+    if let Some(texture) = old.reactive {
+        crate::host::retire(texture);
+    }
+}
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(targets);
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(ring);
+    if let Some(old) = targets {
+        retire_targets(old);
+    }
+    if let Some(old) = ring {
+        crate::host::retire(old.heap);
+    }
 }
 
 const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -651,14 +771,20 @@ pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI
 
 fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    fill(&mut held.0, size, want, |guide| {
+    let replaced = held.0.take_if(|t| t.size != size);
+    let result = fill(&mut held.0, size, want, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {
             tracing::info!(?size, ?guide, "Ray Reconstruction: guide texture made");
         }
         made
     })
-    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
+    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]));
+    drop(held);
+    if let Some(old) = replaced {
+        retire_targets(old);
+    }
+    result
 }
 
 pub(super) struct Table {
@@ -725,7 +851,9 @@ fn make_views(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     masks: &crate::dlss::RrMasks,
+    scene_depth: Option<&(ID3D12Resource, DXGI_FORMAT)>,
     water: Option<&Water>,
+    glass: Option<&Glass>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) {
     // SAFETY: live D3D12 resources.
@@ -734,20 +862,27 @@ fn make_views(
         table.srv(i, Some(input.texture), view_format(input));
     }
     table.srv(4, hit, own(hit, DXGI_FORMAT_R32_FLOAT));
-    table.srv(5, color, own(color, FORMAT));
+    let color_fmt = color
+        .and_then(|c| {
+            // SAFETY: live D3D12 resource.
+            super::raw::hdr_srv_format(&unsafe { c.GetDesc() })
+        })
+        .unwrap_or_else(|| own(color, FORMAT));
+    table.srv(5, color, color_fmt);
     for (i, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
         table.srv(i, resource, format);
     }
     table.srv(8, water.map(|w| &w.surface), super::water::SURFACE);
     table.srv(9, water.map(|w| &w.depth), super::water::DEPTH);
-    let scene = water.map(|w| &w.scene_depth);
-    table.srv(10, scene.map(|(depth, _)| depth), scene.map_or(super::water::DEPTH, |(_, view)| *view));
+    table.srv(10, scene_depth.map(|(depth, _)| depth), scene_depth.map_or(super::water::DEPTH, |(_, view)| *view));
+    table.srv(11, glass.map(|g| &g.guide), super::water::GLASS_KEPT);
     for (i, (output, guide)) in (0..).zip(outputs.iter().zip(GUIDES)) {
         table.uav(i, *output, guide.format());
     }
     table.uav(5, None, super::water::DEPTH);
     table.uav(6, None, super::water::SURFACE);
+    table.uav(7, None, super::water::GLASS_KEPT);
 }
 
 /// The outputs in the order of the shader's `u0..u4`.
@@ -759,15 +894,35 @@ struct Has {
     reactive: bool,
     masks: [bool; 2],
     water: Option<u32>,
+    scene_depth: bool,
+    glass: Option<u32>,
 }
 
 impl Has {
     fn flags(self) -> u32 {
-        let Has { hit, reactive, masks, water } = self;
-        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), false]
-            .into_iter()
-            .rev()
-            .fold(water.unwrap_or(0), |flags, bit| flags << 1 | u32::from(bit))
+        let mut flags = 0u32;
+        if self.hit {
+            flags |= 1u32;
+        }
+        if self.reactive {
+            flags |= 1u32 << 1;
+            if self.masks[0] {
+                flags |= 1u32 << 2;
+            }
+            if self.masks[1] {
+                flags |= 1u32 << 3;
+            }
+        }
+        if let Some(turn) = self.water {
+            flags |= (1u32 << 4) | ((turn & 3u32) << 6);
+        }
+        if self.scene_depth {
+            flags |= 1u32 << 5;
+        }
+        if let Some(turn) = self.glass {
+            flags |= (1u32 << 8) | ((turn & 3u32) << 9);
+        }
+        flags
     }
 }
 
@@ -833,6 +988,31 @@ pub(super) fn record_keep(
     Ok(())
 }
 
+pub(super) fn record_keep_glass(
+    list: &HostList,
+    device: &ID3D12Device,
+    made: &Made,
+    size: [u32; 2],
+    turn: u32,
+    (surface, surface_view): (&ID3D12Resource, DXGI_FORMAT),
+    hit: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    guide: &ID3D12Resource,
+) -> Result<(), String> {
+    let pso = made.keep_glass.as_ref().map_err(String::clone)?;
+    let table = Table::new(list, device).map_err(|e| format!("failed creating RR glass descriptor heap: {e}"))?;
+    let (hit_res, hit_fmt) = hit.map_or((None, DXGI_FORMAT_R32_FLOAT), |(t, f)| (Some(t), f));
+    table.srv(4, hit_res, hit_fmt);
+    table.srv(11, Some(surface), surface_view);
+    table.uav(7, Some(guide), super::water::GLASS_KEPT);
+    list.keep(surface);
+    if let Some((hit_tex, _)) = hit {
+        list.keep(hit_tex);
+    }
+    let words = constants(size, None, Has { hit: hit.is_some(), glass: Some(turn), ..Has::default() });
+    run(list, (&made.root, pso), &table, &words, &[guide]);
+    Ok(())
+}
+
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -841,7 +1021,9 @@ pub(super) fn record(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
+    scene_depth: Option<&(ID3D12Resource, DXGI_FORMAT)>,
     water: Option<&Water>,
+    glass: Option<&Glass>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
@@ -851,18 +1033,32 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let masks = crate::dlss::take_rr_masks();
-    make_views(&table, inputs, hit, color, &masks, water, &present);
+    make_views(&table, inputs, hit, color, &masks, scene_depth, water, glass, &present);
+    if let Some(hit) = hit {
+        list.keep(hit);
+    }
+    if let Some(color) = color {
+        list.keep(color);
+    }
+    if let Some((depth, _)) = scene_depth {
+        list.keep(depth);
+    }
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
     for texture in water.iter().flat_map(|w| [&w.surface, &w.depth]) {
         list.keep(texture);
     }
+    if let Some(glass) = glass {
+        list.keep(&glass.guide);
+    }
     let has = Has {
         hit: hit.is_some(),
         reactive: color.is_some(),
         masks: masks.each_ref().map(Option::is_some),
-        water: water.map(|w| w.turn),
+        water: water.filter(|_| scene_depth.is_some()).map(|w| w.turn),
+        scene_depth: scene_depth.is_some(),
+        glass: glass.filter(|_| scene_depth.is_some()).map(|g| g.turn),
     };
     let writes: SmallVec<[&ID3D12Resource; 5]> = present.into_iter().flatten().collect();
     run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
@@ -878,7 +1074,7 @@ mod tests {
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
-        for entry in [windows::core::s!("main"), windows::core::s!("keep_water")] {
+        for entry in [windows::core::s!("main"), windows::core::s!("keep_water"), windows::core::s!("keep_glass")] {
             let code = crate::host::compile(&source, entry, windows::core::s!("cs_5_1"))
                 .expect("RR convert HLSL must compile under FXC cs_5_1");
             assert!(!code.is_empty());
@@ -960,18 +1156,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eighteen_views_a_slot() {
-        assert_eq!(VIEWS, 18);
-        assert_eq!(ring_descriptors(RING_SLOTS), 18 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 36 * RING_SLOTS as u32);
+    fn ring_holds_twenty_views_a_slot() {
+        assert_eq!(VIEWS, 20);
+        assert_eq!(ring_descriptors(RING_SLOTS), 20 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 40 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 18 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 18 * 32);
+        assert_eq!(slot_offset(1, step), 20 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 20 * 32);
     }
 
     #[test]
@@ -1039,8 +1235,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, None, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None, None, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
@@ -1106,5 +1302,82 @@ mod tests {
         let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
         assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
         assert_ne!(third.hit, first.hit);
+    }
+
+    #[test]
+    fn has_flags_keeps_water_scene_depth_and_glass_turns_disjoint() {
+        for water_turn in 0..TURNS {
+            for glass_turn in 0..TURNS {
+                let flags = Has {
+                    hit: true,
+                    reactive: true,
+                    masks: [true, true],
+                    water: Some(water_turn),
+                    scene_depth: true,
+                    glass: Some(glass_turn),
+                }
+                .flags();
+                assert_eq!(flags & 1, 1);
+                assert_eq!((flags >> 1) & 1, 1);
+                assert_eq!((flags >> 2) & 1, 1);
+                assert_eq!((flags >> 3) & 1, 1);
+                assert_eq!((flags >> 4) & 1, 1);
+                assert_eq!((flags >> 5) & 1, 1);
+                assert_eq!((flags >> 6) & 3, water_turn);
+                assert_eq!((flags >> 8) & 1, 1);
+                assert_eq!((flags >> 9) & 3, glass_turn);
+            }
+        }
+        let glass_only = Has { scene_depth: true, glass: Some(2), ..Has::default() }.flags();
+        assert_eq!(glass_only & 16, 0, "water bit stays clear when only glass is bound");
+        assert_eq!(glass_only & 32, 32, "scene depth bit is set for glass");
+        assert_eq!(glass_only & 256, 256);
+        assert_eq!((glass_only >> 9) & 3, 2);
+    }
+
+    #[test]
+    fn front_to_back_layer_merge_orders_opaque_water_and_glass_correctly() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Winner {
+            Opaque,
+            Water,
+            Glass,
+        }
+        let resolve = |opaque_d: f32, water_d: Option<f32>, glass_d: Option<f32>| -> Winner {
+            let mut winner = Winner::Opaque;
+            let mut front = opaque_d * 0.999;
+            if let Some(d) = water_d
+                && d.is_finite()
+                && d > 0.0
+                && d <= 1.0
+                && d >= front
+            {
+                front = d * 0.999;
+                winner = Winner::Water;
+            }
+            if let Some(d) = glass_d
+                && d.is_finite()
+                && d > 0.0
+                && d <= 1.0
+                && d >= front
+            {
+                winner = Winner::Glass;
+            }
+            winner
+        };
+        // No glass: opaque and water behave identically to before.
+        assert_eq!(resolve(0.5, None, None), Winner::Opaque);
+        assert_eq!(resolve(0.5, Some(0.3), None), Winner::Opaque);
+        assert_eq!(resolve(0.5, Some(0.7), None), Winner::Water);
+        // Glass in front of opaque wins; opaque in front of glass wins.
+        assert_eq!(resolve(0.5, None, Some(0.8)), Winner::Glass);
+        assert_eq!(resolve(0.5, None, Some(0.3)), Winner::Opaque);
+        // Glass in front of water wins; water in front of glass keeps water.
+        assert_eq!(resolve(0.2, Some(0.5), Some(0.7)), Winner::Glass);
+        assert_eq!(resolve(0.2, Some(0.7), Some(0.5)), Winner::Water);
+        // Glass over sky (depth == 0.0) wins; degenerate depths never corrupt opaque/water.
+        assert_eq!(resolve(0.0, None, Some(0.4)), Winner::Glass);
+        assert_eq!(resolve(0.5, Some(0.7), Some(f32::NAN)), Winner::Water);
+        assert_eq!(resolve(0.5, None, Some(0.0)), Winner::Opaque);
     }
 }

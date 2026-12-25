@@ -112,9 +112,12 @@ pub mod sites;
 mod container;
 mod counted;
 mod f16native;
+mod fp_clean;
+mod fuse_waterfalls;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+mod lane_values;
 mod lower;
 mod made;
 mod meshexact;
@@ -799,6 +802,14 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// kill.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
+    let fused;
+    let p = match fuse_waterfalls::try_fuse(native.stage, p) {
+        Some(q) => {
+            fused = q;
+            &fused
+        }
+        None => p,
+    };
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));

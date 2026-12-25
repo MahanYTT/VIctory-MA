@@ -29,6 +29,44 @@ pub(crate) struct Bound {
 }
 
 const MAX_CACHED_SIZES: usize = 8;
+/// DXGI_FORMAT_R32G32_UINT: title glass reflective surface layer (oct24 normal + 5-bit roughness + f32 depth).
+const GLASS_SURFACE_FORMAT: u32 = 17;
+const GLASS_MIN_SIZE: (u64, u32) = (640, 360);
+
+#[derive(Clone)]
+pub(super) struct BoundGlass<N = super::Noted> {
+    pub frame: u64,
+    pub resource: usize,
+    pub size: [u32; 2],
+    pub noted: N,
+}
+
+struct GlassCache<N = super::Noted> {
+    entries: Vec<BoundGlass<N>>,
+}
+
+impl<N: Clone> GlassCache<N> {
+    fn record(&mut self, bound: BoundGlass<N>) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
+            *existing = bound;
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED_SIZES
+            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
+        {
+            self.entries.swap_remove(oldest);
+        }
+        self.entries.push(bound);
+    }
+
+    fn reset(&mut self, keep_frame: Option<u64>) {
+        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    }
+
+    fn latest_for(&self, render: [u32; 2]) -> Option<BoundGlass<N>> {
+        self.entries.iter().find(|b| b.size == render).cloned()
+    }
+}
 
 #[derive(Default)]
 struct SizeCache {
@@ -63,9 +101,11 @@ impl SizeCache {
 }
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
+static LATEST_GLASS: Mutex<GlassCache> = Mutex::new(GlassCache { entries: Vec::new() });
 
 pub(super) fn reset(keep_frame: Option<u64>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+    LATEST_GLASS.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
 }
 
 pub(crate) fn latest() -> Option<Bound> {
@@ -74,6 +114,50 @@ pub(crate) fn latest() -> Option<Bound> {
 
 pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
+}
+
+pub(super) fn latest_glass_for(render: [u32; 2]) -> Option<BoundGlass> {
+    LATEST_GLASS.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
+}
+
+fn glass_candidate(slots: &[(usize, u32)]) -> Option<usize> {
+    slots
+        .iter()
+        .find_map(|&(resource, format)| (resource != 0 && format == GLASS_SURFACE_FORMAT).then_some(resource))
+}
+
+fn record_glass(resource: usize) {
+    let Some(held) = crate::resource::held_texture(resource) else {
+        return;
+    };
+    if crate::resource::alias_of(held.get()).is_some() {
+        return;
+    }
+    let Some(host_tex) = crate::resource::host_copy_made(held.get()) else {
+        return;
+    };
+    // SAFETY: live host texture while `held` keeps the title resource referenced.
+    let desc = unsafe { host_tex.texture.GetDesc() };
+    if super::water::glass_view(&desc).is_none()
+        || desc.Width < GLASS_MIN_SIZE.0
+        || desc.Height < GLASS_MIN_SIZE.1
+    {
+        return;
+    }
+    let Ok(width) = u32::try_from(desc.Width) else {
+        return;
+    };
+    let size = [width, desc.Height];
+    let noted = super::Noted::from_parts(resource, std::sync::Arc::downgrade(&host_tex));
+    let frame = crate::queue::presented() + 1;
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(?size, format = desc.Format.0, "Ray Reconstruction: glass surface pass matched");
+    }
+    LATEST_GLASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(BoundGlass { frame, resource, size, noted });
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
@@ -89,9 +173,12 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 }
 
 /// The probe observes all passes. Normal tracking needs a depth view and
-/// exactly the configured number of color slots, including null slots.
+/// exactly the configured number of color slots, including null slots, or a
+/// glass surface pass when `VICTORY_RR_GLASS_GUIDES` is enabled.
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
-    probe_frames().is_some() || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
+    probe_frames().is_some()
+        || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
+        || (targets > 0 && super::wants_glass())
 }
 
 // Only the parsed layout is fixed for the run. Recheck readiness at each
@@ -260,6 +347,12 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
+    if complete
+        && super::wants_glass()
+        && let Some(resource) = glass_candidate(slots)
+    {
+        record_glass(resource);
+    }
     let eligible = complete && depth_resource != 0 && super::ready();
     let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
         slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
@@ -457,5 +550,25 @@ mod tests {
         assert!(should_format_pass_key(false, true));
         assert!(should_format_pass_key(true, true), "a probe records every key");
         assert!(!should_format_pass_key(true, false), "logged and no probe: no key to format");
+    }
+
+    #[test]
+    fn glass_candidate_picks_r32g32_uint_rtv_and_ignores_ordinary_passes() {
+        assert_eq!(glass_candidate(&[(0x100, 28), (0x200, 17), (0x300, 34)]), Some(0x200));
+        assert_eq!(glass_candidate(&[(0, 17), (0x200, 28)]), None);
+        assert_eq!(glass_candidate(&[(0x100, 29), (0x200, 28), (0x300, 28)]), None);
+    }
+
+    #[test]
+    fn glass_cache_tracks_per_size_and_respects_reset() {
+        let mut cache = GlassCache { entries: Vec::new() };
+        cache.record(BoundGlass { frame: 10, resource: 1, size: [1920, 1080], noted: () });
+        cache.record(BoundGlass { frame: 11, resource: 2, size: [1280, 720], noted: () });
+        assert_eq!(cache.latest_for([1920, 1080]).unwrap().resource, 1);
+        cache.reset(Some(11));
+        assert!(cache.latest_for([1920, 1080]).is_none());
+        assert_eq!(cache.latest_for([1280, 720]).unwrap().resource, 2);
+        cache.reset(None);
+        assert!(cache.latest_for([1280, 720]).is_none());
     }
 }

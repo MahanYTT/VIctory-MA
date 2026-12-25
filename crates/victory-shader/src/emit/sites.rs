@@ -388,6 +388,27 @@ pub(crate) fn site(n: u32) -> Option<&'static Site> {
     TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
 }
 
+/// All sites of the program containing global site ordinal `n`, with the
+/// site's local index inside that program.
+pub(crate) fn program_sites(n: u32) -> Option<(&'static [Site], usize)> {
+    let mut first = 0u32;
+    for e in TABLE {
+        let len = e.sites.len() as u32;
+        if n < first + len {
+            return Some((e.sites, (n - first) as usize));
+        }
+        first += len;
+    }
+    None
+}
+
+/// Sun-trace walk classification for global site ordinal `n`, if its program's
+/// sites form near / continuation / far triples.
+pub(crate) fn sun_walk(n: u32) -> Option<super::lower::rayquery::sun_alpha::SunWalk> {
+    let (sites, index) = program_sites(n)?;
+    super::lower::rayquery::sun_alpha::classify_sun_walk(sites, index)
+}
+
 /// The structure view of the site with ordinal `n`: the place of its view load among the
 /// distinct view loads of its program's sites, in table order ([`SLOT_RTAS`]).
 pub fn view_slot(n: u32) -> Option<u32> {
@@ -3069,6 +3090,17 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
             }
             Ok(q) => {
                 note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                if super::lower::rayquery::sun_alpha::sun_alpha_rt()
+                    && super::lower::rayquery::sun_alpha::sun_trace(
+                        super::lower::rayquery::sun_alpha::program_id(&native.code),
+                    )
+                {
+                    if super::lower::rayquery::sun_alpha::SunTrace::of(&q).is_some() {
+                        note(hash, "sun_alpha: matched sun-cone penumbra width pattern");
+                    } else {
+                        note(hash, "sun_alpha: fail-closed (cone-width pattern absent)");
+                    }
+                }
                 Some(q)
             }
             Err(e) => {

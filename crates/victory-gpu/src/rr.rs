@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod raw;
 pub(crate) mod water;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -70,6 +71,13 @@ pub(crate) struct Noted {
 }
 
 impl Noted {
+    pub(super) fn from_parts(
+        resource: usize,
+        copy: std::sync::Weak<crate::resource::HostTexture>,
+    ) -> Noted {
+        Noted { resource, copy }
+    }
+
     pub(crate) fn of(resource: usize) -> Option<Noted> {
         let held = crate::resource::held_texture(resource)?;
         let copy = std::sync::Arc::downgrade(&crate::resource::host_copy_made(held.get())?);
@@ -452,6 +460,26 @@ pub(crate) fn wants_water() -> bool {
     ready() && !turned_off(&OFF, "VICTORY_RR_WATER", None) && crate::queues::told_by_list()
 }
 
+fn glass_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("VICTORY_RR_GLASS_GUIDES"))
+}
+
+/// Whether glass surface guide merging is enabled (`VICTORY_RR_GLASS_GUIDES`, default on).
+pub fn glass_guides_enabled() -> bool {
+    glass_enabled()
+}
+
+/// Whether the 9x9 raw reflection firefly damper is enabled (`VICTORY_RR_FIREFLY_DAMPER`, default on).
+pub fn firefly_damper_enabled() -> bool {
+    raw::enabled()
+}
+
+/// Whether glass surface guides are actively captured and merged for Ray Reconstruction.
+pub(crate) fn wants_glass() -> bool {
+    ready() && glass_enabled() && crate::queues::told_by_list()
+}
+
 fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "VICTORY_RR_HIT", Some("UPSTREAM_RR_HIT"))
@@ -516,6 +544,7 @@ pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
     water::release();
+    raw::release();
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -578,23 +607,59 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+fn scene_depth_input(
+    flags: u32,
+    render: [u32; 2],
+    scene_depth: Option<&ID3D12Resource>,
+) -> Option<(ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)> {
+    if flags & crate::dlss::FFX_DEPTH_INVERTED == 0 {
+        return None;
+    }
+    let scene_depth = scene_depth?;
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { scene_depth.GetDesc() };
+    let view = water::depth_view(&desc)
+        .filter(|_| desc.Width >= u64::from(render[0]) && desc.Height >= render[1])?;
+    Some((scene_depth.clone(), view))
+}
+
 fn water_inputs(
     list: &HostList,
     water: Option<water::Taken>,
     frame: u64,
-    render: [u32; 2],
-    flags: u32,
-    scene_depth: Option<&ID3D12Resource>,
+    has_scene_depth: bool,
 ) -> Option<convert::Water> {
-    if !wants_water() || list.compute || flags & crate::dlss::FFX_DEPTH_INVERTED == 0 {
+    if !wants_water() || list.compute || !has_scene_depth {
         return None;
     }
     let water::Taken { surface, depth, turn, .. } = water.filter(|water| water.frame >= frame)?;
-    let scene_depth = scene_depth?;
-    // SAFETY: live D3D12 resource.
-    let desc = unsafe { scene_depth.GetDesc() };
-    let view = water::depth_view(&desc).filter(|_| desc.Width >= u64::from(render[0]) && desc.Height >= render[1])?;
-    Some(convert::Water { surface, depth, turn, scene_depth: (scene_depth.clone(), view) })
+    Some(convert::Water { surface, depth, turn })
+}
+
+fn glass_inputs(
+    list: &HostList,
+    taken: Option<water::TakenGlass>,
+    bound_frame: u64,
+    fresh: &std::ops::RangeInclusive<u64>,
+    render: [u32; 2],
+    has_scene_depth: bool,
+    held: &mut Vec<crate::resource::Held>,
+) -> Option<convert::Glass> {
+    if !wants_glass() || list.compute || !has_scene_depth {
+        return None;
+    }
+    if let Some(water::TakenGlass { guide, turn, .. }) = taken.filter(|g| g.frame >= bound_frame) {
+        return Some(convert::Glass { guide, turn });
+    }
+    let bound_glass = gbuffer::latest_glass_for(render).filter(|g| fresh.contains(&g.frame))?;
+    if bound_glass.noted.texture(list, "glass surface", held).map_err(said_once).is_err() {
+        return None;
+    }
+    if !water::keep_glass(list, water::GlassBound { surface: bound_glass.resource, hit: None }) {
+        return None;
+    }
+    let water::TakenGlass { guide, turn, .. } = water::take_glass(render)?;
+    Some(convert::Glass { guide, turn })
 }
 
 fn said_once(why: String) {
@@ -618,6 +683,7 @@ pub(crate) fn gather(
         return None;
     }
     let taken_water = water::take(render);
+    let taken_glass = water::take_glass(render);
     let map = match map() {
         None => return fallback("VICTORY_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("VICTORY_RR_GBUFFER invalid: {why}")),
@@ -699,8 +765,37 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        let scene_depth = scene_depth_input(flags, render, depth);
+        let water = water_inputs(list, taken_water, bound.frame, scene_depth.is_some());
+        let glass = glass_inputs(list, taken_glass, bound.frame, &fresh, render, scene_depth.is_some(), &mut held);
+        let kinds = convert::Kinds::of(map);
+        let damped_color = color.and_then(|color_tex| {
+            raw::damp_hdr(
+                list,
+                render,
+                &raw::HdrInputs {
+                    color: color_tex,
+                    normals: &inputs[1],
+                    roughness: &inputs[2],
+                    specular: &inputs[3],
+                    depth: scene_depth.as_ref(),
+                    kinds,
+                },
+            )
+        });
+        let effective_color = damped_color.as_ref().or(color);
+        let made = match convert::record(
+            list,
+            render,
+            kinds,
+            &inputs,
+            hit_tex.as_ref(),
+            effective_color,
+            view,
+            scene_depth.as_ref(),
+            water.as_ref(),
+            glass.as_ref(),
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -870,5 +965,13 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn glass_guides_and_firefly_damper_default_enabled() {
+        assert!(crate::enabled_by_default("VICTORY_RR_GLASS_GUIDES_UNSET_TEST_KEY"));
+        assert!(crate::enabled_by_default("VICTORY_RR_FIREFLY_DAMPER_UNSET_TEST_KEY"));
+        assert_eq!(glass_guides_enabled(), crate::enabled_by_default("VICTORY_RR_GLASS_GUIDES"));
+        assert_eq!(firefly_damper_enabled(), crate::enabled_by_default("VICTORY_RR_FIREFLY_DAMPER"));
     }
 }
