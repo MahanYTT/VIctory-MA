@@ -357,7 +357,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 tapHist = (float4)(gPrevMeta & 15u);
 
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = 0.0f;
+        // Low GI passes `normalRejParam == 0.0f` and skips the normal-rejection block below;
+        // default confidence to 1.0f so temporal history is not wiped to zero age every frame.
+        float accNormalConf = 1.0f;
 
         if (normalRejParam > 0.0f)
         {

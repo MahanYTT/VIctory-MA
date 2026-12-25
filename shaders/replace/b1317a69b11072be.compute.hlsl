@@ -31,7 +31,10 @@
 //      zero `SV_GroupIndex` wave-mapping assumptions) and removes the artificial 4096 loop cap.
 //   4. Uniform early return when `group != 0u` or `count == 0u` (0 barriers, 0 TGSM traffic, and
 //      no overlapping writes from any non-zero workgroup).
-//   5. Preserves `MAX_ELEMENT` (134,217,727) clamping and uses `view_heap_layout.hlsli` (NULL_SLOT)
+//   5. Batches AHEAD=16 elements per thread into a register array `keys[16]` with `[unroll]` to
+//      hide `bufIn` load latency, skips re-reading `bufIn` in Step 4 when `count <= 256 * 16`
+//      (4096 elements), and separates TGSM slot reservation (`slots[16]`) from bulk `bufOut` stores.
+//   6. Preserves `MAX_ELEMENT` (134,217,727) clamping and uses `view_heap_layout.hlsli` (NULL_SLOT)
 //      for 1M and 2M descriptor-heap builds.
 
 #include "view_heap_layout.hlsli"
@@ -44,6 +47,8 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer table_lists : register(t252, space1);
 
 static const uint MAX_ELEMENT = 134217727u;
+static const uint AHEAD = 16u;
+static const uint BATCH_STRIDE = 256u * AHEAD; // 4096 elements per unrolled wave pass
 
 groupshared uint hist[256];
 groupshared uint block_sum[16];
@@ -51,6 +56,16 @@ groupshared uint block_sum[16];
 uint table_slot(uint table_base, uint byte_off)
 {
     return min(table_lists.Load(((table_base + byte_off) >> 5u) << 2u), NULL_SLOT);
+}
+
+void read_ahead(Buffer<float4> bufIn, uint first, uint count, out uint keys[AHEAD])
+{
+    [unroll]
+    for (uint k = 0u; k < AHEAD; ++k)
+    {
+        uint idx = first + 256u * k;
+        keys[k] = (idx < count) ? asuint(bufIn[min(idx, MAX_ELEMENT)].x) : 0u;
+    }
 }
 
 [numthreads(256, 1, 1)]
@@ -79,11 +94,18 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     hist[tid] = 0u;
     GroupMemoryBarrierWithGroupSync(); // Barrier #1 (TGSM)
 
-    // Step 2: Build 8-bit MSB histogram across strided elements (`group == 0`, so `idx0 == tid`).
-    for (uint i = tid; i < count; i += 256u)
+    // Step 2: Build 8-bit MSB histogram in 16x read-ahead batches (`group == 0`, so `idx0 == tid`).
+    // When `count <= BATCH_STRIDE` (4096), `keys` stays live in registers through Step 4.
+    uint keys[AHEAD];
+    for (uint i = tid; i < count; i += BATCH_STRIDE)
     {
-        uint val = asuint(bufIn[min(i, MAX_ELEMENT)].x);
-        InterlockedAdd(hist[val >> 24u], 1u);
+        read_ahead(bufIn, i, count, keys);
+        [unroll]
+        for (uint k = 0u; k < AHEAD; ++k)
+        {
+            if (i + 256u * k < count)
+                InterlockedAdd(hist[keys[k] >> 24u], 1u);
+        }
     }
     GroupMemoryBarrierWithGroupSync(); // Barrier #2 (TGSM)
 
@@ -112,14 +134,29 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync(); // Barrier #4 (TGSM)
 
     // Step 4: Scatter elements into sorted 8-bit MSB buckets.
-    for (uint i = tid; i < count; i += 256u)
+    // Separate TGSM slot reservations (`slots[16]`) from bulk `bufOut` stores,
+    // and reuse register-cached `keys` directly when `count <= BATCH_STRIDE`.
+    uint slots[AHEAD];
+    for (uint i = tid; i < count; i += BATCH_STRIDE)
     {
-        float vf = bufIn[min(i, MAX_ELEMENT)].x;
-        uint key = asuint(vf) >> 24u;
-        uint pos;
-        InterlockedAdd(hist[key], 1u, pos);
-        // Matches the translation's single-component .x load and 4-channel broadcast
-        // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
-        bufOut[min(pos, MAX_ELEMENT)] = float4(vf, vf, vf, vf);
+        if (count > BATCH_STRIDE)
+            read_ahead(bufIn, i, count, keys);
+        [unroll]
+        for (uint k = 0u; k < AHEAD; ++k)
+        {
+            if (i + 256u * k < count)
+                InterlockedAdd(hist[keys[k] >> 24u], 1u, slots[k]);
+        }
+        [unroll]
+        for (uint k = 0u; k < AHEAD; ++k)
+        {
+            if (i + 256u * k < count)
+            {
+                float vf = asfloat(keys[k]);
+                // Matches the translation's single-component .x load and 4-channel broadcast
+                // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
+                bufOut[min(slots[k], MAX_ELEMENT)] = float4(vf, vf, vf, vf);
+            }
+        }
     }
 }

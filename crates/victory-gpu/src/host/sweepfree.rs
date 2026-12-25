@@ -84,22 +84,70 @@ pub(super) fn sweep() {
     HAS_PENDING.store(true, Release);
 }
 
-/// Take fence-complete batches under the lock and release them outside it.
+/// Take fence-complete batches under the lock and release them outside it,
+/// capped per burial to [`super::retire_release_batch`] unless the queue is
+/// idle (`started == finished`), memory pressure, or backlog depth forces an
+/// unbounded drain.
 pub(super) fn bury(finished: u64) {
+    bury_inner(finished, super::started() == finished);
+}
+
+/// Unbounded burial for synchronous settle points: drains every fence-complete
+/// sweep batch regardless of [`super::retire_release_batch`].
+pub(super) fn bury_all(finished: u64) {
+    bury_inner(finished, true);
+}
+
+fn bury_inner(finished: u64, unbounded: bool) {
     if !HAS_PENDING.load(Acquire) {
         return;
     }
+    let batch_cap = super::retire_release_batch();
     let due = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pending
-            .iter()
-            .take_while(|batch| batch.tag <= finished)
-            .count();
-        let due: Vec<_> = pending.drain(..count).collect();
+        let cap = if unbounded || batch_cap == 0 {
+            usize::MAX
+        } else {
+            let pending_objects: usize = pending.iter().map(|b| b.objects.len()).sum();
+            if pending_objects > batch_cap && super::bypass_retire_batch(pending_objects) {
+                usize::MAX
+            } else {
+                batch_cap
+            }
+        };
+        let due = take_due_sweeps(&mut pending, finished, cap);
         HAS_PENDING.store(!pending.is_empty(), Release);
         due
     };
-    super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
+    if !due.is_empty() {
+        super::drop_retired(due);
+    }
+}
+
+/// Drains up to `cap` retired objects from fence-complete sweep batches in
+/// FIFO order. A batch larger than the remaining budget is split in place so
+/// one huge sweep never drops tens of thousands of COM objects on a single frame.
+fn take_due_sweeps(pending: &mut VecDeque<Deferred>, finished: u64, cap: usize) -> Vec<Retired> {
+    let mut due = Vec::new();
+    while let Some(front) = pending.front_mut() {
+        if front.tag > finished {
+            break;
+        }
+        let room = cap.saturating_sub(due.len());
+        if room == 0 {
+            break;
+        }
+        if front.objects.len() <= room {
+            if let Some(batch) = pending.pop_front() {
+                due.extend(batch.objects);
+            }
+        } else {
+            let split_at = front.objects.len() - room;
+            due.extend(front.objects.drain(split_at..));
+            break;
+        }
+    }
+    due
 }
 
 #[cfg(test)]
@@ -126,5 +174,32 @@ mod idle_sweep_tests {
         let mut retired = Vec::new();
         retire_idle_batch(vec![Arc::new(1), Arc::new(2)], |window| retired.push(*window));
         assert_eq!(retired, [1, 2]);
+    }
+
+    #[test]
+    fn due_sweeps_respect_batch_cap_and_split_large_batches() {
+        let mut pending = VecDeque::from([
+            Deferred {
+                tag: 5,
+                objects: (0..3).map(|i| Retired(Box::new(i))).collect(),
+            },
+            Deferred {
+                tag: 6,
+                objects: (3..8).map(|i| Retired(Box::new(i))).collect(),
+            },
+            Deferred {
+                tag: 10,
+                objects: vec![Retired(Box::new(99))],
+            },
+        ]);
+        let first = take_due_sweeps(&mut pending, 6, 5);
+        assert_eq!(first.len(), 5);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].tag, 6);
+        assert_eq!(pending[0].objects.len(), 3);
+        let second = take_due_sweeps(&mut pending, 6, 5);
+        assert_eq!(second.len(), 3);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tag, 10);
     }
 }

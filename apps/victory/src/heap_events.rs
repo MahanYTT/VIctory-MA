@@ -224,6 +224,15 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     original(address, len)
 }
 
+/// Whether `frameheap_flip` (`+0x267_84B0`) was hooked by `heap_events`.
+static FLIP_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when `heap_events` installed its `frameheap_flip` detour so
+/// `spin_fixes` notifies through `on_frameheap_flip` instead of placing a duplicate detour.
+pub(crate) fn flip_hooked() -> bool {
+    FLIP_HOOKED.load(Ordering::Acquire)
+}
+
 /// In place of `frameheap_flip()`: before the function, the bottom-up
 /// ranges of heaps 1 to 3 that the job did not write back (from its mark,
 /// or from the base without one, to the bottom cursor), the buffers of
@@ -234,7 +243,9 @@ extern "system" fn flipping() -> u64 {
     // The tick's frame is built: its number goes to the render thread.
     victory_hle::reflex::frame_built();
     if !heapfeed::on() {
-        return original();
+        let res = original();
+        crate::spin_fixes::on_frameheap_flip();
+        return res;
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
@@ -246,7 +257,9 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
-    original()
+    let res = original();
+    crate::spin_fixes::on_frameheap_flip();
+    res
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
@@ -1602,7 +1615,12 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
+            Ok(()) => {
+                if row == FLIP {
+                    FLIP_HOOKED.store(true, Ordering::Release);
+                }
+                tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva);
+            }
             Err(e) => {
                 tracing::warn!(
                     "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \

@@ -5387,6 +5387,7 @@ fn compose_snap(
         let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: rw as i32, bottom: rh as i32 };
         cl.RSSetViewports(&[vp]);
         cl.RSSetScissorRects(&[sc]);
+        crate::draw::reset_vrs_1x1(&list.list7);
         cl.OMSetRenderTargets(1, Some(&rtv_h), false, Some(&dsv_h));
         cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 

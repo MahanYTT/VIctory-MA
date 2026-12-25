@@ -148,17 +148,30 @@ void resolve_pass(uint2 tid) {
         return;
     }
     float4 source = g_src.Load(int3(tid, 0));
-    float3 original = decode(source.rgb);
     float3 shown;
     float3 given;
     if (g_same_size != 0) {
         shown = g_proxy.Load(int3(tid, 0)).rgb;
         given = g_model.Load(int3(tid, 0)).rgb;
+        // Exact 8-bit no-op early exit: where the neural model left the proxy
+        // untouched, preserve the original 10-bit/HDR pixel bit-for-bit without
+        // PQ/BT.2020 round-trip quantisation error.
+        uint3 input8 = (uint3)round(saturate(shown) * 255.0);
+        uint3 output8 = (uint3)round(saturate(given) * 255.0);
+        if (all(input8 == output8)) {
+            g_dst[tid] = (g_src_srgb != 0) ? float4(linear_to_srgb(source.rgb), source.a) : source;
+            return;
+        }
     } else {
         float2 uv = (float2(tid) + 0.5) / float2(g_src_w, g_src_h);
         shown = g_proxy.SampleLevel(g_linear, uv, 0).rgb;
         given = g_model.SampleLevel(g_linear, uv, 0).rgb;
+        if (all(abs(given - shown) < 1e-6)) {
+            g_dst[tid] = (g_src_srgb != 0) ? float4(linear_to_srgb(source.rgb), source.a) : source;
+            return;
+        }
     }
+    float3 original = decode(source.rgb);
     float3 before = max(original, 0.0);
     float3 result =
         (before + K) * (srgb_to_linear(given) + K) / (srgb_to_linear(shown) + K) - K;

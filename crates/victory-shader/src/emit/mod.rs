@@ -139,6 +139,10 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::rayquery::{
+    DEFAULT_RAY_PROCEED_LIMIT, fast_lighting, ray_proceed_limit, rt_gi_force_opaque, rt_gi_tmax,
+    rt_refl_tmax,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,

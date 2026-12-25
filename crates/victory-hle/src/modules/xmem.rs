@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
@@ -215,6 +215,40 @@ fn allocate_with_cushion(
     result
 }
 
+/// `VICTORY_NO_SMALL_2M_LEAK` (default on; `0` disables): refuse small (< 64 KiB)
+/// standalone 2 MiB-page texture commits so the title falls back to its GPU heap
+/// and frees them cleanly instead of leaking 2 MiB of address space per texture.
+fn no_small_2m_leak_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn no_small_2m_leak() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = no_small_2m_leak_flag(std::env::var("VICTORY_NO_SMALL_2M_LEAK").ok().as_deref());
+        if !on {
+            tracing::info!("xmem: small-texture 2 MiB leak guard disabled (VICTORY_NO_SMALL_2M_LEAK=0)");
+        }
+        on
+    })
+}
+
+/// The title's texture creation asks for a texture's own cached 2 MiB page even
+/// for 4 KiB or 16 KiB textures, where no 2 MiB page fits. Returning null makes
+/// the title take the texture from its GPU heap and record ownership so release
+/// frees it; succeeding causes the release path to skip freeing the 2 MiB range,
+/// leaking address space over long runs. Textures of
+/// 64 KiB and above keep their own pages.
+fn small_texture_commit(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    size < PAGE
+        && kind & PAGES_64K == PAGES_2M
+        && kind & MEM_COMMIT != 0
+        && flags == 0x283
+        && protect == 0x2004
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -250,6 +284,19 @@ pub extern "system" fn XMemVirtualAlloc(
     // The write-combined heap is committed as the title allocates from it
     // (`victory_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
+    if base.is_null()
+        && !on_demand
+        && no_small_2m_leak()
+        && small_texture_commit(size, asked_kind, flags, asked_protect)
+    {
+        tracing::debug!(
+            size,
+            "XMemVirtualAlloc: a small texture's own 2 MiB page refused; the title takes it from its heap"
+        );
+        // SAFETY: report allocation refusal cleanly through last error.
+        unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+        return std::ptr::null_mut();
+    }
     if on_demand {
         kind &= !MEM_COMMIT;
     }
@@ -2331,5 +2378,38 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    #[test]
+    fn only_a_small_texture_with_2m_pages_of_its_own_is_refused() {
+        assert!(no_small_2m_leak_flag(None));
+        assert!(no_small_2m_leak_flag(Some("1")));
+        assert!(!no_small_2m_leak_flag(Some("0")));
+
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        for (size, kind, flags, protect, refused) in [
+            (4096, PAGES_2M | commit, 0x283, 0x2004, true),
+            (16384, PAGES_2M | commit, 0x283, 0x2004, true),
+            (PAGE, PAGES_2M | commit, 0x283, 0x2004, false),
+            (4096, PAGES_64K | commit, 0x283, 0x2004, false),
+            (4096, commit, 0x283, 0x2004, false),
+            (4096, PAGES_2M | commit, 0x283, 0x2404, false),
+            (4096, PAGES_2M | commit, 0x183, 0x2004, false),
+            (4096, PAGES_2M | MEM_RESERVE, 0x283, 0x2004, false),
+        ] {
+            assert_eq!(
+                small_texture_commit(size, kind, flags, protect),
+                refused,
+                "{size:#x} {kind:#x} {flags:#x} {protect:#x}"
+            );
+        }
+
+        let refused = XMemVirtualAlloc(std::ptr::null_mut(), 4096, PAGES_2M | commit, 0x283, 0x2004);
+        assert!(refused.is_null());
+        let allowed = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, PAGES_2M | commit, 0x283, 0x2004);
+        assert!(!allowed.is_null());
+        assert_eq!(allowed as usize % (2 * MIB), 0);
+        // SAFETY: our own allocation just returned above.
+        unsafe { VirtualFree(allowed, 0, MEM_RELEASE) };
     }
 }

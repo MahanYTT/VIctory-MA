@@ -289,7 +289,12 @@ impl<'a> Lower<'a> {
     /// minimum x is NaN is switched off. Starts in the current block and
     /// leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
-        let children = self.bvh_node_words(at, None, 0, 4);
+        // Load bytes 0..63 once before branching on `kind == 5` (BOX32):
+        // bytes 0..15 hold the four child pointers and bytes 16..63 hold either
+        // all 24 16-bit box halves (BOX16) or the first 12 32-bit box floats (BOX32).
+        let low_words = self.bvh_node_words(at, None, 0, 16);
+        let children = &low_words[0..4];
+        let low_bounds = &low_words[4..16];
         let head = self.cur;
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
@@ -298,23 +303,26 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
+        // 32-bit floats: first 12 dwords already in `low_bounds`, remaining 12
+        // dwords from byte 64..111.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+        let hi_words = self.bvh_node_words(at, None, 64, 12);
+        let floats: Vec<V> = low_bounds
+            .iter()
+            .chain(&hi_words)
+            .map(|&w| self.as_float(w))
+            .collect();
         // The second half's look ends in a block of its own.
         let wide_end = self.cur;
         self.s.m.terminate(wide_end, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
+        // 16-bit floats: 24 halves in the 12 dwords already loaded in `low_bounds`,
+        // the low half of a dword first.
         self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
-        let half_block = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
-            let mut h = words[n / 2];
+            let mut h = low_bounds[n / 2];
             if n % 2 == 1 {
                 h = self.s.m.bin(half_block, Bin::LShr, h, k16);
             }
@@ -351,13 +359,13 @@ impl<'a> Lower<'a> {
             self.binary(36, x, most)
         });
         let c = join;
-        let (none, infinity, fzero) = (
+        let (none, magnitude, fzero) = (
             self.s.m.i32(bvh::NONE),
-            self.s.m.f32(f32::INFINITY.to_bits()),
+            self.s.m.i32(0x7fff_ffff),
             self.s.m.f32(0),
         );
         let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
+        let mut keys = [none; 4];
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
@@ -373,6 +381,10 @@ impl<'a> Lower<'a> {
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
+            // Clamp enter >= 0.0: an ordered hit then has a nonnegative entry
+            // whose magnitude bits (`bits & 0x7FFF_FFFF`) sort identically to
+            // float order via unsigned integer compare (`IULT`), with `0xFFFF_FFFF`
+            // on miss sorting strictly after every hit.
             let from = self.binary(35, enter, fzero);
             // Ordered compares: a NaN anywhere is a miss.
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
@@ -383,14 +395,16 @@ impl<'a> Lower<'a> {
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
             ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            let enter_bits = self.as_int(from);
+            let enter_key = self.s.m.bin(c, Bin::And, enter_bits, magnitude);
+            keys[n] = self.s.m.select(c, hit, enter_key, none);
         }
         if sort {
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-                let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
-                let (da, db) = (distances[a], distances[b]);
-                distances[a] = self.s.m.select(c, swap, db, da);
-                distances[b] = self.s.m.select(c, swap, da, db);
+                let swap = self.s.m.cmp(c, pred::IULT, keys[b], keys[a]);
+                let (ka, kb) = (keys[a], keys[b]);
+                keys[a] = self.s.m.select(c, swap, kb, ka);
+                keys[b] = self.s.m.select(c, swap, ka, kb);
                 let (ia, ib) = (ids[a], ids[b]);
                 ids[a] = self.s.m.select(c, swap, ib, ia);
                 ids[b] = self.s.m.select(c, swap, ia, ib);
@@ -412,7 +426,7 @@ impl<'a> Lower<'a> {
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
         let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
+        let (k2, k3, k255) = (k(self, 2), k(self, 3), k(self, 0xff));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -421,23 +435,26 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(c, Bin::Sub, k3, i);
         let first = self.s.m.bin(c, Bin::Sub, first, j);
         let first = self.s.m.bin(c, Bin::And, first, k3);
-        // The node's vertices the triangle is made of, four bits each.
+        // Packed byte offsets (`12 * TRIANGLE_VERTICES[kind][corner]`) per corner
+        // across the four triangle kinds, one byte per kind: eliminates the 4-way
+        // `vertex_map` select chain and the per-vertex `* 12` multiply.
+        let corner_tables: [V; 3] = std::array::from_fn(|corner| {
+            let packed = (0..4).fold(0u32, |t, kd| {
+                t | ((12 * bvh::TRIANGLE_VERTICES[kd][corner]) << (8 * kd))
+            });
+            k(self, packed)
+        });
+        let corner_bytes: [V; 3] = std::array::from_fn(|corner| {
+            let off = self.s.m.bin(c, Bin::LShr, corner_tables[corner], shift);
+            self.s.m.bin(c, Bin::And, off, k255)
+        });
         let (k0, k1) = (k(self, 0), k(self, 1));
-        let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
-        let (is0, is1, is2) = (
-            self.s.m.cmp(c, pred::EQ, kind, k0),
-            self.s.m.cmp(c, pred::EQ, kind, k1),
-            self.s.m.cmp(c, pred::EQ, kind, k2),
-        );
-        let map = self.s.m.select(c, is2, maps[2], maps[3]);
-        let map = self.s.m.select(c, is1, maps[1], map);
-        let map = self.s.m.select(c, is0, maps[0], map);
         let mut p = Vec::with_capacity(3);
         for n in [first, i, j] {
-            let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
-            let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
-            let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
+            let is0 = self.s.m.cmp(c, pred::EQ, n, k0);
+            let is1 = self.s.m.cmp(c, pred::EQ, n, k1);
+            let byte = self.s.m.select(c, is1, corner_bytes[1], corner_bytes[2]);
+            let byte = self.s.m.select(c, is0, corner_bytes[0], byte);
             let words = self.bvh_node_words(at, Some(byte), 0, 3);
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
@@ -539,3 +556,49 @@ impl<'a> Lower<'a> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_triangle_corner_offsets_match_vertex_map_times_12() {
+        let tables: [u32; 3] = std::array::from_fn(|corner| {
+            (0..4).fold(0u32, |t, kd| {
+                t | ((12 * bvh::TRIANGLE_VERTICES[kd][corner]) << (8 * kd))
+            })
+        });
+        for kind in 0..4u32 {
+            let vmap = bvh::vertex_map(kind);
+            let shift = kind << 3;
+            for corner in 0..3usize {
+                let expected = ((vmap >> (4 * corner)) & 0xf) * 12;
+                let actual = (tables[corner] >> shift) & 0xff;
+                assert_eq!(actual, expected, "kind={kind}, corner={corner}");
+            }
+        }
+    }
+
+    #[test]
+    fn clamped_nonnegative_enter_keys_sort_in_exact_float_order() {
+        let samples = [-5.0f32, -0.0, 0.0, 1e-6, 0.5, 1.0, 12.5, f32::MAX, f32::INFINITY];
+        let to_key = |enter: f32| -> u32 {
+            let clamped = enter.max(0.0);
+            clamped.to_bits() & 0x7fff_ffff
+        };
+        for w in samples.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(
+                to_key(a) <= to_key(b),
+                "expected key({a}) <= key({b}): {:#x} vs {:#x}",
+                to_key(a),
+                to_key(b)
+            );
+            assert!(to_key(a) < bvh::NONE, "hit key must sort before NONE");
+        }
+        assert_eq!(to_key(-0.0), 0);
+        assert_eq!(to_key(0.0), 0);
+        assert!(to_key(f32::INFINITY) < bvh::NONE);
+    }
+}
+

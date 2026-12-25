@@ -131,10 +131,51 @@ float3 view_ray(uint2 pixel) {
 }
 
 void scene(uint3 id) {
+    float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // Sky / unwritten G-buffer pixels (and depth == 0 when scene depth is bound) have infinite hit distance.
+        float hit_val = 65504.0;
+        bool sky = unwritten || ((flags & 16u) != 0u && depth_in[id.xy] == 0.0);
+        if (!sky) {
+            uint2 hit_size;
+            hit_in.GetDimensions(hit_size.x, hit_size.y);
+            uint2 nearest_hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+            hit_val = hit_in[nearest_hp];
+            if ((flags & 16u) != 0u && (hit_size.x < width || hit_size.y < height)) {
+                // 4-neighbour depth-weighted upsample from half-res hit distance to full render res.
+                float center_d = depth_in[id.xy];
+                float2 fpos = (float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height) - 0.5;
+                int2 base = int2(floor(fpos));
+                float2 frac_p = saturate(fpos - float2(base));
+                int2 max_hit = int2(hit_size) - 1;
+                int2 max_full = int2(width, height) - 1;
+                float sum_h = 0.0;
+                float sum_w = 0.0;
+                [unroll] for (int oy = 0; oy <= 1; ++oy) {
+                    [unroll] for (int ox = 0; ox <= 1; ++ox) {
+                        int2 hp = clamp(base + int2(ox, oy), int2(0, 0), max_hit);
+                        float h = hit_in[hp];
+                        if (isfinite(h) && h > 0.0) {
+                            int2 fp = clamp(int2((float2(hp) + 0.5) * float2(width, height) / float2(hit_size)), int2(0, 0), max_full);
+                            float nd = depth_in[fp];
+                            float rel = abs(nd - center_d) / max(center_d, 1e-5);
+                            float bw = (ox == 0 ? (1.0 - frac_p.x) : frac_p.x) * (oy == 0 ? (1.0 - frac_p.y) : frac_p.y);
+                            float dw = 1.0 / (1.0 + rel * 128.0);
+                            float w = bw * dw;
+                            sum_h += h * w;
+                            sum_w += w;
+                        }
+                    }
+                }
+                if (sum_w > 1e-6) {
+                    hit_val = sum_h / sum_w;
+                }
+            }
+        }
+        hit_out[id.xy] = hit_val;
     }
     if ((flags & 2u) != 0u) {
         float bias;
@@ -151,10 +192,7 @@ void scene(uint3 id) {
         }
         reactive_out[id.xy] = bias;
     }
-    float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+    if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);

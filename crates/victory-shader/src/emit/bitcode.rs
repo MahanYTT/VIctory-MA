@@ -357,6 +357,12 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// Declared compute/mesh thread-group dimensions for `SV_GroupThreadID` and
+    /// `SV_GroupIndex` integer range seeding in [`Module::unsigned_max`].
+    threads: Option<[u32; 3]>,
+    /// Declared host wave size (e.g. 32 or 64) for `WaveGetLaneIndex` integer
+    /// range seeding in [`Module::unsigned_max`].
+    wave_size: Option<u32>,
 }
 
 impl Module {
@@ -620,6 +626,14 @@ impl Module {
 
     pub fn set_pixel_stage(&mut self) {
         self.pixel_stage = true;
+    }
+
+    pub fn set_threads(&mut self, threads: Option<[u32; 3]>) {
+        self.threads = threads;
+    }
+
+    pub fn set_wave_size(&mut self, wave_size: Option<u32>) {
+        self.wave_size = wave_size;
     }
 
     #[cfg(test)]

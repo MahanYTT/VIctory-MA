@@ -614,6 +614,7 @@ fn set_levels(handle: u64, first: u32) {
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
     let t = at();
+    lod_scale::apply(t.base);
     let job = job as usize;
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the
@@ -2632,6 +2633,96 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
     }
 }
 
+/// Holds the title's runtime world LOD scale global (`+0xA15_E200`, retail `1.0.2.1`)
+/// against startup LOD init (`+0x1DF_5040`)
+/// broadcasting `1.0` over `+0xA15_E200..+0xA15_E20C` and clobbering any `lod_scale > 1.0`
+/// or `draw_scale > 100%` value applied through `SettingsManager`.
+pub(crate) mod lod_scale {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const WORLD_SCALE: usize = 0xA15_E200;
+    const WORLD_SCALE_LOG_LIMIT: u32 = 4;
+
+    /// Desired world LOD scale (`f32::to_bits()`, `0` = not set / leave title alone).
+    static TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static WORLD_LOGS: AtomicU32 = AtomicU32::new(0);
+
+    /// Enables the `+0xA15_E200` world LOD scale hold on verified retail `1.0.2.1`.
+    pub(crate) fn arm(hash: &str) {
+        if crate::patch_util::is_retail_1021(hash) {
+            ENABLED.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records the `lod_scale` written into the title's settings block (`+0x524`) whenever
+    /// `frame_settings_mgr_apply` runs (`hooks::settings_applied`), so `> 1.0` / `draw_scale > 100%`
+    /// values persist even after `+0x1DF_5040` resets `+0xA15_E200` to `1.0`.
+    pub(crate) fn observe_settings_lod_scale(scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        // Only hold non-default scales (or once we've already held a non-1.0 scale, allow
+        // returning to 1.0 cleanly when the user resets it in F10).
+        let prev = TARGET_BITS.load(Ordering::Relaxed);
+        if scale == 1.0 && prev == 0 {
+            return;
+        }
+        TARGET_BITS.store(scale.to_bits(), Ordering::Release);
+    }
+
+    /// Re-applies the recorded target world LOD scale to `base + 0xA15_E200` if clobbered.
+    pub(super) fn apply(base: usize) {
+        if !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        let want = TARGET_BITS.load(Ordering::Acquire);
+        if want == 0 {
+            return;
+        }
+        let scale = f32::from_bits(want);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        // SAFETY: aligned `f32` global at `base + 0xA15_E200` in verified retail 1.0.2.1 image,
+        // written at the width of `CSystemSettings_Apply`'s `vmovss` store.
+        unsafe { hold_world_scale(base + WORLD_SCALE, want) };
+    }
+
+    /// # Safety
+    /// `world_scale_addr` points to a readable/writable aligned `u32` (`f32` bits).
+    unsafe fn hold_world_scale(world_scale_addr: usize, want: u32) {
+        let at = world_scale_addr as *mut u32;
+        // SAFETY: by the contract.
+        let was = unsafe { at.read_volatile() };
+        if was != want {
+            // SAFETY: by the contract.
+            unsafe { at.write_volatile(want) };
+            if WORLD_LOGS.fetch_add(1, Ordering::Relaxed) < WORLD_SCALE_LOG_LIMIT {
+                tracing::info!(
+                    "lod_scale: world LOD scale held at {} (was {})",
+                    f32::from_bits(want),
+                    f32::from_bits(was)
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn world_scale_hold_restores_clobbered_value() {
+            let mut global: u32 = 1.0_f32.to_bits();
+            let want = 1.5_f32.to_bits();
+            // SAFETY: local aligned u32.
+            unsafe { hold_world_scale(&mut global as *mut u32 as usize, want) };
+            assert_eq!(f32::from_bits(global), 1.5);
+        }
+    }
+}
+
 /// Replaces streamed textures' functions that name memory (mip streaming's
 /// and loaded textures') in the image at `base` (`victory_game::mips`). All
 /// or none: every entry is compared before the first is written. The layer
@@ -2691,6 +2782,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ));
     }
     let _ = AT.set(At { m, base });
+    lod_scale::arm(blake3_hex);
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.

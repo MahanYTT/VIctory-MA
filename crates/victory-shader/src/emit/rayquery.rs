@@ -32,11 +32,222 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `RAY_FLAG_FORCE_OPAQUE` (`0x1`): skip candidate alpha-test loops when
+/// fast lighting forces GI rays opaque.
+const RAY_FLAG_FORCE_OPAQUE: u32 = 0x1;
+/// `RAY_FLAG_FORCE_NON_OPAQUE` (`0x2`): cleared when `RAY_FLAG_FORCE_OPAQUE` is forced.
+const RAY_FLAG_FORCE_NON_OPAQUE: u32 = 0x2;
+/// `RAY_FLAG_CULL_NON_OPAQUE` (`0x80`): cleared when `RAY_FLAG_FORCE_OPAQUE` is forced.
+const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `victory-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// Default maximum `RayQuery::Proceed()` iterations in an opaque walk loop
+/// (`VICTORY_RAY_PROCEED_LIMIT`; `0` disables the cap).
+pub const DEFAULT_RAY_PROCEED_LIMIT: u32 = 512;
+
+/// Maximum `RayQuery::Proceed()` iterations emitted in an inline ray query loop
+/// (`VICTORY_RAY_PROCEED_LIMIT`, default 512; `0` = unbounded).
+pub fn ray_proceed_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_ray_proceed_limit(std::env::var("VICTORY_RAY_PROCEED_LIMIT").ok().as_deref())
+    })
+}
+
+fn parse_ray_proceed_limit(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_RAY_PROCEED_LIMIT,
+        Some(s) => s.parse::<u32>().unwrap_or(DEFAULT_RAY_PROCEED_LIMIT),
+    }
+}
+
+/// Optional fast-lighting ray-tracing codegen hook (`VICTORY_FAST_LIGHTING=1`).
+/// When enabled, GI/lighting ray queries can cap `TMax` and force opaque traversal
+/// to avoid heavy candidate alpha-test loops.
+pub fn fast_lighting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_in_bool(std::env::var("VICTORY_FAST_LIGHTING").ok().as_deref()))
+}
+
+fn parse_opt_in_bool(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on"))
+}
+
+fn parse_positive_f32(value: Option<&str>) -> Option<f32> {
+    value
+        .map(str::trim)
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Optional GI/lighting `TMax` cap in world units (`VICTORY_RT_GI_TMAX`; defaults
+/// to `20.0` when `VICTORY_FAST_LIGHTING=1` and unset).
+pub fn rt_gi_tmax() -> Option<f32> {
+    static CAP: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if !fast_lighting() {
+            return None;
+        }
+        match std::env::var("VICTORY_RT_GI_TMAX").ok().as_deref().map(str::trim) {
+            None | Some("") => Some(20.0),
+            Some("0") => None,
+            other => parse_positive_f32(other).or(Some(20.0)),
+        }
+    })
+}
+
+/// Optional reflection `TMax` cap in world units (`VICTORY_RT_REFL_TMAX`; defaults
+/// to `40.0` when `VICTORY_FAST_LIGHTING=1` and unset).
+pub fn rt_refl_tmax() -> Option<f32> {
+    static CAP: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if !fast_lighting() {
+            return None;
+        }
+        match std::env::var("VICTORY_RT_REFL_TMAX").ok().as_deref().map(str::trim) {
+            None | Some("") => Some(40.0),
+            Some("0") => None,
+            other => parse_positive_f32(other).or(Some(40.0)),
+        }
+    })
+}
+
+/// Whether `VICTORY_FAST_LIGHTING=1` forces `RAY_FLAG_FORCE_OPAQUE` on GI rays
+/// (`VICTORY_RT_GI_FORCE_OPAQUE`; default ON while `VICTORY_FAST_LIGHTING=1`,
+/// `0` disables).
+pub fn rt_gi_force_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        fast_lighting()
+            && !std::env::var("VICTORY_RT_GI_FORCE_OPAQUE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Role of a listed ray-query program for fast-lighting adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RayRole {
+    Lighting,
+    AlphaGather,
+    /// Reserved for reflection ray-query hashes once listed in `sites/table.rs`.
+    #[allow(dead_code)]
+    Reflections,
+    Other,
+}
+
+/// Classifies a listed ray-query program hash into its fast-lighting role.
+pub(super) fn ray_role(hash: u64) -> RayRole {
+    match hash {
+        // CS_Primary_GatherVBuffer_WithFar, probe gather twin, screen-probe ray binning.
+        0x3592_426e_3e91_42d8 | 0xb58e_b3ca_6ee4_6427 | 0xf22a_76fc_b967_ee59 => RayRole::Lighting,
+        // CS_GatherAlphaVBuffer_WithFar.
+        0x36f0_4a4e_d0ad_1d9b => RayRole::AlphaGather,
+        _ => RayRole::Other,
+    }
+}
+
+/// Returns true for auxiliary back-face volume queries (`Commit::Ne(0xfe)`,
+/// `mask == 0xff`, `RAY_FLAG_FORCE_NON_OPAQUE`), which must enter the candidate
+/// body on front faces to record front-face `t` in side VGPRs and only commit
+/// back faces. Forcing `RAY_FLAG_FORCE_OPAQUE` on such a site would auto-commit
+/// the front face and corrupt the volume query.
+pub(super) fn is_backface_volume_site(site: &sites::Site) -> bool {
+    site.body
+        .as_ref()
+        .is_some_and(|b| matches!(b.commit, sites::Commit::Ne(0xfe)))
+        && site.mask == 0xff
+        && (site.flags & RAY_FLAG_FORCE_NON_OPAQUE) != 0
+}
+
+/// Computes the effective ray flags and optional `TMax` cap for a site under the
+/// current fast-lighting switches.
+pub(super) fn effective_ray_params(
+    hash: u64,
+    base_flags: u32,
+    is_backface_volume: bool,
+    fast: bool,
+    gi_tmax: Option<f32>,
+    refl_tmax: Option<f32>,
+    gi_force_opaque: bool,
+) -> (u32, Option<f32>) {
+    let mut flags = base_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+    if !fast {
+        return (flags, None);
+    }
+    let role = ray_role(hash);
+    if gi_force_opaque && !is_backface_volume && role == RayRole::Lighting {
+        flags = (flags & !(RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE))
+            | RAY_FLAG_FORCE_OPAQUE;
+    }
+    let cap = match role {
+        RayRole::Lighting => gi_tmax,
+        RayRole::AlphaGather => gi_tmax.map(|c| c.min(14.0)),
+        RayRole::Reflections => refl_tmax,
+        RayRole::Other => None,
+    };
+    (flags, cap)
+}
+
+/// Emits a bounded `RayQuery::Proceed()` loop starting from `trace` and exiting
+/// to `done`. When `limit > 0`, an `i32` induction PHI counts iterations from 0
+/// and invokes `dx.op.rayQuery_Abort` (opcode 181) if `Proceed()` is still true
+/// once `limit` iterations have executed; `limit == 0` emits the unbounded loop.
+pub(super) fn emit_proceed_loop(
+    s: &mut Shader,
+    trace: usize,
+    walk: usize,
+    done: usize,
+    rq: V,
+    limit: u32,
+) {
+    let (i1, i32t, void) = (s.t.i1, s.t.i32, s.t.void);
+    s.m.terminate(trace, Term::Br(walk));
+    if limit == 0 {
+        // Every candidate is an opaque triangle: nothing to decide between the steps.
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, walk, done));
+        return;
+    }
+    let iter = s.m.phi(walk, i32t);
+    let zero = s.m.i32(0);
+    let one = s.m.i32(1);
+    let cap = s.m.i32(limit);
+    let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+    let next = s.m.bin(walk, Bin::Add, iter, one);
+    s.m.set_phi(iter, vec![(zero, trace), (next, walk)]);
+    let under = s.m.cmp(walk, pred::IULT, next, cap);
+    let cont = s.m.bin(walk, Bin::And, more, under);
+    let check_abort = s.m.new_block();
+    let abort_blk = s.m.new_block();
+    s.m.terminate(walk, Term::CondBr(cont, walk, check_abort));
+    // If Proceed() still wanted another step after hitting the iteration cap,
+    // abort the query cleanly before reading its committed state.
+    s.m.terminate(check_abort, Term::CondBr(more, abort_blk, done));
+    s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+    s.m.terminate(abort_blk, Term::Br(done));
+}
+
+/// Applies an optional `TMax` cap safely: `min(tmax, max(cap, tmin))` so that a
+/// valid ray with `tmin <= tmax` never becomes invalid (`tmin > tmax`).
+pub(super) fn cap_ray_tmax(s: &mut Shader, c: usize, tmin: V, tmax: V, cap: Option<f32>) -> V {
+    let Some(cap) = cap else {
+        return tmax;
+    };
+    let f32t = s.t.f32;
+    let cap_v = s.m.f32(cap.to_bits());
+    // dx.op.binary.f32: 35 = FMax, 36 = FMin.
+    let safe_cap = s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[cap_v, tmin]);
+    s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[tmax, safe_cap])
+}
 
 /// What [`Lower::ray_query`] gives.
 struct Traced {
@@ -137,19 +348,26 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let (eff_flags, tmax_cap) = effective_ray_params(
+            super::super::by_hash::current_hash(),
+            site.flags,
+            is_backface_volume_site(site),
+            fast_lighting(),
+            rt_gi_tmax(),
+            rt_refl_tmax(),
+            rt_gi_force_opaque(),
+        );
+        let trace_tmax = cap_ray_tmax(&mut self.s, trace, tmin, tmax, tmax_cap);
+        let flags = self.s.m.i32(eff_flags);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);
         args.push(tmin);
         args.extend(direction);
-        args.push(tmax);
+        args.push(trace_tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        emit_proceed_loop(&mut self.s, trace, walk, done, rq, ray_proceed_limit());
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -268,7 +486,16 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let (eff_flags, tmax_cap) = effective_ray_params(
+            super::super::by_hash::current_hash(),
+            site.flags,
+            is_backface_volume_site(site),
+            fast_lighting(),
+            rt_gi_tmax(),
+            rt_refl_tmax(),
+            rt_gi_force_opaque(),
+        );
+        let flags = self.s.m.i32(eff_flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
@@ -277,12 +504,13 @@ impl<'a> Lower<'a> {
         };
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
+        let trace_tmax = cap_ray_tmax(&mut self.s, trace, tmin, tmax, tmax_cap);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);
         args.push(tmin);
         args.extend(direction);
-        args.push(tmax);
+        args.push(trace_tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         if sites::counted() {
             self.body_count(trace, s, 0);
@@ -603,3 +831,192 @@ impl<'a> Lower<'a> {
         self.cur = join;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    #[test]
+    fn proceed_limit_parser_defaults_and_accepts_zero_unbounded() {
+        assert_eq!(parse_ray_proceed_limit(None), DEFAULT_RAY_PROCEED_LIMIT);
+        assert_eq!(parse_ray_proceed_limit(Some("")), DEFAULT_RAY_PROCEED_LIMIT);
+        assert_eq!(parse_ray_proceed_limit(Some("invalid")), DEFAULT_RAY_PROCEED_LIMIT);
+        assert_eq!(parse_ray_proceed_limit(Some("0")), 0);
+        assert_eq!(parse_ray_proceed_limit(Some("128")), 128);
+        assert_eq!(parse_ray_proceed_limit(Some(" 512 ")), 512);
+    }
+
+    #[test]
+    fn fast_lighting_params_cap_and_force_opaque_only_on_lighting_roles() {
+        // Off: preserves base flags + skip procedural, no cap.
+        let (flags, cap) = effective_ray_params(
+            0x3592_426e_3e91_42d8,
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            false,
+            false,
+            Some(20.0),
+            Some(40.0),
+            true,
+        );
+        assert_eq!(flags, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(cap, None);
+
+        // On for GI lighting: forces opaque (clears force_non_opaque/cull_non_opaque) and caps tmax.
+        let (flags, cap) = effective_ray_params(
+            0x3592_426e_3e91_42d8,
+            RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE,
+            false,
+            true,
+            Some(20.0),
+            Some(40.0),
+            true,
+        );
+        assert_eq!(flags, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(cap, Some(20.0));
+
+        // Auxiliary back-face volume site on a Lighting shader must NEVER force opaque.
+        let (flags, cap) = effective_ray_params(
+            0x3592_426e_3e91_42d8,
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            true,
+            true,
+            Some(20.0),
+            Some(40.0),
+            true,
+        );
+        assert_eq!(flags, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(cap, Some(20.0));
+
+        // AlphaGather caps at min(gi_tmax, 14.0) without forcing opaque.
+        let (flags, cap) = effective_ray_params(
+            0x36f0_4a4e_d0ad_1d9b,
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            false,
+            true,
+            Some(20.0),
+            Some(40.0),
+            true,
+        );
+        assert_eq!(flags, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(cap, Some(14.0));
+
+        // Shadow/other shaders remain uncapped and unmodified.
+        let (flags, cap) = effective_ray_params(
+            0x0873_f80d_d84a_3c5c,
+            RAY_FLAG_FORCE_OPAQUE,
+            false,
+            true,
+            Some(20.0),
+            Some(40.0),
+            true,
+        );
+        assert_eq!(flags, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(cap, None);
+    }
+
+    #[test]
+    fn backface_volume_site_detection_matches_auxiliary_volume_queries_only() {
+        let make_site = |flags: u32, mask: u32, commit: Option<sites::Commit>| sites::Site {
+            entry: 0,
+            exit: 0,
+            test: 0,
+            bottom: None,
+            ray: [0; 7],
+            view: 0,
+            roots: &[],
+            flags,
+            mask,
+            tmin: sites::Tmin::Const(0.0),
+            outputs: &[],
+            loads: &[],
+            body: commit.map(|c| sites::Body {
+                c: 0,
+                j: 0,
+                decision: 47,
+                commit: c,
+                candidates: &[],
+                loads: &[],
+            }),
+            pair: None,
+        };
+        assert!(is_backface_volume_site(&make_site(
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            0xff,
+            Some(sites::Commit::Ne(0xfe)),
+        )));
+        assert!(!is_backface_volume_site(&make_site(
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            0x58,
+            Some(sites::Commit::Eq(0xffff_ffff)),
+        )));
+        assert!(!is_backface_volume_site(&make_site(
+            RAY_FLAG_FORCE_NON_OPAQUE,
+            0xff,
+            None,
+        )));
+        assert!(!is_backface_volume_site(&make_site(
+            0,
+            0xff,
+            Some(sites::Commit::Ne(0xfe)),
+        )));
+    }
+
+    #[test]
+    fn bounded_proceed_loop_emits_valid_dxil_and_abort() {
+        for limit in [0u32, 64, DEFAULT_RAY_PROCEED_LIMIT] {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let entry = s.entry;
+            let i32t = s.t.i32;
+            let void = s.t.void;
+            let rtas = s.rtas_handle(SLOT_RTAS);
+            let out_uav = s.root_uav_handle(0);
+            let flags = s.m.i32(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+            let mask = s.m.i32(0xFF);
+            let zero_f = s.m.f32(0);
+            let one_f = s.m.f32(1.0_f32.to_bits());
+            let raw_tmax = s.m.f32(100.0_f32.to_bits());
+            let tmax = cap_ray_tmax(&mut s, entry, zero_f, raw_tmax, Some(20.0));
+            let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            s.op(
+                entry,
+                "rayQuery_TraceRayInline",
+                Attr::NoUnwind,
+                void,
+                179,
+                &[rq, rtas, flags, mask, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f, one_f, tmax],
+            );
+            let walk = s.m.new_block();
+            let done = s.m.new_block();
+            emit_proceed_loop(&mut s, entry, walk, done, rq, limit);
+            let status = s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+            let iu = s.m.undef(i32t);
+            let zero_i = s.m.i32(0);
+            let mask1 = s.m.i8(1);
+            let align4 = s.m.i32(4);
+            s.op(
+                done,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[out_uav, zero_i, iu, status, iu, iu, iu, mask1, align4],
+            );
+            s.m.terminate(done, Term::Ret);
+
+            let mut dxil = s.finish();
+            assert!(!dxil.is_empty());
+            let names = super::super::int_image_load_tests::dxil_names(&dxil);
+            let has_abort = names.iter().any(|n| n == "dx.op.rayQuery_Abort");
+            assert_eq!(has_abort, limit > 0, "limit={limit}, names={names:?}");
+            if let Ok(mut validator) = Validator::load(Validator::default_path().as_deref()) {
+                validator
+                    .validate(&mut dxil)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed for limit={limit}: {e}"));
+            }
+        }
+    }
+}
+

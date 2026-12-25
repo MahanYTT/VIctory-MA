@@ -104,6 +104,57 @@ pub const ALL: u32 = MODULE | FIRST;
 /// Asphalt road material pixel shader hash ([`Module::road_normal_gradients`]).
 const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
 
+/// Known-bit lattice for the low 4 bits (`0..=15`) of an integer value,
+/// tracking both which bits are known (`known`) and their values (`value`).
+/// Proves alignments like `(x | 4) + 4` (8-byte aligned) and `(a * 4 + 2) + 2`
+/// (4-byte aligned) that trailing-zero-only trackers cannot see.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct LowBits {
+    known: u8,
+    value: u8,
+}
+
+impl LowBits {
+    #[inline]
+    fn new(known: u8, value: u8) -> Self {
+        let k = known & 15;
+        Self { known: k, value: value & k }
+    }
+
+    #[inline]
+    fn common(self, other: Self) -> Self {
+        Self::new(self.known & other.known & !(self.value ^ other.value), self.value)
+    }
+
+    #[inline]
+    fn zeros(self) -> u32 {
+        (self.value | !self.known).trailing_zeros().min(4)
+    }
+
+    #[inline]
+    fn arithmetic(self, other: Self, op: Bin) -> Self {
+        let bits = (self.known & other.known).trailing_ones().min(4);
+        let (bits, value) = match op {
+            Bin::Add => (bits, self.value.wrapping_add(other.value)),
+            Bin::Sub => (bits, self.value.wrapping_sub(other.value)),
+            Bin::Mul => (
+                bits.max(self.zeros() + other.zeros()).min(4),
+                self.value.wrapping_mul(other.value),
+            ),
+            _ => return Self::default(),
+        };
+        Self::new((1u8 << bits) - 1, value)
+    }
+}
+
+/// `VICTORY_LICM_READS` (default on; `0`, `off` or `false` turns it off):
+/// hoists loop-invariant read-only SRV/texture loads out of write-free natural
+/// loop headers into their single unconditional preheader.
+fn licm_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORY_LICM_READS"))
+}
+
 /// `VICTORY_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// raw buffer reads are widened across what cannot change a buffer (texture
 /// and output stores, stores to the code's own memory) and over a hole of
@@ -4663,6 +4714,33 @@ impl Module {
                     bound(a).min(bound(b))
                 } else if let Some((a, b)) = self.binary_i32_operands(op, 39) {
                     bound(a).max(bound(b))
+                } else if name == "dx.op.threadIdInGroup.i32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(95)
+                    && let Some((_, axis)) = self.int_k(args[1])
+                    && axis < 3
+                    && let Some(threads) = self.threads
+                    && threads[axis as usize] > 0
+                {
+                    u64::from(threads[axis as usize] - 1).min(full)
+                } else if name == "dx.op.flattenedThreadIdInGroup.i32"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(96)
+                    && let Some(threads) = self.threads
+                {
+                    let total = u64::from(threads[0])
+                        .saturating_mul(u64::from(threads[1]))
+                        .saturating_mul(u64::from(threads[2]));
+                    if total > 0 {
+                        (total - 1).min(full)
+                    } else {
+                        full
+                    }
+                } else if name == "dx.op.waveGetLaneIndex"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(111)
+                    && let Some(wave) = self.wave_size
+                    && wave > 0
+                {
+                    u64::from(wave - 1).min(full)
                 } else {
                     full
                 }
@@ -4677,6 +4755,183 @@ impl Module {
             .is_some_and(|max| max <= mask(bits))
     }
 
+    /// Computes known low 4 bits (`LowBits`) of integer value `v` recursively up
+    /// to `depth` steps, handling ConstInt, Add, Sub, Mul, And, Or, Xor, Shl,
+    /// LShr, Select, Phi fixpoint (one back-edge iteration), and IMad
+    /// (`dx.op.tertiary.i32(49)`).
+    fn value_low_bits(&self, v: V, depth: u32) -> LowBits {
+        let mut visiting = Vec::new();
+        self.value_low_bits_inner(v, depth, &mut visiting)
+    }
+
+    fn value_low_bits_inner(&self, v: V, depth: u32, visiting: &mut Vec<V>) -> LowBits {
+        if let Some((_, k)) = self.int_k(v) {
+            return LowBits::new(15, k as u8);
+        }
+        if depth == 0 {
+            return LowBits::default();
+        }
+        match self.op_of(v) {
+            Some(&Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul), a, b)) => {
+                let la = self.value_low_bits_inner(a, depth - 1, visiting);
+                let lb = self.value_low_bits_inner(b, depth - 1, visiting);
+                la.arithmetic(lb, op)
+            }
+            Some(&Op::Bin(Bin::And, a, b)) => {
+                let a = self.value_low_bits_inner(a, depth - 1, visiting);
+                let b = self.value_low_bits_inner(b, depth - 1, visiting);
+                let both = a.known & b.known;
+                LowBits::new(
+                    both | (a.known ^ a.value) | (b.known ^ b.value),
+                    a.value & b.value,
+                )
+            }
+            Some(&Op::Bin(Bin::Or, a, b)) => {
+                let a = self.value_low_bits_inner(a, depth - 1, visiting);
+                let b = self.value_low_bits_inner(b, depth - 1, visiting);
+                let both = a.known & b.known;
+                LowBits::new(both | a.value | b.value, a.value | b.value)
+            }
+            Some(&Op::Bin(Bin::Xor, a, b)) => {
+                let a = self.value_low_bits_inner(a, depth - 1, visiting);
+                let b = self.value_low_bits_inner(b, depth - 1, visiting);
+                LowBits::new(a.known & b.known, a.value ^ b.value)
+            }
+            Some(&Op::Bin(Bin::Shl, a, s)) => {
+                let Some((bits, shift)) = self.int_k(s) else {
+                    return LowBits::default();
+                };
+                if shift >= u64::from(bits) {
+                    return LowBits::default();
+                }
+                let shift = (shift as u32).min(4);
+                let a = self.value_low_bits_inner(a, depth - 1, visiting);
+                LowBits::new((a.known << shift) | ((1u8 << shift) - 1), a.value << shift)
+            }
+            Some(&Op::Bin(Bin::LShr, a, s)) => {
+                let Some((bits, shift)) = self.int_k(s) else {
+                    return LowBits::default();
+                };
+                if shift == 0 {
+                    return self.value_low_bits_inner(a, depth - 1, visiting);
+                }
+                if shift >= u64::from(bits) {
+                    return LowBits::default();
+                }
+                let shift = shift as u32;
+                if shift < 4 {
+                    let a = self.value_low_bits_inner(a, depth - 1, visiting);
+                    LowBits::new(a.known >> shift, a.value >> shift)
+                } else {
+                    LowBits::default()
+                }
+            }
+            Some(&Op::Cast(Cast::ZExt | Cast::SExt | Cast::Trunc, x)) => {
+                let from = self.int_bits(self.type_of(x)).unwrap_or(0);
+                let to = self.int_bits(self.type_of(v)).unwrap_or(0);
+                let keep_bits = from.min(to).min(4);
+                if keep_bits == 0 {
+                    return LowBits::default();
+                }
+                let a = self.value_low_bits_inner(x, depth - 1, visiting);
+                let m = (1u8 << keep_bits) - 1;
+                if matches!(self.op_of(v), Some(Op::Cast(Cast::ZExt, _))) && from < 4 && to > from {
+                    let hi = ((1u8 << to.min(4)) - 1) & !m;
+                    LowBits::new((a.known & m) | hi, a.value & m)
+                } else {
+                    LowBits::new(a.known & m, a.value & m)
+                }
+            }
+            Some(&Op::Select(_, a, b)) => {
+                let la = self.value_low_bits_inner(a, depth - 1, visiting);
+                let lb = self.value_low_bits_inner(b, depth - 1, visiting);
+                la.common(lb)
+            }
+            Some(Op::Phi(incoming)) if !incoming.is_empty() => {
+                if visiting.contains(&v) {
+                    return LowBits::default();
+                }
+                visiting.push(v);
+                // Seed from non-recursive incoming edges, then iterate simple
+                // self-referencing recurrences (`phi +/-/*/|/^ step`) to fixpoint.
+                let mut init: Option<LowBits> = None;
+                let mut recurrences: Vec<(Bin, LowBits)> = Vec::new();
+                for &(inc, _) in incoming {
+                    if inc == v {
+                        continue;
+                    }
+                    if let Some(&Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), a, b)) =
+                        self.op_of(inc)
+                    {
+                        if a == v && b != v {
+                            let step = self.value_low_bits_inner(b, depth - 1, visiting);
+                            recurrences.push((op, step));
+                            continue;
+                        }
+                        if b == v
+                            && a != v
+                            && matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                        {
+                            let step = self.value_low_bits_inner(a, depth - 1, visiting);
+                            recurrences.push((op, step));
+                            continue;
+                        }
+                    }
+                    let lb = self.value_low_bits_inner(inc, depth - 1, visiting);
+                    init = Some(match init {
+                        Some(cur) => cur.common(lb),
+                        None => lb,
+                    });
+                }
+                visiting.pop();
+                let mut cur = init.unwrap_or_default();
+                if !recurrences.is_empty() {
+                    for _ in 0..5 {
+                        let mut next = cur;
+                        for &(op, step) in &recurrences {
+                            let stepped = match op {
+                                Bin::Add | Bin::Sub | Bin::Mul => cur.arithmetic(step, op),
+                                Bin::And => LowBits::new(
+                                    (cur.known & step.known)
+                                        | (cur.known ^ cur.value)
+                                        | (step.known ^ step.value),
+                                    cur.value & step.value,
+                                ),
+                                Bin::Or => LowBits::new(
+                                    (cur.known & step.known) | cur.value | step.value,
+                                    cur.value | step.value,
+                                ),
+                                Bin::Xor => LowBits::new(cur.known & step.known, cur.value ^ step.value),
+                                _ => LowBits::default(),
+                            };
+                            next = next.common(stepped);
+                        }
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                }
+                cur
+            }
+            Some(Op::Call(f, args)) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.tertiary.i32"
+                    && let &[opcode, a, b, c] = args.as_slice()
+                    && self.int_value(opcode) == Some(49)
+                {
+                    let la = self.value_low_bits_inner(a, depth - 1, visiting);
+                    let lb = self.value_low_bits_inner(b, depth - 1, visiting);
+                    let lc = self.value_low_bits_inner(c, depth - 1, visiting);
+                    la.arithmetic(lb, Bin::Mul).arithmetic(lc, Bin::Add)
+                } else {
+                    LowBits::default()
+                }
+            }
+            _ => LowBits::default(),
+        }
+    }
+
     fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
         if count == 0 {
             return true;
@@ -4686,6 +4941,9 @@ impl Module {
         }
         if depth == 0 {
             return false;
+        }
+        if count <= 4 && self.value_low_bits(v, depth).zeros() >= count {
+            return true;
         }
         let aligned = |x| self.low_bits_zero(x, count, depth - 1);
         match self.op_of(v) {
@@ -9529,7 +9787,7 @@ impl Module {
                 ) {
                     continue;
                 }
-                if self.int_k(*align_v) != Some((32, 4)) {
+                if !matches!(self.int_k(*align_v), Some((32, 4 | 8 | 16))) {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -11073,15 +11331,50 @@ impl Module {
         ok
     }
 
+    /// True if `idx` is a read-only SRV/texture load (`textureLoad`,
+    /// `sampleLevel`, `rawBufferLoad`, `bufferLoad`) whose annotated handle is a
+    /// non-UAV, non-ROV, non-coherent SRV resource. Safe to hoist out of a
+    /// write-free natural loop header when all operands (including handle) are
+    /// loop-invariant.
+    fn is_hoistable_srv_read(&self, idx: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[idx as usize].op else {
+            return false;
+        };
+        let Some(short) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        let op = short.split('.').next().unwrap_or(short);
+        if !matches!(op, "textureLoad" | "sampleLevel" | "rawBufferLoad" | "bufferLoad") {
+            return false;
+        }
+        let Some(&handle) = args.get(1) else {
+            return false;
+        };
+        let Some([_, _, V::Const(props)]) = self.call_args(handle, "dx.op.annotateHandle") else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[*props as usize].1 else {
+            return false;
+        };
+        // Low 8 bits are resource kind (1..=7 textures, 9..=12 buffers);
+        // upper bits carry UAV (1<<12), ROV (1<<13), GloballyCoherent (1<<14).
+        matches!(
+            words.first().and_then(|&w| self.int_k(V::Const(w))),
+            Some((32, 1..=7 | 9..=12))
+        )
+    }
+
     /// [`REUSE`]: hoists pure loop-invariant instructions (handles, annotations,
-    /// cbuffer/immutable-table loads, invariant address arithmetic) out of
-    /// natural loops into their single unconditional preheader.
+    /// cbuffer/immutable-table loads, invariant address arithmetic) and, in
+    /// write-free loops, in-header read-only SRV/texture loads out of natural
+    /// loops into their single unconditional preheader.
     fn hoist_loop_invariant(&mut self, mode: LicmMode) -> bool {
         let n = self.blocks.len();
         if mode == LicmMode::None || n == 0 {
             return false;
         }
         let high_pressure = mode == LicmMode::CappedHeader12;
+        let hoist_reads = licm_reads_enabled();
         let tree = self.dominator_tree();
         let effects = self.effects();
         let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
@@ -11146,6 +11439,12 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                let loop_has_writes = loop_blocks.iter().any(|&b| {
+                    self.blocks[b]
+                        .body
+                        .iter()
+                        .any(|&id| self.class(&effects, id) == Effect::Writes)
+                });
                 let mut hoisted = Vec::new();
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
                 for &b in &loop_blocks {
@@ -11153,9 +11452,16 @@ impl Module {
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
+                        let srv_read = hoist_reads
+                            && !loop_has_writes
+                            && in_header
+                            && self.class(&effects, id) == Effect::Reads
+                            && self.is_hoistable_srv_read(id);
                         let allow = if high_pressure {
                             if !in_header || hoisted.len() >= MAX_HIGH_PRESSURE_HOIST {
                                 false
+                            } else if srv_read {
+                                true
                             } else if self.class(&effects, id) != Effect::Pure {
                                 false
                             } else {
@@ -11171,7 +11477,7 @@ impl Module {
                                 }
                             }
                         } else {
-                            self.is_hoistable_pure(&effects, id, in_header)
+                            self.is_hoistable_pure(&effects, id, in_header) || srv_read
                         };
                         if allow
                             && self.operands_outside_loop(
@@ -19461,4 +19767,241 @@ mod pr3145_tests {
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
     }
+
+    #[test]
+    fn hoists_invariant_srv_reads_from_write_free_loop_header_only() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let pre = s.entry;
+        let hdr = s.m.new_block();
+        let body = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k4 = s.m.i32(4);
+        let k8 = s.m.i32(8);
+        let m1 = s.m.i8(1);
+        let undef = s.m.undef(s.t.i32);
+
+        let tid = s.op(pre, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+        let tex_h = s.heap_handle(pre, k0, false, false, (2, 0));
+        let buf_h = s.root_srv_handle(0);
+        s.m.terminate(pre, Term::Br(hdr));
+
+        let iv = s.m.phi(hdr, s.t.i32);
+        let acc = s.m.phi(hdr, s.t.f32);
+        let inv_tex = s.op(
+            hdr,
+            "textureLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            66,
+            &[tex_h, k0, tid, k0, undef, undef, undef],
+        );
+        let inv_buf = s.op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[buf_h, k0, undef, m1, k4],
+        );
+        let tex_x = s.m.extract(hdr, inv_tex, 0);
+        let buf_x = s.m.extract(hdr, inv_buf, 0);
+        let cond_b = s.m.cmp(hdr, pred::IULT, iv, k4);
+        s.m.terminate(hdr, Term::CondBr(cond_b, body, latch));
+
+        // Non-header invariant read must NOT hoist.
+        let body_tex = s.op(
+            body,
+            "textureLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            66,
+            &[tex_h, k0, tid, k1, undef, undef, undef],
+        );
+        let body_x = s.m.extract(body, body_tex, 0);
+        s.m.terminate(body, Term::Br(latch));
+
+        let b_phi = s.m.phi(latch, s.t.f32);
+        s.m.set_phi(b_phi, vec![(body_x, body), (tex_x, hdr)]);
+        let s1 = s.m.bin(latch, Bin::Add, tex_x, buf_x);
+        let s2 = s.m.bin(latch, Bin::Add, s1, b_phi);
+        let next_acc = s.m.bin(latch, Bin::Add, acc, s2);
+        let next_iv = s.m.bin(latch, Bin::Add, iv, k1);
+        s.m.set_phi(iv, vec![(k0, pre), (next_iv, latch)]);
+        let fzero = s.m.f32(0);
+        s.m.set_phi(acc, vec![(fzero, pre), (next_acc, latch)]);
+        let more = s.m.cmp(latch, pred::IULT, next_iv, k8);
+        s.m.terminate(latch, Term::CondBr(more, hdr, exit));
+
+        let out = s.m.global("out", s.t.f32, 3);
+        s.m.store(exit, out, next_acc);
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(REUSE);
+
+        let count = |blk: usize, op_name: &str| {
+            s.m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == op_name))
+                .count()
+        };
+        assert_eq!(count(pre, "dx.op.textureLoad.f32"), 1, "in-header invariant textureLoad should hoist");
+        assert_eq!(count(pre, "dx.op.rawBufferLoad.f32"), 1, "in-header invariant rawBufferLoad should hoist");
+        assert_eq!(count(hdr, "dx.op.textureLoad.f32"), 0);
+        assert_eq!(count(hdr, "dx.op.rawBufferLoad.f32"), 0);
+        assert_eq!(count(body, "dx.op.textureLoad.f32"), 1, "non-header textureLoad must stay in body");
+    }
+
+    #[test]
+    fn does_not_hoist_srv_reads_when_loop_contains_uav_store() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let pre = s.entry;
+        let hdr = s.m.new_block();
+        let exit = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k4 = s.m.i32(4);
+        let k8 = s.m.i32(8);
+        let m1 = s.m.i8(1);
+        let undef = s.m.undef(s.t.i32);
+        let buf_h = s.root_srv_handle(0);
+        let uav_h = s.root_uav_handle(0);
+        s.m.terminate(pre, Term::Br(hdr));
+
+        let iv = s.m.phi(hdr, s.t.i32);
+        let ld = s.op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[buf_h, k0, undef, m1, k4],
+        );
+        let x = s.m.extract(hdr, ld, 0);
+        let xf = s.m.cast(hdr, Cast::Bitcast, x, s.t.i32);
+        s.op(
+            hdr,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav_h, iv, undef, xf, undef, undef, undef, m1, k4],
+        );
+        let next_iv = s.m.bin(hdr, Bin::Add, iv, k1);
+        s.m.set_phi(iv, vec![(k0, pre), (next_iv, hdr)]);
+        let more = s.m.cmp(hdr, pred::IULT, next_iv, k8);
+        s.m.terminate(hdr, Term::CondBr(more, hdr, exit));
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(REUSE);
+
+        let pre_loads = s.m.blocks[pre]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+            .count();
+        let hdr_loads = s.m.blocks[hdr]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+            .count();
+        assert_eq!(pre_loads, 0, "loop with UAV store must not hoist SRV loads");
+        assert_eq!(hdr_loads, 1);
+    }
+
+    #[test]
+    fn low_bits_tracks_value_aware_alignment_across_bitops_imad_and_phis() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k2 = s.m.i32(2);
+        let k4 = s.m.i32(4);
+        let k8 = s.m.i32(8);
+        let mask_lo3 = s.m.i32(!7u32);
+        let x = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+
+        // ((x & !7) | 4) + 4 is 8-byte aligned (bits 0..2 all zero).
+        let x_aligned8 = s.m.bin(b, Bin::And, x, mask_lo3);
+        let or4 = s.m.bin(b, Bin::Or, x_aligned8, k4);
+        let plus4 = s.m.bin(b, Bin::Add, or4, k4);
+        assert!(s.m.low_bits_zero(plus4, 3, 8), "((x & !7) | 4) + 4 must be 8-byte aligned");
+        assert!(!s.m.low_bits_zero(plus4, 4, 8));
+
+        // (a * 4 + 2) + 2 is 4-byte aligned (bits 0..1 both zero).
+        let a_mul4 = s.m.bin(b, Bin::Mul, x, k4);
+        let plus2 = s.m.bin(b, Bin::Add, a_mul4, k2);
+        let plus2_again = s.m.bin(b, Bin::Add, plus2, k2);
+        assert!(s.m.low_bits_zero(plus2_again, 2, 8), "(a * 4 + 2) + 2 must be 4-byte aligned");
+        assert!(!s.m.low_bits_zero(plus2_again, 3, 8));
+
+        // IMad(x, 4, 2) + 2 is 4-byte aligned.
+        let imad = s.op(b, "tertiary.i32", Attr::ReadNone, s.t.i32, 49, &[x, k4, k2]);
+        let imad_plus2 = s.m.bin(b, Bin::Add, imad, k2);
+        assert!(s.m.low_bits_zero(imad_plus2, 2, 8), "IMad(x, 4, 2) + 2 must be 4-byte aligned");
+
+        // Loop PHI starting at 0, incremented by 8 each iteration -> 8-byte aligned.
+        let lp = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.terminate(b, Term::Br(lp));
+        let phi = s.m.phi(lp, s.t.i32);
+        let next = s.m.bin(lp, Bin::Add, phi, k8);
+        s.m.set_phi(phi, vec![(k0, b), (next, lp)]);
+        let k64 = s.m.i32(64);
+        let cond = s.m.cmp(lp, pred::IULT, next, k64);
+        s.m.terminate(lp, Term::CondBr(cond, lp, exit));
+        s.m.terminate(exit, Term::Ret);
+        assert!(s.m.low_bits_zero(phi, 3, 8), "phi(0, phi + 8) must be 8-byte aligned");
+
+        // Self-doubling (`phi + phi`) and mutually-recursive PHIs must terminate
+        // cleanly without exponential recursion and degrade conservatively.
+        let mut s2 = crate::emit::shader::Shader::new(false);
+        let b0 = s2.entry;
+        let lp2 = s2.m.new_block();
+        let ex2 = s2.m.new_block();
+        let z0 = s2.m.i32(4);
+        let z1 = s2.m.i32(8);
+        s2.m.terminate(b0, Term::Br(lp2));
+        let p_self = s2.m.phi(lp2, s2.t.i32);
+        let p_double = s2.m.bin(lp2, Bin::Add, p_self, p_self);
+        s2.m.set_phi(p_self, vec![(z0, b0), (p_double, lp2)]);
+        let p_a = s2.m.phi(lp2, s2.t.i32);
+        let p_b = s2.m.phi(lp2, s2.t.i32);
+        let a_next = s2.m.bin(lp2, Bin::Add, p_b, z1);
+        let b_next = s2.m.bin(lp2, Bin::Add, p_a, z1);
+        s2.m.set_phi(p_a, vec![(z0, b0), (a_next, lp2)]);
+        s2.m.set_phi(p_b, vec![(z1, b0), (b_next, lp2)]);
+        let done = s2.m.cmp(lp2, pred::EQ, p_a, z0);
+        s2.m.terminate(lp2, Term::CondBr(done, ex2, lp2));
+        s2.m.terminate(ex2, Term::Ret);
+        // Must terminate cleanly (no exponential recursion) and not falsely over-claim alignment.
+        assert_eq!(s2.m.value_low_bits(p_self, 8), LowBits::default());
+        assert_eq!(s2.m.value_low_bits(p_a, 8), LowBits::default());
+    }
+
+    #[test]
+    fn unsigned_max_seeds_thread_id_group_index_and_wave_lane_bounds() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.m.set_threads(Some([8, 4, 2]));
+        s.m.set_wave_size(Some(32));
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let tx = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+        let ty = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k1]);
+        let tz = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k2]);
+        let flat = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, s.t.i32, 111, &[]);
+        s.m.terminate(b, Term::Ret);
+
+        assert_eq!(s.m.unsigned_max(tx, 32, 4), 7);
+        assert_eq!(s.m.unsigned_max(ty, 32, 4), 3);
+        assert_eq!(s.m.unsigned_max(tz, 32, 4), 1);
+        assert_eq!(s.m.unsigned_max(flat, 32, 4), 63);
+        assert_eq!(s.m.unsigned_max(lane, 32, 4), 31);
+    }
 }
+

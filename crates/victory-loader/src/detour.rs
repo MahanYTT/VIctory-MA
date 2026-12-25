@@ -328,11 +328,45 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    // SAFETY: forwarded from caller.
+    unsafe { stub_over(target, old, stub, 0xE8, 0x90) }.map(drop)
+}
+
+/// Puts `stub` in an executable page of ours near `target` and writes a
+/// 5-byte near jump (`E9 rel32`) to it over the instructions `expect` there,
+/// padding the remainder with NOPs (`0x90`). Returns the executable address of
+/// the emitted stub. On an error the code at `target` is unchanged.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `expect` are whole instructions (at
+/// least 5 bytes) that no branch targets mid-sequence; `stub` preserves every
+/// register the title expects and leaves cleanly (e.g. by jumping back or
+/// returning); no thread is executing those bytes yet.
+pub unsafe fn jump_stub(target: usize, expect: &[u8], stub: &[u8]) -> Result<usize, DetourError> {
+    // SAFETY: forwarded from caller.
+    unsafe { stub_over(target, expect, stub, 0xE9, 0x90) }
+}
+
+/// # Safety
+/// As [`call_stub`] and [`jump_stub`].
+unsafe fn stub_over(
+    target: usize,
+    old: &[u8],
+    stub: &[u8],
+    opcode: u8,
+    fill: u8,
+) -> Result<usize, DetourError> {
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.len() > SLOT {
+    if stub.is_empty() || stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
+    }
+    // Check `target`'s bytes before allocating a stub slot so mismatches never
+    // leak space in our near pages.
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
     }
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,9 +394,63 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
-    let mut new = vec![0x90u8; old.len()];
-    new[0] = 0xE8;
+    let mut new = vec![fill; old.len()];
+    new[0] = opcode;
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
-    unsafe { patch(target, old, &new) }
+    unsafe { patch(target, old, &new) }?;
+    Ok(at)
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn jump_stub_redirects_execution_with_nop_padding_and_refuses_mismatch() {
+        // Original function: `mov rax, rcx; add rax, 1; ret` (8 bytes).
+        const ORIG: [u8; 8] = [0x48, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x01, 0xC3];
+        // Stub: `lea rax, [rcx + 42]; ret` (5 bytes).
+        const STUB: [u8; 5] = [0x48, 0x8D, 0x41, 42, 0xC3];
+
+        // SAFETY: one executable page allocated and freed within this test.
+        let page = unsafe {
+            let p = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!p.is_null());
+            std::ptr::copy_nonoverlapping(ORIG.as_ptr(), p.cast::<u8>(), ORIG.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(p, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), p, ORIG.len());
+            p as usize
+        };
+
+        // SAFETY: `page` holds a valid `extern "system" fn(usize) -> usize`.
+        let call = |x| unsafe {
+            std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(page)(x)
+        };
+        assert_eq!(call(10), 11);
+
+        // Mismatched expected bytes must fail without modifying the target.
+        let wrong = [0x90u8; 8];
+        // SAFETY: `page` is mapped executable memory owned by this test.
+        let err = unsafe { jump_stub(page, &wrong, &STUB) };
+        assert!(matches!(err, Err(DetourError::OtherCode(a)) if a == page));
+        assert_eq!(call(10), 11);
+
+        // Matching bytes install `E9 rel32` + NOP padding and run the stub.
+        // SAFETY: `page` holds `ORIG`, no other thread executes it.
+        let stub_at = unsafe { jump_stub(page, &ORIG, &STUB) }.expect("jump_stub installs cleanly");
+        assert_ne!(stub_at, 0);
+        // SAFETY: `page` holds the patched 8-byte function.
+        let patched = unsafe { std::slice::from_raw_parts(page as *const u8, ORIG.len()) };
+        assert_eq!(patched[0], 0xE9);
+        assert_eq!(&patched[5..], &[0x90, 0x90, 0x90]);
+        assert_eq!(call(10), 52);
+
+        // SAFETY: release the test page.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
 }

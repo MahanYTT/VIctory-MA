@@ -77,6 +77,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "dlssfg_rain.rs"]
+mod rain;
+
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1369,6 +1372,8 @@ struct Presenting {
     refused: Option<Made>,
     warp_field: Option<crate::framewarp::field::Field>,
     field_refused: bool,
+    rain_pass: Option<rain::Pass>,
+    rain_refused: bool,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
@@ -1409,6 +1414,8 @@ impl Presenting {
             refused: None,
             warp_field: None,
             field_refused: false,
+            rain_pass: None,
+            rain_refused: false,
             stretched: None,
             retiring: Vec::new(),
             waiting: None,
@@ -1440,6 +1447,7 @@ impl Presenting {
     fn release_images(&mut self) {
         self.pictures = None;
         self.warp_field = None;
+        self.rain_pass = None;
         self.stretched = None;
     }
 
@@ -1451,6 +1459,7 @@ impl Presenting {
         self.reset_cadence();
         self.release_images();
         self.field_refused = false;
+        self.rain_refused = false;
         self.feature = None;
         self.refused = None;
     }
@@ -1546,8 +1555,10 @@ impl Presenting {
         };
         let Ok(back) = back else { return Show::NotSubmitted };
         let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        // Copied where it has the window's size and no colour filter is active,
+        // drawn via `planes::record` where stretched or colour-graded.
+        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+            && !crate::planes::colour_filter_enabled();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_if(host, |list| {
@@ -1949,7 +1960,11 @@ pub(crate) fn present(
     }
     if next != Some(Generator::Dlss)
         && let Some(side) = held(&SL_SIDE).as_mut()
-        && (!side.retiring.is_empty() || side.pictures.is_some() || side.stretched.is_some() || side.warp_field.is_some())
+        && (!side.retiring.is_empty()
+            || side.pictures.is_some()
+            || side.stretched.is_some()
+            || side.warp_field.is_some()
+            || side.rain_pass.is_some())
         && side.reap() >= side.sent
     {
         side.release_images();
@@ -2059,11 +2074,71 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
+    let [depth_desc, mv_desc] = &inputs.copies.made_for;
+    let rain_setup = if rain::enabled() && !p.rain_refused {
+        let alloc_d = [depth_desc.Width as u32, depth_desc.Height];
+        let alloc_m = [mv_desc.Width as u32, mv_desc.Height];
+        if alloc_d == alloc_m
+            && rain::supported_mv_format(mv_desc.Format)
+            && let Some(depth_srv_fmt) = rain::depth_srv_format(depth_desc.Format)
+        {
+            // Run on every eligible frame (plain copy via `Params::default()` on cut/reset)
+            // so the depth texture format stays consistently `R32_FLOAT`.
+            let params = rain::Params::new(
+                &view,
+                p.earlier.as_ref(),
+                inputs.render,
+                alloc_d,
+                inputs.vectors_scale,
+                reset,
+                inputs.depth_inverted,
+                inputs.vectors_at_output,
+                inputs.vectors_jittered,
+            )
+            .unwrap_or_default();
+            Some((alloc_d, depth_srv_fmt, mv_desc.Format, params))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut rain_pass = p.rain_pass.take();
+    let mut rain_held: Option<(ID3D12Resource, ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap)> = None;
+    let mut rain_failed = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
+        let cleaned = if let Some((alloc_size, depth_srv_fmt, mv_fmt, params)) = rain_setup {
+            match rain::Pass::ensure(&mut rain_pass, &host.device, alloc_size, mv_fmt) {
+                Ok(pass) => match pass.record(
+                    &host.device,
+                    list,
+                    &inputs.copies.depth,
+                    depth_srv_fmt,
+                    &inputs.copies.vectors,
+                    params,
+                ) {
+                    Some((d, v)) => {
+                        rain_held = Some((d.clone(), v.clone(), pass.heap_clone()));
+                        Some((d, v))
+                    }
+                    None => {
+                        rain_failed = true;
+                        None
+                    }
+                },
+                Err(why) => {
+                    tracing::warn!(%why, "FSR frame generation: rain stripper unavailable, leaving raw depth/MV");
+                    rain_failed = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -2097,10 +2172,14 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_write);
                 let [right, up, forward, position] = view.axes();
+                let (fg_depth, fg_vectors) = match &cleaned {
+                    Some((d, v)) => (d, v),
+                    None => (&inputs.copies.depth, &inputs.copies.vectors),
+                };
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    depth: fg_depth,
+                    vectors: fg_vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -2128,6 +2207,14 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if rain_failed {
+        p.rain_refused = true;
+    } else {
+        p.rain_pass = rain_pass;
+    }
+    if let Some(held) = rain_held {
+        p.retire(Box::new(held));
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
@@ -2411,7 +2498,28 @@ fn streamline_frame(
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
     let [depth, vectors] = &inputs.copies.made_for;
-    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let rain_eligible = if rain::enabled() && !side.as_ref().is_some_and(|p| p.rain_refused) {
+        let alloc_d = [depth.Width as u32, depth.Height];
+        let alloc_m = [vectors.Width as u32, vectors.Height];
+        if alloc_d == alloc_m && rain::supported_mv_format(vectors.Format) {
+            rain::depth_srv_format(depth.Format).map(|depth_srv_fmt| (alloc_d, depth_srv_fmt, vectors.Format))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // When the rain stripper is eligible, it runs every frame (plain copy on cuts/resets)
+    // and outputs `DXGI_FORMAT_R32_FLOAT`, keeping DLSS-G's depth format constant.
+    let mut formats = crate::streamline::normalize_dlssg_formats(
+        format,
+        vectors.Format,
+        if rain_eligible.is_some() {
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT
+        } else {
+            depth.Format
+        },
+    );
     let at = Instant::now();
     let mut usual = None;
     let previous = earlier.as_ref().filter(|old| {
@@ -2451,14 +2559,16 @@ fn streamline_frame(
     let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
-    // has the window's size, drawn stretched where not). With it DLSS-G
+    // has the window's size and no colour filter is active, drawn through
+    // `planes::record` where stretched or colour-graded). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
+    let colour_filter = crate::planes::colour_filter_enabled();
+    let stretch = size != window;
+    let hudless: Option<ID3D12Resource> = if !stretch && !colour_filter {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
     };
-    let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let path = crate::framewarp::generation_path(p.field_refused);
@@ -2475,7 +2585,55 @@ fn streamline_frame(
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
     let mut field_failed = false;
+    let rain_setup = rain_eligible.map(|(alloc_d, depth_srv_fmt, mv_fmt)| {
+        let params = rain::Params::new(
+            &view,
+            previous.map(|old| &old.view),
+            inputs.render,
+            alloc_d,
+            inputs.vectors_scale,
+            reset,
+            inputs.depth_inverted,
+            inputs.vectors_at_output,
+            inputs.vectors_jittered,
+        )
+        .unwrap_or_default();
+        (alloc_d, depth_srv_fmt, mv_fmt, params)
+    });
+    let mut rain_pass = p.rain_pass.take();
+    let mut rain_held: Option<(ID3D12Resource, ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap)> = None;
+    let mut rain_failed = false;
+    let mut rain_used = false;
     let ran = p.run(host, |list| {
+        let cleaned = if let Some((alloc_size, depth_srv_fmt, mv_fmt, params)) = rain_setup {
+            match rain::Pass::ensure(&mut rain_pass, &host.device, alloc_size, mv_fmt) {
+                Ok(pass) => match pass.record(
+                    &host.device,
+                    list,
+                    &inputs.copies.depth,
+                    depth_srv_fmt,
+                    &inputs.copies.vectors,
+                    params,
+                ) {
+                    Some((d, v)) => {
+                        rain_held = Some((d.clone(), v.clone(), pass.heap_clone()));
+                        rain_used = true;
+                        Some((d, v))
+                    }
+                    None => {
+                        rain_failed = true;
+                        None
+                    }
+                },
+                Err(why) => {
+                    tracing::warn!(%why, "DLSS frame generation: rain stripper unavailable, leaving raw depth/MV");
+                    rain_failed = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
@@ -2491,7 +2649,7 @@ fn streamline_frame(
                 } else {
                     let target = path.and_then(|path| {
                         let fw_in = crate::framewarp::WarpFrameInputs {
-                            depth: inputs.copies.depth.clone(),
+                            depth: cleaned.as_ref().map_or_else(|| inputs.copies.depth.clone(), |(d, _)| d.clone()),
                             depth_size: inputs.render,
                             depth_inverted: inputs.depth_inverted,
                             reset,
@@ -2535,33 +2693,59 @@ fn streamline_frame(
                         }
                     }
                     let fw_src = work.output.as_ref().filter(|_| use_warped_picture(path, target.is_some(), field_recorded));
-                    let (read, unread) = if fw_src.is_none() {
-                        crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
+                    if colour_filter {
+                        if let Some(w) = fw_src {
+                            list.ResourceBarrier(&[
+                                transition(w, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                                transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            ]);
+                            crate::planes::record(host, list, kept, window, format, w, format, false);
+                            list.ResourceBarrier(&[
+                                transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST),
+                                transition(w, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            ]);
+                            warped_for_present = Some(kept.clone());
+                        } else {
+                            let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                            crate::barriers::record_textures(list, &read);
+                            list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                            crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                            list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                            crate::barriers::record_textures(list, &unread);
+                        }
                     } else {
-                        Default::default()
-                    };
-                    crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                    list.CopyResource(kept, fw_src.unwrap_or(&shown.texture));
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
-                    if fw_src.is_some() {
-                        warped_for_present = Some(kept.clone());
+                        let (read, unread) = if fw_src.is_none() {
+                            crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
+                        } else {
+                            Default::default()
+                        };
+                        crate::barriers::record_textures(list, &read);
+                        list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(kept, fw_src.unwrap_or(&shown.texture));
+                        list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                        crate::barriers::record_textures(list, &unread);
+                        if fw_src.is_some() {
+                            warped_for_present = Some(kept.clone());
+                        }
                     }
                 }
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
+        let (sl_depth, sl_vectors) = match &cleaned {
+            Some((d, v)) => (d, v),
+            None => (&inputs.copies.depth, &inputs.copies.vectors),
+        };
         tagged = crate::streamline::tag(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: sl_depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
             crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
+                texture: sl_vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
@@ -2577,6 +2761,17 @@ fn streamline_frame(
             }),
         );
     });
+    if rain_failed {
+        p.rain_refused = true;
+    } else {
+        p.rain_pass = rain_pass;
+    }
+    if rain_eligible.is_some() && !rain_used {
+        formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    }
+    if let Some(held) = rain_held {
+        p.retire(Box::new(held));
+    }
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
     p.retire(Box::new((hudless, inputs.copies.clone())));

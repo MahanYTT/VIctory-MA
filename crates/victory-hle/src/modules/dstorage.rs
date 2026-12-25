@@ -55,6 +55,7 @@ const FACTORY: Guid = Guid::new(
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
@@ -864,6 +865,37 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     }
 }
 
+/// Executes a single job under a panic boundary so a panic inside a decoder
+/// or destination copy cannot abandon staging budget, mip landing, or status
+/// completion and deadlock the title's loading screen.
+fn execute_guarded(
+    request: &Request,
+    into: Option<&Destination>,
+    run: impl FnOnce(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(request, into))).unwrap_or_else(
+        |payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(
+                options = format_args!("{:#x}", request.options),
+                offset = request.offset,
+                source_size = request.source_size,
+                destination_size = request.destination_size,
+                intermediate_size = request.intermediate_size,
+                tag = request.tag,
+                name = basename(&text(request.name)),
+                reason,
+                "dstorage: worker panicked while servicing request; returning E_FAIL"
+            );
+            Err(E_FAIL)
+        },
+    )
+}
+
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
@@ -919,7 +951,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             current = priority;
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute_guarded(&job.request, job.into.as_ref(), execute);
         // Only the shared-core starvation escape ends here. On larger hosts
         // both leading primaries keep their boost through staging and landing.
         if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
@@ -1739,7 +1771,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source)?;
+        let entry = miss.serve(request, bc, tables, source)?;
         return write_decoded(request, into, wanted, |out| entry.fill(request, out));
     }
     write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
@@ -2150,17 +2182,31 @@ fn into_destination(
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
     victory_gpu::kernel_write_begins(request.destination as usize, len);
+    struct KernelWriteGuard {
+        at: usize,
+        len: usize,
+    }
+    impl Drop for KernelWriteGuard {
+        fn drop(&mut self) {
+            victory_gpu::kernel_wrote(self.at, self.len);
+            #[cfg(test)]
+            inflate_cache::tests::NOTIFIED.set(Some((self.at, self.len)));
+        }
+    }
+    // The GPU side is told the bytes changed once they are in: `fill` reads
+    // the file and decodes, and told before it a submission or a texture
+    // drain that began meanwhile took the destination half written, with
+    // nothing to tell it again. (After a failure or an unwind caught by
+    // `execute_guarded` too: part may be written, and the guard must close.)
+    let guard = KernelWriteGuard {
+        at: request.destination as usize,
+        len,
+    };
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
     let done = fill(out);
-    // The GPU side is told the bytes changed once they are in: `fill` reads
-    // the file and decodes, and told before it a submission or a texture
-    // drain that began meanwhile took the destination half written, with
-    // nothing to tell it again. (After a failure too: part may be written.)
-    victory_gpu::kernel_wrote(request.destination as usize, len);
-    #[cfg(test)]
-    inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
+    drop(guard);
     done.map(drop)
 }
 
@@ -3490,5 +3536,76 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn worker_panic_is_isolated_to_e_fail_and_completes_status_and_staging() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let array: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray {
+                entries: Box::new([AtomicI32::new(E_PENDING)]),
+            },
+        )
+        .cast();
+        let status = Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        };
+        let observer = Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        };
+        add_ref_instance(array);
+
+        let request = Request {
+            tag: 0xdead_beef,
+            ..test_req(64 << 10, ZLIB)
+        };
+        {
+            let mut batch = lanes.lanes[&1].unsubmitted.lock().unwrap();
+            batch.push(Command::Read(QueuedRequest::new(request), None));
+            batch.push(Command::Status(status));
+        }
+        lanes.submit(1);
+
+        let job = lanes.start().expect("queued read starts");
+        assert_eq!(lanes.staged, 64 << 10);
+        let result = execute_guarded(&job.request, job.into.as_ref(), |_, _| {
+            panic!("synthetic decoder panic");
+        });
+        assert!(matches!(result, Err(hr) if hr == E_FAIL));
+        lanes.finish(&job, result.map(drop));
+
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(lanes.busy_primaries, 0);
+        assert_eq!(status_result(observer.array, 0), E_FAIL);
+    }
+
+    #[test]
+    fn into_destination_notifies_kernel_wrote_even_when_fill_panics_inside_execute_guarded() {
+        let mut out = vec![0xa5u8; 256];
+        let request = Request {
+            destination: out.as_mut_ptr().cast(),
+            destination_size: out.len() as u32,
+            ..test_req(out.len() as u32, ZLIB)
+        };
+        inflate_cache::tests::NOTIFIED.set(None);
+        let result = execute_guarded(&request, Some(&Destination::Title), |req, into| {
+            into_destination(req, into, out.len(), |slice| {
+                slice[..16].fill(0x33);
+                panic!("synthetic fill panic after partial write");
+            })
+            .map(|()| Served::Decoded)
+        });
+        assert_eq!(result.err(), Some(E_FAIL));
+        assert_eq!(
+            inflate_cache::tests::NOTIFIED.take(),
+            Some((request.destination as usize, out.len()))
+        );
+        assert_eq!(&out[..16], &[0x33; 16]);
     }
 }

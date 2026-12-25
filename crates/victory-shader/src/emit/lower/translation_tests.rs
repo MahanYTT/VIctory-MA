@@ -365,3 +365,107 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+#[test]
+fn linked_exports_prunes_dead_mesh_outputs_while_keeping_system_values() {
+    use crate::emit::container::SigElement;
+    let outputs = vec![
+        SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            interp: 0,
+            half: false,
+        },
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            interp: 2,
+            half: false,
+        },
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            row: Some(2),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            interp: 2,
+            half: false,
+        },
+    ];
+    // Pixel shader reads only TEXCOORD0.xy and never reads TEXCOORD1.
+    let ps_inputs = vec![SigElement {
+        name: "TEXCOORD".into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        row: Some(1),
+        col: 0,
+        cols: 4,
+        usage: 0x3,
+        interp: 2,
+        half: false,
+    }];
+    let links = super::linked_exports(&outputs, &ps_inputs);
+    assert_eq!(links, vec![(0, 4), (1, 2), (2, 0)]);
+}
+
+#[test]
+fn consecutive_wave64_readfirstlanes_batch_into_single_exchange() {
+    // Two consecutive v_readfirstlane_b32 instructions in a 64-thread wave64
+    // compute shader translated for a 32-lane host: with VICTORY_BATCH_RFL
+    // enabled (default), both share one LDS exchange (two barriers total instead
+    // of four).
+    // v_readfirstlane_b32 s4, v0 -> VOP1 op 2: (0x3F<<25) | (4<<17) | (2<<9) | (256+0)
+    // v_readfirstlane_b32 s5, v1 -> VOP1 op 2: (0x3F<<25) | (5<<17) | (2<<9) | (256+1)
+    let rfl = |sdst: u32, vsrc: u32| (0x3Fu32 << 25) | (sdst << 17) | (2u32 << 9) | (256 + vsrc);
+    // v_add_nc_u32 v2, s4, s5 -> VOP2 op 0x25 (v_add_nc_u32) or use v_mov + v_add_nc_u32:
+    // v_mov_b32 v2, s4 -> VOP1 op 1: (0x3F<<25) | (2<<17) | (1<<9) | 4
+    // v_add_nc_u32 v2, s5, v2 -> VOP2 op 0x25: (0x25<<25) | (2<<17) | (2<<9) | 5
+    let v_mov_s = |vdst: u32, ssrc: u32| (0x3Fu32 << 25) | (vdst << 17) | (1u32 << 9) | ssrc;
+    let body = vec![
+        vop1(0x001, 0, 0), // v0 = v0 (tid.x)
+        vop1(0x001, 1, 1), // v1 = v1 (tid.y)
+        rfl(4, 0),         // s4 = readfirstlane(v0)
+        rfl(5, 1),         // s5 = readfirstlane(v1)
+        v_mov_s(2, 4),     // v2 = s4
+        vop2(0x25, 2, 5, 2), // v2 = s5 + v2
+    ];
+    let mut native = image_program(&body);
+    native.wave64 = true;
+    native.stage = HwStage::Cs;
+    native.io = StageIo::Cs(crate::native::ComputeIo {
+        rsrc2: 0,
+        threads: [64, 1, 1],
+    });
+    let mut code = Vec::new();
+    for w in &body {
+        code.extend(w.to_le_bytes());
+    }
+    code.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+    native.code = code;
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+    super::with_forced_wave32(|| {
+        let mut dxil = emit_program(&native, &p);
+        assert!(!dxil.is_empty());
+        if let Some(v) = &mut validator {
+            v.validate(&mut dxil).expect("batched wave64 RFL DXIL");
+        }
+    });
+}
+

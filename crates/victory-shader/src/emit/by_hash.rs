@@ -158,6 +158,166 @@ fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> 
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// 1/9 as f32 bits (`0x3DE3_8E39`).
+const RT_SHADOW_DENOISE_NINTH: u32 = 0x3DE3_8E39;
+/// `s_code_end`: padding behind `s_endpgm`.
+const S_CODE_END: u32 = 0xBF9F_0000;
+
+/// Encodes `s_branch` from byte offset `at` to byte offset `to`.
+const fn s_branch_word(at: usize, to: usize) -> u32 {
+    0xBF82_0000 | (((to as i32 - (at as i32 + 4)) / 4) as u16 as u32)
+}
+
+/// Verified word-checked patch for the RT local shadow denoiser's missing `/ 9`
+/// on its stride-2 3x3 neighbourhood sum (`CS_DenoiseShadowMaskPoissonDisc` and
+/// `CS_DenoiseShadowMaskPoissonDiscPacked`).
+///
+/// The sum's last `v_add_f32` becomes a branch to a 4-dword tail in the
+/// `s_code_end` padding behind `s_endpgm`, which executes that add, multiplies
+/// by `1/9`, and branches back. Fails closed unless code length, 32-bit FNV-1a
+/// program id, and every original word at all five offsets match exactly.
+struct VerifiedCodeFix {
+    program32: u32,
+    len: usize,
+    /// `(byte_offset, expected_original_word, replacement_word)`.
+    words: [(usize, u32, u32); 5],
+}
+
+const fn rt_shadow_denoise_words(at: usize, add: u32, tail: usize, mul: u32) -> [(usize, u32, u32); 5] {
+    [
+        (at, add, s_branch_word(at, tail)),
+        (tail, S_CODE_END, add),
+        (tail + 4, S_CODE_END, mul),
+        (tail + 8, S_CODE_END, RT_SHADOW_DENOISE_NINTH),
+        (tail + 12, S_CODE_END, s_branch_word(tail + 12, at + 4)),
+    ]
+}
+
+const RT_SHADOW_DENOISE_FIXES: &[VerifiedCodeFix] = &[
+    // CS_DenoiseShadowMaskPoissonDisc_e4fc30f2_Wrapped: +0x27a0 v_add_f32 v12, v22, v21 -> tail +0x2808
+    VerifiedCodeFix {
+        program32: 0x75e7_806f,
+        len: 10496,
+        words: rt_shadow_denoise_words(0x27a0, 0x0618_2B16, 0x2808, 0x1018_18FF),
+    },
+    // CS_DenoiseShadowMaskPoissonDiscPacked_e4fc30f2_Wrapped: +0x2820 v_add_f32 v6, v24, v22 -> tail +0x2888
+    VerifiedCodeFix {
+        program32: 0xc2ba_2d31,
+        len: 10624,
+        words: rt_shadow_denoise_words(0x2820, 0x060C_2D18, 0x2888, 0x100C_0CFF),
+    },
+];
+
+/// `VICTORY_RT_SHADOW_DENOISE_FIX` (default on; `0` disables): divides the
+/// 3x3 neighbourhood sum in `CS_DenoiseShadowMaskPoissonDisc` / `Packed` by 9
+/// so lit local-light shadows do not overflow 6-bit shadow storage.
+fn rt_shadow_denoise_fix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rt_shadow_denoise_fix_requested(std::env::var("VICTORY_RT_SHADOW_DENOISE_FIX").ok().as_deref())
+    })
+}
+
+fn rt_shadow_denoise_fix_requested(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+}
+
+/// 32-bit FNV-1a over a program's stored GFX10 code bytes.
+fn fnv32(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+fn match_rt_shadow_denoise_fix(code: &[u8]) -> Option<&'static VerifiedCodeFix> {
+    let fix = RT_SHADOW_DENOISE_FIXES
+        .iter()
+        .find(|f| f.len == code.len())?;
+    if fnv32(code) != fix.program32 {
+        return None;
+    }
+    for &(at, expected, _) in &fix.words {
+        let bytes: [u8; 4] = code.get(at..at + 4)?.try_into().ok()?;
+        if u32::from_le_bytes(bytes) != expected {
+            return None;
+        }
+    }
+    Some(fix)
+}
+
+fn apply_rt_shadow_denoise_fix_with(code: &mut [u8], enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(fix) = match_rt_shadow_denoise_fix(code) else {
+        return false;
+    };
+    for &(at, _, new_word) in &fix.words {
+        code[at..at + 4].copy_from_slice(&new_word.to_le_bytes());
+    }
+    true
+}
+
+/// Companion rule for `VICTORY_SHARP_SUN_SHADOWS=1` (`CS_CopyShadowTileCounts`):
+/// replaces the three per-class groups-per-tile scalar loads (`s8..s10`) with
+/// `s_mov_b32 s8..s10, 8.0` so every 16x16 sun-shadow tile dispatches 8 groups
+/// (256 lanes = 1 ray per pixel) matching the 1-RPP tiled trace shaders.
+const SHARP_SUN_TILE_COUNTS_PROGRAM32: u32 = 0xc3fb_d613;
+const SHARP_SUN_TILE_COUNTS_LEN: usize = 1536;
+const SHARP_SUN_TILE_COUNTS_OFFSET: usize = 0x170;
+const SHARP_SUN_TILE_COUNTS_OLD: [u32; 6] = [
+    0xf420_0206, 0xfa00_0010,
+    0xf420_0246, 0xfa00_0014,
+    0xf420_0286, 0xfa00_0018,
+];
+const SHARP_SUN_TILE_COUNTS_NEW: [u32; 6] = [
+    0xbe88_03ff, 0x4100_0000, // s_mov_b32 s8, 8.0
+    0xbe89_03ff, 0x4100_0000, // s_mov_b32 s9, 8.0
+    0xbe8a_03ff, 0x4100_0000, // s_mov_b32 s10, 8.0
+];
+
+fn sharp_sun_shadows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        sharp_sun_shadows_requested(std::env::var("VICTORY_SHARP_SUN_SHADOWS").ok().as_deref())
+    })
+}
+
+fn sharp_sun_shadows_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+fn match_sharp_sun_tile_counts(code: &[u8]) -> bool {
+    if code.len() != SHARP_SUN_TILE_COUNTS_LEN || fnv32(code) != SHARP_SUN_TILE_COUNTS_PROGRAM32 {
+        return false;
+    }
+    let Some(slice) = code.get(SHARP_SUN_TILE_COUNTS_OFFSET..SHARP_SUN_TILE_COUNTS_OFFSET + 24) else {
+        return false;
+    };
+    slice
+        .chunks_exact(4)
+        .zip(SHARP_SUN_TILE_COUNTS_OLD)
+        .all(|(bytes, expected)| u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == expected)
+}
+
+fn apply_sharp_sun_tile_counts_with(code: &mut [u8], enabled: bool) -> bool {
+    if !enabled || !match_sharp_sun_tile_counts(code) {
+        return false;
+    }
+    for (i, &word) in SHARP_SUN_TILE_COUNTS_NEW.iter().enumerate() {
+        let at = SHARP_SUN_TILE_COUNTS_OFFSET + i * 4;
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    true
+}
+
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
@@ -189,6 +349,8 @@ fn code_rules_with(
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     apply_code_rules(code, rules);
+    apply_rt_shadow_denoise_fix_with(code, rt_shadow_denoise_fix_enabled());
+    apply_sharp_sun_tile_counts_with(code, sharp_sun_shadows_enabled());
 }
 
 fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
@@ -971,8 +1133,32 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let mut any = super::translated_program(&c).is_ok_and(|p| {
+        let mut hit = feed_code(&mut f, p.code.len(), code_key(&p.code));
+        if rt_shadow_denoise_fix_enabled()
+            && let Some(fix) = match_rt_shadow_denoise_fix(&p.code)
+        {
+            f.u64(17);
+            f.u32(fix.program32);
+            f.usize(fix.len);
+            for &(at, _, word) in &fix.words {
+                f.usize(at);
+                f.u32(word);
+            }
+            hit = true;
+        }
+        if sharp_sun_shadows_enabled() && match_sharp_sun_tile_counts(&p.code) {
+            f.u64(18);
+            f.u32(SHARP_SUN_TILE_COUNTS_PROGRAM32);
+            f.usize(SHARP_SUN_TILE_COUNTS_LEN);
+            f.usize(SHARP_SUN_TILE_COUNTS_OFFSET);
+            for &word in &SHARP_SUN_TILE_COUNTS_NEW {
+                f.u32(word);
+            }
+            hit = true;
+        }
+        hit
+    });
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -1402,3 +1588,124 @@ mod wide_tiles_audit {
         super::super::lower::with_lane_pairs(check);
     }
 }
+
+#[cfg(test)]
+mod rt_shadow_denoise_tests {
+    use super::*;
+
+    fn synthetic_buffer_with_expected_words(fix: &VerifiedCodeFix) -> Vec<u8> {
+        let mut buf = vec![0u8; fix.len];
+        for &(at, expected, _) in &fix.words {
+            buf[at..at + 4].copy_from_slice(&expected.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn rt_shadow_denoise_switch_defaults_on_and_disables_on_zero() {
+        assert!(rt_shadow_denoise_fix_requested(None));
+        assert!(rt_shadow_denoise_fix_requested(Some("1")));
+        assert!(rt_shadow_denoise_fix_requested(Some("on")));
+        assert!(!rt_shadow_denoise_fix_requested(Some("0")));
+        assert!(!rt_shadow_denoise_fix_requested(Some("false")));
+        assert!(!rt_shadow_denoise_fix_requested(Some("off")));
+    }
+
+    #[test]
+    fn rt_shadow_denoise_fails_closed_on_mismatched_length_hash_or_words() {
+        for fix in RT_SHADOW_DENOISE_FIXES {
+            // Wrong length.
+            let mut wrong_len = vec![0u8; fix.len + 4];
+            assert!(!apply_rt_shadow_denoise_fix_with(&mut wrong_len, true));
+
+            // Right length and words, wrong FNV-1a hash -> fails closed.
+            let mut wrong_hash = synthetic_buffer_with_expected_words(fix);
+            let snapshot = wrong_hash.clone();
+            assert_ne!(fnv32(&wrong_hash), fix.program32);
+            assert!(!apply_rt_shadow_denoise_fix_with(&mut wrong_hash, true));
+            assert_eq!(wrong_hash, snapshot);
+        }
+    }
+
+    #[test]
+    fn rt_shadow_denoise_tail_instructions_decode_cleanly() {
+        let expected_texts = [
+            ("v_add_f32 v12, v22, v21", "v_mul_f32 v12, lit(0x3de38e39), v12"),
+            ("v_add_f32 v6, v24, v22", "v_mul_f32 v6, lit(0x3de38e39), v6"),
+        ];
+        for (fix, (add_text, mul_text)) in RT_SHADOW_DENOISE_FIXES.iter().zip(expected_texts) {
+            let (at, orig_add, br_to_tail) = fix.words[0];
+            let (tail, _, tail_add) = fix.words[1];
+            let (tail4, _, _) = fix.words[2];
+            let (tail8, _, tail_lit) = fix.words[3];
+            let (tail12, _, br_back) = fix.words[4];
+            assert_eq!(orig_add, tail_add);
+            assert_eq!(tail4, tail + 4);
+            assert_eq!(tail8, tail + 8);
+            assert_eq!(tail12, tail + 12);
+            assert_eq!(tail_lit, RT_SHADOW_DENOISE_NINTH);
+
+            // Place the patched branch at `at`, `s_endpgm` at `at + 4`, and the
+            // 4-dword tail at `tail` inside a buffer of length `fix.len` filled
+            // with `s_nop`, then decode from offset 0 so branch target bounds
+            // and instruction disassembly are verified end-to-end.
+            let mut code = vec![0u8; fix.len];
+            for chunk in code.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&S_NOP.to_le_bytes());
+            }
+            for &(off, _, word) in &fix.words {
+                code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            code[at + 4..at + 8].copy_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            let insts = crate::gfx10::decode(&code).unwrap();
+            let find = |off: usize| insts.iter().find(|i| i.offset == off).unwrap();
+            assert_eq!(find(at).name(), Some("s_branch"));
+            assert_eq!(
+                (br_to_tail & 0xFFFF) as i16 as i32,
+                (tail as i32 - (at as i32 + 4)) / 4
+            );
+            assert_eq!(find(tail).text(true), add_text);
+            assert_eq!(find(tail4).text(true), mul_text);
+            assert_eq!(find(tail12).name(), Some("s_branch"));
+            let expected_simm16 = ((at as i32 + 4) - (tail as i32 + 12) - 4) / 4;
+            assert_eq!((br_back & 0xFFFF) as i16 as i32, expected_simm16);
+        }
+    }
+
+    #[test]
+    fn sharp_sun_tile_counts_switch_fails_closed_and_decodes_cleanly() {
+        assert!(!sharp_sun_shadows_requested(None));
+        assert!(!sharp_sun_shadows_requested(Some("0")));
+        assert!(!sharp_sun_shadows_requested(Some("false")));
+        assert!(sharp_sun_shadows_requested(Some("1")));
+        assert!(sharp_sun_shadows_requested(Some("true")));
+        assert!(sharp_sun_shadows_requested(Some("ON")));
+        assert!(sharp_sun_shadows_requested(Some("yes")));
+
+        // Wrong length and wrong hash fail closed.
+        let mut wrong_len = vec![0u8; SHARP_SUN_TILE_COUNTS_LEN + 4];
+        assert!(!apply_sharp_sun_tile_counts_with(&mut wrong_len, true));
+
+        let mut wrong_hash = vec![0u8; SHARP_SUN_TILE_COUNTS_LEN];
+        for (i, &w) in SHARP_SUN_TILE_COUNTS_OLD.iter().enumerate() {
+            let at = SHARP_SUN_TILE_COUNTS_OFFSET + i * 4;
+            wrong_hash[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_ne!(fnv32(&wrong_hash), SHARP_SUN_TILE_COUNTS_PROGRAM32);
+        let snapshot = wrong_hash.clone();
+        assert!(!apply_sharp_sun_tile_counts_with(&mut wrong_hash, true));
+        assert_eq!(wrong_hash, snapshot);
+
+        // Replacement words decode cleanly as s_mov_b32 s8..s10, 8.0.
+        let mut code = Vec::with_capacity(28);
+        for &w in &SHARP_SUN_TILE_COUNTS_NEW {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        code.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let insts = crate::gfx10::decode(&code).unwrap();
+        assert_eq!(insts[0].text(true), "s_mov_b32 s8, lit(0x41000000)");
+        assert_eq!(insts[1].text(true), "s_mov_b32 s9, lit(0x41000000)");
+        assert_eq!(insts[2].text(true), "s_mov_b32 s10, lit(0x41000000)");
+    }
+}
+

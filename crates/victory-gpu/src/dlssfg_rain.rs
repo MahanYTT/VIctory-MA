@@ -1,0 +1,532 @@
+//! Frame-generation rain depth & motion-vector stripper (`VICTORY_FG_RAIN_FIX`,
+//! default on).
+//!
+//! The title draws falling raindrops directly into its depth buffer and motion
+//! vector buffer as 1–2 px streaks reporting tens of pixels of downward motion.
+//! DLSS-G and FSR-FG spread those velocities over the background behind the
+//! streak, causing smearing and ghosting around rain.
+//!
+//! HLSL `cs_5_1` compute pass:
+//! detects pixels whose own (non-camera) motion exceeds 2 px and aligns with
+//! world-up in the previous frame (`dot(own, up) > 0.7 * |own| * |up|`), checks
+//! that the moving patch is thin (<= 16 matching neighbours in a 9x9 strided-2
+//! window), and replaces both depth and motion vector with the farthest
+//! non-falling horizontal neighbour within 6 pixels.
+
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::{INPUT_REST, M4, View, mul, single};
+use crate::host::transition;
+
+const WORDS: u32 = 24;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Params {
+    /// Row-major clip-space -> previous-frame clip-space matrix (`mul(v, to_previous)` in HLSL).
+    pub to_previous: [[f32; 4]; 4],
+    /// World +Z (up) vector in the previous frame's clip space.
+    pub up: [f32; 4],
+    /// Scale from raw MV texel to pixels.
+    pub scale: [f32; 2],
+    /// Active render region; `(0, 0)` degrades to a plain copy.
+    pub size: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<Params>() == (WORDS as usize) * 4);
+
+impl Params {
+    /// Builds camera reprojection parameters for rain detection. Returns `None`
+    /// on cuts/resets or when inputs are not compatible (e.g. non-inverted depth,
+    /// display-res MVs, or non-finite scale), in which case the caller falls back
+    /// to passing the raw copies untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        view: &View,
+        previous: Option<&View>,
+        render: [u32; 2],
+        allocated: [u32; 2],
+        motion_scale: [f32; 2],
+        reset: bool,
+        depth_inverted: bool,
+        vectors_at_output: bool,
+        vectors_jittered: bool,
+    ) -> Option<Self> {
+        if reset || !depth_inverted || vectors_at_output || vectors_jittered {
+            return None;
+        }
+        let previous = previous?;
+        if (0..2).any(|i| render[i] == 0 || render[i] > allocated[i] || !motion_scale[i].is_finite()) {
+            return None;
+        }
+        let to_previous_64: M4 = view.clip_to_clip_of(previous);
+        let to_previous = single(&to_previous_64);
+        // World +Z (up in the title's Z-up world) transformed into previous clip space:
+        // row 2 of (previous.from_world * previous.to_clip), since row vectors multiply
+        // on the left (`[0, 0, 1, 0] * (from_world * to_clip)`).
+        let prev_world_to_clip = mul(&previous.from_world, &previous.to_clip);
+        let up = [
+            prev_world_to_clip[2][0] as f32,
+            prev_world_to_clip[2][1] as f32,
+            prev_world_to_clip[2][2] as f32,
+            prev_world_to_clip[2][3] as f32,
+        ];
+        if !to_previous.iter().flatten().all(|v| v.is_finite()) || !up.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scale = [
+            if motion_scale[0] == 0.0 { 1.0 } else { motion_scale[0] },
+            if motion_scale[1] == 0.0 { 1.0 } else { motion_scale[1] },
+        ];
+        Some(Self { to_previous, up, scale, size: render })
+    }
+
+    pub(super) fn words(self) -> [u32; WORDS as usize] {
+        // SAFETY: `Params` is 96 bytes of plain 32-bit values with no padding.
+        unsafe { std::mem::transmute(self) }
+    }
+}
+
+/// Opt-out switch (`VICTORY_FG_RAIN_FIX`, default ON).
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICTORY_FG_RAIN_FIX", "frame-generation rain depth/MV stripper")
+}
+
+/// Depth SRV format for a depth texture's backing DXGI format.
+/// Accepts only typeless or SRV-compatible formats (D3D12 forbids creating
+/// an SRV directly on non-typeless `D*` depth-stencil formats).
+pub(super) fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => {
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        }
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => {
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        }
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
+        _ => None,
+    }
+}
+
+const SOURCE: &str = r#"
+cbuffer Params : register(b0) {
+    float4 to_prev_0;
+    float4 to_prev_1;
+    float4 to_prev_2;
+    float4 to_prev_3;
+    float4 world_up;
+    float2 mv_scale;
+    uint2  render_size;
+};
+
+Texture2D<float>  depth_in  : register(t0);
+Texture2D<float2> motion_in : register(t1);
+RWTexture2D<float>  depth_out  : register(u0);
+RWTexture2D<float2> motion_out : register(u1);
+
+float load_depth(int2 p) {
+    return depth_in.Load(int3(p, 0));
+}
+
+float2 load_motion(int2 p) {
+    return motion_in.Load(int3(p, 0)) * mv_scale;
+}
+
+float4 mul_row_to_prev(float4 v) {
+    return v.x * to_prev_0 + v.y * to_prev_1 + v.z * to_prev_2 + v.w * to_prev_3;
+}
+
+// A raindrop moved on its own (beyond camera reprojection) and downward in the world,
+// meaning it was higher (+world_up) in the previous frame.
+bool falls(int2 p) {
+    float d = load_depth(p);
+    if (!(d > 0.0)) return false;
+    float2 fsize = float2(render_size);
+    float2 to_pixels = fsize * float2(0.5, -0.5);
+    float2 here = (float2(p) + 0.5) * float2(2.0, -2.0) / fsize + float2(-1.0, 1.0);
+    float4 was = mul_row_to_prev(float4(here, d, 1.0));
+    if (!(was.w > 0.0)) return false;
+    float2 at = was.xy / was.w;
+    float2 own = load_motion(p) - (at - here) * to_pixels;
+    float moved = length(own);
+    if (!(moved > 2.0)) return false;
+    float2 up = (world_up.xy - at * world_up.w) * to_pixels;
+    float up_len = length(up);
+    if (!(up_len > 1e-5)) return false;
+    return dot(own, up) > 0.7 * moved * up_len;
+}
+
+// Little around it moves alike at the same depth (unlike a person or vehicle).
+bool thin(int2 p) {
+    float d = load_depth(p);
+    float2 m = load_motion(p);
+    float near_tol = 0.15 * max(abs(m.x), abs(m.y)) + 0.5;
+    int2 max_coord = int2(render_size) - 1;
+    int alike = 0;
+    for (int y = -8; y <= 8; y += 2) {
+        for (int x = -8; x <= 8; x += 2) {
+            int2 q = clamp(p + int2(x, y), int2(0, 0), max_coord);
+            float2 dm = abs(load_motion(q) - m);
+            float rd = abs(load_depth(q) / d - 1.0);
+            alike += (dm.x < near_tol && dm.y < near_tol && rd < 0.05) ? 1 : 0;
+        }
+    }
+    return alike <= 16;
+}
+
+int2 behind(int2 p) {
+    int width = (int)render_size.x;
+    for (int away = 1; away <= 6; ++away) {
+        int2 found = p;
+        float farthest = load_depth(p);
+        [unroll] for (int side = -1; side <= 1; side += 2) {
+            int2 q = p + int2(side * away, 0);
+            if (q.x < 0) continue;
+            if (q.x >= width) continue;
+            [branch] if (falls(q)) continue;
+            float d = load_depth(q);
+            // Reverse-Z: smaller depth is farther behind the raindrop.
+            if (d <= farthest) {
+                found = q;
+                farthest = d;
+            }
+        }
+        if (found.x != p.x) return found;
+    }
+    return p;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint out_w, out_h;
+    depth_out.GetDimensions(out_w, out_h);
+    if (tid.x >= out_w) return;
+    if (tid.y >= out_h) return;
+    int2 p = int2(tid.xy);
+    int2 from = p;
+    // FXC cs_5_1 does not short-circuit && or ?:, so use nested [branch] ifs
+    // to avoid running the 9x9 thin() + behind() searches on non-rain pixels.
+    [branch] if (tid.x < render_size.x) {
+        [branch] if (tid.y < render_size.y) {
+            [branch] if (falls(p)) {
+                [branch] if (thin(p)) {
+                    from = behind(p);
+                }
+            }
+        }
+    }
+    depth_out[tid.xy] = depth_in.Load(int3(from, 0));
+    motion_out[tid.xy] = motion_in.Load(int3(from, 0));
+}
+"#;
+
+struct Pipeline {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and pipeline states are free-threaded.
+unsafe impl Send for Pipeline {}
+// SAFETY: as above.
+unsafe impl Sync for Pipeline {}
+
+fn pipeline(device: &ID3D12Device) -> Option<&'static Pipeline> {
+    static PIPELINE: OnceLock<Option<Pipeline>> = OnceLock::new();
+    PIPELINE
+        .get_or_init(|| match make_pipeline(device) {
+            Ok(p) => Some(p),
+            Err(why) => {
+                tracing::warn!(%why, "frame generation: rain stripper pipeline failed, leaving raw inputs");
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn make_pipeline(device: &ID3D12Device) -> Result<Pipeline, String> {
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 2,
+        },
+    ];
+    let params = [
+        crate::host::root_param_constants(0, WORDS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root = crate::host::root_signature_from_params(device, &params).map_err(|e| format!("root signature: {e}"))?;
+    let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("HLSL compile: {e}"))?;
+    // SAFETY: valid compiled DXBC and live root signature.
+    let pso = unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
+    Ok(Pipeline { root, pso })
+}
+
+/// Output textures and descriptor ring owned by one `Presenting` side (DLSS-G or FSR-FG).
+pub(super) struct Pass {
+    depth: ID3D12Resource,
+    vectors: ID3D12Resource,
+    size: [u32; 2],
+    mv_format: DXGI_FORMAT,
+    heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    gpu_start: u64,
+    step: usize,
+    slot: usize,
+}
+
+/// Descriptor-table slots in the ring (4 views per dispatch; 8 slots cover >2x in-flight frames).
+const RING_SLOTS: usize = 8;
+const VIEWS_PER_SLOT: usize = 4;
+
+// SAFETY: D3D12 objects are free-threaded; `Pass` is accessed under `Presenting`'s lock.
+unsafe impl Send for Pass {}
+
+impl Pass {
+    fn new(device: &ID3D12Device, size: [u32; 2], mv_format: DXGI_FORMAT) -> Result<Self, String> {
+        let make_tex = |format: DXGI_FORMAT| -> Result<ID3D12Resource, String> {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed 2D UAV texture creation in `INPUT_REST`.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, INPUT_REST, None, &mut resource)
+                    .map_err(|e| format!("CreateCommittedResource ({}): {e}", format.0))?;
+            }
+            let tex = resource.ok_or_else(|| "CreateCommittedResource returned None".to_owned())?;
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &tex);
+            Ok(tex)
+        };
+        let depth = make_tex(DXGI_FORMAT_R32_FLOAT)?;
+        let vectors = make_tex(mv_format)?;
+        // SAFETY: plain shader-visible descriptor heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: (RING_SLOTS * VIEWS_PER_SLOT) as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("CreateDescriptorHeap: {e}"))?;
+        // SAFETY: plain queries on live device & heap.
+        let (step, cpu_start, gpu_start) = unsafe {
+            (
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+            )
+        };
+        Ok(Self { depth, vectors, size, mv_format, heap, cpu_start, gpu_start, step, slot: 0 })
+    }
+
+    pub(super) fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        device: &ID3D12Device,
+        size: [u32; 2],
+        mv_format: DXGI_FORMAT,
+    ) -> Result<&'a mut Self, String> {
+        if slot.as_ref().is_none_or(|p| p.size != size || p.mv_format != mv_format) {
+            if let Some(old) = slot.replace(Self::new(device, size, mv_format)?) {
+                crate::host::retire(old);
+            }
+        }
+        slot.as_mut().ok_or_else(|| "rain pass slot empty".to_owned())
+    }
+
+    /// Runs the rain stripper compute pass reading `depth_src` / `mv_src` (both in
+    /// `INPUT_REST`) and writing cleaned copies into `self.depth` / `self.vectors`,
+    /// returning them in `INPUT_REST`.
+    pub(super) fn record(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        depth_src: &ID3D12Resource,
+        depth_srv_fmt: DXGI_FORMAT,
+        mv_src: &ID3D12Resource,
+        params: Params,
+    ) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        let pipe = pipeline(device)?;
+        let base_idx = self.slot * VIEWS_PER_SLOT;
+        self.slot = (self.slot + 1) % RING_SLOTS;
+        let cpu = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + (base_idx + i) * self.step };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu_start + ((base_idx * self.step) as u64) };
+        let srv_desc = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav_desc = |format| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        let words = params.words();
+        // SAFETY: live device, open command list, valid descriptors in our ring slot,
+        // sources in `INPUT_REST` and destinations transitioned `INPUT_REST -> UAV -> INPUT_REST`.
+        unsafe {
+            device.CreateShaderResourceView(depth_src, Some(&srv_desc(depth_srv_fmt)), cpu(0));
+            device.CreateShaderResourceView(mv_src, Some(&srv_desc(self.mv_format)), cpu(1));
+            device.CreateUnorderedAccessView(&self.depth, None, Some(&uav_desc(DXGI_FORMAT_R32_FLOAT)), cpu(2));
+            device.CreateUnorderedAccessView(&self.vectors, None, Some(&uav_desc(self.mv_format)), cpu(3));
+
+            list.ResourceBarrier(&[
+                transition(&self.depth, INPUT_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.vectors, INPUT_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetComputeRootSignature(&pipe.root);
+            list.SetPipelineState(&pipe.pso);
+            list.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.Dispatch(self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1);
+            list.ResourceBarrier(&[
+                transition(&self.depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, INPUT_REST),
+                transition(&self.vectors, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, INPUT_REST),
+            ]);
+        }
+        Some((self.depth.clone(), self.vectors.clone()))
+    }
+
+    pub(super) fn heap_clone(&self) -> ID3D12DescriptorHeap {
+        self.heap.clone()
+    }
+}
+
+/// Checks whether the motion-vector texture format supports direct UAV writes (`R16G16_FLOAT` or `R32G32_FLOAT`).
+pub(super) fn supported_mv_format(fmt: DXGI_FORMAT) -> bool {
+    matches!(fmt, DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R32G32_FLOAT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_view(pos: [f64; 3]) -> View {
+        // Camera looking along -Y in a Z-up world: right=+X, up=+Z, back=+Y.
+        let right = [1.0, 0.0, 0.0];
+        let up = [0.0, 0.0, 1.0];
+        let back = [0.0, 1.0, 0.0];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let to_world = [
+            [right[0], right[1], right[2], 0.0],
+            [up[0], up[1], up[2], 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ];
+        let from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(pos, right), -dot(pos, up), -dot(pos, back), 1.0],
+        ];
+        let (near, far, fov, aspect) = (0.1f64, 1000.0f64, 1.0f64, 16.0 / 9.0);
+        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
+        let (a, b) = (near / (far - near), near * far / (far - near));
+        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        let from_clip = [
+            [1.0 / sx, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / sy, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / b],
+            [0.0, 0.0, -1.0, a / b],
+        ];
+        View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 }
+    }
+
+    #[test]
+    fn rain_strip_hlsl_compiles_under_fxc_cs_5_1() {
+        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("rain stripper HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn rain_params_reproject_still_camera_to_identity_and_world_up_to_positive_y() {
+        let v = test_view([10.0, 20.0, 5.0]);
+        let params = Params::new(&v, Some(&v), [1920, 1080], [1920, 1080], [1920.0, 1080.0], false, true, false, false)
+            .expect("valid rain params");
+        // Still camera: clip-to-prev-clip is identity.
+        for i in 0..4 {
+            for j in 0..4 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (params.to_previous[i][j] - expected).abs() < 1e-4,
+                    "to_previous[{i}][{j}] = {}, expected {expected}",
+                    params.to_previous[i][j]
+                );
+            }
+        }
+        // In a Z-up world with camera up = +Z, world +Z projects onto +Y in clip space (so up.y > 0, up.x == 0).
+        assert!(params.up[0].abs() < 1e-5, "up.x = {}", params.up[0]);
+        assert!(params.up[1] > 1.0, "up.y = {}", params.up[1]);
+        assert!(params.up[3].abs() < 1e-5, "up.w = {}", params.up[3]);
+
+        // Reset, non-inverted depth, or display-res MVs return None so the stripper steps aside.
+        assert!(Params::new(&v, Some(&v), [1920, 1080], [1920, 1080], [1.0, 1.0], true, true, false, false).is_none());
+        assert!(Params::new(&v, Some(&v), [1920, 1080], [1920, 1080], [1.0, 1.0], false, false, false, false).is_none());
+        assert!(Params::new(&v, Some(&v), [1920, 1080], [1920, 1080], [1.0, 1.0], false, true, true, false).is_none());
+        assert!(Params::new(&v, None, [1920, 1080], [1920, 1080], [1.0, 1.0], false, true, false, false).is_none());
+    }
+
+    #[test]
+    fn depth_and_mv_format_support_matches_d3d12_views() {
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R24G8_TYPELESS), Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R16_TYPELESS), Some(DXGI_FORMAT_R16_UNORM));
+        // Non-typeless D* formats cannot back a D3D12 SRV and must be refused.
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D24_UNORM_S8_UINT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D16_UNORM), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert!(supported_mv_format(DXGI_FORMAT_R16G16_FLOAT));
+        assert!(supported_mv_format(DXGI_FORMAT_R32G32_FLOAT));
+        assert!(!supported_mv_format(DXGI_FORMAT_R8G8_UNORM));
+    }
+}

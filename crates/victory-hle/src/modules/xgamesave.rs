@@ -22,7 +22,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -376,6 +377,7 @@ fn used_bytes(root: &Path) -> u64 {
 struct Provider {
     root: PathBuf,
 }
+#[derive(Clone)]
 struct Container {
     name: String,
     dir: PathBuf,
@@ -425,6 +427,7 @@ impl Provider {
         Ok(Provider { root })
     }
 
+    #[cfg(test)]
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
         remaining(&self.root)
@@ -1236,6 +1239,61 @@ fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
 }
 
+/// Duration threshold above which an XGameSave I/O operation is logged so
+/// slow disk writes or reads stand out in frame-hitch diagnostics.
+const SLOW_SAVE_IO: Duration = Duration::from_millis(50);
+
+fn async_saves_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `VICTORY_ASYNC_SAVES` (default on; `0` restores synchronous fallback):
+/// offload `XGameSaveReadBlobDataAsync`, `XGameSaveGetRemainingQuotaAsync`,
+/// and `XGameSaveDeleteContainerAsync` onto background threads so disk I/O
+/// never stalls the title thread.
+fn async_saves_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_ASYNC_SAVES.get() {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !cfg!(test)
+            && async_saves_flag(std::env::var("VICTORY_ASYNC_SAVES").ok().as_deref());
+        tracing::info!(
+            on,
+            "game save: asynchronous I/O for read/quota/delete (VICTORY_ASYNC_SAVES)"
+        );
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ASYNC_SAVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_io_duration(operation: &'static str, started: Instant, hr: HRESULT) {
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_SAVE_IO {
+        tracing::info!(
+            operation,
+            elapsed_ms = elapsed.as_millis() as u64,
+            hresult = format_args!("0x{:08X}", hr as u32),
+            "game save: slow I/O"
+        );
+    } else {
+        tracing::debug!(
+            operation,
+            elapsed_ms = elapsed.as_millis() as u64,
+            hresult = format_args!("0x{:08X}", hr as u32),
+            "game save: I/O completed"
+        );
+    }
+}
+
 static INIT: u8 = 0;
 static QUOTA_CALL: u8 = 0;
 static DELETE: u8 = 0;
@@ -1274,10 +1332,24 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let identity = (&raw const QUOTA_CALL).cast();
+    let Some(root) = get(provider).map(|p| p.root.clone()) else {
+        return xasync::finished_with(block, identity, Err(E_INVALIDARG));
+    };
+    let work = move || {
+        let started = Instant::now();
+        let bytes = {
+            let _saves = saves_lock();
+            remaining(&root) as i64
+        };
+        note_io_duration("get_remaining_quota", started, S_OK);
+        Ok(xasync::bytes(bytes))
+    };
+    if async_saves_enabled() {
+        xasync::pending_with(block, identity, work)
+    } else {
+        xasync::finished_with(block, identity, work())
+    }
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
@@ -1289,12 +1361,26 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let identity = (&raw const DELETE).cast();
+    let (Some(root), Some(name)) = (get(provider).map(|p| p.root.clone()), text(name)) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    if !valid_container(&name) {
+        return xasync::finished(block, identity, INVALID_CONTAINER_NAME);
+    }
+    if async_saves_enabled() {
+        xasync::pending_with(block, identity, move || {
+            let started = Instant::now();
+            let hr = delete(&root, &name);
+            note_io_duration("delete_container", started, hr);
+            if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+        })
+    } else {
+        let started = Instant::now();
+        let hr = delete(&root, &name);
+        note_io_duration("delete_container", started, hr);
+        xasync::finished(block, identity, hr)
+    }
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1438,8 +1524,9 @@ extern "system" fn read_blobs(
     put(count, blobs.len() as u32)
 }
 
-/// Read at once; the result holds the layout with pointers relative to the
-/// title's buffer, fixed up when the title takes it.
+/// Reads the container's blobs (synchronously when `VICTORY_ASYNC_SAVES=0`,
+/// otherwise offloaded onto a background thread); the result holds the layout
+/// with pointers relative to the title's buffer, fixed up when taken.
 extern "system" fn read_async(
     _: This,
     container: *const Container,
@@ -1447,11 +1534,22 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+    let identity = (&raw const READ).cast();
+    let Some(container) = get(container).cloned() else {
+        return xasync::finished_with(block, identity, Err(E_INVALIDARG));
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let wanted = names(blob_names, count);
+    let work = move || {
+        let started = Instant::now();
+        let res = read(&container, wanted).and_then(|blobs| layout(&blobs, 0));
+        note_io_duration("read_blobs", started, res.as_ref().err().copied().unwrap_or(S_OK));
+        res
+    };
+    if async_saves_enabled() {
+        xasync::pending_with(block, identity, work)
+    } else {
+        xasync::finished_with(block, identity, work())
+    }
 }
 extern "system" fn read_result(
     _: This,
@@ -1564,7 +1662,12 @@ extern "system" fn submit_async(
     // entering the FIFO must already be behind this snapshot.
     SAVES.schedule(
         || xasync::pending_status(block, identity),
-        move |turn| snapshot.apply(turn),
+        move |turn| {
+            let started = Instant::now();
+            let hr = snapshot.apply(turn);
+            note_io_duration("submit_update", started, hr);
+            hr
+        },
     )
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -1716,4 +1819,74 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         assert!(dir.join("v1").is_dir());
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn async_read_quota_and_delete_offload_when_enabled() {
+    assert!(async_saves_flag(None));
+    assert!(async_saves_flag(Some("1")));
+    assert!(!async_saves_flag(Some("0")));
+    assert!(!async_saves_flag(Some("off")));
+
+    let fixture = legacy_tests::Fixture::new();
+    let provider = Provider {
+        root: fixture.0.clone(),
+    };
+    let slot = provider.container("slot");
+    commit(&slot.dir, 1, "slot", "Chapter 1", &[("a", Source::Data(b"hello"))]).unwrap();
+
+    struct ResetFlag;
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            TEST_ASYNC_SAVES.set(None);
+        }
+    }
+    let _reset = ResetFlag;
+    TEST_ASYNC_SAVES.set(Some(true));
+
+    // Async read returns S_OK and completes on a background thread.
+    let mut read_block = async_tests::block();
+    assert_eq!(
+        read_async(std::ptr::null(), &slot, std::ptr::null(), 0, &mut read_block),
+        S_OK
+    );
+    assert_eq!(xasync::XAsyncGetStatus(&mut read_block, true), S_OK);
+    let mut size = 0usize;
+    assert_eq!(xasync::XAsyncGetResultSize(&mut read_block, &mut size), S_OK);
+    let mut buf = vec![0u8; size];
+    let mut count = 0u32;
+    assert_eq!(
+        read_result(
+            std::ptr::null(),
+            &mut read_block,
+            buf.len(),
+            buf.as_mut_ptr(),
+            &mut count
+        ),
+        S_OK
+    );
+    assert_eq!(count, 1);
+    assert_eq!(&buf[BLOB..], b"a\0hello");
+
+    // Async quota returns remaining quota.
+    let mut quota_block = async_tests::block();
+    assert_eq!(
+        quota_async(std::ptr::null(), &provider, &mut quota_block),
+        S_OK
+    );
+    assert_eq!(xasync::XAsyncGetStatus(&mut quota_block, true), S_OK);
+    let mut rem = -1i64;
+    assert_eq!(quota_result(std::ptr::null(), &mut quota_block, &mut rem), S_OK);
+    assert!(rem >= 0);
+
+    // Async delete removes the container.
+    let mut del_block = async_tests::block();
+    assert_eq!(
+        delete_async(std::ptr::null(), &provider, c"slot".as_ptr(), &mut del_block),
+        S_OK
+    );
+    assert_eq!(xasync::XAsyncGetStatus(&mut del_block, true), S_OK);
+    assert_eq!(delete_result(std::ptr::null(), &mut del_block), S_OK);
+    assert!(read(&slot, None).is_err());
 }

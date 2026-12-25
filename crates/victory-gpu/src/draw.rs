@@ -9,7 +9,8 @@
 //! title sets it.
 
 use std::collections::hash_map::Entry as HashEntry;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -19,7 +20,7 @@ use crate::descriptor::{DecodedRecord, View};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -68,6 +69,196 @@ pub(crate) struct IndexView {
 /// (`crate::host::HostList::uses`).
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
+
+/// Opt-in (`VICTORY_FAST_VRS=1` or `VICTORY_FAST_LIGHTING=1`): Tier-1 2x2
+/// Variable Rate Shading for single-sample 1-or-2-RTV `R16G16B16A16_FLOAT`
+/// forward/transparency passes that also bind a depth buffer.
+fn fast_vrs_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| {
+            std::env::var_os(name)
+                .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
+        };
+        let enabled = on("VICTORY_FAST_VRS") || on("VICTORY_FAST_LIGHTING");
+        if enabled {
+            tracing::info!("draw: Tier-1 2x2 VRS requested (VICTORY_FAST_VRS / VICTORY_FAST_LIGHTING)");
+        }
+        enabled
+    })
+}
+
+/// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` once per process for Tier-1+ VRS support.
+fn vrs_tier1_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS6` and lives through the call.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS6,
+                    (&mut opts as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS6).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>() as u32,
+                )
+                .is_ok()
+        };
+        let tier_ok = ok && opts.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0;
+        tracing::info!(tier = opts.VariableShadingRateTier.0, supported = tier_ok, "draw: D3D12 VRS capability");
+        tier_ok
+    })
+}
+
+/// Returns true when the bound targets qualify for 2x2 VRS: 1 or 2 single-sample
+/// `R16G16B16A16_FLOAT` colour targets with an active depth-stencil target.
+fn targets_qualify_for_vrs(rtv_count: usize, all_rgba16f_msaa1: bool, has_dsv: bool) -> bool {
+    has_dsv && (1..=2).contains(&rtv_count) && all_rgba16f_msaa1
+}
+
+/// Resets the command list's Variable Rate Shading state to `1x1` before an
+/// internal graphics pass (such as `worldprops` or `HostList::twin_out`) when
+/// Tier-1 2x2 VRS is active, preventing a title pass's `2x2` shading rate
+/// from leaking into layer-owned draws.
+pub(crate) fn reset_vrs_1x1(list: &ID3D12GraphicsCommandList7) {
+    if fast_vrs_asked()
+        && let Some(host) = crate::host::host()
+        && vrs_tier1_supported(&host.device)
+    {
+        // SAFETY: an open ID3D12GraphicsCommandList7 (inherits ID3D12GraphicsCommandList5);
+        // Tier-1+ VRS support was verified above.
+        unsafe {
+            list.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None);
+        }
+    }
+}
+
+/// Bitmask of ray-tracing subsystems disabled via `VICTORY_RT_PARTS_OFF` or live setter:
+/// bit 0 = reflections, bit 1 = GI, bit 2 = shadows.
+pub(crate) const RT_PART_REFLECTIONS: u32 = 1 << 0;
+pub(crate) const RT_PART_GI: u32 = 1 << 1;
+pub(crate) const RT_PART_SHADOWS: u32 = 1 << 2;
+
+static RT_PARTS_OFF_INIT: OnceLock<()> = OnceLock::new();
+static RT_PARTS_OFF_MASK: AtomicU32 = AtomicU32::new(0);
+
+fn parse_rt_parts_off(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    if let Ok(bits) = trimmed.parse::<u32>() {
+        return bits & (RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS);
+    }
+    let mut mask = 0u32;
+    for tok in trimmed.split([',', ';', '|', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+        if tok.eq_ignore_ascii_case("reflections") || tok.eq_ignore_ascii_case("refl") {
+            mask |= RT_PART_REFLECTIONS;
+        } else if tok.eq_ignore_ascii_case("gi") || tok.eq_ignore_ascii_case("probes") {
+            mask |= RT_PART_GI;
+        } else if tok.eq_ignore_ascii_case("shadows") || tok.eq_ignore_ascii_case("shadow") {
+            mask |= RT_PART_SHADOWS;
+        } else if tok.eq_ignore_ascii_case("all") {
+            mask |= RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS;
+        }
+    }
+    mask
+}
+
+fn rt_parts_off_mask() -> u32 {
+    RT_PARTS_OFF_INIT.get_or_init(|| {
+        let mask = std::env::var("VICTORY_RT_PARTS_OFF").ok().map_or(0, |v| parse_rt_parts_off(&v));
+        RT_PARTS_OFF_MASK.store(mask, Ordering::Relaxed);
+        if mask != 0 {
+            tracing::info!(
+                mask,
+                reflections_off = (mask & RT_PART_REFLECTIONS) != 0,
+                gi_off = (mask & RT_PART_GI) != 0,
+                shadows_off = (mask & RT_PART_SHADOWS) != 0,
+                "draw: VICTORY_RT_PARTS_OFF active"
+            );
+        }
+    });
+    RT_PARTS_OFF_MASK.load(Ordering::Relaxed)
+}
+
+/// Live setter for the per-part RT disable mask (`RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS`).
+#[allow(dead_code)]
+pub(crate) fn set_rt_parts_off(mask: u32) {
+    let _ = rt_parts_off_mask();
+    RT_PARTS_OFF_MASK.store(mask & (RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS), Ordering::Relaxed);
+}
+
+/// Classifies known RT replacement shader hashes into reflections, GI, or shadows.
+/// Deliberately excludes `02737aba304c298a` (`ComputeClosestDepth`) and `caf96a3229145fa6`
+/// (`CollisionRaytraced`) so gameplay physics and camera depth probes are never suppressed.
+fn classify_rt_part(hash: &str) -> u32 {
+    match hash {
+        // Reflections (V-buffer primary/alpha/binning/deferred gather/PPR)
+        "08e50a381bf0a55d"
+        | "0fa0a1fcb90a8d21"
+        | "3592426e3e9142d8"
+        | "36f04a4ed0ad1d9b"
+        | "381ef16494cc782d"
+        | "3d121c93c7f9a057"
+        | "41d9434155880e8a"
+        | "47c46db387f30d7e"
+        | "645f920002a6a43f"
+        | "6d7fe7745ab9c6d8"
+        | "8e5d070d8d4793ea"
+        | "aeb93e0888250bd3"
+        | "be1e7049f0bd75d0"
+        | "be59cd593738e557"
+        | "c44697c4f620d86e" => RT_PART_REFLECTIONS,
+
+        // Global Illumination (ScreenProbes + IrradianceCache)
+        "0f9382de73901605"
+        | "306e8053bb5c7b83"
+        | "3adb6fc86da11a5b"
+        | "5f13c9550dc4ab39"
+        | "9ac4b1d124bf5473"
+        | "a74a0746279f960d"
+        | "b58eb3ca6ee46427"
+        | "ca91c1392fd098a4"
+        | "d5f6125b52723fc9"
+        | "f22a76fcb967ee59"
+        | "f607780aa8e502d0"
+        | "f76abe011ea678b3" => RT_PART_GI,
+
+        // RT Shadows (sun tiled/full/reduced-rate, distant, laser, checkerboard)
+        "1250dc0656b3c091"
+        | "17829ac71aab4e8d"
+        | "221925bf9ed4e06e"
+        | "22f3f0f74693bff9"
+        | "32ed072b9f845048"
+        | "43ce3255529b200a"
+        | "4e816e1ef600ddcf"
+        | "51ada146938b49a2"
+        | "534b3645dd344ab2"
+        | "559d9f0184e15fe3"
+        | "693d1d787d4a22eb"
+        | "7ec122fc9eedf367"
+        | "813783478ebb80e6"
+        | "881646f629ed5b13"
+        | "9701445db7a7e2f9"
+        | "9ad3577822ed8af2"
+        | "a1b20bc47e3c9597"
+        | "a41f0b553a07e79d"
+        | "a96bb7e19625fc8d"
+        | "afeea48bbb9913ad"
+        | "b0f711280e298008"
+        | "b1e1f8b58b12a8bb"
+        | "c2d3fdeffa839418"
+        | "d50c03da6d935d87"
+        | "e8c962358d862e3f"
+        | "e9c39e7efe3c508d"
+        | "f656e96a62bb116b"
+        | "fb515ca95d694c18"
+        | "ffd9788ba9fec033" => RT_PART_SHADOWS,
+
+        _ => 0,
+    }
+}
 
 thread_local! {
     /// While a stage's tables are walked (`State::bind`): whether that
@@ -598,6 +789,8 @@ pub(crate) struct State {
     topology_set: bool,
     /// The topology last sent to the host, if the title set one.
     host_topology: Option<u32>,
+    /// Current Tier-1 VRS shading rate sent to `list.list7` (`None` = unknown/reset).
+    host_shading_rate: Option<D3D12_SHADING_RATE>,
     /// Graphics fixed-function state (topology, targets, viewports, scissors,
     /// blend factor, stencil ref, depth bounds) is deferred until the next
     /// graphics draw (`State::flush_replay`), avoiding COM calls and RTV/DSV
@@ -5274,6 +5467,7 @@ impl State {
             topology,
             topology_set,
             host_topology,
+            host_shading_rate,
             pending_replay,
             dirty_targets,
             target_handles,
@@ -5378,6 +5572,7 @@ impl State {
         *topology = 0;
         *topology_set = false;
         *host_topology = None;
+        *host_shading_rate = None;
         *pending_replay = true;
         *dirty_targets = false;
         target_handles.reuse();
@@ -5895,9 +6090,12 @@ impl State {
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
+        let check_vrs = fast_vrs_asked() && vrs_tier1_supported(&host.device);
+        let mut all_rgba16f_msaa1 = true;
         let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                all_rgba16f_msaa1 = false;
                 if collect_rr {
                     gb_slots.push((0, 0));
                 }
@@ -5916,6 +6114,14 @@ impl State {
                 continue;
             };
             let desc = record.desc();
+            if check_vrs && all_rgba16f_msaa1 {
+                // SAFETY: live host texture.
+                let rdesc = unsafe { texture.GetDesc() };
+                let fmt = desc.as_ref().map_or(rdesc.Format, |d| if d.Format.0 != 0 { d.Format } else { rdesc.Format });
+                if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT || rdesc.SampleDesc.Count != 1 {
+                    all_rgba16f_msaa1 = false;
+                }
+            }
             if collect_rr {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
@@ -5954,7 +6160,27 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if check_vrs {
+            let rate = if targets_qualify_for_vrs(rtvs.len(), all_rgba16f_msaa1, dsv.is_some()) {
+                D3D12_SHADING_RATE_2X2
+            } else {
+                D3D12_SHADING_RATE_1X1
+            };
+            self.apply_shading_rate(list, rate);
+        }
         self.scratch.rtvs = rtvs;
+    }
+
+    fn apply_shading_rate(&mut self, list: &HostList, rate: D3D12_SHADING_RATE) {
+        if self.host_shading_rate == Some(rate) {
+            return;
+        }
+        self.host_shading_rate = Some(rate);
+        // SAFETY: an open ID3D12GraphicsCommandList7 (inherits ID3D12GraphicsCommandList5);
+        // Tier-1+ VRS support was verified before calling this helper.
+        unsafe {
+            list.list7.RSSetShadingRate(rate, None);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -6076,6 +6302,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
+        self.host_shading_rate = None;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
     }
@@ -6093,9 +6320,15 @@ impl State {
         if self.targets_set {
             self.targets_viewed(list);
         } else if self.dirty_targets {
-            // The title set none: clear any foreign/plane-pass depth target.
+            // The title set none: clear any foreign/plane-pass depth target and reset VRS.
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            if fast_vrs_asked()
+                && let Some(host) = crate::host::host()
+                && vrs_tier1_supported(&host.device)
+            {
+                self.apply_shading_rate(list, D3D12_SHADING_RATE_1X1);
+            }
         }
         self.dirty_targets = false;
         if !self.viewports.is_empty() {
@@ -7026,10 +7259,17 @@ impl State {
                     }
                     if srv && victory_shader::emit::sites::is_rtas_slot(slot) {
                         // Ours: the host top level of the structure view the shader's
-                        // query traces (`crate::rt`).
+                        // query traces (`crate::rt`). When `VICTORY_RT_PARTS_OFF` disables
+                        // this shader's RT subsystem, pass `title = None` so `crate::rt::structure`
+                        // binds the process-lifetime empty TLAS cleanly.
                         let k = u32::from(slot - victory_shader::emit::sites::SLOT_RTAS);
-                        let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                        let part_off = (rt_parts_off_mask() & classify_rt_part(&stage.shader.hash)) != 0;
+                        let title = if part_off {
+                            None
+                        } else {
+                            plan.structure_user[k as usize]
+                                .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword))
+                        };
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
@@ -14858,6 +15098,31 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+        assert_eq!(s.host_shading_rate, None);
+    }
+
+    #[test]
+    fn vrs_target_qualification_and_rt_parts_mask_classify_expected_passes() {
+        assert!(targets_qualify_for_vrs(1, true, true));
+        assert!(targets_qualify_for_vrs(2, true, true));
+        assert!(!targets_qualify_for_vrs(0, true, true));
+        assert!(!targets_qualify_for_vrs(3, true, true));
+        assert!(!targets_qualify_for_vrs(1, false, true));
+        assert!(!targets_qualify_for_vrs(1, true, false));
+
+        assert_eq!(parse_rt_parts_off(""), 0);
+        assert_eq!(parse_rt_parts_off("0"), 0);
+        assert_eq!(parse_rt_parts_off("reflections"), RT_PART_REFLECTIONS);
+        assert_eq!(parse_rt_parts_off("gi,shadows"), RT_PART_GI | RT_PART_SHADOWS);
+        assert_eq!(parse_rt_parts_off("all"), RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS);
+        assert_eq!(parse_rt_parts_off("5"), RT_PART_REFLECTIONS | RT_PART_SHADOWS);
+
+        assert_eq!(classify_rt_part("3592426e3e9142d8"), RT_PART_REFLECTIONS);
+        assert_eq!(classify_rt_part("306e8053bb5c7b83"), RT_PART_GI);
+        assert_eq!(classify_rt_part("1250dc0656b3c091"), RT_PART_SHADOWS);
+        // Physics collision and camera closest-depth probes must never be suppressed.
+        assert_eq!(classify_rt_part("caf96a3229145fa6"), 0);
+        assert_eq!(classify_rt_part("02737aba304c298a"), 0);
     }
 
     #[test]

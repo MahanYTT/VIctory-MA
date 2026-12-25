@@ -9,9 +9,12 @@ fn enabled(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
+/// Offload retired D3D12 resource releases onto `victory-reaper` and allow
+/// speculative `queue::release_held` passes (`VICTORY_OPT_RELEASE_HELD`,
+/// default on; `0` or `off` disables).
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("VICTORY_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| crate::enabled_by_default("VICTORY_OPT_RELEASE_HELD"))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.

@@ -2581,16 +2581,32 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Maximum number of recently evicted texture names remembered in [`Store::ghost_set`].
+const GHOST_CAP: usize = 2048;
+
+/// Priority key in [`Store::kept`]: cold (`reuses == 0`, tier 0) entries sort
+/// strictly before hot (`reuses > 0`, tier 1) entries, with LRU (`tick`)
+/// ordering within each tier.
+type KeptKey = (u8, u64);
+
+#[inline]
+fn kept_key(reuses: u32, tick: u64) -> KeptKey {
+    (u8::from(reuses > 0), tick)
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
-    /// kept, at `since` in [`Store::kept`], of `bytes`.
+    /// kept, at `kept_key(reuses, since)` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
     bytes: u64,
+    /// Cache hits (or ghost promotions after re-requesting an evicted texture);
+    /// `0` = cold (evicted before any hot entry with `reuses > 0`).
+    reuses: u32,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -2600,8 +2616,14 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// The kept side, cold (`reuses == 0`) least recently kept first, then hot
+    /// (`reuses > 0`) least recently kept first.
+    kept: BTreeMap<KeptKey, Name>,
+    /// Compact FIFO ghost table of recently evicted texture names (capped at
+    /// [`GHOST_CAP`]): a texture re-entered while still in the ghost table is
+    /// promoted directly to hot (`reuses = 1`) to damp load-drop-reload thrashing.
+    ghost_order: VecDeque<Name>,
+    ghost_set: std::collections::HashSet<Name>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -2664,12 +2686,13 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(&kept_key(s.reuses, s.since));
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
+        s.reuses = s.reuses.saturating_add(1);
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
     }
@@ -2680,16 +2703,24 @@ impl Store {
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+        let mut initial_reuses = 0u32;
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
+            initial_reuses = s.reuses;
+            self.kept.remove(&kept_key(s.reuses, s.since));
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if self.ghost_set.remove(&name) {
+            initial_reuses = initial_reuses.max(1);
+        }
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, reuses: initial_reuses, hashes },
+        );
         true
     }
 
@@ -2706,12 +2737,33 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
-        self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
+        self.keep_idle(name, bytes);
         add(KEPT_ENTERED, 1);
         self.trim();
+    }
+
+    /// Places a zero-user entry in `self.kept` under its cold/hot priority key.
+    fn keep_idle(&mut self, name: Name, bytes: u64) {
+        let Some(s) = self.by_name.get_mut(&name) else { return };
+        self.tick += 1;
+        (s.since, s.bytes) = (self.tick, bytes);
+        self.kept.insert(kept_key(s.reuses, self.tick), name);
+        self.kept_bytes += bytes;
+    }
+
+    /// Remembers an evicted texture name in the bounded ghost table.
+    fn note_ghost(&mut self, name: Name) {
+        if self.ghost_set.insert(name) {
+            self.ghost_order.push_back(name);
+            while self.ghost_set.len() > GHOST_CAP {
+                let Some(oldest) = self.ghost_order.pop_front() else { break };
+                self.ghost_set.remove(&oldest);
+            }
+            // Keep the FIFO queue bounded even if entries were promoted out of `ghost_set`.
+            if self.ghost_order.len() > GHOST_CAP * 2 {
+                self.ghost_order.retain(|n| self.ghost_set.contains(n));
+            }
+        }
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2769,21 +2821,19 @@ impl Store {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (upstream PR #5691: heap compaction.)
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
-        let picked: Vec<u64> = self
+        let picked: Vec<KeptKey> = self
             .kept
             .iter()
             .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
-            .map(|(&since, _)| since)
+            .map(|(&key, _)| key)
             .collect();
         let mut dropped = 0;
-        for since in picked {
-            if let Some(name) = self.kept.remove(&since) {
+        for key in picked {
+            if let Some(name) = self.kept.remove(&key) {
                 self.drop_named(frame, name, crate::cardmem::KeptDrop::Target);
                 dropped += 1;
             }
@@ -2802,12 +2852,59 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.note_ghost(name);
         self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
     }
+}
+
+#[test]
+fn cold_entries_evict_before_hot_and_ghost_promotes_reloaded_textures() {
+    let mut store = Store::default();
+    let key = [0u32; 14];
+    let n = |index: u32| Name { path: 1, index, first: 0 };
+    let h_hot = Hosted::for_compaction_test(1);
+    let h_cold = Hosted::for_compaction_test(2);
+    let h_reloaded = Hosted::for_compaction_test(3);
+
+    // Enter hot first, give it a cache hit so reuses > 0, then park it as kept.
+    assert!(store.enter(n(1), key, &h_hot, None));
+    store.by_name.get_mut(&n(1)).unwrap().users = 0;
+    store.keep_idle(n(1), 1024);
+    assert!(store.find(n(1), &key, 0).is_some());
+    assert_eq!(store.by_name[&n(1)].reuses, 1);
+    store.by_name.get_mut(&n(1)).unwrap().users = 0;
+    store.keep_idle(n(1), 1024);
+
+    // Enter cold AFTER hot so cold has a newer tick, with reuses == 0.
+    assert!(store.enter(n(2), key, &h_cold, None));
+    store.by_name.get_mut(&n(2)).unwrap().users = 0;
+    store.keep_idle(n(2), 1024);
+
+    // Cold entry (n(2)) must evict before older hot entry (n(1)).
+    assert_eq!(store.drop_oldest(1, crate::cardmem::KeptDrop::Ceiling), Some(1024));
+    assert!(!store.by_name.contains_key(&n(2)));
+    assert!(store.by_name.contains_key(&n(1)));
+    assert!(store.ghost_set.contains(&n(2)));
+
+    // Re-entering evicted n(2) promotes it directly to hot (reuses >= 1) via the ghost table.
+    assert!(store.enter(n(2), key, &h_reloaded, None));
+    assert_eq!(store.by_name[&n(2)].reuses, 1);
+    assert!(!store.ghost_set.contains(&n(2)));
+}
+
+#[test]
+fn ghost_table_bounds_membership_at_ghost_cap() {
+    let mut store = Store::default();
+    for i in 0..(GHOST_CAP as u32 + 128) {
+        store.note_ghost(Name { path: 7, index: i, first: 0 });
+    }
+    assert_eq!(store.ghost_set.len(), GHOST_CAP);
+    assert!(!store.ghost_set.contains(&Name { path: 7, index: 0, first: 0 }));
+    assert!(store.ghost_set.contains(&Name { path: 7, index: GHOST_CAP as u32 + 127, first: 0 }));
 }
 
 /// Credit free holes in partly occupied heaps on 16 GiB+ cards (or when VRAM

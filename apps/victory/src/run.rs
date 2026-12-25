@@ -332,6 +332,12 @@ pub fn run(
     // with the original initialization error instead of aborting there.
     victory_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
     crate::agility::sync_after_device();
+    let image_size = image.info().size_of_image as usize;
+    // Install `gi_ultra::full_reflections` before `apply_denoiser_patches` so the
+    // reflection frame check at `+0x22_AEF9..+0x22_AF0F` is inspected before any
+    // optional `VICTORY_TITLE_DENOISERS` patch touches `+0x22_AF09..+0x22_AF0F`.
+    // SAFETY: image is mapped for `hash` before any title thread starts.
+    unsafe { gi_ultra::full_reflections(&hash, image.base(), image_size) };
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     apply_level_patches(&hash, image.base());
     crate::hooks::view_pool_free(&hash, image.base());
@@ -342,19 +348,28 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
-    // SAFETY: image is mapped for `hash` before any title thread starts.
-    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    crate::record_room::install(&hash, image.base());
+    crate::hooks::install_instance_list_guard(&hash, image.base(), image_size);
+    crate::record_room::install(&hash, image.base(), image_size);
     crate::weather::install(&hash, image.base());
-    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    crate::rain::install(&hash, image.base(), image_size, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: image is mapped for `hash` before any title thread starts; installed after
+    // `heap_events` so `spin_fixes` reuses `heap_events`'s `frameheap_flip` detour when active.
+    unsafe {
+        crate::hooks::job_worker_dekker_fix(&hash, image.base(), image_size);
+        crate::tupdate::install(&hash, image.base(), image_size);
+        crate::spin_fixes::install(&hash, image.base(), image_size, crate::heap_events::flip_hooked());
+        crate::stability::install(&hash, image.base(), image_size);
+        crate::visual_fixes::install(&hash, image.base(), image_size);
+        crate::hooks::console_preset(&hash, image.base(), image_size);
+        crate::hooks::hold_watchdog(&hash, image.base(), image_size);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -518,9 +533,20 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     } else {
         ("", &[])
     };
+    let raw_reflections = gi_ultra::raw_reflections_asked();
     let mut patched = 0usize;
     for list in lists {
         for p in *list {
+            // `gi_ultra::full_reflections` owns `+0x22_AEF9..+0x22_AF0F` when
+            // `VICTORY_RAW_REFLECTIONS=1` is active (driving 1-frame `CUT` cleanly);
+            // skip patching `+0x22_AF09` here so it never double-patches or mismatches.
+            if raw_reflections && p.rva == 0x22_AF09 {
+                tracing::info!(
+                    patch = p.name,
+                    "dlss: skipping +0x22af09 denoiser patch because VICTORY_RAW_REFLECTIONS=1 owns the reflection cut"
+                );
+                continue;
+            }
             // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
             match unsafe { victory_loader::patch(base + p.rva, p.expect, p.write) } {
                 Ok(()) => patched += 1,

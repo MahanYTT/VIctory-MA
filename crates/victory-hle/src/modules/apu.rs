@@ -10,7 +10,7 @@
 
 use std::alloc::Layout;
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -200,10 +200,173 @@ impl Decoder {
     }
 }
 
+/// `VICTORY_APU_PCM_CACHE` (default on; `0` disables): bounded 32 MiB PCM cache
+/// for repeated short Opus SFX clips (footsteps, UI clicks, ambient drops).
+const PCM_CACHE_SHARDS: usize = 16;
+const PCM_CACHE_BUDGET: usize = 32 << 20;
+const PCM_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
+/// Maximum packets per stream tracked as a short clip (~1.28 s at 20 ms/packet).
+/// Longer streams (music, dialogue) transition to live decoding with zero cache overhead.
+const MAX_CLIP_PACKETS: u32 = 64;
+const MAX_CACHED_PACKET_BYTES: usize = 1276;
+const MAX_CACHED_FRAMES: usize = 2880;
+
+fn pcm_cache_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn pcm_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pcm_cache_flag(std::env::var("VICTORY_APU_PCM_CACHE").ok().as_deref());
+        tracing::info!(
+            on,
+            budget_mb = PCM_CACHE_BUDGET >> 20,
+            "audio decoder: short-clip Opus PCM cache (VICTORY_APU_PCM_CACHE)"
+        );
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PcmKey {
+    channels: u8,
+    /// Rolling `blake3(prev_hash || packet_bytes)` from a freshly activated or
+    /// reset stream so cached PCM is always bit-identical to stateful Opus decoding.
+    chain_hash: [u8; 32],
+}
+
+fn chain_hash(prev: &[u8; 32], packet: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(prev);
+    hasher.update(&(packet.len() as u32).to_le_bytes());
+    hasher.update(packet);
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Default)]
+struct PcmShard {
+    used: usize,
+    order: VecDeque<PcmKey>,
+    entries: HashMap<PcmKey, (Arc<[f32]>, bool)>,
+}
+
+impl PcmShard {
+    fn get(&mut self, key: &PcmKey) -> Option<Arc<[f32]>> {
+        let (pcm, referenced) = self.entries.get_mut(key)?;
+        *referenced = true;
+        Some(Arc::clone(pcm))
+    }
+
+    fn insert(&mut self, key: PcmKey, pcm: Arc<[f32]>, budget: usize) {
+        let cost = std::mem::size_of_val::<[f32]>(&pcm);
+        if cost == 0 || cost > budget || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.used + cost > budget || self.order.len() >= PCM_CACHE_MAX_ENTRIES_PER_SHARD {
+            let Some(old) = self.order.pop_front() else {
+                return;
+            };
+            if let Some((_, referenced)) = self.entries.get_mut(&old)
+                && std::mem::take(referenced)
+            {
+                self.order.push_back(old);
+                continue;
+            }
+            if let Some((evicted, _)) = self.entries.remove(&old) {
+                self.used = self.used.saturating_sub(std::mem::size_of_val::<[f32]>(&evicted));
+            }
+        }
+        self.order.push_back(key);
+        self.used += cost;
+        self.entries.insert(key, (pcm, false));
+    }
+}
+
+struct PcmCache {
+    shards: [Mutex<PcmShard>; PCM_CACHE_SHARDS],
+    shard_budget: usize,
+}
+
+impl PcmCache {
+    fn with_budget(total_bytes: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::default()),
+            shard_budget: total_bytes / PCM_CACHE_SHARDS,
+        }
+    }
+
+    fn shard(&self, key: &PcmKey) -> &Mutex<PcmShard> {
+        let idx = (key.chain_hash[0] as usize) & (PCM_CACHE_SHARDS - 1);
+        &self.shards[idx]
+    }
+
+    fn get(&self, key: &PcmKey) -> Option<Arc<[f32]>> {
+        self.shard(key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+    }
+
+    fn insert(&self, key: PcmKey, pcm: Arc<[f32]>) {
+        if self.shard_budget == 0 {
+            return;
+        }
+        self.shard(&key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, pcm, self.shard_budget);
+    }
+}
+
+fn pcm_cache() -> &'static PcmCache {
+    static CACHE: OnceLock<PcmCache> = OnceLock::new();
+    CACHE.get_or_init(|| PcmCache::with_budget(PCM_CACHE_BUDGET))
+}
+
+struct Stream {
+    decoder: Decoder,
+    prefix_hash: [u8; 32],
+    packet_index: u32,
+    /// Raw packets served from the PCM cache since the decoder last ran.
+    /// Replayed lazily only if a later packet in this same stream misses cache.
+    deferred: Vec<Vec<u8>>,
+    live: bool,
+}
+
+impl Stream {
+    fn new(decoder: Decoder, cache_enabled: bool) -> Self {
+        Self {
+            decoder,
+            prefix_hash: [0u8; 32],
+            packet_index: 0,
+            deferred: Vec::new(),
+            live: !cache_enabled,
+        }
+    }
+
+    fn reset(&mut self, cache_enabled: bool) {
+        self.decoder.reset_state();
+        self.prefix_hash = [0u8; 32];
+        self.packet_index = 0;
+        self.deferred.clear();
+        self.live = !cache_enabled;
+    }
+
+    fn replay_deferred(&mut self, pcm: &mut [f32]) -> Result<(), String> {
+        for packet in self.deferred.drain(..) {
+            let _ = self.decoder.decode(&packet, MAX_FRAMES, pcm)?;
+        }
+        Ok(())
+    }
+}
+
 struct Shared {
     event: usize,
     options: u32,
-    streams: Vec<Mutex<Option<Decoder>>>,
+    streams: Vec<Mutex<Option<Stream>>>,
     spare: Mutex<Vec<Decoder>>,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
@@ -307,11 +470,12 @@ fn run(job: Job) {
 
 fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) -> ApuResult {
     let mut result = before;
-    let mut decoder = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+    let cache_on = pcm_cache_enabled();
     match command {
         Command::Activate { channels } => {
             tracing::trace!(stream, channels, "Opus stream: activated");
-            result.error = if decoder.is_some() {
+            result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else {
                 let reused = {
@@ -323,12 +487,12 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
                 };
                 if let Some(mut d) = reused {
                     d.reset_state();
-                    *decoder = Some(d);
+                    *slot = Some(Stream::new(d, cache_on));
                     S_OK
                 } else {
                     match Decoder::new(48_000, channels as usize) {
                         Ok(d) if (1..=2).contains(&channels) => {
-                            *decoder = Some(d);
+                            *slot = Some(Stream::new(d, cache_on));
                             S_OK
                         }
                         _ => {
@@ -340,19 +504,20 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
             };
         }
         Command::Deactivate => {
-            if let Some(d) = decoder.take() {
-                shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+            if let Some(s) = slot.take() {
+                shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(s.decoder);
             }
         }
         Command::Reset => {
-            if let Some(d) = decoder.as_mut() {
-                d.reset_state();
+            if let Some(s) = slot.as_mut() {
+                s.reset(cache_on);
             }
         }
         Command::Notify => {}
         Command::Process(command) => {
-            PCM.with_borrow_mut(|pcm| match decoder.as_mut() {
-                Some(d) => process(d, shared.options, &command, pcm, &mut result),
+            let cache = cache_on.then(pcm_cache);
+            PCM.with_borrow_mut(|pcm| match slot.as_mut() {
+                Some(s) => process(s, cache, shared.options, &command, pcm, &mut result),
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -558,15 +723,18 @@ fn enqueue(
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
-/// from `first_frame` on, at most `frame_count` of them.
+/// from `first_frame` on, at most `frame_count` of them. Short repeated SFX
+/// clips consult `cache` keyed by `(channels, rolling_packet_hash)` before
+/// invoking Opus decode.
 fn process(
-    decoder: &mut Decoder,
+    stream: &mut Stream,
+    cache: Option<&PcmCache>,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
     result: &mut ApuResult,
 ) {
-    let channels = decoder.channels();
+    let channels = stream.decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
     result.input = input;
@@ -582,19 +750,77 @@ fn process(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
-        Ok(n) => n,
-        Err(e) => {
-            odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));
+
+    let eligible = !stream.live
+        && cache.is_some()
+        && stream.packet_index < MAX_CLIP_PACKETS
+        && packet.len() <= MAX_CACHED_PACKET_BYTES;
+
+    let cached_hit = if eligible {
+        let next_hash = chain_hash(&stream.prefix_hash, packet);
+        let key = PcmKey {
+            channels: channels as u8,
+            chain_hash: next_hash,
+        };
+        if let Some(hit) = cache.and_then(|c| c.get(&key)) {
+            stream.prefix_hash = next_hash;
+            stream.packet_index += 1;
+            stream.deferred.push(packet.to_vec());
+            Some(hit)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (decoded, samples): (usize, &[f32]) = if let Some(ref hit) = cached_hit {
+        (hit.len() / channels, hit.as_ref())
+    } else {
+        if !stream.deferred.is_empty()
+            && let Err(e) = stream.replay_deferred(&mut pcm[..needed])
+        {
+            odd(
+                "Opus stream: deferred replay did not decode",
+                command.id.stream as usize,
+                format_args!("{e:?}"),
+            );
+            stream.live = true;
             result.error = BAD_PACKET;
             return;
         }
+        let decoded = match stream.decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
+            Ok(n) => n,
+            Err(e) => {
+                odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));
+                stream.live = true;
+                result.error = BAD_PACKET;
+                return;
+            }
+        };
+        if eligible && decoded > 0 && decoded <= MAX_CACHED_FRAMES {
+            let next_hash = chain_hash(&stream.prefix_hash, packet);
+            stream.prefix_hash = next_hash;
+            stream.packet_index += 1;
+            if let Some(cache) = cache {
+                let key = PcmKey {
+                    channels: channels as u8,
+                    chain_hash: next_hash,
+                };
+                cache.insert(key, Arc::<[f32]>::from(&pcm[..decoded * channels]));
+            }
+        } else {
+            stream.live = true;
+            stream.deferred.clear();
+        }
+        (decoded, &pcm[..decoded * channels])
     };
+
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
+    let kept = &samples[first * channels..(first + frames) * channels];
     // SAFETY: `frames` is capped by the output byte length, and the guest
     // buffer can be unaligned.
     let write = |at: usize, value: f32| unsafe {
@@ -791,4 +1017,116 @@ fn result_reservation_stays_exclusive_through_dispatch() {
     }
     assert_eq!(connection.shared.in_flight.load(Ordering::Acquire), 0);
     assert_eq!(XApuDisconnect(handle), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn short_clip_pcm_cache_serves_identical_pcm_and_replays_on_divergence() {
+    assert!(pcm_cache_flag(None));
+    assert!(pcm_cache_flag(Some("1")));
+    assert!(!pcm_cache_flag(Some("0")));
+    assert!(!pcm_cache_flag(Some("off")));
+
+    // Valid Opus DTX/silence packets (CELT 20 ms mono, 1-byte TOC 0xf8 and 2-byte TOC+0x00).
+    let pkt_a: [u8; 3] = [0xf8, 0xff, 0xfe];
+    let pkt_b: [u8; 3] = [0xf8, 0x00, 0x00];
+    let pkt_c: [u8; 3] = [0xf8, 0x01, 0x02];
+
+    let cache = PcmCache::with_budget(1 << 20);
+    let mut scratch = Vec::new();
+
+    let run_pkt = |stream: &mut Stream, cache: Option<&PcmCache>, pkt: &[u8], out: &mut [u8], scratch: &mut Vec<f32>| {
+        let id = CommandId {
+            kind: PROCESS,
+            stream: 0,
+            sequence: 1,
+            options: 0,
+            context: 0,
+        };
+        let cmd = Process {
+            id,
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: pkt.len() as u32,
+            input: pkt.as_ptr(),
+            output_length: out.len() as u32,
+            output: out.as_mut_ptr(),
+        };
+        let mut res = ApuResult {
+            id,
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        };
+        process(stream, cache, 0, &cmd, scratch, &mut res);
+        res
+    };
+
+    // Baseline: live decode without cache of [pkt_a, pkt_b] and [pkt_a, pkt_c].
+    let mut ref_s = Stream::new(Decoder::new(48_000, 1).unwrap(), false);
+    let mut ref_a = vec![0u8; 960 * 4];
+    let mut ref_b = vec![0u8; 960 * 4];
+    let mut ref_c = vec![0u8; 960 * 4];
+    let r = run_pkt(&mut ref_s, None, &pkt_a, &mut ref_a, &mut scratch);
+    assert_eq!({ r.error }, S_OK);
+    let r = run_pkt(&mut ref_s, None, &pkt_b, &mut ref_b, &mut scratch);
+    assert_eq!({ r.error }, S_OK);
+    ref_s.reset(false);
+    let _ = run_pkt(&mut ref_s, None, &pkt_a, &mut vec![0u8; 960 * 4], &mut scratch);
+    let r = run_pkt(&mut ref_s, None, &pkt_c, &mut ref_c, &mut scratch);
+    assert_eq!({ r.error }, S_OK);
+
+    // Stream 1 populates cache with [pkt_a, pkt_b].
+    let mut s1 = Stream::new(Decoder::new(48_000, 1).unwrap(), true);
+    let mut out1_a = vec![0u8; 960 * 4];
+    let mut out1_b = vec![0u8; 960 * 4];
+    assert_eq!({ run_pkt(&mut s1, Some(&cache), &pkt_a, &mut out1_a, &mut scratch).error }, S_OK);
+    assert_eq!({ run_pkt(&mut s1, Some(&cache), &pkt_b, &mut out1_b, &mut scratch).error }, S_OK);
+    assert_eq!(out1_a, ref_a);
+    assert_eq!(out1_b, ref_b);
+    assert!(s1.deferred.is_empty());
+
+    // Stream 2 hits cache for pkt_a and pkt_b (decoder skipped, tracked in deferred).
+    let mut s2 = Stream::new(Decoder::new(48_000, 1).unwrap(), true);
+    let mut out2_a = vec![0u8; 960 * 4];
+    let mut out2_b = vec![0u8; 960 * 4];
+    assert_eq!({ run_pkt(&mut s2, Some(&cache), &pkt_a, &mut out2_a, &mut scratch).error }, S_OK);
+    assert_eq!(s2.deferred.len(), 1);
+    assert_eq!({ run_pkt(&mut s2, Some(&cache), &pkt_b, &mut out2_b, &mut scratch).error }, S_OK);
+    assert_eq!(s2.deferred.len(), 2);
+    assert_eq!(out2_a, ref_a);
+    assert_eq!(out2_b, ref_b);
+
+    // Stream 3 hits cache for pkt_a, then diverges on pkt_c -> replays pkt_a into decoder first.
+    let mut s3 = Stream::new(Decoder::new(48_000, 1).unwrap(), true);
+    let mut out3_a = vec![0u8; 960 * 4];
+    let mut out3_c = vec![0u8; 960 * 4];
+    assert_eq!({ run_pkt(&mut s3, Some(&cache), &pkt_a, &mut out3_a, &mut scratch).error }, S_OK);
+    assert_eq!(s3.deferred.len(), 1);
+    assert_eq!({ run_pkt(&mut s3, Some(&cache), &pkt_c, &mut out3_c, &mut scratch).error }, S_OK);
+    assert!(s3.deferred.is_empty());
+    assert_eq!(out3_a, ref_a);
+    assert_eq!(out3_c, ref_c);
+
+    // Budget enforcement evicts cold entries once shard cap is exceeded.
+    let mut shard = PcmShard::default();
+    let k1 = PcmKey { channels: 1, chain_hash: [1; 32] };
+    let k2 = PcmKey { channels: 1, chain_hash: [2; 32] };
+    let k3 = PcmKey { channels: 1, chain_hash: [3; 32] };
+    shard.insert(k1, Arc::from([0.1f32; 4]), 32);
+    shard.insert(k2, Arc::from([0.2f32; 4]), 32);
+    assert!(shard.get(&k1).is_some()); // mark k1 hot
+    shard.insert(k3, Arc::from([0.3f32; 4]), 32);
+    assert!(shard.get(&k2).is_none()); // cold k2 evicted
+    assert!(shard.get(&k1).is_some());
+    assert!(shard.get(&k3).is_some());
 }

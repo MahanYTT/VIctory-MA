@@ -1088,6 +1088,130 @@ fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
     Ok(block as usize)
 }
 
+/// Second compiler form of a `clzero` loop (15 bytes total, with `clzero` at +7):
+///
+/// ```text
+/// top: mov rax, a          ; [48|4C] 89 modrm        (3 bytes)
+///      add a, 0x40         ; [48|49] 83 (c0|a&7) 40  (4 bytes)
+///      clzero              ; 0f 01 fc                (3 bytes)
+///      cmp a, b            ; [48..=4f] 39 modrm      (3 bytes)
+///      jb  top             ; 72 f1                   (2 bytes)
+/// ```
+///
+/// Matches the 15-byte two-register `CLZERO` loop form in mapped
+/// executables on Intel CPUs without native `CLZERO`.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClzeroLoop2Site {
+    offset: usize,
+    mov_add: [u8; 7],
+    cmp: [u8; 3],
+    ptr_reg: u8,
+    limit_reg: u8,
+}
+
+#[cfg(windows)]
+fn decode_clzero_loop2(window: &[u8]) -> Option<([u8; 7], [u8; 3], u8, u8)> {
+    if window.len() < 15 {
+        return None;
+    }
+    let [
+        rex @ (0x48 | 0x4C),
+        0x89,
+        load,
+        add_rex @ (0x48 | 0x49),
+        0x83,
+        add,
+        0x40,
+        0x0F,
+        0x01,
+        0xFC,
+        cmp0 @ 0x48..=0x4F,
+        0x39,
+        cmp2,
+        0x72,
+        0xF1,
+    ] = window[..15]
+    else {
+        return None;
+    };
+    if cmp2 >> 6 != 3 {
+        return None;
+    }
+    let a = (cmp2 & 7) | ((cmp0 & 1) << 3);
+    let b = ((cmp2 >> 3) & 7) | ((cmp0 & 4) << 1);
+    if load & 0xC7 != 0xC0
+        || a != (((load >> 3) & 7) | ((rex & 4) << 1))
+        || add & 0xF8 != 0xC0
+        || a != ((add & 7) | ((add_rex & 1) << 3))
+        || a == 0
+        || a == 4
+        || b == 0
+        || b == 4
+    {
+        return None;
+    }
+    let mov_add = [rex, 0x89, load, add_rex, 0x83, add, 0x40];
+    let cmp = [cmp0, 0x39, cmp2];
+    Some((mov_add, cmp, a, b))
+}
+
+/// Builds a register-and-flags-preserving native x86-64 `call`-able thunk for
+/// a 15-byte Form-2 `clzero` loop (`mov rax, a; add a, 0x40; clzero; cmp a, b;
+/// jb -15`). Uses `rcx` temporarily on the stack when `a` and `b` are not
+/// `rcx`, or `rdx` otherwise, so the caller's registers and final flags match
+/// the original loop identically (even for unaligned `rax`).
+#[cfg(windows)]
+fn build_zero_loop2_thunk(mov_add: [u8; 7], cmp: [u8; 3], ptr_reg: u8, limit_reg: u8) -> Vec<u8> {
+    let mut code = Vec::with_capacity(96);
+    // Pick a scratch register distinct from rax (0), rsp (4), ptr_reg, limit_reg.
+    // Encode with low registers rcx (1), rdx (2), or rbx (3) so ModRM needs no REX.B.
+    let scratch: u8 = [1u8, 2, 3]
+        .into_iter()
+        .find(|&r| r != ptr_reg && r != limit_reg)
+        .expect("three scratch candidates for two loop registers");
+    let loop_start = code.len();
+    code.extend_from_slice(&mov_add);
+    // push scratch; mov scratch, rax; and scratch, -64
+    code.push(0x50 + scratch);
+    code.extend_from_slice(&[0x48, 0x89, 0xC0 | scratch]);
+    code.extend_from_slice(&[0x48, 0x83, 0xE0 | scratch, 0xC0]);
+    for off in [0u8, 8, 16, 24, 32, 40, 48, 56] {
+        // mov qword ptr [scratch + disp8], 0
+        code.extend_from_slice(&[0x48, 0xC7, 0x40 | scratch, off, 0, 0, 0, 0]);
+    }
+    // pop scratch
+    code.push(0x58 + scratch);
+    code.extend_from_slice(&cmp);
+    let back = (loop_start as isize) - ((code.len() as isize) + 2);
+    code.extend_from_slice(&[0x72, back as i8 as u8]);
+    code.push(0xC3);
+    code
+}
+
+#[cfg(windows)]
+fn find_zero_loop2_sites(code: &[u8]) -> Vec<ClzeroLoop2Site> {
+    let mut sites = Vec::new();
+    let mut i = 0;
+    while i + 15 <= code.len() {
+        if code[i + 7] == 0x0F && code[i + 8] == 0x01 && code[i + 9] == 0xFC
+            && let Some((mov_add, cmp, ptr_reg, limit_reg)) = decode_clzero_loop2(&code[i..i + 15])
+        {
+            sites.push(ClzeroLoop2Site {
+                offset: i,
+                mov_add,
+                cmp,
+                ptr_reg,
+                limit_reg,
+            });
+            i += 15;
+            continue;
+        }
+        i += 1;
+    }
+    sites
+}
+
 #[cfg(windows)]
 fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
     let mut sites = Vec::new();
@@ -1135,9 +1259,23 @@ fn patch_zero_loop_sites(
     Ok(sites.len())
 }
 
-/// On hosts without native `CLZERO`, rewrites every `clzero` zeroing loop in
-/// executable sections of the freshly mapped image into a `call` to a native
-/// register-preserving zeroing thunk, eliminating `#UD` VEH traps.
+#[cfg(windows)]
+fn retain_non_overlapping_form2_sites(
+    sites2: &mut Vec<ClzeroLoop2Site>,
+    sites1: &[(usize, usize, u8)],
+) {
+    sites2.retain(|s2| {
+        let s2_end = s2.offset + 15;
+        !sites1
+            .iter()
+            .any(|&(s1_off, s1_len, _)| s2.offset < s1_off + s1_len && s1_off < s2_end)
+    });
+}
+
+/// On hosts without native `CLZERO`, rewrites every `clzero` zeroing loop
+/// (both Form 1 and 15-byte Form 2) in executable sections of the freshly
+/// mapped image into a `call` to a native register-preserving zeroing thunk,
+/// eliminating `#UD` VEH traps.
 ///
 /// # Safety
 /// `base` is the mapped image described by `info`, and no title code is
@@ -1154,59 +1292,164 @@ pub(crate) unsafe fn patch_clzero_loops(
     if !clzero_patch_enabled() {
         return Ok(0);
     }
-    let mut section_sites: Vec<(usize, usize, Vec<(usize, usize, u8)>)> = Vec::new();
+    let mut section_sites: Vec<(usize, usize, Vec<(usize, usize, u8)>, Vec<ClzeroLoop2Site>)> =
+        Vec::new();
+    let mut has_form1 = false;
+    let mut form2_variants: Vec<([u8; 7], [u8; 3], u8, u8)> = Vec::new();
     for section in info
         .sections
         .iter()
         .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
     {
         let start = base + section.rva as usize;
-        let len = section.virtual_size as usize;
+        let len = section
+            .virtual_size
+            .min(info.size_of_image.saturating_sub(section.rva)) as usize;
         if len < 12 {
             continue;
         }
+        // SAFETY: executable section of the mapped image, no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-        let sites = find_zero_loops(code, start);
-        if !sites.is_empty() {
-            section_sites.push((start, len, sites));
+        let sites1 = find_zero_loops(code, start);
+        let mut sites2 = find_zero_loop2_sites(code);
+        retain_non_overlapping_form2_sites(&mut sites2, &sites1);
+        if !sites1.is_empty() {
+            has_form1 = true;
+        }
+        for s in &sites2 {
+            let key = (s.mov_add, s.cmp, s.ptr_reg, s.limit_reg);
+            if !form2_variants.contains(&key) {
+                form2_variants.push(key);
+            }
+        }
+        if !sites1.is_empty() || !sites2.is_empty() {
+            section_sites.push((start, len, sites1, sites2));
         }
     }
     if section_sites.is_empty() {
         return Ok(0);
     }
     let with_stats = clzero_stats_enabled();
-    let block_len = if with_stats { 8192 } else { 4096 };
-    let block = crate::tls::near_block(base, info.size_of_image as usize, block_len)?;
-    let thunks = emit_zero_thunks(block, with_stats)?;
-    if with_stats {
-        THUNK_STATS_PAGES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(thunks + THUNK_STATS_PAGE_OFFSET);
-    }
-    let mut patched = 0;
-    for (start, len, sites) in section_sites {
+    let form1_thunks = if has_form1 {
+        let block_len = if with_stats { 8192 } else { 4096 };
+        let block = crate::tls::near_block(base, info.size_of_image as usize, block_len)?;
+        let thunks = emit_zero_thunks(block, with_stats)?;
+        if with_stats {
+            THUNK_STATS_PAGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(thunks + THUNK_STATS_PAGE_OFFSET);
+        }
+        Some(thunks)
+    } else {
+        None
+    };
+
+    // Emit one deduplicated executable thunk per distinct Form-2 register pair.
+    let form2_thunks = if !form2_variants.is_empty() {
+        let form2_bytes: Vec<Vec<u8>> = form2_variants
+            .iter()
+            .map(|&(mov_add, cmp, ptr_reg, limit_reg)| {
+                build_zero_loop2_thunk(mov_add, cmp, ptr_reg, limit_reg)
+            })
+            .collect();
+        let needed: usize = form2_bytes
+            .iter()
+            .map(|b| b.len().next_multiple_of(16))
+            .sum();
+        let alloc_len = needed.max(4096).next_multiple_of(4096);
+        let block = crate::tls::near_block(base, info.size_of_image as usize, alloc_len)?;
+        // SAFETY: freshly allocated private block of `alloc_len` bytes.
+        let addrs = unsafe {
+            std::ptr::write_bytes(block, 0xCC, alloc_len);
+            let mut cursor = 0usize;
+            let mut addrs = Vec::with_capacity(form2_bytes.len());
+            for code in &form2_bytes {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), block.add(cursor), code.len());
+                addrs.push(block as usize + cursor);
+                cursor += code.len().next_multiple_of(16);
+            }
+            let mut old = 0u32;
+            if VirtualProtect(block as _, alloc_len, PAGE_EXECUTE_READ, &mut old) == 0 {
+                anyhow::bail!(
+                    "VirtualProtect(clzero form2 thunks) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            FlushInstructionCache(GetCurrentProcess(), block as _, alloc_len);
+            addrs
+        };
+        Some(addrs)
+    } else {
+        None
+    };
+
+    let mut patched_form1 = 0usize;
+    let mut patched_form2 = 0usize;
+    for (start, len, sites1, sites2) in section_sites {
         let mut old = 0;
+        // SAFETY: executable section of the mapped image, no title code runs yet.
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
             anyhow::bail!(
                 "VirtualProtect(clzero code) failed: {}",
                 std::io::Error::last_os_error()
             );
         }
+        // SAFETY: made writable above for the duration of patching.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        let res = patch_zero_loop_sites(code, start, thunks, &sites);
+        let res1 = if let Some(thunks) = form1_thunks {
+            patch_zero_loop_sites(code, start, thunks, &sites1)
+        } else {
+            Ok(0)
+        };
+        let res2 = if let Some(addrs) = &form2_thunks {
+            patch_zero_loop2_sites(code, start, &form2_variants, addrs, &sites2)
+        } else {
+            Ok(0)
+        };
+        // SAFETY: restore original protection and flush icache.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
-        patched += res?;
+        patched_form1 += res1?;
+        patched_form2 += res2?;
     }
+    let patched = patched_form1 + patched_form2;
     tracing::info!(
         patched,
+        form1 = patched_form1,
+        form2 = patched_form2,
         stats = with_stats,
         "clzero: patched zeroing loops into native thunks"
     );
     Ok(patched)
+}
+
+#[cfg(windows)]
+fn patch_zero_loop2_sites(
+    code: &mut [u8],
+    at: usize,
+    variants: &[([u8; 7], [u8; 3], u8, u8)],
+    addrs: &[usize],
+    sites: &[ClzeroLoop2Site],
+) -> anyhow::Result<usize> {
+    for site in sites {
+        let key = (site.mov_add, site.cmp, site.ptr_reg, site.limit_reg);
+        let idx = variants
+            .iter()
+            .position(|v| *v == key)
+            .expect("form2 variant registered");
+        let target = addrs[idx];
+        let rel = target as i64 - (at + site.offset + 5) as i64;
+        let Ok(rel) = i32::try_from(rel) else {
+            anyhow::bail!("clzero form2 thunk out of rel32 reach");
+        };
+        code[site.offset] = 0xE8;
+        code[site.offset + 1..site.offset + 5].copy_from_slice(&rel.to_le_bytes());
+        fill_nops(&mut code[site.offset + 5..site.offset + 15]);
+    }
+    Ok(sites.len())
 }
 
 #[cfg(all(test, windows))]
@@ -1428,5 +1671,112 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn form2_clzero_loop_is_found_patched_and_executes_natively() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+
+        // Form-2 loop: mov rax, r8; add r8, 0x40; clzero; cmp r8, r9; jb -15
+        const LOOP2: [u8; 15] = [
+            0x4C, 0x89, 0xC0,
+            0x49, 0x83, 0xC0, 0x40,
+            0x0F, 0x01, 0xFC,
+            0x4D, 0x39, 0xC8,
+            0x72, 0xF1,
+        ];
+        // Wrapper function: mov r8, rcx; mov r9, rdx; <LOOP2>; ret
+        let mut func = vec![0x49, 0x89, 0xC8, 0x49, 0x89, 0xD1];
+        let loop_off = func.len();
+        func.extend_from_slice(&LOOP2);
+        func.push(0xC3);
+
+        let sites = find_zero_loop2_sites(&func);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].offset, loop_off);
+        assert_eq!((sites[0].ptr_reg, sites[0].limit_reg), (8, 9));
+        // Ensure non-matching bytes (wrong jb disp) are ignored.
+        let mut bad = LOOP2;
+        bad[14] = 0xF4;
+        assert!(find_zero_loop2_sites(&bad).is_empty());
+
+        let thunk_bytes = build_zero_loop2_thunk(
+            sites[0].mov_add,
+            sites[0].cmp,
+            sites[0].ptr_reg,
+            sites[0].limit_reg,
+        );
+        // Verify every instruction in the thunk decodes cleanly.
+        let mut dec = Decoder::with_ip(64, &thunk_bytes, 0x10_0000, DecoderOptions::NONE);
+        while dec.can_decode() {
+            let _ = dec.decode();
+            assert_ne!(dec.last_error(), DecoderError::InvalidInstruction);
+        }
+
+        // Allocate one executable page containing both the function and the thunk.
+        // SAFETY: one anonymous page allocated, patched, executed, and freed within this test.
+        let page = unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!p.is_null());
+            let thunk_off = 0x100usize;
+            std::ptr::copy_nonoverlapping(func.as_ptr(), p, func.len());
+            std::ptr::copy_nonoverlapping(thunk_bytes.as_ptr(), p.add(thunk_off), thunk_bytes.len());
+            let variants = [(sites[0].mov_add, sites[0].cmp, sites[0].ptr_reg, sites[0].limit_reg)];
+            let addrs = [p as usize + thunk_off];
+            let slice = std::slice::from_raw_parts_mut(p, func.len());
+            let patched = patch_zero_loop2_sites(slice, p as usize, &variants, &addrs, &sites).unwrap();
+            assert_eq!(patched, 1);
+            assert_eq!(slice[loop_off], 0xE8);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(p as _, 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), p as _, 4096);
+            p as usize
+        };
+
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 64 * 5]);
+        let mut buf = AlignedBuf([0x55; 64 * 5]);
+        let first = buf.0.as_mut_ptr().wrapping_add(64) as usize;
+        // SAFETY: `page` holds our patched `extern "system" fn(usize, usize) -> usize`.
+        let last_rax = unsafe {
+            let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+            run(first, first + 128)
+        };
+        // Form 2 leaves rax = last line zeroed (`first + 64`) when looping over `[first, first+128)`.
+        assert_eq!(last_rax, first + 64);
+        assert!(buf.0[..64].iter().all(|&b| b == 0x55));
+        assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0));
+        assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x55));
+
+        // SAFETY: release the test page.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn retain_non_overlapping_form2_sites_drops_any_form1_overlap_and_keeps_adjacent() {
+        let site2 = |offset| ClzeroLoop2Site {
+            offset,
+            mov_add: [0x4C, 0x89, 0xC0, 0x49, 0x83, 0xC0, 0x40],
+            cmp: [0x4D, 0x39, 0xC8],
+            ptr_reg: 8,
+            limit_reg: 9,
+        };
+        // Form-1 site covers [20 .. 32).
+        let sites1 = vec![(20usize, 12usize, 2u8)];
+        let mut sites2 = vec![
+            site2(5),  // [5 .. 20): ends right at s1_off -> kept
+            site2(6),  // [6 .. 21): overlaps byte 20 -> dropped
+            site2(13), // [13 .. 28): shares clzero at 20 -> dropped
+            site2(20), // [20 .. 35): starts at s1_off -> dropped
+            site2(31), // [31 .. 46): overlaps byte 31 -> dropped
+            site2(32), // [32 .. 47): starts right at s1_off + s1_len -> kept
+        ];
+        retain_non_overlapping_form2_sites(&mut sites2, &sites1);
+        let kept: Vec<usize> = sites2.iter().map(|s| s.offset).collect();
+        assert_eq!(kept, vec![5, 32]);
     }
 }

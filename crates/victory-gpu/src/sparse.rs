@@ -77,6 +77,35 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 const NORMAL_IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
+/// Extra delay (microseconds, ~16 frames at 60 FPS) added to ray-tracing sparse
+/// tile unmaps when `VICTORY_RT_DEFER_UNMAP=1` is set.
+const RT_DEFER_UNMAP_EXTRA_US: u64 = 250_000;
+
+/// Opt-in `VICTORY_RT_DEFER_UNMAP=1`: delays sparse RT tile unmaps by extra frames
+/// (extra idle grace period and deferred dead-buffer retirement) to rule out
+/// driver/GPU races against in-flight RT reads.
+fn rt_defer_unmap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_RT_DEFER_UNMAP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                extra_ms = RT_DEFER_UNMAP_EXTRA_US / 1000,
+                "sparse: deferring RT tile unmaps (VICTORY_RT_DEFER_UNMAP=1)"
+            );
+        }
+        on
+    })
+}
+
+fn rt_idle_extra_us(class: Class, defer: bool) -> u64 {
+    if defer && matches!(class, Class::Positions | Class::Structures) {
+        RT_DEFER_UNMAP_EXTRA_US
+    } else {
+        0
+    }
+}
 
 fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
     if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
@@ -502,6 +531,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut idle_geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let defer_rt = rt_defer_unmap();
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -523,6 +553,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let mut deferred_idle = Vec::new();
         while let Some(&(at, id, c)) = idle.front() {
             if cutoff.is_none_or(|last| at > last) {
                 break;
@@ -530,6 +561,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                continue;
+            }
+            let extra = rt_idle_extra_us(e.class, defer_rt);
+            if extra != 0 && cutoff.is_none_or(|last| at.saturating_add(extra) > last) {
+                deferred_idle.push((at, id, c));
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
@@ -541,6 +577,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+        }
+        for item in deferred_idle.into_iter().rev() {
+            idle.push_front(item);
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -747,7 +786,17 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use super::{Class, RT_DEFER_UNMAP_EXTRA_US, TileRun, coalesce_runs, idle_cutoff, idle_timeout_for, rt_idle_extra_us};
+
+    #[test]
+    fn rt_defer_unmap_only_extends_rt_classes() {
+        assert_eq!(rt_idle_extra_us(Class::Positions, false), 0);
+        assert_eq!(rt_idle_extra_us(Class::Structures, false), 0);
+        assert_eq!(rt_idle_extra_us(Class::Geometry, false), 0);
+        assert_eq!(rt_idle_extra_us(Class::Positions, true), RT_DEFER_UNMAP_EXTRA_US);
+        assert_eq!(rt_idle_extra_us(Class::Structures, true), RT_DEFER_UNMAP_EXTRA_US);
+        assert_eq!(rt_idle_extra_us(Class::Geometry, true), 0);
+    }
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {

@@ -10,7 +10,7 @@
 //! counts. A release build keeps the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     /// Reading the source file (or a memory source into a buffer).
     Read,
@@ -141,10 +141,14 @@ mod on {
 
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        let outer = boundary(Some(phase));
-        let result = f();
-        boundary(outer);
-        result
+        struct BoundaryGuard(Option<Phase>);
+        impl Drop for BoundaryGuard {
+            fn drop(&mut self) {
+                boundary(self.0);
+            }
+        }
+        let _guard = BoundaryGuard(boundary(Some(phase)));
+        f()
     }
 
     /// A worker takes a request submitted at `queued`.
@@ -372,5 +376,24 @@ mod on {
 
         heads.bypassed(1);
         assert_eq!(heads.drain(), (1, 0, 0));
+    }
+
+    #[test]
+    fn timed_restores_outer_phase_and_records_elapsed_on_unwind() {
+        NOW.set((None, None));
+        SPENT.set([0; PHASES]);
+        let caught = timed(Phase::Write, || {
+            std::panic::catch_unwind(|| {
+                timed(Phase::Inflate, || -> () {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    panic!("inner phase unwind");
+                });
+            })
+        });
+        assert!(caught.is_err());
+        assert_eq!(NOW.get().0, None);
+        let spent = SPENT.replace([0; PHASES]);
+        assert!(spent[Phase::Inflate as usize] > 0);
+        NOW.set((None, None));
     }
 }

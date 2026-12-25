@@ -1,11 +1,13 @@
-//! Short-lived working set for ordinary zlib requests. Changing the camera can
-//! repeatedly request the same compressed blocks, even when the file data is
-//! already in the OS cache. Probe this before the persistent store.
-use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
+//! Short-lived working set for compressed DirectStorage requests (plain zlib
+//! and BCPack, including zlib-before-BCPack). Changing the camera or fast
+//! travelling can repeatedly request the same compressed blocks, even when the
+//! file data is already in the OS cache. Probe this before the persistent store.
+use super::{BCPACK, HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use victory_formats::bcpack::Tables;
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
@@ -25,7 +27,11 @@ enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     source: Source,
+    /// Compression options (`ZLIB | BCPACK` bits) so plain zlib, raw BCPack,
+    /// and zlib-before-BCPack blocks never collide on the same byte span.
+    format: u8,
     size: u32,
+    intermediate: u32,
 }
 
 #[derive(Default)]
@@ -183,7 +189,8 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
             generation, offset, ..
         } => offset ^ generation.wrapping_mul(0x9e3779b97f4a7c15),
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-    };
+    } ^ u64::from(key.format).wrapping_mul(0x517cc1b727220a95)
+        ^ u64::from(key.intermediate).wrapping_mul(0x2545f4914f6cdd1d);
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
 }
 
@@ -259,14 +266,20 @@ pub(super) fn lookup(request: &Request) -> Lookup {
 }
 
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
-    if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
+    let format_bits = request.options & (ZLIB | BCPACK);
+    if format_bits == 0 || (request.options & !(ZLIB | BCPACK | MEMORY_SOURCE)) != 0 {
         return Lookup::Direct;
     }
     let size = request.destination_size;
     if size as usize > MAX_RECORD_BYTES || request.source_size == 0 || request.source.is_null() {
         return Lookup::Direct;
     }
-    if size < 4096 || size as usize > limit {
+    let is_bcpack = format_bits & BCPACK != 0;
+    if is_bcpack {
+        if size == 0 || size as usize > limit {
+            return Lookup::Direct;
+        }
+    } else if size < 4096 || size as usize > limit {
         return Lookup::Miss(Miss(None));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
@@ -285,7 +298,17 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
             bytes: request.source_size,
         }
     };
-    let key = Key { source, size };
+    let intermediate = if format_bits & ZLIB != 0 && format_bits & BCPACK != 0 {
+        request.intermediate_size
+    } else {
+        0
+    };
+    let key = Key {
+        source,
+        format: format_bits as u8,
+        size,
+        intermediate,
+    };
     let bucket = shard(&key);
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
     count(hit.is_some(), size as usize, memory);
@@ -297,7 +320,7 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
 
 impl Miss {
     /// Promote a verified disk hit using the same key, admission limits and
-    /// retirement path as a fresh inflate. A failed copy is just a cache miss.
+    /// retirement path as a fresh decode. A failed copy is just a cache miss.
     pub(super) fn remember_stored(self, bytes: &[u8]) {
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
@@ -311,8 +334,33 @@ impl Miss {
 
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
-    pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {
+    pub(super) fn serve<'a>(
+        self,
+        request: &Request,
+        bc: u8,
+        tables: Option<&Tables>,
+        compressed: SourceBytes<'a>,
+    ) -> Result<Entry<'a>, HRESULT> {
         let size = request.destination_size as usize;
+        if let Some(tables) = tables {
+            let Some((key, limit)) = self.0 else {
+                let mut data = Scratch::intermediate(size).map_err(|_| {
+                    super::fail(request, super::E_OUTOFMEMORY, "allocating BCPack output")
+                })?;
+                super::stats::timed(super::Phase::Unpack, || {
+                    victory_formats::bcpack::decode(bc, &compressed, &mut data, tables)
+                })
+                .map_err(|e| super::fail(request, super::INVALID_DATA, &e.to_string()))?;
+                return Ok(Entry::Uncached(data));
+            };
+            let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
+            data.resize(size, 0);
+            super::stats::timed(super::Phase::Unpack, || {
+                victory_formats::bcpack::decode(bc, &compressed, &mut data, tables)
+            })
+            .map_err(|e| super::fail(request, super::INVALID_DATA, &e.to_string()))?;
+            return Ok(Entry::Decoded(Self::remember(key, limit, data)));
+        }
         let Some((key, limit)) = self.0 else {
             // Keep retryable decodes private even with the cache disabled. A
             // decoder can write past its returned prefix on padded input.
@@ -603,7 +651,9 @@ pub(super) mod tests {
         };
         let key = Key {
             source: Source::Memory(*blake3::hash(source).as_bytes()),
+            format: ZLIB as u8,
             size: size as u32,
+            intermediate: 0,
         };
         (request, key)
     }
@@ -756,7 +806,9 @@ pub(super) mod tests {
                 offset: 0,
                 bytes: 4,
             },
+            format: ZLIB as u8,
             size: 8,
+            intermediate: 0,
         }
     }
 
@@ -1104,10 +1156,18 @@ pub(super) mod tests {
     #[test]
     fn repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source() {
         fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
+            let bc = ((request.options & BCPACK) >> 1) as u8;
+            let tables = if bc != 0 {
+                Some(super::super::bcpack_tables().unwrap())
+            } else {
+                None
+            };
             match lookup_with_limit(request, limit) {
                 Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
-                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
-                    .and_then(|source| miss.serve(request, source))),
+                Lookup::Miss(miss) => Some(
+                    super::super::unpacked_source(request, bc)
+                        .and_then(|source| miss.serve(request, bc, tables, source)),
+                ),
                 Lookup::Direct => None,
             }
         }
@@ -1147,8 +1207,74 @@ pub(super) mod tests {
         req.source = src.as_ptr().cast();
         let changed = decoded(&req);
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
-        req.options |= super::super::BCPACK;
+        // Unsupported option bits still bypass the cache.
+        req.options |= super::super::PAGE_DESTINATION;
         assert!(serve_with_limit(&req, MIB).is_none());
+    }
+
+    #[test]
+    fn bcpack_blocks_are_cached_in_ram_and_keyed_distinctly_from_zlib() {
+        // Synthetic GDK BC1 block vector (same as victory-formats/src/bcpack/tests.rs).
+        const BC1: [u8; 72] = [
+            0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+            0x03, 0x03, 0x01, 0x01, 0x20, 0x40, 0x20, 0x20, 0x40, 0x20, 0x01, 0x01, 0x04, 0x10,
+            0x04, 0x04, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+            0x05, 0x11, 0x05, 0x05, 0x11, 0x05, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+            0x02, 0x02,
+        ];
+        const EXPECTED: [u8; 8] = [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa];
+
+        let req = Request {
+            options: (1 << 1) | MEMORY_SOURCE,
+            source: BC1.as_ptr().cast(),
+            offset: 0,
+            source_size: BC1.len() as u32,
+            destination_size: EXPECTED.len() as u32,
+            intermediate_size: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let tables = super::super::bcpack_tables().unwrap();
+
+        // Zero budget goes direct without populating the cache.
+        assert!(matches!(lookup_with_limit(&req, 0), Lookup::Direct));
+
+        // First lookup is a miss; serve decodes and caches.
+        let miss = match lookup_with_limit(&req, MIB) {
+            Lookup::Miss(miss) => miss,
+            _ => panic!("expected initial BCPack cache miss"),
+        };
+        let first = match miss
+            .serve(&req, 1, Some(tables), SourceBytes::Memory(&BC1))
+            .unwrap()
+        {
+            Entry::Decoded(bytes) => bytes,
+            _ => panic!("expected decoded BCPack entry"),
+        };
+        assert_eq!(first.as_slice(), &EXPECTED);
+
+        // Second lookup is a RAM hit returning the exact same Arc.
+        let second = match lookup_with_limit(&req, MIB) {
+            Lookup::Hit(bytes) => bytes,
+            _ => panic!("expected BCPack RAM cache hit"),
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Same bytes with a different format tag (e.g. BC4 vs BC1, or ZLIB) never collide.
+        let other_fmt = Request {
+            options: (4 << 1) | MEMORY_SOURCE,
+            ..req
+        };
+        assert!(matches!(lookup_with_limit(&other_fmt, MIB), Lookup::Miss(_)));
+        let zlib_fmt = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            destination_size: 4096,
+            ..req
+        };
+        assert!(matches!(lookup_with_limit(&zlib_fmt, MIB), Lookup::Miss(_)));
     }
 
     #[test]
@@ -1170,5 +1296,93 @@ pub(super) mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+        assert_ne!(original, Key { format: (1 << 1) as u8, ..original });
+    }
+
+    #[test]
+    fn zlib_before_bcpack_keys_do_not_collide_across_intermediate_sizes() {
+        const BC1: [u8; 72] = [
+            0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+            0x03, 0x03, 0x01, 0x01, 0x20, 0x40, 0x20, 0x20, 0x40, 0x20, 0x01, 0x01, 0x04, 0x10,
+            0x04, 0x04, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+            0x05, 0x11, 0x05, 0x05, 0x11, 0x05, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+            0x02, 0x02,
+        ];
+        const EXPECTED: [u8; 8] = [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa];
+
+        let mut deflated = vec![0; zlib_rs::compress_bound(BC1.len())];
+        let (stream, code) =
+            zlib_rs::compress_slice(&mut deflated, &BC1, Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        let stream = stream.to_vec();
+
+        let req_a = Request {
+            options: ZLIB | (1 << 1) | MEMORY_SOURCE,
+            source: stream.as_ptr().cast(),
+            offset: 0,
+            source_size: stream.len() as u32,
+            destination_size: EXPECTED.len() as u32,
+            intermediate_size: BC1.len() as u32,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let req_b = Request {
+            intermediate_size: (BC1.len() + 64) as u32,
+            ..req_a
+        };
+
+        let tables = super::super::bcpack_tables().unwrap();
+        let miss_a = match lookup_with_limit(&req_a, MIB) {
+            Lookup::Miss(miss) => miss,
+            _ => panic!("expected initial miss for req_a"),
+        };
+        let source_a = super::super::unpacked_source(&req_a, 1).unwrap();
+        let decoded_a = match miss_a.serve(&req_a, 1, Some(tables), source_a).unwrap() {
+            Entry::Decoded(bytes) => bytes,
+            _ => panic!("expected decoded entry for req_a"),
+        };
+        assert_eq!(decoded_a.as_slice(), &EXPECTED);
+
+        // Same compressed bytes and options, different `intermediate_size`: must miss, not collide.
+        let miss_b = match lookup_with_limit(&req_b, MIB) {
+            Lookup::Miss(miss) => miss,
+            _ => panic!("expected cache miss for distinct intermediate_size"),
+        };
+        let key_a = miss_b.0.map(|(k, _)| Key { intermediate: req_a.intermediate_size, ..k }).unwrap();
+        let key_b = miss_b.0.map(|(k, _)| k).unwrap();
+        assert_ne!(key_a, key_b);
+        let source_b = super::super::unpacked_source(&req_b, 1).unwrap();
+        let decoded_b = match miss_b.serve(&req_b, 1, Some(tables), source_b).unwrap() {
+            Entry::Decoded(bytes) => bytes,
+            _ => panic!("expected decoded entry for req_b"),
+        };
+        assert_eq!(decoded_b.as_slice(), &EXPECTED);
+        assert!(!Arc::ptr_eq(&decoded_a, &decoded_b));
+
+        // Plain ZLIB ignores `intermediate_size` (zeroed in Key), matching `store::Key::of`.
+        let plain = compressed(4096);
+        let plain_a = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: plain.as_ptr().cast(),
+            source_size: plain.len() as u32,
+            destination_size: 4096,
+            intermediate_size: 4096,
+            ..req_a
+        };
+        let plain_b = Request {
+            intermediate_size: 8192,
+            ..plain_a
+        };
+        let plain_miss = match lookup_with_limit(&plain_a, MIB) {
+            Lookup::Miss(miss) => miss,
+            _ => panic!("expected plain zlib miss"),
+        };
+        let _ = plain_miss
+            .serve(&plain_a, 0, None, SourceBytes::Memory(&plain))
+            .unwrap();
+        assert!(matches!(lookup_with_limit(&plain_b, MIB), Lookup::Hit(_)));
     }
 }

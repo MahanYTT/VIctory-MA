@@ -203,6 +203,43 @@ pub(crate) fn active() -> bool {
     READY.get().is_some_and(Option::is_some)
 }
 
+/// The empty TLAS GPU virtual address, once the host RT runtime is ready.
+#[allow(dead_code)]
+pub(crate) fn empty_gpu_va() -> Option<u64> {
+    made().map(|r| r.empty_gpu)
+}
+
+/// `VICTORY_RT_NEAR_RADIUS=<meters>`: opt-in GPU culling radius around the
+/// camera for TLAS instances (default 0 = off).
+fn near_radius() -> f32 {
+    static RADIUS: OnceLock<f32> = OnceLock::new();
+    *RADIUS.get_or_init(|| {
+        let r = std::env::var("VICTORY_RT_NEAR_RADIUS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if r > 0.0 {
+            tracing::info!(meters = r, "host ray tracing: near-radius TLAS instance culling active (VICTORY_RT_NEAR_RADIUS)");
+        }
+        r
+    })
+}
+
+/// `VICTORY_RT_SERIAL_BUILDS=1`: insert a UAV barrier between every consecutive
+/// BLAS/TLAS build (opt-in diagnostic/stability switch, default off).
+fn serial_builds() -> bool {
+    static SERIAL: OnceLock<bool> = OnceLock::new();
+    *SERIAL.get_or_init(|| {
+        let on = std::env::var("VICTORY_RT_SERIAL_BUILDS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("host ray tracing: serialising consecutive BLAS/TLAS builds (VICTORY_RT_SERIAL_BUILDS=1)");
+        }
+        on
+    })
+}
+
 /// `VICTORY_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -926,6 +963,10 @@ struct Structure {
     /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
     /// decoded them, reused by compatible updates ([`Kept`]). A copy keeps its source's.
     indices: Option<Arc<Kept>>,
+    /// Conservative local-space bounding-sphere radius code (`0` = unknown bounds,
+    /// `1..=63` = quarter-log2 steps `2^((code - 1)/4)` metres) packed into the low
+    /// 6 bits of the 256-byte-aligned BLAS GPU VA for `VICTORY_RT_NEAR_RADIUS`.
+    reach_code: u8,
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates:
@@ -2012,17 +2053,160 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
 }
 
-/// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
-/// card address) in the order of the names (the two equal for a structure the title
-/// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, a cached GPU buffer holding both arrays,
-/// what a top level built from the table holds ([`Holds`]), and the copies' ranges.
+/// Local-space axis-aligned bounding box `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+type Box3 = [f32; 6];
+
+/// Low 6 bits of a 256-byte-aligned BLAS GPU VA carry the conservative reach code (`0..=63`);
+/// [`INSTANCES`] masks off all low 8 bits (`GPU_META_MASK`) before writing the host BLAS VA.
+const REACH_CODE_MASK: u64 = 0x3f;
+const GPU_META_MASK: u64 = 0xff;
+
+/// Computes the conservative local-space AABB of a Quant24 (`vertex_format == 16`)
+/// geometry from its 32-byte header (matching [`POSITIONS`]).
+fn quant24_box(header: &[u32; 8]) -> Option<Box3> {
+    let f = |i: usize| f32::from_bits(header[i]);
+    let bias = [f(0), f(1), f(2)];
+    let scale = [f(4), f(5), f(6)];
+    if scale == [0.0; 3] {
+        return None;
+    }
+    let widest = [16_777_215.0f32, 16_777_215.0, 65_535.0];
+    let ends: [(f32, f32); 3] = std::array::from_fn(|i| {
+        let a = bias[i];
+        let b = bias[i] + scale[i] * widest[i];
+        (a.min(b), a.max(b))
+    });
+    let order = match header[3] {
+        0 => [2, 1, 0],
+        1 => [1, 2, 0],
+        _ => [0, 1, 2],
+    };
+    let b = [
+        ends[order[0]].0,
+        ends[order[1]].0,
+        ends[order[2]].0,
+        ends[order[0]].1,
+        ends[order[1]].1,
+        ends[order[2]].1,
+    ];
+    b.iter().all(|v| v.is_finite()).then_some(b)
+}
+
+fn union_box(a: Box3, b: Box3) -> Box3 {
+    std::array::from_fn(|i| if i < 3 { a[i].min(b[i]) } else { a[i].max(b[i]) })
+}
+
+/// Encodes the farthest corner distance of `b` from the BLAS origin into a
+/// conservative quarter-log2 step `1..=63` (matching [`INSTANCES`]).
+fn box_reach_code(b: Box3) -> u8 {
+    let far: f32 = (0..3)
+        .map(|i| b[i].abs().max(b[i + 3].abs()).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    if !far.is_finite() {
+        return 0;
+    }
+    (4.0 * far.max(1.0).log2()).ceil().clamp(0.0, 62.0) as u8 + 1
+}
+
+/// Convenience helper for a single Quant24 header (`0` when invalid/degenerate).
+#[cfg(test)]
+fn quant24_reach_code(header: &[u32; 8]) -> u8 {
+    quant24_box(header).map_or(0, box_reach_code)
+}
+
+#[inline]
+fn pack_blas_gpu(gpu: u64, reach_code: u8) -> u64 {
+    debug_assert_eq!(gpu & GPU_META_MASK, 0, "BLAS GPU VA must be 256-byte aligned");
+    (gpu & !GPU_META_MASK) | u64::from(reach_code & (REACH_CODE_MASK as u8))
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+#[inline]
+fn unpack_blas_gpu(packed: u64) -> (u64, u8) {
+    (packed & !GPU_META_MASK, (packed & REACH_CODE_MASK) as u8)
+}
+
+/// Murmur3 32-bit finalizer matching [`INSTANCES`]'s open-addressed BLAS lookup.
+#[inline]
+fn blas_hash(addr: u64) -> u32 {
+    let lo = addr as u32;
+    let hi = (addr >> 32) as u32;
+    let mut h = lo ^ hi.wrapping_mul(0x9e37_79b9);
+    h = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
+
+/// Builds a power-of-two open-addressed hash table (<=50% load factor) of
+/// `(title_addr, packed_host_gpu)` pairs alongside slot-aligned `offsets`.
+/// Each 256B-aligned `gpu` VA carries `reach_code` in its low 6 bits.
+/// Empty slots hold `(0, 0)` and [`NONE`]. Returns `(table, offsets, mask, max_probes)`.
+fn build_live_hash_table(entries: &[(u64, u64, u8, u32)]) -> (Vec<u64>, Vec<u32>, u32, u32) {
+    if entries.is_empty() {
+        return (Vec::new(), Vec::new(), 0, 0);
+    }
+    let slots = entries.len().saturating_mul(2).next_power_of_two().max(2);
+    let mask = (slots - 1) as u32;
+    let mut table = vec![0u64; slots * 2];
+    let mut offsets = vec![NONE; slots];
+    let mut max_probes = 0u32;
+    for &(title, gpu, reach_code, copy) in entries {
+        if title == 0 {
+            continue;
+        }
+        let packed = pack_blas_gpu(gpu, reach_code);
+        let base = blas_hash(title);
+        for probe in 0..slots {
+            let slot = (base.wrapping_add(probe as u32) & mask) as usize;
+            let key = table[slot * 2];
+            if key == 0 || key == title {
+                table[slot * 2] = title;
+                table[slot * 2 + 1] = packed;
+                offsets[slot] = copy;
+                max_probes = max_probes.max(probe as u32 + 1);
+                break;
+            }
+        }
+    }
+    (table, offsets, mask, max_probes)
+}
+
+/// CPU lookup matching the GPU open-addressed hash table in [`INSTANCES`].
+/// Returns `(unmasked_host_gpu, reach_code, copy_offset)`.
+#[cfg(any(test, feature = "diagnostics"))]
+fn lookup_live_hash(table: &[u64], offsets: &[u32], mask: u32, max_probes: u32, title: u64) -> Option<(u64, u8, u32)> {
+    if title == 0 || max_probes == 0 || table.is_empty() || offsets.is_empty() {
+        return None;
+    }
+    let base = blas_hash(title);
+    for probe in 0..max_probes {
+        let slot = (base.wrapping_add(probe) & mask) as usize;
+        let key = table[slot * 2];
+        if key == 0 {
+            return None;
+        }
+        if key == title {
+            let (gpu, reach_code) = unpack_blas_gpu(table[slot * 2 + 1]);
+            return Some((gpu, reach_code, offsets[slot]));
+        }
+    }
+    None
+}
+
+/// The bottom levels alive, as a top level's instance pass reads them: an
+/// open-addressed power-of-two hash table of (name, card address) pairs
+/// (empty slots zero; the pass puts a prebuilt one's card address in place of
+/// its title address), beside each slot the pool offset of its copy, a cached
+/// GPU buffer holding both arrays, what a top level built from the table holds
+/// ([`Holds`]), and the copies' ranges.
 struct Live {
     /// Shared across recordings only if pending writers cannot change any entry.
     list: Option<u64>,
     table: Vec<u64>,
     offsets: Vec<u32>,
-    entries: u32,
+    mask: u32,
+    max_probes: u32,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
@@ -2147,7 +2331,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans) = {
+    let (at, scoped, entries, buffers, ranges, leases, spans) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2155,8 +2339,7 @@ fn live_with(
         }
         let mut scoped = false;
         let cap = m.as_ref().map_or(0, BTreeMap::len);
-        let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
-        let mut offsets: Vec<u32> = Vec::with_capacity(cap);
+        let mut entries: Vec<(u64, u64, u8, u32)> = Vec::with_capacity(cap);
         let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
@@ -2174,9 +2357,7 @@ fn live_with(
                     scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
                 }
                 let Some(s) = versions.for_list(list).filter(|g| !g.top) else { continue };
-                table.push(a);
-                table.push(s.gpu);
-                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                entries.push((a, s.gpu, s.reach_code, s.range.as_ref().map_or(NONE, |r| r.at as u32)));
                 if seen_bufs.insert(s.resource.as_raw() as usize) {
                     buffers.push(s.resource.clone());
                 }
@@ -2191,9 +2372,9 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans)
+        (at, scoped, entries, buffers, ranges, leases, spans)
     };
-    let entries = (table.len() / 2) as u32;
+    let (table, offsets, mask, max_probes) = build_live_hash_table(&entries);
     let gpu = upload(&table, &offsets);
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
@@ -2201,7 +2382,8 @@ fn live_with(
         list: scoped.then_some(list),
         table,
         offsets,
-        entries,
+        mask,
+        max_probes,
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
@@ -3511,6 +3693,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Conservative local-space bounding-sphere reach code for bottom-level builds
+    /// (`0` = unknown bounds, `1..=63` = quarter-log2 steps).
+    reach_code: u8,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -3839,6 +4024,7 @@ impl Drop for Landed {
                     refitted: false,
                     updated: None,
                     indices: None,
+                    reach_code: g.reach_code,
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
                 change_uncompacted(Some(&old), v.submitted.as_deref());
@@ -4138,6 +4324,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 refitted: from.refitted,
                 updated,
                 indices: from.indices.clone(),
+                reach_code: from.reach_code,
             });
         }
         l.hold(Box::new(access));
@@ -4247,6 +4434,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         reuse_slab: false,
         scratch: None,
         posts: Vec::new(),
+        reach_code: 0,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -4282,15 +4470,23 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
+    let mut blas_box: Option<Box3> = None;
+    let mut bounds_known = count <= MOST_GEOMETRIES;
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Ok((g, decode, positions, transform, geom_box, seen)) => {
+                // SAFETY: triangle descriptions (`geometry` makes only those).
+                let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+                if vertices > 0 {
+                    match geom_box {
+                        Some(b) => blas_box = Some(blas_box.map_or(b, |acc| union_box(acc, b))),
+                        None => bounds_known = false,
+                    }
+                }
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
                     job.positions.push((job.geometries.len(), source, vertices, stride));
                 }
                 if let Some((at, bytes)) = transform {
@@ -4305,6 +4501,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             Err(r) => return refuse(r),
         }
     }
+    job.reach_code = if bounds_known { blas_box.map_or(0, box_reach_code) } else { 0 };
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
 }
@@ -4841,6 +5038,7 @@ fn geometry(
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        Option<Box3>,
         Seen,
     ),
     Refusal,
@@ -4868,6 +5066,7 @@ fn geometry(
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
+    let mut geom_box = None;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let gpu = if quantised {
@@ -4877,7 +5076,11 @@ fn geometry(
             // read (`crate::pieces`), and a header outside the vertex
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            let hdr = read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
+                .ok_or(Refusal::Header)?;
+            if transform == 0 {
+                geom_box = quant24_box(&hdr);
+            }
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
@@ -4945,7 +5148,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, geom_box, seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -5540,6 +5743,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             #[cfg(feature = "diagnostics")]
             published: &mut published,
         };
+        let configured_radius = near_radius();
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
             // Re-resolve after placement. Do not hold the map across host calls.
@@ -5555,6 +5759,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
             let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, keep_compaction);
+            if job.top && configured_radius > 0.0 {
+                // Near-radius culling dynamically activates/deactivates TLAS instances as the
+                // camera moves; D3D12 forbids PERFORM_UPDATE when instance active masks change.
+                flags &= !PERFORM_UPDATE;
+            }
             if !job.reuse_slab && matches!(job.placement, Placement::Slab) {
                 // A later, updatable allocation can reuse this name before
                 // the old copy list resets. A fresh lease requires a full
@@ -5705,6 +5914,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     refitted: updating,
                     updated: None,
                     indices: job.kept.clone(),
+                    reach_code: if job.top { 0 } else { job.reach_code },
                 },
             });
         }
@@ -5715,7 +5925,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let job = &mut jobs[k];
         if job.top {
             if let Some((_, t)) = tables.iter().find(|(i, _)| *i == k) {
-                count_instances(&job.described, &t.live.table, &t.live.offsets);
+                count_instances(&job.described, &t.live.table, &t.live.offsets, t.live.mask, t.live.max_probes);
             }
             let described = Arc::new(std::mem::take(&mut job.described));
             with(&TOPS, |m| {
@@ -5790,6 +6000,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut instances_prepared = InstanceBatch::default();
     let mut bound_table = None;
     let mut table_cursor = 0;
+    let configured_radius = near_radius();
     for (_, k, _) in &descs {
         let Some(table) = next_indexed(&tables, &mut table_cursor, *k) else { continue };
         let job = &jobs[*k];
@@ -5805,8 +6016,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let out_gpu = table.gpu;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, table.live.entries, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let constants = [
+                job.count,
+                table.live.mask,
+                bias,
+                table.live.max_probes,
+                configured_radius.to_bits(),
+            ];
+            l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
@@ -5883,23 +6100,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let serial = serial_builds();
+        let mut batch = (!serial && descs.len() > 1).then(BuildBatch::default);
+        let mut first_build = true;
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            if batch.as_mut().is_some_and(|batch| {
-                batch.push(
-                    jobs[*k].top,
-                    desc.DestAccelerationStructureData,
-                    result_size,
-                    desc.ScratchAccelerationStructureData,
-                    scratch_size,
-                )
-            }) {
+            let need_barrier = if serial {
+                !first_build
+            } else {
+                batch.as_mut().is_some_and(|batch| {
+                    batch.push(
+                        jobs[*k].top,
+                        desc.DestAccelerationStructureData,
+                        result_size,
+                        desc.ScratchAccelerationStructureData,
+                        scratch_size,
+                    )
+                })
+            };
+            if need_barrier {
                 l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
             }
+            first_build = false;
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
@@ -6023,6 +6248,93 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+    }
+
+    #[test]
+    fn live_blas_hash_table_finds_every_entry_and_rejects_missing() {
+        let mut entries = Vec::new();
+        for i in 1u64..=1000 {
+            let title = 0x10_0000_0000u64 + i * 0x100;
+            let gpu = 0x80_0000_0000u64 + i * 0x200;
+            let reach = (i % 64) as u8;
+            let copy = if i % 3 == 0 { super::NONE } else { (i as u32) * 16 };
+            entries.push((title, gpu, reach, copy));
+        }
+        let (table, offsets, mask, max_probes) = super::build_live_hash_table(&entries);
+        let slots = (mask as usize) + 1;
+        assert!(slots.is_power_of_two());
+        assert!(slots >= entries.len() * 2);
+        assert_eq!(table.len(), slots * 2);
+        assert_eq!(offsets.len(), slots);
+        assert!(max_probes >= 1);
+        for &(title, gpu, reach, copy) in &entries {
+            assert_eq!(
+                super::lookup_live_hash(&table, &offsets, mask, max_probes, title),
+                Some((gpu, reach, copy))
+            );
+            let packed = super::pack_blas_gpu(gpu, reach);
+            assert_eq!(packed & !0xff, gpu);
+            assert_eq!((packed & 0x3f) as u8, reach);
+            assert_eq!(super::unpack_blas_gpu(packed), (gpu, reach));
+        }
+        assert_eq!(super::lookup_live_hash(&table, &offsets, mask, max_probes, 0), None);
+        assert_eq!(super::lookup_live_hash(&table, &offsets, mask, max_probes, 0xDEAD_BEEF_0000), None);
+        let (empty_t, empty_o, empty_m, empty_p) = super::build_live_hash_table(&[]);
+        assert!(empty_t.is_empty() && empty_o.is_empty() && empty_m == 0 && empty_p == 0);
+        assert_eq!(super::lookup_live_hash(&empty_t, &empty_o, empty_m, empty_p, 0x1000), None);
+    }
+
+    #[test]
+    fn quant24_reach_code_bounds_local_extents_and_instances_hlsl_compiles() {
+        let make_hdr = |bias: [f32; 3], order: u32, scale: [f32; 3]| -> [u32; 8] {
+            [
+                bias[0].to_bits(),
+                bias[1].to_bits(),
+                bias[2].to_bits(),
+                order,
+                scale[0].to_bits(),
+                scale[1].to_bits(),
+                scale[2].to_bits(),
+                0,
+            ]
+        };
+        let decode_reach = |code: u8| -> f32 {
+            let step = u32::from(code - 1);
+            let frac = match step & 3 {
+                0 => 0u32,
+                1 => 0x1837_f1u32,
+                2 => 0x3504_f4u32,
+                _ => 0x5744_fdu32,
+            };
+            f32::from_bits((((step >> 2) + 127) << 23) | frac)
+        };
+        // Zero scale or non-finite bias/scale -> unknown bounds (reach_code == 0).
+        assert_eq!(super::quant24_reach_code(&make_hdr([0.0; 3], 2, [0.0; 3])), 0);
+        assert_eq!(super::quant24_reach_code(&make_hdr([f32::NAN, 0.0, 0.0], 2, [1e-6; 3])), 0);
+
+        // Unit-ish box [-1, 1]^3 -> corner distance sqrt(3) ~= 1.732 -> conservative decoded reach >= 1.732.
+        let sx = 2.0 / 16_777_215.0;
+        let sz = 2.0 / 65_535.0;
+        for order in [0u32, 1, 2] {
+            let code = super::quant24_reach_code(&make_hdr([-1.0, -1.0, -1.0], order, [sx, sx, sz]));
+            assert!((1..=63).contains(&code), "order={order}, code={code}");
+            let reach = decode_reach(code);
+            assert!(reach >= 3.0_f32.sqrt() - 1e-4, "order={order}, reach={reach}");
+            assert!(reach <= 2.5, "order={order}, reach={reach}");
+        }
+
+        // Large 100 m asset -> decoded reach conservatively >= corner distance.
+        let lx = 100.0 / 16_777_215.0;
+        let lz = 100.0 / 65_535.0;
+        let code = super::quant24_reach_code(&make_hdr([0.0, 0.0, 0.0], 2, [lx, lx, lz]));
+        assert!((1..=63).contains(&code));
+        let reach = decode_reach(code);
+        assert!(reach >= (3.0f32 * 100.0 * 100.0).sqrt() - 1e-2, "reach={reach}");
+
+        // Verify INSTANCES HLSL compiles cleanly under FXC cs_5_1.
+        let code = crate::host::compile(super::INSTANCES, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("INSTANCES HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
     }
 }
 
@@ -6409,7 +6721,7 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
 /// and those that name no host structure at an address whose structure ended with its memory
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
-fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32], mask: u32, max_probes: u32) {
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
@@ -6417,18 +6729,8 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         if bottom == 0 {
             continue;
         }
-        // (the table's title addresses are sorted, as the pass searches them)
-        let (mut lo, mut hi) = (0, offsets.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if table[2 * mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < offsets.len() && table[2 * lo] == bottom {
-            if offsets[lo] != NONE {
+        if let Some((_, _, copy)) = lookup_live_hash(table, offsets, mask, max_probes, bottom) {
+            if copy != NONE {
                 with += 1;
             } else {
                 without += 1;
@@ -6598,8 +6900,9 @@ struct RootShape {
 
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
-/// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`INSTANCES`]: 5 root constants (count, hash mask, bias, max_probes, near_radius),
+/// the copies' offsets beside the hash table (t2), and the instance array (u2).
+const INSTANCES_ROOT: RootShape = RootShape { constants: 5, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -6770,23 +7073,50 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
-/// that address replaced by its host structure's, found in the table of (title, host) pairs
-/// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
-/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// that address replaced by its host structure's, looked up in an open-addressed power-of-two
+/// hash table of (title, host) pairs (Murmur3 finalizer + linear probing), and with the flags
+/// byte (+55) cut to the four D3D12 instance flags (the title's `rt_instance_flags_to_d3d12`
+/// can set 0xC0 there, which is no D3D12 flag).
 ///
-/// Beside the table, a dword an entry (t2), the pool
-/// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
-/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
+/// Non-finite or singular (zero/non-finite 3x3 determinant) instance transforms are always
+/// sanitised to identity with mask 0 and BLAS 0 so corrupt title transforms cannot trigger a
+/// GPU BVH TDR. When `near_radius > 0.0` (`VICTORY_RT_NEAR_RADIUS`), camera-relative instances
+/// with known conservative BLAS bounds (`reach_code != 0`, packed into the low 6 bits of the
+/// 256B-aligned BLAS VA) whose origin distance exceeds `near_radius + reach * scale` are culled
+/// by zeroing their mask and BLAS pointer. An instance whose structure is missing gets mask 0
+/// and no structure (it stays in its place, so instance indices do not move), and is counted.
+///
+/// Beside the hash table, a dword per slot (t2), the pool offset of the slot's copy or [`NONE`];
+/// instance i's goes to dword i of the instance array (u2), [`NONE`] for an instance that names
+/// no bottom level, was culled/sanitised, or has no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) {
+    uint count; uint mask; uint bias; uint max_probes;
+    float near_radius;
+};
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+bool finite_row(uint4 v) {
+    return all((v & uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u))
+        != uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u));
+}
+bool invertible3(float3 a, float3 b, float3 c) {
+    float det = a.x * (b.y * c.z - b.z * c.y)
+              - a.y * (b.x * c.z - b.z * c.x)
+              + a.z * (b.x * c.y - b.y * c.x);
+    uint bits = asuint(det) & 0x7FFFFFFFu;
+    return bits != 0u && bits < 0x7F800000u;
+}
+uint blas_hash(uint2 addr) {
+    uint h = addr.x ^ (addr.y * 0x9E3779B9u);
+    h = (h ^ (h >> 16u)) * 0x85EBCA6Bu;
+    h = (h ^ (h >> 13u)) * 0xC2B2AE35u;
+    return h ^ (h >> 16u);
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -6798,25 +7128,59 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    float4 r0 = asfloat(d0);
+    float4 r1 = asfloat(d1);
+    float4 r2 = asfloat(d2);
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
+    if (!(finite_row(d0) && finite_row(d1) && finite_row(d2) && invertible3(r0.xyz, r1.xyz, r2.xyz))) {
+        d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+        d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+        d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+        d3.x &= 0x00FFFFFFu;
+        d3.zw = uint2(0u, 0u);
+    } else if (blas.x != 0u || blas.y != 0u) {
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
-            found_gpu = entry.zw;
+        uint found_slot = 0u;
+        if (max_probes > 0u) {
+            uint h = blas_hash(blas);
+            for (uint p = 0u; p < max_probes; ++p) {
+                uint slot = (h + p) & mask;
+                uint4 entry = table.Load4(16u * slot);
+                if (entry.x == 0u && entry.y == 0u) break;
+                if (entry.x == blas.x && entry.y == blas.y) {
+                    found = true;
+                    found_gpu = entry.zw;
+                    found_slot = slot;
+                    break;
+                }
+            }
         }
         if (found) {
-            d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            uint reach_code = found_gpu.x & 0x3Fu;
+            found_gpu.x &= ~0xFFu;
+            bool culled = false;
+            if (near_radius > 0.0 && reach_code != 0u) {
+                uint step = reach_code - 1u;
+                uint frac = (step & 3u) == 0u ? 0u
+                          : (step & 3u) == 1u ? 0x1837F1u
+                          : (step & 3u) == 2u ? 0x3504F4u
+                                              : 0x5744FDu;
+                float reach = asfloat((((step >> 2u) + 127u) << 23u) | frac);
+                // Instance translations (r0.w, r1.w, r2.w) are already camera-relative.
+                float4 sq = r0 * r0 + r1 * r1 + r2 * r2;
+                float scale = (1.0 + max(sq.x, max(sq.y, sq.z))) * 0.5;
+                float limit = near_radius + reach * scale;
+                culled = sq.w > limit * limit;
+            }
+            if (culled) {
+                d3.x &= 0x00FFFFFFu;
+                d3.zw = uint2(0u, 0u);
+            } else {
+                d3.zw = found_gpu;
+                copy = copies.Load(4u * found_slot);
+            }
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -9095,6 +9459,7 @@ mod cpu_overhaul_tests {
             refitted: false,
             updated: None,
             indices: None,
+            reach_code: 0,
         }
     }
 

@@ -26,7 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
-mod rayquery;
+pub(super) mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
@@ -411,6 +411,7 @@ pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
 
 thread_local! {
     static MESH_INPUTS: std::cell::RefCell<Vec<SigElement>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MESH_INPUTS_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -422,14 +423,47 @@ pub(super) fn with_linked_pixel<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Vec<SigElement>);
+    struct Restore(Vec<SigElement>, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             MESH_INPUTS.replace(std::mem::take(&mut self.0));
+            MESH_INPUTS_SET.set(self.1);
         }
     }
-    let _restore = Restore(MESH_INPUTS.replace(inputs));
+    let prev_inputs = MESH_INPUTS.replace(inputs);
+    let prev_set = MESH_INPUTS_SET.replace(true);
+    let _restore = Restore(prev_inputs, prev_set);
     f()
+}
+
+/// `VICTORY_PRUNE_MESH_EXPORTS` (default on; `0` disables): when linked pixel
+/// shader inputs are known (`MESH_INPUTS`), prune unused non-system mesh vertex
+/// outputs even when the unpruned outputs fit within 32 KiB.
+fn prune_mesh_exports_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("VICTORY_PRUNE_MESH_EXPORTS"))
+}
+
+/// `VICTORY_SAFE_LANE_SHUFFLE=1` (opt-in): guard divergent `waveReadLaneAt` /
+/// `ds_bpermute_b32` reads with a per-block `dx.op.waveActiveBallot` active-lane
+/// check so reading an inactive lane returns 0 instead of undefined data.
+fn safe_lane_shuffle_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SAFE_LANE_SHUFFLE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on"))
+    })
+}
+
+/// `VICTORY_BATCH_RFL` (default on; `0` disables): batch consecutive independent
+/// `v_readfirstlane_b32` reads in a basic block into a single multi-dword LDS
+/// exchange + single barrier pair when Wave64-on-Wave32 exchange is active.
+fn batch_rfl_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("VICTORY_BATCH_RFL"))
 }
 
 fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
@@ -1461,6 +1495,13 @@ struct Lower<'a> {
     batch_bank_adds: HashSet<u32>,
     batch_trailing_syncs: HashSet<u32>,
     lane_batch: HashMap<(usize, usize), V>,
+    /// Multi-dword LDS batch slots for consecutive `v_readfirstlane_b32` reads
+    /// (`VICTORY_BATCH_RFL`): `(first_lds_dword, max_dwords_per_wave)`.
+    rfl_slots: Option<(u32, u32)>,
+    rfl_batch: HashMap<(usize, usize), V>,
+    /// Cached per-DXIL-block `waveActiveBallot(true)` `(lo, hi)` masks for
+    /// `VICTORY_SAFE_LANE_SHUFFLE=1`.
+    active_ballot: HashMap<usize, (V, V)>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -3805,6 +3846,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut batch_bank_stride: Option<u32> = None;
+        let mut rfl_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
         let mut gone_bank_stride: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -3989,6 +4031,39 @@ impl<'a> Lower<'a> {
                                             } else {
                                                 s.lds_dwords += batch_dw;
                                             }
+                                        }
+                                    }
+                                }
+                                if batch_rfl_enabled() && !own_barriers && !LOCAL_WAVES.get() && group > 32 {
+                                    // Reserve up to 8 dwords per console wave (2 halves x 4 values, or
+                                    // up to 16 dwords for 8 values) when a block has consecutive
+                                    // `v_readfirstlane_b32` instructions.
+                                    let max_run = p
+                                        .blocks
+                                        .iter()
+                                        .map(|blk| {
+                                            let (mut best, mut cur) = (0u32, 0u32);
+                                            for inst in &blk.insts {
+                                                if inst.name() == "v_readfirstlane_b32" {
+                                                    cur += 1;
+                                                    best = best.max(cur);
+                                                } else {
+                                                    cur = 0;
+                                                }
+                                            }
+                                            best
+                                        })
+                                        .max()
+                                        .unwrap_or(0)
+                                        .min(8);
+                                    if max_run >= 2 {
+                                        // 1 + max_run dwords per half => 2 * (1 + max_run) per wave.
+                                        let stride = 2 * (1 + max_run);
+                                        let need_dw = stride * group.div_ceil(64);
+                                        let extra = 2 * group.div_ceil(32) + 1;
+                                        if s.lds_dwords + need_dw + extra <= 8000 {
+                                            rfl_slots = Some((s.lds_dwords, max_run));
+                                            s.lds_dwords += need_dw;
                                         }
                                     }
                                 }
@@ -4208,6 +4283,9 @@ impl<'a> Lower<'a> {
             batch_bank_adds: HashSet::new(),
             batch_trailing_syncs: HashSet::new(),
             lane_batch: HashMap::new(),
+            rfl_slots: if LOCAL_WAVES.get() { None } else { rfl_slots },
+            rfl_batch: HashMap::new(),
+            active_ballot: HashMap::new(),
             own_bits,
             exchange,
             clane: None,
@@ -8219,6 +8297,19 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // When linked pixel shader inputs are provided, prune dead non-system
+        // mesh vertex exports unconditionally (even when outputs already fit
+        // within 32 KiB) so the GPU avoids storing/interpolating unused attributes.
+        if self.linked_vertices.is_empty()
+            && MESH_INPUTS_SET.get()
+            && prune_mesh_exports_enabled()
+        {
+            let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
+            let prunes_any = outputs.iter().zip(&links).any(|(e, &(_, cols))| cols < e.cols);
+            if prunes_any {
+                self.linked_vertices = links;
+            }
+        }
         // `VICTORY_MESH_EXACT=1` with a plan: the call and the culls go at the
         // plan's block exit, with the program's own counts (`mesh_counts_at`).
         if self.mesh_exact_live() {
@@ -8596,15 +8687,216 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
+    /// Active-lane ballot `(lo, hi)` for the current DXIL block, cached once per
+    /// block when `VICTORY_SAFE_LANE_SHUFFLE=1` guards divergent lane shuffles.
+    fn active_lane_ballot(&mut self) -> (V, V) {
+        let c = self.cur;
+        if let Some(&pair) = self.active_ballot.get(&c) {
+            return pair;
+        }
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let tru = self.s.m.bool(true);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[tru]);
+        let pair = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        self.active_ballot.insert(c, pair);
+        pair
+    }
+
+    /// Reads `x` from `lane` via `waveReadLaneAt.i32`. When
+    /// `VICTORY_SAFE_LANE_SHUFFLE=1` is enabled and not every lane is guaranteed
+    /// active in the current IR block (`!all_lanes(cur_ir)`), checks the cached
+    /// per-block `waveActiveBallot(true)` mask and returns 0 if `lane` is
+    /// inactive rather than reading undefined lane data.
     fn read_lane(&mut self, x: V, lane: V) -> V {
-        self.s.op(
+        let raw = self.s.op(
             self.cur,
             "waveReadLaneAt.i32",
             Attr::NoUnwind,
             self.s.t.i32,
             117,
             &[x, lane],
-        )
+        );
+        if !safe_lane_shuffle_enabled() || self.all_lanes(self.cur_ir) {
+            return raw;
+        }
+        self.guard_active_lane_read(raw, lane)
+    }
+
+    /// Masks a `waveReadLaneAt` result with the current block's active-lane
+    /// ballot so reads from inactive lanes evaluate to `0`.
+    fn guard_active_lane_read(&mut self, val: V, lane: V) -> V {
+        let (lo, hi) = self.active_lane_ballot();
+        let c = self.cur;
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let host_wave64 = self.s.wave_size == Some(64)
+            || (self.s.wave_size.is_none()
+                && self.wave() == 64
+                && !super::host_uses_wave32()
+                && self.exchange.is_none()
+                && self.halves.is_none());
+        let word = if host_wave64 {
+            let in_lo = self.s.m.cmp(c, pred::IULT, lane, k32);
+            self.s.m.select(c, in_lo, lo, hi)
+        } else {
+            lo
+        };
+        let bit_idx = self.s.m.bin(c, Bin::And, lane, k31);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, bit_idx);
+        let bit = self.s.m.bin(c, Bin::And, shifted, one);
+        let active = self.s.m.cmp(c, pred::NE, bit, z);
+        self.s.m.select(c, active, val, z)
+    }
+
+    /// Batches consecutive independent `v_readfirstlane_b32` instructions in the
+    /// current IR block under the same EXEC guard into a single multi-dword LDS
+    /// half-wave exchange + barrier pair (`VICTORY_BATCH_RFL`).
+    fn rfl_batch_exchange(
+        &mut self,
+        inst: &Inst,
+        mine0: V,
+        any0: V,
+        guard: Option<V>,
+    ) -> Option<V> {
+        let b = self.cur_ir;
+        if let Some(&r) = self.rfl_batch.get(&(b, inst.machine.offset)) {
+            return Some(r);
+        }
+        let (first_slot, max_run) = self.rfl_slots?;
+        let insts = &self.x.p.blocks[b].insts;
+        let at = insts.iter().position(|q| std::ptr::eq(q, inst))?;
+        let guard0 = self.x.st.guards[b][at];
+        let mut batch: Vec<(usize, V)> = vec![(inst.machine.offset, mine0)];
+        let src0 = self.src0.take();
+        for (j, q) in insts.iter().enumerate().skip(at + 1) {
+            if batch.len() as u32 >= max_run {
+                break;
+            }
+            if q.name() != "v_readfirstlane_b32" {
+                break;
+            }
+            let in_section = self
+                .sections
+                .get(&b)
+                .is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
+            if in_section || self.x.st.guards[b][j] != guard0 {
+                break;
+            }
+            let Fields::Valu(vq) = &q.fields else {
+                break;
+            };
+            if vq.dpp.is_some() || vq.sdwa.is_some() {
+                break;
+            }
+            // Do not batch instructions handled by dedicated `valu_op` arms
+            // (waterfall reads, `own_bits.alike`, `made_of`, or scalar-made reads).
+            let special_arm = q
+                .writes
+                .first()
+                .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1))
+                || matches!(vq.src.first(), Some(&Operand::Vector { reg, .. })
+                    if q.read(Reg::V(reg)).is_some_and(|x| self.own_bits.alike.contains(&x)))
+                || self.made_of.reads.contains(&(b, j))
+                || self.scalars.reads.contains(&(b, j));
+            if special_arm {
+                break;
+            }
+            // Skip any instruction already handled by uniform/alike fast paths.
+            let alike = match vq.src.first() {
+                Some(&Operand::Vector { reg, .. }) => q.read(Reg::V(reg)).is_some_and(|x| match &self.alike {
+                    Some(al) => al.holds(x, b),
+                    None => self.uniform.contains(&x),
+                }),
+                _ => true,
+            };
+            if alike || self.in_local_wave_body(q.machine.offset) {
+                break;
+            }
+            // Only batch if source VGPR is already defined (independent of prior
+            // batched SGPR writes in this run).
+            let Ok(aq) = self.src(q, 0) else {
+                break;
+            };
+            let (mine_q, _) = self.first_lane(aq, guard);
+            batch.push((q.machine.offset, mine_q));
+        }
+        self.src0 = src0;
+        if batch.len() < 2 {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let e = self.s.entry;
+        let stride = 2 * (1 + max_run);
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+        let stride_v = self.s.m.i32(stride);
+        let wave_off = self.s.m.bin(e, Bin::Mul, wave, stride_v);
+        let slot0 = self.s.m.i32(first_slot);
+        let base = self.s.m.bin(e, Bin::Add, slot0, wave_off);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(c, Bin::LShr, cl, five);
+        let half_stride = self.s.m.i32(1 + max_run);
+        let my_half_off = self.s.m.bin(c, Bin::Mul, half, half_stride);
+        let my_base = self.s.m.bin(c, Bin::Add, base, my_half_off);
+        let lds = self.s.lds();
+        let no_guard_opt = guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0;
+        if !no_guard_opt {
+            let has = self.s.m.cast(c, Cast::ZExt, any0, i32t);
+            let p_has = self.s.m.element(c, lds, my_base);
+            self.s.m.store(c, p_has, has);
+        }
+        for (k, &(_, v)) in batch.iter().enumerate() {
+            let kk = self.s.m.i32(1 + k as u32);
+            let idx = self.s.m.bin(c, Bin::Add, my_base, kk);
+            let ptr = self.s.m.element(c, lds, idx);
+            self.s.m.store(c, ptr, v);
+        }
+        self.group_sync(c);
+        let hi_base = self.s.m.bin(c, Bin::Add, base, half_stride);
+        let (in_lo, in_hi) = if no_guard_opt {
+            (None, None)
+        } else {
+            let z = self.s.m.i32(0);
+            let p_lo_has = self.s.m.element(c, lds, base);
+            let p_hi_has = self.s.m.element(c, lds, hi_base);
+            let lo_has = self.s.m.load(c, p_lo_has);
+            let hi_has = self.s.m.load(c, p_hi_has);
+            (
+                Some(self.s.m.cmp(c, pred::NE, lo_has, z)),
+                Some(self.s.m.cmp(c, pred::NE, hi_has, z)),
+            )
+        };
+        let mut first_res = mine0;
+        for (k, &(offset, _)) in batch.iter().enumerate() {
+            let kk = self.s.m.i32(1 + k as u32);
+            let lo_idx = self.s.m.bin(c, Bin::Add, base, kk);
+            let lo_ptr = self.s.m.element(c, lds, lo_idx);
+            let lo = self.s.m.load(c, lo_ptr);
+            let r = if let (Some(in_lo), Some(in_hi)) = (in_lo, in_hi) {
+                let hi_idx = self.s.m.bin(c, Bin::Add, hi_base, kk);
+                let hi_ptr = self.s.m.element(c, lds, hi_idx);
+                let hi = self.s.m.load(c, hi_ptr);
+                let hi = self.s.m.select(c, in_hi, hi, lo);
+                self.s.m.select(c, in_lo, lo, hi)
+            } else {
+                lo
+            };
+            self.rfl_batch.insert((b, offset), r);
+            if k == 0 {
+                first_res = r;
+            }
+        }
+        self.group_sync(c);
+        Some(first_res)
     }
 
     /// `by_hash::BATCHED_LANE_READS`: the lane read `inst` (`x` of console lane `lane`) of a console
@@ -14478,7 +14770,9 @@ impl<'a> Lower<'a> {
                         return int(self, mine);
                     }
                     let c = self.cur;
-                    if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
+                    if let Some(batched) = self.rfl_batch_exchange(inst, mine, any, guard) {
+                        batched
+                    } else if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
                         // has. No half needs to ask the other whether it has

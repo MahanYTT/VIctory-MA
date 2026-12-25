@@ -71,19 +71,114 @@ const TITLE_ANISO16: [Words; 4] = [
     [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
-fn listed(aniso16: bool) -> Vec<Words> {
+/// Quantised negative mip LOD bias (in 1/8-LOD steps) for opt-in static sampler
+/// sharpening (`VICTORY_MIP_BIAS_STATIC`).
+///
+/// - `VICTORY_MIP_BIAS_STATIC=1` / `on` / `true`: defaults to `-0.5` (or the
+///   explicit numeric offset from `VICTORY_MIP_BIAS` when set).
+/// - `VICTORY_MIP_BIAS_STATIC=<number>`: that offset (clamped to `[-16, 16]`,
+///   quantised to 1/8 LOD).
+/// - Unset / `0` / `off`: `0.0` (static samplers untouched).
+fn parse_static_bias(static_val: Option<&str>, global_val: Option<&str>) -> f32 {
+    let quantise = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let clamped = v.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        let q = (clamped * 8.0).round() / 8.0;
+        if q == 0.0 { 0.0 } else { q }
+    };
+    let Some(raw) = static_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0.0;
+    };
+    if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+        return 0.0;
+    }
+    if raw == "1" || raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true") {
+        if let Some(g) = global_val.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            return quantise(g);
+        }
+        return -0.5;
+    }
+    raw.parse::<f32>().ok().map_or(0.0, quantise)
+}
+
+fn static_mip_bias() -> f32 {
+    static BIAS: OnceLock<f32> = OnceLock::new();
+    *BIAS.get_or_init(|| {
+        let s = std::env::var("VICTORY_MIP_BIAS_STATIC").ok();
+        let g = std::env::var(crate::mip_bias::SWITCH).ok();
+        let bias = parse_static_bias(s.as_deref(), g.as_deref());
+        if bias != 0.0 {
+            tracing::info!(bias, "static samplers: negative mip LOD bias active (VICTORY_MIP_BIAS_STATIC)");
+        }
+        bias
+    })
+}
+
+/// Whether a static sampler is eligible for negative mip LOD bias:
+/// non-comparison, non-min/max reduction, non-flat LOD range, and bilinear/anisotropic.
+fn eligible_for_bias(filter: u32, min_lod: f32, max_lod: f32) -> bool {
+    let reduction = (filter >> 7) & 3;
+    if reduction != 0 {
+        return false;
+    }
+    if min_lod >= max_lod {
+        return false;
+    }
+    // Same filter gate as `mip_bias::apply`: skip pure point samplers (`filter & 0x40 == 0 && filter & 0x14 == 0`).
+    (filter & 0x40) != 0 || (filter & 0x14) != 0
+}
+
+fn apply_bias_to_words(mut w: Words, offset: f32) -> Words {
+    if offset == 0.0 {
+        return w;
+    }
+    let min_lod = f32::from_bits(w[8]);
+    let max_lod = f32::from_bits(w[9]);
+    if !eligible_for_bias(w[0], min_lod, max_lod) {
+        return w;
+    }
+    let cur = f32::from_bits(w[4]);
+    let cur = if cur.is_nan() { 0.0 } else { cur };
+    let next = (cur + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    let next = (next * 8.0).round() / 8.0;
+    w[4] = if next == 0.0 { 0.0f32.to_bits() } else { next.to_bits() };
+    w
+}
+
+fn listed(aniso16: bool, mip_bias: f32) -> Vec<Words> {
     let more: &[Words] = if aniso16 { &TITLE_ANISO16 } else { &[] };
-    TITLE.iter().chain(more).copied().collect()
+    let mut out: Vec<Words> = TITLE.iter().chain(more).copied().collect();
+    if mip_bias != 0.0 {
+        let base_len = out.len();
+        for i in 0..base_len {
+            let biased = apply_bias_to_words(out[i], mip_bias);
+            if !out.contains(&biased) {
+                out.push(biased);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn asked(samplers: &[StaticSampler]) -> Vec<StaticSampler> {
-    raised(samplers, crate::sampler::aniso16())
+    raised(samplers, crate::sampler::aniso16(), static_mip_bias())
 }
 
-fn raised(samplers: &[StaticSampler], aniso16: bool) -> Vec<StaticSampler> {
-    let one = |s: &StaticSampler| StaticSampler {
-        max_anisotropy: crate::sampler::ratio(s.filter, s.max_anisotropy, aniso16 && s.max_anisotropy > 1),
-        ..*s
+fn raised(samplers: &[StaticSampler], aniso16: bool, mip_bias: f32) -> Vec<StaticSampler> {
+    let one = |s: &StaticSampler| {
+        let mut out = StaticSampler {
+            max_anisotropy: crate::sampler::ratio(s.filter, s.max_anisotropy, aniso16 && s.max_anisotropy > 1),
+            ..*s
+        };
+        if mip_bias != 0.0 && eligible_for_bias(out.filter, out.min_lod, out.max_lod) {
+            let cur = if out.mip_lod_bias.is_nan() { 0.0 } else { out.mip_lod_bias };
+            let next = (cur + mip_bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+            let next = (next * 8.0).round() / 8.0;
+            out.mip_lod_bias = if next == 0.0 { 0.0 } else { next };
+        }
+        out
     };
     samplers.iter().map(one).collect()
 }
@@ -114,7 +209,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let samplers = listed(crate::sampler::aniso16());
+    let samplers = listed(crate::sampler::aniso16(), static_mip_bias());
     let mut roots = Vec::with_capacity(samplers.len());
     for w in &samplers {
         match root_with(device, w) {
@@ -343,5 +438,42 @@ mod tests {
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
         assert!(places_in(&mut made, TITLE.len(), &[], run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    #[test]
+    fn static_mip_bias_parses_quantises_and_stays_listed_for_blob_caching() {
+        assert_eq!(parse_static_bias(None, None), 0.0);
+        assert_eq!(parse_static_bias(Some("0"), Some("-1.0")), 0.0);
+        assert_eq!(parse_static_bias(Some("off"), Some("-1.0")), 0.0);
+        assert_eq!(parse_static_bias(Some("1"), None), -0.5);
+        assert_eq!(parse_static_bias(Some("1"), Some("-0.8")), -0.75);
+        assert_eq!(parse_static_bias(Some("-0.6"), None), -0.625);
+        assert_eq!(parse_static_bias(Some("-99"), None), -16.0);
+
+        // Eligible linear/aniso samplers receive the bias; comparison and point samplers do not.
+        let bias = -0.5;
+        let all_listed = listed(true, bias);
+        let listed_count = all_listed.len();
+        assert!(listed_count > TITLE.len() + TITLE_ANISO16.len());
+        // Original TITLE prefix is preserved in exact slot order.
+        assert_eq!(&all_listed[..TITLE.len()], &TITLE);
+
+        let all_samplers: Vec<StaticSampler> = TITLE.iter().map(sampler).collect();
+        let biased_samplers = raised(&all_samplers, true, bias);
+
+        // Every biased static sampler produced by `raised` must hit the primed table (no RUN_OWN fallback).
+        let mut made = all_listed.clone();
+        let mut unlisted = 0usize;
+        let _ = places_in(&mut made, listed_count, &biased_samplers, || panic!("unexpected RUN_OWN"), |_| {
+            unlisted += 1;
+        });
+        assert_eq!(unlisted, 0, "all biased static samplers must be pre-registered");
+
+        // Index 0 is linear clamp (0x15): biased by -0.5.
+        assert_eq!(biased_samplers[0].mip_lod_bias, -0.5);
+        // Index 2 is point clamp (0x0): untouched.
+        assert_eq!(biased_samplers[2].mip_lod_bias, 0.0);
+        // Index 4 is comparison linear (0x95): untouched.
+        assert_eq!(biased_samplers[4].mip_lod_bias, 0.0);
     }
 }

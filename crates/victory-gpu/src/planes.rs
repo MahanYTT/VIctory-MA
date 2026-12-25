@@ -20,12 +20,186 @@
 //! same picture, and the order under an HDR output mode, where `frame_end`
 //! gives the interface first (the layer reports no such mode).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// Rec. 709 luminance weights, warmth/tint stops, and highlight fade parameters
+/// for the opt-in natural-light colour filter (`VICTORY_COLOUR_FILTER=1`),
+/// applied strictly to the world plane (`!blend`), never to UI planes.
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+const WARMTH: [f32; 3] = [-0.396, 0.0, 0.465];
+const TINT: f32 = -0.4;
+
+/// User-facing natural-light colour filter settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColourAsked {
+    pub temperature: f32,
+    pub tint: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+}
+
+impl ColourAsked {
+    /// Measured natural-light defaults (neutralises the title's warm yellow-green cast).
+    pub(crate) const DEFAULT: Self = Self {
+        temperature: 1.0,
+        tint: 0.0,
+        saturation: 1.0,
+        vibrance: 0.35,
+        contrast: 1.12,
+        highlights: 0.7,
+    };
+
+    const KEYS: [(&'static str, f32, f32); 6] = [
+        ("temperature", -2.0, 2.0),
+        ("tint", -1.0, 1.0),
+        ("saturation", 0.0, 2.0),
+        ("vibrance", -1.0, 1.0),
+        ("contrast", 0.5, 1.5),
+        ("highlights", 0.0, 1.0),
+    ];
+
+    fn slot(&mut self, key: &str) -> Option<&mut f32> {
+        Some(match key {
+            "temperature" => &mut self.temperature,
+            "tint" => &mut self.tint,
+            "saturation" => &mut self.saturation,
+            "vibrance" => &mut self.vibrance,
+            "contrast" => &mut self.contrast,
+            "highlights" => &mut self.highlights,
+            _ => return None,
+        })
+    }
+
+    /// Parses comma- or newline-separated `key=number` overrides over [`Self::DEFAULT`].
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let mut asked = Self::DEFAULT;
+        for (idx, raw) in text.split(['\n', ',', ';']).enumerate() {
+            let entry = raw.split('#').next().unwrap_or("").trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (key, val) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("entry {}: `{entry}` is not `key=number`", idx + 1))?;
+            let key = key.trim();
+            let value: f32 = val
+                .trim()
+                .parse()
+                .map_err(|_| format!("entry {}: `{}` is not a number", idx + 1, val.trim()))?;
+            if !value.is_finite() {
+                return Err(format!("entry {}: {key} must be finite", idx + 1));
+            }
+            let (_, low, high) = Self::KEYS
+                .iter()
+                .find(|(name, ..)| *name == key)
+                .ok_or_else(|| format!("entry {}: unknown key `{key}`", idx + 1))?;
+            if !(*low..=*high).contains(&value) {
+                return Err(format!("entry {}: {key}={value} is outside {low}..={high}", idx + 1));
+            }
+            *asked.slot(key).expect("every key in KEYS has a slot") = value;
+        }
+        Ok(asked)
+    }
+}
+
+/// Precomputed GPU colour-grade parameters (white-balance gains normalised to unit luma).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColourGrade {
+    gains: [f32; 3],
+    highlights: f32,
+    saturation: f32,
+    vibrance: f32,
+    contrast: f32,
+}
+
+impl ColourGrade {
+    pub(crate) fn new(asked: ColourAsked) -> Option<Self> {
+        let stops = [0, 1, 2].map(|k| asked.temperature * WARMTH[k] + if k == 1 { asked.tint * TINT } else { 0.0 });
+        let raw = stops.map(f32::exp2);
+        let luma: f32 = (0..3).map(|k| raw[k] * LUMA[k]).sum();
+        let gains = raw.map(|g| g / luma);
+        let neutral = gains.iter().all(|g| (g - 1.0).abs() < 1.0e-6)
+            && asked.saturation == 1.0
+            && asked.vibrance == 0.0
+            && asked.contrast == 1.0;
+        (!neutral).then_some(Self {
+            gains,
+            highlights: asked.highlights,
+            saturation: asked.saturation,
+            vibrance: asked.vibrance,
+            contrast: asked.contrast,
+        })
+    }
+
+    fn constants(self) -> [u32; 7] {
+        [
+            self.gains[0],
+            self.gains[1],
+            self.gains[2],
+            self.highlights,
+            self.saturation,
+            self.vibrance,
+            self.contrast,
+        ]
+        .map(f32::to_bits)
+    }
+}
+
+static COLOUR_FILTER_LIVE: AtomicBool = AtomicBool::new(false);
+static COLOUR_FILTER_INIT: OnceLock<Option<ColourGrade>> = OnceLock::new();
+
+fn parse_colour_env(raw: &str) -> (bool, Option<ColourGrade>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("false") {
+        return (false, None);
+    }
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("on") || trimmed.eq_ignore_ascii_case("true") {
+        return (true, ColourGrade::new(ColourAsked::DEFAULT));
+    }
+    match ColourAsked::parse(trimmed) {
+        Ok(asked) => (true, ColourGrade::new(asked)),
+        Err(why) => {
+            tracing::warn!("VICTORY_COLOUR_FILTER refused ({why}); using natural-light defaults");
+            (true, ColourGrade::new(ColourAsked::DEFAULT))
+        }
+    }
+}
+
+fn colour_grade() -> Option<ColourGrade> {
+    let configured = *COLOUR_FILTER_INIT.get_or_init(|| {
+        let (on, grade) = std::env::var("VICTORY_COLOUR_FILTER")
+            .ok()
+            .map_or((false, None), |v| parse_colour_env(&v));
+        COLOUR_FILTER_LIVE.store(on && grade.is_some(), Ordering::Relaxed);
+        if on && let Some(g) = grade {
+            tracing::info!(?g, "present planes: natural-light colour filter enabled (VICTORY_COLOUR_FILTER)");
+        }
+        grade
+    });
+    COLOUR_FILTER_LIVE.load(Ordering::Relaxed).then(|| configured.or_else(|| ColourGrade::new(ColourAsked::DEFAULT))).flatten()
+}
+
+/// Live toggle for the scene-only natural-light colour filter.
+#[allow(dead_code)]
+pub(crate) fn set_colour_filter(enabled: bool) {
+    let _ = colour_grade();
+    COLOUR_FILTER_LIVE.store(enabled, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn colour_filter_enabled() -> bool {
+    colour_grade().is_some()
+}
+
+/// Number of 32-bit root constants passed in `cbuffer Params : register(b0)`.
+const ROOT_CONSTANTS: u32 = 9;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
@@ -33,6 +207,13 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float grade_gain_r;
+    float grade_gain_g;
+    float grade_gain_b;
+    float grade_highlights;
+    float grade_saturation;
+    float grade_vibrance;
+    float grade_contrast;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -44,25 +225,84 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
+float3 srgb_to_linear(float3 v) {
+    v = saturate(v);
+    return lerp(v / 12.92, pow((v + 0.055) / 1.055, 2.4), step(0.04045, v));
+}
+float3 linear_to_srgb(float3 v) {
+    v = saturate(v);
+    return lerp(v * 12.92, 1.055 * pow(max(v, 1e-8), 1.0 / 2.4) - 0.055, step(0.0031308, v));
+}
+float3 pq_to_nits(float3 e) {
+    float3 p = pow(saturate(e), 1.0 / 78.84375);
+    return 10000.0 * pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578125);
+}
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
+        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
+        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
+    );
+}
+float3 bt2020_to_bt709(float3 c) {
+    return float3(
+        1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
+}
+float3 grade_linear(float3 c) {
+    static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+    float3 grade_gains = float3(grade_gain_r, grade_gain_g, grade_gain_b);
+    float l = max(dot(c, LUMA), 0.0);
+    float fade = saturate((pow(l, 1.0 / 2.2) - 0.6) / 0.4);
+    float kept = 1.0 - grade_highlights * fade;
+    c *= 1.0 + (grade_gains - 1.0) * kept;
+    l = dot(c, LUMA);
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    float s = (cmax - cmin) / max(cmax, 1e-6);
+    float factor = grade_saturation * (1.0 + grade_vibrance * (1.0 - s));
+    return saturate(l + (c - l) * factor);
+}
+float3 grade_curve(float3 e) {
+    e = saturate(e);
+    float3 a = pow(max(e, 1e-8), grade_contrast);
+    float3 b = pow(max(1.0 - e, 1e-8), grade_contrast);
+    return a / max(a + b, 1e-6);
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // flags & 4: blended UI plane. Skip empty transparent pixels before PQ math or ROP writes.
+    if ((flags & 4u) != 0u && dot(col, col) == 0.0) {
+        discard;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
         float3 straight = col.rgb / max(alpha, 1e-4);
         float3 lin709 = pow(saturate(straight), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
+        float3 lin2020 = bt709_to_bt2020(lin709);
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
+        return col;
+    }
+    // flags & 8: opt-in natural-light colour filter on the world plane only (never UI).
+    if ((flags & 8u) != 0u) {
+        if ((flags & 1u) != 0u) {
+            float white = max(paper_white_nits, 1.0);
+            float3 light = max(bt2020_to_bt709(pq_to_nits(col.rgb)) / white, 0.0);
+            float scale = max(1.0, max(light.r, max(light.g, light.b)));
+            float3 graded = srgb_to_linear(grade_curve(linear_to_srgb(grade_linear(light / scale)))) * scale;
+            col.rgb = linear_to_pq(max(bt709_to_bt2020(graded), 0.0) * white);
+        } else {
+            col.rgb = grade_curve(linear_to_srgb(grade_linear(srgb_to_linear(col.rgb))));
+        }
     }
     return col;
 }
@@ -126,7 +366,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: ROOT_CONSTANTS,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -281,8 +521,26 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let grade = (!blend).then(colour_grade).flatten();
+        let mut flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        if blend {
+            flags |= 4;
+        }
+        if grade.is_some() {
+            flags |= 8;
+        }
+        let grade_words = grade.map_or([0u32; 7], ColourGrade::constants);
+        let constants = [
+            crate::hdr::paper_white().to_bits(),
+            flags,
+            grade_words[0],
+            grade_words[1],
+            grade_words[2],
+            grade_words[3],
+            grade_words[4],
+            grade_words[5],
+            grade_words[6],
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -298,4 +556,62 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planes_hlsl_compiles_for_vertex_and_pixel() {
+        let vs = crate::host::compile(SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1"))
+            .expect("planes VS must compile under FXC vs_5_1");
+        let ps = crate::host::compile(SOURCE, windows::core::s!("texel"), windows::core::s!("ps_5_1"))
+            .expect("planes PS must compile under FXC ps_5_1");
+        assert!(!vs.is_empty() && !ps.is_empty());
+        assert!(SOURCE.contains("if ((flags & 4u) != 0u && dot(col, col) == 0.0)"));
+        // Verify scalar cbuffer packing (no float3 padding beyond ROOT_CONSTANTS = 9 dwords).
+        assert!(!SOURCE.contains("float3 grade_gains;"));
+        assert!(SOURCE.contains("float grade_gain_r;"));
+        if let Some(host) = crate::host::host() {
+            let pass = Pass::new(&host.device).expect("planes Pass::new must succeed");
+            for blend in [false, true] {
+                pass.make(&host.device, DXGI_FORMAT_R8G8B8A8_UNORM, blend)
+                    .unwrap_or_else(|e| panic!("planes PSO creation failed (blend={blend}): {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn colour_filter_params_parse_and_normalise_white_balance() {
+        let parsed = ColourAsked::parse("temperature=0.5, contrast=1.2 # comment\nvibrance=0.25").unwrap();
+        assert_eq!(parsed.temperature, 0.5);
+        assert_eq!(parsed.contrast, 1.2);
+        assert_eq!(parsed.vibrance, 0.25);
+        assert_eq!(parsed.tint, ColourAsked::DEFAULT.tint);
+
+        let grade = ColourGrade::new(ColourAsked::DEFAULT).expect("default grade is active");
+        let luma = grade.gains[0] * LUMA[0] + grade.gains[1] * LUMA[1] + grade.gains[2] * LUMA[2];
+        assert!((luma - 1.0).abs() < 1e-5, "gains must preserve Rec. 709 luma, got {luma}");
+
+        let neutral = ColourAsked {
+            temperature: 0.0,
+            tint: 0.0,
+            saturation: 1.0,
+            vibrance: 0.0,
+            contrast: 1.0,
+            highlights: 0.7,
+        };
+        assert!(ColourGrade::new(neutral).is_none());
+
+        assert!(ColourAsked::parse("unknown=1.0").is_err());
+        assert!(ColourAsked::parse("contrast=9.0").is_err());
+        assert!(ColourAsked::parse("tint=NaN").is_err());
+
+        assert!(!parse_colour_env("").0);
+        assert!(!parse_colour_env("0").0);
+        assert!(!parse_colour_env("off").0);
+        assert!(parse_colour_env("1").1.is_some());
+        assert!(parse_colour_env("temperature=0.8,vibrance=0.2").1.is_some());
+    }
 }

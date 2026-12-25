@@ -349,6 +349,50 @@ const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
 const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
 
+// Full-rate 1-RPP tiled RT sun-shadow shaders (`RTShadowTrace32TemporalHQ_Tiled` =
+// `1250dc0656b3c091` and `RTShadowTrace32TemporalHQ_TiledFarOnly` = `813783478ebb80e6`).
+// Their reduced-rate siblings (1/2, 1/4, 1/8 RPP) use identical root signatures, user data,
+// static samplers and `.views` tables, so `VICTORY_SHARP_SUN_SHADOWS=1` aliases them to the
+// 1-RPP replacements and pairs with `victory_shader::emit::by_hash`'s `CS_CopyShadowTileCounts`
+// rule (forcing all three tile classes to 8.0 groups/tile so every 16x16 tile is covered).
+const SUN_SHADOW_TILED_1RPP: ReplacementKey = (ReplacementHash(0x1250_dc06_56b3_c091), "compute");
+const SUN_SHADOW_FAR_1RPP: ReplacementKey = (ReplacementHash(0x8137_8347_8ebb_80e6), "compute");
+const SUN_SHADOW_SHARP_ALIASES: [(ReplacementKey, ReplacementKey); 6] = [
+    ((ReplacementHash(0xffd9_788b_a9fe_c033), "compute"), SUN_SHADOW_TILED_1RPP),
+    ((ReplacementHash(0x693d_1d78_7d4a_22eb), "compute"), SUN_SHADOW_TILED_1RPP),
+    ((ReplacementHash(0x7ec1_22fc_9eed_f367), "compute"), SUN_SHADOW_TILED_1RPP),
+    ((ReplacementHash(0xa41f_0b55_3a07_e79d), "compute"), SUN_SHADOW_FAR_1RPP),
+    ((ReplacementHash(0x22f3_f0f7_4693_bff9), "compute"), SUN_SHADOW_FAR_1RPP),
+    ((ReplacementHash(0x2219_25bf_9ed4_e06e), "compute"), SUN_SHADOW_FAR_1RPP),
+];
+
+/// Opt-in (`VICTORY_SHARP_SUN_SHADOWS=1`): alias the six reduced-rate tiled RT sun-shadow
+/// programs (1/2, 1/4, 1/8 RPP) to the 1-RPP full-rate replacements (paired with
+/// `CS_CopyShadowTileCounts` 8.0-groups/tile patching in `victory-shader`).
+pub(crate) fn sharp_sun_shadows_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SHARP_SUN_SHADOWS")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
+        if on {
+            tracing::info!(
+                "shader replacements: VICTORY_SHARP_SUN_SHADOWS=1 (aliasing reduced-rate tiled sun shadows to 1-RPP)"
+            );
+        }
+        on
+    })
+}
+
+fn sharp_sun_shadow_target(key: ReplacementKey, sharp: bool) -> ReplacementKey {
+    if sharp
+        && let Some(&(_, target)) = SUN_SHADOW_SHARP_ALIASES.iter().find(|&&(from, _)| from == key)
+    {
+        return target;
+    }
+    key
+}
+
 fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
@@ -432,7 +476,7 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active(key, crate::host::shadow_od())
+    files().active_with_sharp(key, crate::host::shadow_od(), sharp_sun_shadows_enabled())
 }
 
 mod embedded {
@@ -493,7 +537,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(files)) => files.identity_with_sharp(crate::host::shadow_od(), sharp_sun_shadows_enabled()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -505,8 +549,15 @@ impl Replacements {
 
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
-        let base = self.files.get(&key)?;
+        self.active_with_sharp(key, use_od, false)
+    }
+
+    fn active_with_sharp(&self, key: ReplacementKey, use_od: bool, sharp_sun_shadows: bool) -> Option<&File> {
+        let lookup = sharp_sun_shadow_target(key, sharp_sun_shadows);
+        let base = self.files.get(&lookup).or_else(|| (lookup != key).then(|| self.files.get(&key)).flatten())?;
+        let key = if self.files.contains_key(&lookup) { lookup } else { key };
         if base.uses_promoted_bindings() && !victory_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -551,13 +602,26 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identity(&self, use_od: bool) -> [u8; 32] {
+        self.identity_with_sharp(use_od, false)
+    }
+
+    fn identity_with_sharp(&self, use_od: bool, sharp_sun_shadows: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
-        let mut selected = Vec::with_capacity(self.files.len());
-        for &key in self.files.keys() {
-            let file = self.active(key, use_od);
+        let mut selected = Vec::with_capacity(self.files.len() + usize::from(sharp_sun_shadows) * SUN_SHADOW_SHARP_ALIASES.len());
+        let mut keys: Vec<ReplacementKey> = self.files.keys().copied().collect();
+        if sharp_sun_shadows {
+            for &(from, target) in &SUN_SHADOW_SHARP_ALIASES {
+                if self.files.contains_key(&target) && !self.files.contains_key(&from) {
+                    keys.push(from);
+                }
+            }
+        }
+        for key in keys {
+            let file = self.active_with_sharp(key, use_od, sharp_sun_shadows);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));
@@ -2426,6 +2490,35 @@ mod tests {
             let key = (super::ReplacementHash::parse(hash).unwrap(), "compute");
             let file = rep.files.get(&key).unwrap_or_else(|| panic!("{hash} missing from embedded bundle"));
             assert!(file.interface.is_some(), "{hash} missing .interface sidecar");
+        }
+    }
+
+    #[test]
+    fn sharp_sun_shadows_aliases_reduced_rate_variants_to_full_rate_and_updates_manifest() {
+        let mut files = std::collections::HashMap::new();
+        files.insert(super::SUN_SHADOW_TILED_1RPP, test_file(10));
+        files.insert(super::SUN_SHADOW_FAR_1RPP, test_file(20));
+        for (i, &(from, _)) in super::SUN_SHADOW_SHARP_ALIASES.iter().enumerate() {
+            files.insert(from, test_file(100 + i as u8));
+        }
+        let rep = Replacements { files, shadow_od: OnceLock::new() };
+        for (i, &(from, target)) in super::SUN_SHADOW_SHARP_ALIASES.iter().enumerate() {
+            assert_eq!(rep.active_with_sharp(from, false, false).unwrap().bytes, [100 + i as u8]);
+            assert_eq!(
+                rep.active_with_sharp(from, false, true).unwrap().bytes,
+                rep.active_with_sharp(target, false, false).unwrap().bytes,
+            );
+        }
+        assert_ne!(rep.identity_with_sharp(false, false), rep.identity_with_sharp(false, true));
+
+        // Verify the real embedded bundle has matching `.views` between each reduced-rate
+        // tiled sun-shadow shader and its 1-RPP target.
+        let embedded = super::read_embedded().expect("embedded bundle loads");
+        for &(from, target) in &super::SUN_SHADOW_SHARP_ALIASES {
+            let src_file = embedded.files.get(&from).unwrap_or_else(|| panic!("{} missing", from.0));
+            let dst_file = embedded.files.get(&target).unwrap_or_else(|| panic!("{} missing", target.0));
+            assert_eq!(src_file.views, dst_file.views, "views mismatch for {} -> {}", from.0, target.0);
+            assert_eq!(src_file.heap, dst_file.heap, "heap mismatch for {} -> {}", from.0, target.0);
         }
     }
 }

@@ -2454,6 +2454,13 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { victory_hle::settings::applying(settings as *mut u8) };
+    // Observe the applied `lod_scale` (`+0x524` in the settings block) so `mips::lod_scale`
+    // holds it against startup LOD init (`+0x1DF_5040`) clobbering `+0xA15_E200` back to 1.0.
+    if settings != 0 {
+        // SAFETY: `settings` is the title's 0x6F8-byte settings block (`lod_scale` f32 at +0x524).
+        let lod = unsafe { ((settings + 0x524) as *const f32).read_unaligned() };
+        crate::mips::lod_scale::observe_settings_lod_scale(lod);
+    }
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -3573,6 +3580,202 @@ pub fn population(blake3_hex: &str, base: usize) {
     victory_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+/// Dekker lost-wakeup race fix in job workers (retail `1.0.2.1`): reorders the 28-byte
+/// sequence at `+0x221_C381` so each worker
+/// marks itself idle (`xor eax, eax; xchg [rsi+0x10], eax`) before polling BOTH the linked
+/// queue and its own queue, closing the lost-wakeup window before sleeping.
+///
+/// Controlled by `VICTORY_JOB_WORKER_FIX` (default ON; set `0` to disable).
+///
+/// # Safety
+/// `base..base + size` must be the mapped title image for `hash` before any title thread runs.
+pub unsafe fn job_worker_dekker_fix(hash: &str, base: usize, size: usize) {
+    const SITE_RVA: usize = 0x221_C381;
+    const CONTEXT_LEN: usize = 51;
+    const CONTEXT_BLAKE3: &str =
+        "16221fc87f3cf918aca84ec3a2eea0fe5b2dd251d603e2237bf63e3b8fd33fa0";
+    /// Reordered 28-byte sequence: mark idle first, then poll linked queue and jump into
+    /// the post-poll wakeup path on hit.
+    const IDLE_BEFORE_BOTH_POLLS: [u8; 28] = [
+        0x31, 0xC0, 0x87, 0x46, 0x10, // xor eax, eax; xchg [rsi+0x10], eax
+        0x48, 0x8B, 0x4F, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0E, // mov rcx, [rdi+0x30]; test rcx, rcx; je +0xE
+        0xE8, 0x5C, 0x16, 0xB8, 0x02, // call pop_linked_queue (disp adjusted by -5)
+        0x48, 0x85, 0xC0, 0x0F, 0x85, 0x0D, 0x00, 0x00, 0x00, // test rax, rax; jne +0xD (sets idle=1 & runs)
+    ];
+
+    if !crate::patch_util::env_enabled_by_default("VICTORY_JOB_WORKER_FIX") {
+        tracing::info!("job workers: Dekker fix disabled by VICTORY_JOB_WORKER_FIX=0");
+        return;
+    }
+    if !crate::patch_util::is_retail_1021(hash) {
+        tracing::debug!("job workers: Dekker fix unavailable for this build");
+        return;
+    }
+    // SAFETY: bounds checked by `matches_blake3` against caller's mapped image.
+    if !unsafe { crate::patch_util::matches_blake3(base, size, SITE_RVA, CONTEXT_LEN, CONTEXT_BLAKE3) } {
+        tracing::warn!(
+            at = format_args!("{SITE_RVA:#x}"),
+            "job workers: Dekker fix BLAKE3 mismatch, left as it is"
+        );
+        return;
+    }
+    let target = base + SITE_RVA;
+    // SAFETY: full 51-byte context verified above; copy first 28 bytes for `victory_loader::patch`.
+    let old = unsafe { std::slice::from_raw_parts(target as *const u8, IDLE_BEFORE_BOTH_POLLS.len()) }.to_vec();
+    // SAFETY: verified idle image; 28-byte reordered Dekker sequence preserves all registers and targets.
+    match unsafe { victory_loader::patch(target, &old, &IDLE_BEFORE_BOTH_POLLS) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{SITE_RVA:#x}"),
+            "job workers: Dekker lost-wakeup fix installed (idle before both polls)"
+        ),
+        Err(error) => tracing::warn!(
+            at = format_args!("{SITE_RVA:#x}"),
+            %error,
+            "job workers: could not mark idle workers before both job queue checks"
+        ),
+    }
+}
+
+/// Native `presets.zmt` console preset selector (retail `1.0.2.1`): patches
+/// `CSystemSettings_SelectConsolePreset` (`+0x5B5_6BD1`)
+/// to select the requested preset key (`ps5_pro` = `0xCAFEBABE`, `ps5` = `0xCAFED00D`,
+/// `series_x` = `0xBEEFBABE`, `series_s` = `0xDEADBEEF`).
+///
+/// Opt-in via `VICTORY_CONSOLE_PRESET=ps5_pro|ps5|series_x|series_s`.
+///
+/// # Safety
+/// `base..base + size` must be the mapped title image for `hash` before any title thread runs.
+pub unsafe fn console_preset(hash: &str, base: usize, size: usize) {
+    const SELECT_RVA: usize = 0x5B5_6BD1;
+    const SELECT_OLD: [u8; 28] = [
+        0x83, 0xF8, 0x02, 0xB8, 0xBE, 0xBA, 0xEF, 0xBE, 0xBA, 0xEF, 0xBE, 0xAD, 0xDE, 0x48, 0x89,
+        0xF9, 0x49, 0x89, 0xF0, 0x0F, 0x44, 0xD0, 0x89, 0x96, 0xF0, 0x06, 0x00, 0x00,
+    ];
+    let Some(raw) = std::env::var("VICTORY_CONSOLE_PRESET").ok() else {
+        return;
+    };
+    let Some((label, key)) = parse_console_preset(&raw) else {
+        tracing::warn!(
+            value = raw.trim(),
+            "console preset: unrecognized VICTORY_CONSOLE_PRESET (expected ps5_pro|ps5|series_x|series_s)"
+        );
+        return;
+    };
+    if !crate::patch_util::is_retail_1021(hash) {
+        tracing::warn!(label, "console preset: unavailable for this build");
+        return;
+    }
+    // SAFETY: bounds checked by `holds` against caller's mapped image.
+    if !unsafe { crate::patch_util::holds(base, size, SELECT_RVA, &SELECT_OLD) } {
+        tracing::warn!(
+            at = format_args!("{SELECT_RVA:#x}"),
+            label,
+            "console preset: retail bytes differ, left as it is"
+        );
+        return;
+    }
+    let mut new = SELECT_OLD;
+    new[4..8].copy_from_slice(&key.to_le_bytes());
+    new[9..13].copy_from_slice(&key.to_le_bytes());
+    // SAFETY: exact 28-byte verified sequence in idle mapped image; only the two u32 immediate keys change.
+    match unsafe { victory_loader::patch(base + SELECT_RVA, &SELECT_OLD, &new) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{SELECT_RVA:#x}"),
+            preset = label,
+            key = format_args!("{key:#x}"),
+            "console preset: native presets.zmt selector set"
+        ),
+        Err(error) => tracing::warn!(
+            at = format_args!("{SELECT_RVA:#x}"),
+            preset = label,
+            %error,
+            "console preset: patch failed"
+        ),
+    }
+}
+
+fn parse_console_preset(value: &str) -> Option<(&'static str, u32)> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ps5_pro" | "ps5pro" => Some(("ps5_pro", 0xCAFE_BABE)),
+        "ps5" => Some(("ps5", 0xCAFE_D00D)),
+        "series_x" | "seriesx" => Some(("series_x", 0xBEEF_BABE)),
+        "series_s" | "seriess" => Some(("series_s", 0xDEAD_BEEF)),
+        _ => None,
+    }
+}
+
+/// Opt-in title hang-watchdog hold (retail `1.0.2.1`): neutralizes the 30 s
+/// frame-watchdog branches (`+0x221_5C6E`, `+0x221_5D82`),
+/// the 300 s heartbeat check (`+0x221_5BD8`), and the GPU-wait null-store handler (`+0x23C_F683`).
+///
+/// Opt-in via `VICTORY_HOLD_WATCHDOG=1`. All four sites are checked before any is written.
+///
+/// # Safety
+/// `base..base + size` must be the mapped title image for `hash` before any title thread runs.
+pub unsafe fn hold_watchdog(hash: &str, base: usize, size: usize) {
+    if !crate::patch_util::env_asked("VICTORY_HOLD_WATCHDOG") {
+        return;
+    }
+    if !crate::patch_util::is_retail_1021(hash) {
+        tracing::warn!("title watchdog: VICTORY_HOLD_WATCHDOG=1 unavailable for this build");
+        return;
+    }
+    const SITES: [(usize, &str, &[u8], &[u8]); 4] = [
+        (
+            0x221_5C6E,
+            "30 s frame watchdog (loop 1)",
+            &[0xFF, 0xCD, 0x74, 0x04, 0x89, 0xEB],
+            &[0xFF, 0xCD, 0x66, 0x90, 0x89, 0xEB],
+        ),
+        (
+            0x221_5D82,
+            "30 s frame watchdog (loop 2)",
+            &[0xFF, 0xCD, 0x74, 0x04, 0x89, 0xE8],
+            &[0xFF, 0xCD, 0x66, 0x90, 0x89, 0xE8],
+        ),
+        (
+            0x221_5BD8,
+            "300 s heartbeat check",
+            &[0xC5, 0x78, 0x2E, 0xC7, 0x73, 0x2E],
+            &[0xC5, 0x78, 0x2E, 0xC7, 0x66, 0x90],
+        ),
+        (
+            0x23C_F683,
+            "GPU-wait hang handler null store",
+            &[0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xD4, 0x8B, 0x4D],
+            &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90],
+        ),
+    ];
+    // All four or none.
+    for &(rva, what, old, _) in &SITES {
+        // SAFETY: bounds checked by `holds` against caller's mapped image.
+        if !unsafe { crate::patch_util::holds(base, size, rva, old) } {
+            tracing::warn!(
+                at = format_args!("{rva:#x}"),
+                what,
+                "title watchdog: NOT held, retail bytes differ"
+            );
+            return;
+        }
+    }
+    for &(rva, what, old, new) in &SITES {
+        // SAFETY: verified above in idle mapped image; equal-length NOP replacement.
+        match unsafe { victory_loader::patch(base + rva, old, new) } {
+            Ok(()) => tracing::warn!(
+                at = format_args!("{rva:#x}"),
+                what,
+                "title watchdog: held (VICTORY_HOLD_WATCHDOG=1)"
+            ),
+            Err(error) => tracing::warn!(
+                at = format_args!("{rva:#x}"),
+                what,
+                %error,
+                "title watchdog: patch failed"
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::*;
@@ -3623,7 +3826,7 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now, parse_console_preset};
     use crate::mods::UltrawideTarget;
 
     #[test]
@@ -3704,5 +3907,15 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn console_preset_parser_maps_native_presets_zmt_keys() {
+        assert_eq!(parse_console_preset("ps5_pro"), Some(("ps5_pro", 0xCAFE_BABE)));
+        assert_eq!(parse_console_preset("PS5Pro"), Some(("ps5_pro", 0xCAFE_BABE)));
+        assert_eq!(parse_console_preset("ps5"), Some(("ps5", 0xCAFE_D00D)));
+        assert_eq!(parse_console_preset("series_x"), Some(("series_x", 0xBEEF_BABE)));
+        assert_eq!(parse_console_preset("series_s"), Some(("series_s", 0xDEAD_BEEF)));
+        assert_eq!(parse_console_preset("unknown"), None);
     }
 }

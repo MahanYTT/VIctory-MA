@@ -287,7 +287,8 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> =
+    Mutex::new(std::collections::VecDeque::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1269,6 +1270,60 @@ fn retired_desc(resource: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
     unsafe { resource.GetDesc() }
 }
 
+const RETIRE_BATCH_DEFAULT: usize = 4096;
+const RETIRE_BYPASS_BACKLOG: usize = 250_000;
+
+/// Maximum retired objects released per [`bury`] call (`VICTORY_RETIRE_RELEASE_BATCH`,
+/// default 4096; `0` = unbounded).
+pub(super) fn retire_release_batch() -> usize {
+    static BATCH: OnceLock<usize> = OnceLock::new();
+    *BATCH.get_or_init(|| {
+        std::env::var("VICTORY_RETIRE_RELEASE_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(RETIRE_BATCH_DEFAULT)
+    })
+}
+
+/// Whether the retirement batch cap should be bypassed for `backlog` queued
+/// items: true past [`RETIRE_BYPASS_BACKLOG`] or when DXGI reports VRAM over budget.
+pub(super) fn bypass_retire_batch(backlog: usize) -> bool {
+    backlog > RETIRE_BYPASS_BACKLOG
+        || crate::cardmem::fresh_figures().is_some_and(|f| f.over_budget())
+}
+
+/// Drains up to `cap` items whose submission tag is `<= finished` from `queue`.
+/// Pops the monotonic prefix from the front in O(cap) and falls back to a
+/// single-pass filter if a concurrent thread pushed a slightly older tag behind
+/// a newer one.
+fn drain_completed<T>(
+    queue: &mut std::collections::VecDeque<(u64, T)>,
+    finished: u64,
+    cap: usize,
+) -> Vec<T> {
+    if cap == 0 || queue.is_empty() {
+        return Vec::new();
+    }
+    let mut done = Vec::new();
+    while done.len() < cap && queue.front().is_some_and(|(at, _)| *at <= finished) {
+        if let Some((_, object)) = queue.pop_front() {
+            done.push(object);
+        }
+    }
+    if done.len() < cap && queue.iter().any(|(at, _)| *at <= finished) {
+        let mut keep = std::collections::VecDeque::with_capacity(queue.len());
+        while let Some((at, object)) = queue.pop_front() {
+            if at <= finished && done.len() < cap {
+                done.push(object);
+            } else {
+                keep.push_back((at, object));
+            }
+        }
+        *queue = keep;
+    }
+    done
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -1280,7 +1335,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         // Its bury pass either sees this entry or already published FINISHED.
         if started > finished() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.push_back((started, Retired(Box::new(object))));
             return;
         }
     }
@@ -1297,21 +1352,46 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Drops what waited for submissions up to `finished`, capped per pass to
+/// [`retire_release_batch`] unless the queue is idle (`started == finished`),
+/// memory pressure, or backlog depth forces an unbounded drain.
 fn bury(finished: u64) {
-    sweepfree::bury(finished);
-    let done: Vec<(u64, Retired)> = {
+    let idle = started() == finished;
+    if idle {
+        sweepfree::bury_all(finished);
+    } else {
+        sweepfree::bury(finished);
+    }
+    bury_retired(finished, idle);
+}
+
+/// Unbounded burial for synchronous settle points: drains every fence-complete
+/// object from both `sweepfree::PENDING` and `RETIRED`.
+fn bury_all(finished: u64) {
+    sweepfree::bury_all(finished);
+    bury_retired(finished, true);
+}
+
+fn bury_retired(finished: u64, unbounded: bool) {
+    let batch_cap = retire_release_batch();
+    let done: Vec<Retired> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        let cap = if unbounded
+            || batch_cap == 0
+            || (retired.len() > batch_cap && bypass_retire_batch(retired.len()))
+        {
+            usize::MAX
+        } else {
+            batch_cap
+        };
+        drain_completed(&mut retired, finished, cap)
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    if !done.is_empty() {
+        drop_retired(done);
+    }
 }
 
 /// Called after the submission tags for these objects have completed.
@@ -2825,12 +2905,24 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
         }
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // `VICTORY_D3D12_BACKGROUND=0` (or `off`): switches off D3D12's
+        // background shader recompilation threads ("D3D Background Thread").
+        // Left on by default so drivers may optimise shaders unless opted out.
+        if std::env::var("VICTORY_D3D12_BACKGROUND")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(
+                ok = set.is_ok(),
+                "host device: background shader processing disabled (VICTORY_D3D12_BACKGROUND=0)"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -12920,12 +13012,12 @@ impl Host {
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
     fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
-        if !late() {
-            return;
+        if late() {
+            let _zone = victory_tracy::zone!("settle: every flight landed", "why {why}");
+            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+            relay_wait(why, |line| line.line.is_empty() && !line.settling);
         }
-        let _zone = victory_tracy::zone!("settle: every flight landed", "why {why}");
-        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        bury_all(finished());
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -15019,6 +15111,7 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            crate::draw::reset_vrs_1x1(&self.list7);
             record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
@@ -17292,6 +17385,18 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// Consecutive `ResizeBuffers` failures tolerated before ending the run
+/// (`VICTORY_SWAPCHAIN_RETRY_MAX`, default 16; `0` = unbounded).
+fn swapchain_retry_max() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_SWAPCHAIN_RETRY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(16)
+    })
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -17304,6 +17409,8 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Consecutive `ResizeBuffers` failures on this swap chain.
+    resize_failures: u32,
 }
 
 /// The profiler's plots (`victory_tracy`), at each present: the frame's
@@ -18075,6 +18182,7 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
+                    p.resize_failures = 0;
                     (p.width, p.height, p.format) = (width, height, format);
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
@@ -18100,7 +18208,29 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    p.resize_failures = p.resize_failures.saturating_add(1);
+                    let cap = swapchain_retry_max();
+                    tracing::warn!(
+                        error = %e,
+                        width,
+                        height,
+                        failures = p.resize_failures,
+                        cap,
+                        "swap chain: not resized"
+                    );
+                    if cap != 0 && p.resize_failures >= cap {
+                        // SAFETY: a plain query on the live device.
+                        let removed = unsafe { self.device.GetDeviceRemovedReason() };
+                        let hr = e.code();
+                        drop(presenter);
+                        fail_hr(
+                            hr,
+                            format_args!(
+                                "swap chain ResizeBuffers failed {} times consecutively ({e}; device removed reason {removed:?})",
+                                cap,
+                            ),
+                        );
+                    }
                     return None;
                 }
             }
@@ -18164,10 +18294,11 @@ impl Host {
             let drawn = !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
+                if *state != next {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                }
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
@@ -18192,15 +18323,43 @@ impl Host {
             } else {
                 None
             };
+            // When `sl_warped` is present, DLSS-G already applied the colour filter while
+            // rendering `hudless`; avoid double-grading it here.
+            let grade_world = crate::planes::colour_filter_enabled() && !xefg && sl_warped.is_none();
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let shown_access = if grade_world && direct_warped.is_none() {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, shown_access);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
+            if grade_world {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if let Some(ref dw) = direct_warped {
+                    list.ResourceBarrier(&[transition(
+                        dw,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    crate::planes::record(self, list, &back, size, format, dw, format, false);
+                    list.ResourceBarrier(&[transition(
+                        dw,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                } else {
+                    crate::planes::record(self, list, &back, size, format, copy_src, format, false);
+                }
+            } else {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -18470,6 +18629,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                resize_failures: 0,
             })
         }
     }
@@ -21843,6 +22003,24 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn batched_retire_drains_monotonic_and_out_of_order_entries_up_to_cap() {
+        use std::collections::VecDeque;
+        let mut queue = VecDeque::from([(1, "a"), (2, "b"), (5, "e"), (3, "c"), (4, "d"), (6, "f")]);
+        // First pass capped at 3 drains (1,a), (2,b) from front and (3,c) via out-of-order scan.
+        let batch1 = super::drain_completed(&mut queue, 4, 3);
+        assert_eq!(batch1, vec!["a", "b", "c"]);
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![(5, "e"), (4, "d"), (6, "f")]);
+        // Second pass drains the remaining <= 4 entry.
+        let batch2 = super::drain_completed(&mut queue, 4, 3);
+        assert_eq!(batch2, vec!["d"]);
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![(5, "e"), (6, "f")]);
+        // Unbounded pass drains everything <= 6.
+        let batch3 = super::drain_completed(&mut queue, 6, usize::MAX);
+        assert_eq!(batch3, vec!["e", "f"]);
+        assert!(queue.is_empty());
     }
 }
 
