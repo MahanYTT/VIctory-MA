@@ -1284,6 +1284,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         && !barriers.is_null()
         && count != 0
     {
+        list.flush_occlusion_boxes();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         LEGACY.with_borrow_mut(|host| {
@@ -1514,6 +1515,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = recording_host(this) else {
         return;
     };
+    list.flush_occlusion_boxes();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1581,6 +1583,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.flush_occlusion_boxes();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1876,6 +1879,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (recording_host(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    list.flush_occlusion_boxes();
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
@@ -1959,6 +1963,7 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        list.flush_occlusion_boxes();
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -2028,6 +2033,7 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    list.flush_occlusion_boxes();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2081,6 +2087,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    list.flush_occlusion_boxes();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2251,6 +2258,9 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = recording_host(this) {
         if kind == crate::query::OCCLUSION {
+            if host.queries().open() {
+                host.flush_occlusion_boxes();
+            }
             host.note_gpu_work();
         }
         crate::query::begin(host, heap, kind, index);
@@ -2342,7 +2352,12 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = victory_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |host, state| {
+        if state.pipeline_differs(pipeline) {
+            state.flush_occlusion_boxes(host);
+        }
+        state.set_pipeline(pipeline);
+    });
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2369,6 +2384,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         list.syncs = list.syncs.wrapping_add(1);
     }
     if let Some(list) = recording_host(this) {
+        list.flush_occlusion_boxes();
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -3093,6 +3109,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = recording_host(this)
     {
+        list.flush_occlusion_boxes();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

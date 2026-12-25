@@ -204,6 +204,45 @@ impl OnList {
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
     }
+    /// Claims a single clean open occlusion query on this list (exactly one
+    /// query open, not cut/lost, with zero prior draws) for instanced
+    /// occlusion-box batching, returning `(answers, index, answer_ptr, fresh)`.
+    ///
+    /// Takes `fresh` and counts the draw as recorded so `query::end` does not
+    /// emit a duplicate `Written::Own(0)` or fall back to `OLD`.
+    pub(crate) fn single_open_occlusion(&self) -> Option<(Arc<Answers>, u32, usize, bool)> {
+        if !self.open() {
+            return None;
+        }
+        let mut q = self.state();
+        if q.open.len() != 1 {
+            return None;
+        }
+        let o = &mut q.open[0];
+        if o.lost || o.cut || o.draws != 0 {
+            return None;
+        }
+        let fresh = std::mem::take(&mut o.fresh);
+        o.draws += 1;
+        o.recorded += 1;
+        let index = o.index;
+        let ptr = o.answers.answer(index);
+        Some((Arc::clone(&o.answers), index, ptr, fresh))
+    }
+    /// Reverts [`Self::single_open_occlusion`] when batch enqueue falls back
+    /// closed before absorbing the draw.
+    pub(crate) fn undo_single_open_occlusion(&self, index: u32, fresh: bool) {
+        if !self.open() {
+            return;
+        }
+        let mut q = self.state();
+        if q.open.len() == 1 && q.open[0].index == index {
+            let o = &mut q.open[0];
+            o.draws = o.draws.saturating_sub(1);
+            o.recorded = o.recorded.saturating_sub(1);
+            o.fresh |= fresh;
+        }
+    }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -713,6 +752,105 @@ mod tests {
         let idle = pool.idle.lock().unwrap();
         pool.release(&mut Vec::new());
         assert!(idle.is_empty());
+    }
+
+    fn test_answers(count: usize) -> Arc<Answers> {
+        let words = (0..count).map(|_| [AtomicU64::new(OLD), AtomicU64::new(0)]).collect();
+        Arc::new(Answers { words })
+    }
+
+    fn open_entry(answers: &Arc<Answers>, index: u32) -> Open {
+        Open {
+            answers: Arc::clone(answers),
+            index,
+            draws: 0,
+            recorded: 0,
+            slots: Vec::new(),
+            fresh: true,
+            segments: 0,
+            cut: false,
+            lost: false,
+        }
+    }
+
+    #[test]
+    fn single_open_occlusion_claims_single_fresh_query_and_rejects_nested_or_drawn() {
+        let on_list = OnList::default();
+        assert!(on_list.single_open_occlusion().is_none());
+
+        let answers = test_answers(4);
+        {
+            let mut q = on_list.state();
+            q.open.push(open_entry(&answers, 2));
+        }
+        on_list.open.store(true, Ordering::Relaxed);
+
+        let claimed = on_list.single_open_occlusion().expect("single fresh query");
+        assert!(Arc::ptr_eq(&claimed.0, &answers));
+        assert_eq!(claimed.1, 2);
+        assert_eq!(claimed.2, answers.answer(2));
+        assert!(claimed.3);
+
+        // Second claim on the same query fails because `draws == 1` now (and `fresh` was cleared).
+        assert!(on_list.single_open_occlusion().is_none());
+        {
+            let q = on_list.state();
+            assert_eq!(q.open[0].draws, 1);
+            assert_eq!(q.open[0].recorded, 1);
+            assert!(!q.open[0].fresh);
+        }
+
+        // Nested queries (len == 2) are rejected.
+        {
+            let mut q = on_list.state();
+            q.open[0].draws = 0;
+            q.open[0].recorded = 0;
+            q.open[0].fresh = true;
+            q.open.push(open_entry(&answers, 3));
+        }
+        assert!(on_list.single_open_occlusion().is_none());
+
+        // Cut or lost single queries are rejected.
+        {
+            let mut q = on_list.state();
+            q.open.pop();
+            q.open[0].cut = true;
+        }
+        assert!(on_list.single_open_occlusion().is_none());
+        {
+            let mut q = on_list.state();
+            q.open[0].cut = false;
+            q.open[0].lost = true;
+        }
+        assert!(on_list.single_open_occlusion().is_none());
+    }
+
+    #[test]
+    fn undo_single_open_occlusion_restores_fresh_and_draw_counts() {
+        let on_list = OnList::default();
+        let answers = test_answers(2);
+        {
+            let mut q = on_list.state();
+            q.open.push(open_entry(&answers, 1));
+        }
+        on_list.open.store(true, Ordering::Relaxed);
+
+        let (_, idx, _, fresh) = on_list.single_open_occlusion().expect("claimed");
+        assert_eq!(idx, 1);
+        assert!(fresh);
+        assert!(on_list.single_open_occlusion().is_none());
+
+        on_list.undo_single_open_occlusion(idx, fresh);
+        {
+            let q = on_list.state();
+            assert_eq!(q.open[0].draws, 0);
+            assert_eq!(q.open[0].recorded, 0);
+            assert!(q.open[0].fresh);
+        }
+        // Re-claiming succeeds identically after rollback.
+        let reclaimed = on_list.single_open_occlusion().expect("reclaimed");
+        assert_eq!(reclaimed.1, 1);
+        assert!(reclaimed.3);
     }
 }
 

@@ -103,6 +103,18 @@ pub enum Target {
     AnisotropicFiltering,
     /// Whether reflections trace on the full grid at every quality level: 0 off, 1 on.
     FullReflections,
+    /// Natural-light colour grade on the 3D scene only (`victory_gpu::set_colour_filter`):
+    /// 0 off, 1 on.
+    ColourFilter,
+    /// Live per-part ray-tracing disable mask (`victory_gpu::set_rt_parts_off`):
+    /// bit 0 reflections, bit 1 GI, bit 2 shadows.
+    RtPartsOff,
+    /// Experimental GPU world-space radiance cache (`victory_gpu::set_light_cache`):
+    /// 0 off, 1 on.
+    LightCache,
+    /// Experimental instanced early-Z occlusion-box batching (`victory_gpu::set_occlusion_batch`):
+    /// 0 off, 1 on.
+    OcclusionBatch,
 }
 
 /// Physical controller stick selector for [`Target::StickSensitivity`] and [`Target::StickCurve`].
@@ -135,6 +147,10 @@ impl Target {
             Target::TextureSharpness => Some("sharp"),
             Target::AnisotropicFiltering => Some("on"),
             Target::FullReflections => Some("off"),
+            Target::ColourFilter => Some("off"),
+            Target::RtPartsOff => Some("all on"),
+            Target::LightCache => Some("off"),
+            Target::OcclusionBatch => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -172,6 +188,10 @@ impl Target {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ColourFilter
+            | Target::RtPartsOff
+            | Target::LightCache
+            | Target::OcclusionBatch
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -349,6 +369,15 @@ macro_rules! degrees {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Bitmask choices for [`Target::RtPartsOff`]: bit 0 = reflections, bit 1 = GI, bit 2 = shadows.
+const RT_PARTS_OFF: &[Choice] = &[
+    c("all on", 0.0),
+    c("no shadows", 4.0),
+    c("no gi", 2.0),
+    c("no gi + shadows", 6.0),
+    c("no reflections", 1.0),
+    c("all off", 7.0),
+];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -798,6 +827,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title's quality table is changed at start"),
         env: Some("VICTORY_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "colour_filter",
+        page: Page::Picture,
+        label: "Colour filter",
+        about: "Natural-light colour grade on the 3D scene only; leaves HUD and menus untouched.",
+        target: Target::ColourFilter,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rt_parts_off",
+        page: Page::Picture,
+        label: "Ray tracing parts",
+        about: "Toggle RT reflections, GI, and shadows live without restarting or rebuilding pipelines.",
+        target: Target::RtPartsOff,
+        choices: RT_PARTS_OFF,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_cache",
+        page: Page::Picture,
+        label: "Radiance cache",
+        about: "Experimental GPU world-space radiance cache skipping converged RT GI and rough reflection rays.",
+        target: Target::LightCache,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "occlusion_batch",
+        page: Page::Picture,
+        label: "Occlusion box batching",
+        about: "Experimental instanced early-Z batching for occlusion-query visibility boxes.",
+        target: Target::OcclusionBatch,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "first_person",
@@ -1316,5 +1385,40 @@ mod tests {
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+    }
+
+    #[test]
+    fn live_gpu_controls_match_shared_keys_and_fit_the_menu() {
+        let cases = [
+            ("colour_filter", Target::ColourFilter, "Colour filter", "off", SWITCH),
+            ("rt_parts_off", Target::RtPartsOff, "Ray tracing parts", "all on", RT_PARTS_OFF),
+            ("light_cache", Target::LightCache, "Radiance cache", "off", SWITCH),
+            ("occlusion_batch", Target::OcclusionBatch, "Occlusion box batching", "off", SWITCH),
+        ];
+        for (key, target, label, default_text, choices) in cases {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(def.page, Page::Picture, "{key}");
+            assert_eq!(def.target, target, "{key}");
+            assert_eq!(def.label, label, "{key}");
+            assert_eq!(def.choices, choices, "{key}");
+            assert_eq!(def.when, When::Now, "{key}");
+            assert_eq!(def.env, None, "{key}: env must not lock the live F10 toggle");
+            assert_eq!(def.target.layer_default(), Some(default_text), "{key}");
+            assert!(!def.target.in_block() && !def.ini_only(), "{key}");
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}: {}", def.about);
+        }
+        let rt = SETTINGS.iter().find(|s| s.key == "rt_parts_off").unwrap();
+        let pairs: Vec<(&str, f64)> = rt.choices.iter().map(|ch| (ch.text, ch.value)).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("all on", 0.0),
+                ("no shadows", 4.0),
+                ("no gi", 2.0),
+                ("no gi + shadows", 6.0),
+                ("no reflections", 1.0),
+                ("all off", 7.0),
+            ]
+        );
     }
 }

@@ -13,7 +13,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use paint::Snapshot;
+use canvas::{Align, Canvas, Face};
+use paint::{O_GREEN, O_GREEN_BG, Snapshot, blend_rgb};
 
 /// How often the panel is painted anew.
 const EVERY: Duration = Duration::from_millis(500);
@@ -201,15 +202,76 @@ fn upscaler_summary(height: u32, cached_fsr: &mut Option<String>) -> (&'static s
     }
 }
 
-fn latency_summary() -> (String, bool) {
-    if crate::framewarp::active() {
+fn latency_summary_from(
+    framewarp: bool,
+    reflex: Option<crate::reflex::Mode>,
+    pacer: bool,
+) -> (String, bool) {
+    if framewarp {
         return ("REFLEX 2 WARP".to_owned(), true);
     }
-    match crate::reflex::active_mode() {
+    match reflex {
         Some(crate::reflex::Mode::Boost) => ("REFLEX ON + BOOST".to_owned(), true),
         Some(crate::reflex::Mode::On | crate::reflex::Mode::Off) => ("REFLEX ON".to_owned(), true),
+        None if pacer => ("GPU PACER".to_owned(), true),
         None => ("OFF".to_owned(), false),
     }
+}
+
+fn latency_summary() -> (String, bool) {
+    latency_summary_from(
+        crate::framewarp::active(),
+        crate::reflex::active_mode(),
+        crate::pacer::is_active(),
+    )
+}
+
+/// Paints a compact `"RCache"` pill into the Medium telemetry header immediately
+/// left of the `"F3"` keycap badge when the world-space GPU radiance cache is
+/// actively serving hits, keeping the panel dimensions and border chrome intact.
+fn paint_rcache_pill(c: &mut Canvas) {
+    let k = c.k;
+    if c.w == 0 || c.h == 0 || !k.is_finite() || k <= 0.0 {
+        return;
+    }
+    let px = |v: f32| (v * k).round() as u32;
+    let border = k.round().max(1.0) as u32;
+    let bar_h = px(3.0).max(2);
+    let hdr_h = px(22.0).max(16);
+    let pad_x = 10.0 * k;
+    let right_x = c.w.saturating_sub(px(10.0));
+    let f3_w = px(24.0).max(16);
+    let badge_h = px(13.0).max(10);
+    let by0 = bar_h + hdr_h.saturating_sub(badge_h) / 2;
+    let gap = px(4.0).max(3);
+
+    let (title_w, _) = c.measure_face(Face::Ui, 10.5 * k, 700, "VICTORY-MA TELEMETRY");
+    let title_end = (pad_x + title_w).ceil() as u32 + gap;
+
+    let f_pill = 8.5 * k;
+    let (tw, th) = c.measure_face(Face::Ui, f_pill, 700, "RCache");
+    let pad_pill = px(4.0).max(3);
+    let pill_w = tw.ceil() as u32 + pad_pill * 2;
+    let bx1 = right_x.saturating_sub(f3_w + gap);
+    let bx0 = bx1.saturating_sub(pill_w);
+    if bx0 < title_end || bx1 <= bx0 || by0 + badge_h > (bar_h + hdr_h).min(c.h) {
+        return;
+    }
+
+    let rim = blend_rgb(O_GREEN_BG, O_GREEN, 60, 100);
+    c.fill_pill(bx0, by0, bx1, by0 + badge_h, border, O_GREEN_BG, rim, 1.0);
+    c.text_face(
+        Face::Ui,
+        (bx0 + bx1) as f32 * 0.5,
+        by0 as f32 + (badge_h as f32 - th) * 0.5,
+        f_pill,
+        700,
+        O_GREEN,
+        1.0,
+        Align::Center,
+        false,
+        "RCache",
+    );
 }
 
 #[cfg(windows)]
@@ -481,7 +543,10 @@ fn paint_loop(from: Receiver<Snapshot>) {
             }
         }
 
-        let canvas = small::paint(&frame_snap, frame_snap.height);
+        let mut canvas = small::paint(&frame_snap, frame_snap.height);
+        if frame_snap.mode_medium && crate::light_cache::stats().active {
+            paint_rcache_pill(&mut canvas);
+        }
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && panel_active(super::perf::size()) {
@@ -551,6 +616,54 @@ mod tests {
         assert_eq!(snap.low1_fps, 20.0);
         assert_eq!(snap.worst_ms, 90.0);
         assert_eq!(snap.history.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn latency_summary_surfaces_gpu_pacer_when_reflex_is_inactive() {
+        use crate::reflex::Mode;
+        assert_eq!(latency_summary_from(true, Some(Mode::Boost), true), ("REFLEX 2 WARP".to_owned(), true));
+        assert_eq!(latency_summary_from(false, Some(Mode::Boost), true), ("REFLEX ON + BOOST".to_owned(), true));
+        assert_eq!(latency_summary_from(false, Some(Mode::On), true), ("REFLEX ON".to_owned(), true));
+        assert_eq!(latency_summary_from(false, None, true), ("GPU PACER".to_owned(), true));
+        assert_eq!(latency_summary_from(false, None, false), ("OFF".to_owned(), false));
+    }
+
+    #[test]
+    fn medium_rcache_pill_paints_in_header_without_changing_dimensions() {
+        let has_rgb = |c: &Canvas, y0: u32, y1: u32, target: [u8; 3]| -> bool {
+            let y1 = y1.min(c.h);
+            for y in y0..y1 {
+                for x in 0..c.w {
+                    let i = ((y * c.w + x) * 4) as usize;
+                    if [c.px[i], c.px[i + 1], c.px[i + 2]] == target && c.px[i + 3] == 255 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let corner = |c: &Canvas, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * c.w + x) * 4) as usize;
+            [c.px[i], c.px[i + 1], c.px[i + 2], c.px[i + 3]]
+        };
+
+        for height in [720u32, 941, 1080, 1440, 2160] {
+            let snap = Snapshot { mode_medium: true, height, ..Snapshot::default() };
+            let mut canvas = small::paint(&snap, height);
+            let (w, h, k) = (canvas.w, canvas.h, canvas.k);
+            let bar_h = ((3.0 * k).round() as u32).max(2);
+            let hdr_h = ((22.0 * k).round() as u32).max(16);
+            assert!(!has_rgb(&canvas, 0, h, O_GREEN_BG), "baseline medium card should not have O_GREEN_BG");
+
+            paint_rcache_pill(&mut canvas);
+            assert_eq!((canvas.w, canvas.h), (w, h), "panel dimensions must not change");
+            assert_eq!(corner(&canvas, 0, 0), [0, 0, 0, 0]);
+            assert_eq!(corner(&canvas, w - 1, 0), [0, 0, 0, 0]);
+            assert_eq!(corner(&canvas, 0, h - 1), [0, 0, 0, 0]);
+            assert_eq!(corner(&canvas, w - 1, h - 1), [0, 0, 0, 0]);
+            assert!(has_rgb(&canvas, bar_h, bar_h + hdr_h, O_GREEN_BG), "RCache pill missing at {height}p");
+            assert!(!has_rgb(&canvas, bar_h + hdr_h, h, O_GREEN_BG), "RCache pill leaked below header at {height}p");
+        }
     }
 
     #[test]

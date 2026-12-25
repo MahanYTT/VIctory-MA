@@ -381,6 +381,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::RainFix
+        | Target::ColourFilter
+        | Target::RtPartsOff
+        | Target::LightCache
+        | Target::OcclusionBatch
         | Target::StickSensitivity(_)
         | Target::StickCurve(_) => None,
         Target::HdrPaperWhite => victory_gpu::hdr::parse_paper_white(&text).map(f64::from),
@@ -426,6 +430,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureSharpness => victory_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
         Target::AnisotropicFiltering => victory_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::ColourFilter => victory_gpu::set_colour_filter(value.is_some_and(|v| v != 0.0)),
+        Target::RtPartsOff => victory_gpu::set_rt_parts_off(value.unwrap_or(0.0) as u32),
+        Target::LightCache => victory_gpu::set_light_cache(value.is_some_and(|v| v != 0.0)),
+        Target::OcclusionBatch => victory_gpu::set_occlusion_batch(value.is_some_and(|v| v != 0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/victory` through
@@ -452,6 +460,26 @@ fn ours(target: Target, value: Option<f64>) {
         Target::StickCurve(stick) => crate::modules::gameinput::sticks::set_quadratic(stick, value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
+}
+
+/// Applies a layer option at startup (`load`). For opt-in GPU controls whose
+/// unset default follows their environment switch (`VICTORY_COLOUR_FILTER`,
+/// `VICTORY_RT_PARTS_OFF`, `VICTORY_LIGHT_CACHE`, `VICTORY_OCCLUSION_BATCH`),
+/// `None` preserves the environment variable instead of overwriting it with
+/// `false` / `0`. Active changes or resets inside F10 call [`ours`] directly.
+fn ours_at_start(target: Target, value: Option<f64>) {
+    if value.is_none()
+        && matches!(
+            target,
+            Target::ColourFilter
+                | Target::RtPartsOff
+                | Target::LightCache
+                | Target::OcclusionBatch
+        )
+    {
+        return;
+    }
+    ours(target, value);
 }
 
 /// How one of the layer's own options stands, where it can say: a line
@@ -483,6 +511,48 @@ fn ours_status(def: &Setting) -> String {
         Target::TextureDetail => victory_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => victory_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => victory_gpu::hdr::status(),
+        Target::ColourFilter => {
+            if victory_gpu::colour_filter_enabled() {
+                "Active: scene-only natural-light grade on.".into()
+            } else {
+                String::new()
+            }
+        }
+        Target::RtPartsOff => {
+            let mask = victory_gpu::rt_parts_off();
+            if mask == 0 {
+                String::new()
+            } else {
+                let mut parts = Vec::new();
+                if mask & 1 != 0 {
+                    parts.push("reflections");
+                }
+                if mask & 2 != 0 {
+                    parts.push("GI");
+                }
+                if mask & 4 != 0 {
+                    parts.push("shadows");
+                }
+                format!("Active: RT off for {}.", parts.join(", "))
+            }
+        }
+        Target::LightCache => {
+            let (active, hits, skips) = victory_gpu::light_cache_stats();
+            if active {
+                format!("Active: {hits} hits, {skips} rays skipped.")
+            } else if victory_gpu::light_cache_enabled() {
+                "Enabled: warming up on RT passes.".into()
+            } else {
+                String::new()
+            }
+        }
+        Target::OcclusionBatch => {
+            if victory_gpu::occlusion_batch_enabled() {
+                "Active: instanced early-Z box batching on.".into()
+            } else {
+                String::new()
+            }
+        }
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::StickSensitivity(_) | Target::StickCurve(_) => {
@@ -634,7 +704,7 @@ pub fn load(path: PathBuf) {
         opt.running = output.saved;
     }
     for o in &opts {
-        ours(o.def.target, o.written());
+        ours_at_start(o.def.target, o.written());
         if o.def.key == "frame_rate" {
             victory_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
         }
@@ -995,6 +1065,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ColourFilter
+            | Target::RtPartsOff
+            | Target::LightCache
+            | Target::OcclusionBatch
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1043,6 +1117,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ColourFilter
+            | Target::RtPartsOff
+            | Target::LightCache
+            | Target::OcclusionBatch
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -2094,5 +2172,107 @@ mod tests {
         assert_eq!(parse(def, "2.0"), Some(Some(max_idx)));
         assert_eq!(parse(def, "0.5"), Some(Some(5)));
         assert_eq!(parse(def, "2.5"), None);
+    }
+
+    #[test]
+    fn live_gpu_controls_parse_and_round_trip_in_settings_ini() {
+        let text = file::default_text();
+        for key in ["colour_filter", "rt_parts_off", "light_cache", "occlusion_batch"] {
+            assert!(text.contains(&format!("{key} = default\n")), "{key} missing from default settings.ini");
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.when, When::Now, "{key}");
+            assert_eq!(parse(def, "default"), Some(None), "{key}");
+            assert_eq!(parse(def, "bogus"), None, "{key}");
+        }
+        for key in ["colour_filter", "light_cache", "occlusion_batch"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(parse(def, "off"), Some(Some(0)));
+            assert_eq!(parse(def, "on"), Some(Some(1)));
+            assert_eq!(parse(def, "0"), Some(Some(0)));
+            assert_eq!(parse(def, "1"), Some(Some(1)));
+        }
+        let rt = SETTINGS.iter().find(|s| s.key == "rt_parts_off").unwrap();
+        for (i, (label, mask)) in [
+            ("all on", 0.0),
+            ("no shadows", 4.0),
+            ("no gi", 2.0),
+            ("no gi + shadows", 6.0),
+            ("no reflections", 1.0),
+            ("all off", 7.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(parse(rt, label), Some(Some(i)), "{label}");
+            assert_eq!(parse(rt, &format!("{}", mask as u32)), Some(Some(i)), "{mask}");
+            assert_eq!(rt.choices[i].value, mask);
+        }
+
+        let ini = concat!(
+            "[picture]\n",
+            "colour_filter = on\n",
+            "rt_parts_off = no gi + shadows\n",
+            "light_cache = on\n",
+            "occlusion_batch = on\n",
+        );
+        let parsed = file::File::parse(ini);
+        let opts = options(Path::new("settings.ini"), &parsed);
+        let written = |key: &str| opts.iter().find(|o| o.def.key == key).unwrap().written();
+        assert_eq!(written("colour_filter"), Some(1.0));
+        assert_eq!(written("rt_parts_off"), Some(6.0));
+        assert_eq!(written("light_cache"), Some(1.0));
+        assert_eq!(written("occlusion_batch"), Some(1.0));
+    }
+
+    #[test]
+    fn live_gpu_controls_preserve_env_at_default_and_override_when_explicit() {
+        const CHILD: &str = "VICTORY_TEST_LIVE_GPU_CONTROLS";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["default", "explicit"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env("VICTORY_COLOUR_FILTER", "1")
+                    .env("VICTORY_RT_PARTS_OFF", "shadows")
+                    .env("VICTORY_LIGHT_CACHE", "1")
+                    .env("VICTORY_OCCLUSION_BATCH", "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "case={case}\n{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("victory-live-gpu-{case}-{}.ini", std::process::id()));
+        if case == "default" {
+            std::fs::write(
+                &path,
+                "[picture]\ncolour_filter = default\nrt_parts_off = default\nlight_cache = default\nocclusion_batch = default\n",
+            )
+            .unwrap();
+            load(path.clone());
+            assert!(victory_gpu::colour_filter_enabled());
+            assert_eq!(victory_gpu::rt_parts_off(), 4);
+            assert!(victory_gpu::light_cache_enabled());
+            assert!(victory_gpu::occlusion_batch_enabled());
+        } else {
+            std::fs::write(
+                &path,
+                "[picture]\ncolour_filter = off\nrt_parts_off = no gi + shadows\nlight_cache = off\nocclusion_batch = off\n",
+            )
+            .unwrap();
+            load(path.clone());
+            assert!(!victory_gpu::colour_filter_enabled());
+            assert_eq!(victory_gpu::rt_parts_off(), 6);
+            assert!(!victory_gpu::light_cache_enabled());
+            assert!(!victory_gpu::occlusion_batch_enabled());
+        }
+        *state() = None;
+        std::fs::remove_file(path).unwrap();
     }
 }

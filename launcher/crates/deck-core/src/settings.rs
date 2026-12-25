@@ -1,7 +1,7 @@
 //! VIctory-MA settings layout, option catalog, keybind groups, and engine overrides.
 //!
 //! Every engine key and choice list matches `victory-game::settings::SETTINGS`
-//! (all 128 keys: 47 Picture + 81 Untested), and every keybind action matches
+//! (all 132 keys: 51 Picture + 81 Untested), and every keybind action matches
 //! `victory-hle::modules::gameinput::mnk::CONTROLS` (all 39 actions) and its
 //! `DEFAULT_BINDINGS_INI` preference keys.
 
@@ -118,10 +118,10 @@ pub const fn imp(gpu: u8, vram: u8, cpu: u8, latency: u8) -> SettingImpact {
 
 const NONE: SettingImpact = SettingImpact { gpu: 0, vram: 0, cpu: 0, latency: 0 };
 
-/// All 128 exact `settings.ini` keys defined in `crates/victory-game/src/settings.rs::SETTINGS`
-/// (47 Picture + 81 Untested).
+/// All 132 exact `settings.ini` keys defined in `crates/victory-game/src/settings.rs::SETTINGS`
+/// (51 Picture + 81 Untested).
 pub const ENGINE_SETTINGS_KEYS: &[&str] = &[
-    // Picture (47)
+    // Picture (51)
     "resolution",
     "display_mode",
     "hdr",
@@ -169,6 +169,10 @@ pub const ENGINE_SETTINGS_KEYS: &[&str] = &[
     "left_stick_curve",
     "right_stick_sensitivity",
     "right_stick_curve",
+    "rt_parts_off",
+    "light_cache",
+    "colour_filter",
+    "occlusion_batch",
     // Untested (81)
     "desired_fps",
     "directional_shadow_quality",
@@ -316,10 +320,27 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpener", label: "Sharpening filter", hint: "RCAS looks most natural. CAS brings out fine detail under DLSS. NIS sharpens edges hardest.", default_val: "rcas", kind: Choice(&["rcas", "cas", "nis"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Image quality", key: "upscaler_sharpening", label: "Sharpness", hint: "Raise for crisper detail. Too high adds bright halos around edges.", default_val: "0.2", kind: Choice(&["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Image quality", key: "ray_reconstruction", label: "Ray Reconstruction", hint: "Replaces the game's denoisers with an AI model, giving cleaner and more stable ray-traced reflections and shadows.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(2, 2, 0, 0) },
+    SettingSpec { section: Graphics, group: "Image quality", key: "colour_filter", label: "Natural colour filter", hint: "Scene-only natural light colour grade; leaves HUD and menus untouched.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Image quality", key: "fastVrs", label: "Hardware 2×2 VRS", hint: "Tier-1 2×2 variable-rate shading on geometry passes for higher GPU throughput.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Image quality", key: "mipBiasStatic", label: "Static & imposter mip bias", hint: "Applies negative LOD bias to static and imposter samplers for crisper distant textures.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+
+    // Ray tracing & lighting
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "rt_parts_off", label: "Ray tracing parts", hint: "Toggle RT reflections, GI, and shadows live without rebuilding pipelines.", default_val: "default", kind: Choice(&["default", "all on", "no shadows", "no gi", "no gi + shadows", "no reflections", "all off"]), restart_only: false, tag: None, impact: imp(3, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "light_cache", label: "World radiance cache", hint: "GPU spatial-hash cache skipping converged RT GI and rough reflection shading.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(2, 1, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "fastLighting", label: "Fast lighting (RT budgets)", hint: "Tightens ray-tracing GI reach and proceed budgets with 2×2 VRS for higher FPS.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "sharpSunShadows", label: "1-RPP sharp sun shadows", hint: "Aliases reduced-rate tiled RT sun shadows to full 1-ray-per-pixel clarity.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "sunAlphaRt", label: "Alpha-tested foliage RT shadows", hint: "Enables alpha-tested leaf and foliage cutouts in ray-traced sun shadow passes.", default_val: "off", kind: Toggle, restart_only: true, tag: Some("Beta"), impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "rtNearRadius", label: "RT distance cull radius", hint: "Culls ray-tracing TLAS instances beyond this distance from the camera (in metres).", default_val: "off", kind: Choice(&["off", "150", "250", "400", "600"]), restart_only: true, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "rawReflections", label: "Raw reflections (for RR)", hint: "Bypasses the title's spatial reflection filter so DLSS Ray Reconstruction denoises raw rays.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 0, 0) },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "rrGlassGuides", label: "RR multi-layer glass guides", hint: "Merges glass surface albedo and normals into Ray Reconstruction guide buffers.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Ray tracing & lighting", key: "rrFireflyDamper", label: "RR 9×9 firefly damper", hint: "Suppresses bright single-pixel specular spikes before Ray Reconstruction.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
 
     // Frame generation
     SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generation", label: "Frame generation", hint: "Inserts generated frames between rendered ones for smoother motion (2x to 4x).", default_val: "2x", kind: Choice(&["off", "2x", "3x", "4x"]), restart_only: false, tag: None, impact: imp(1, 2, 0, 2) },
     SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generator", label: "Frame generation type", hint: "DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.", default_val: "default", kind: Choice(&["default", "dlss", "fsr", "xess"]), restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "fgRainFix", label: "FG rain depth/MV stripper", hint: "Strips rain streaks from frame-generation depth and motion vectors to prevent ghosting.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "fgEdgeGuard", label: "FSR-FG midpoint edge guard", hint: "Suppresses border streaks and seam artefacts on FSR 2× interpolated frames.", default_val: "adaptive", kind: Choice(&["adaptive", "standard", "off"]), restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "gpuPacer", label: "GPU timestamp frame pacer", hint: "Vendor-agnostic GPU-timed input pacing when NVIDIA Reflex and Intel XeLL are inactive.", default_val: "auto", kind: Choice(&["auto", "on", "off"]), restart_only: true, tag: None, impact: imp(0, 0, 0, 2) },
 
     // Input delay
     SettingSpec { section: Graphics, group: "Input delay", key: "reflex", label: "NVIDIA Reflex", hint: "Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high.", default_val: "on", kind: Choice(&["off", "on", "boost"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 3) },
@@ -401,9 +422,13 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     // General
     SettingSpec { section: Game, group: "General", key: "gameLanguage", label: "Game language", hint: "Audio and subtitle language.", default_val: "auto", kind: Choice(&["auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU", "pl-PL", "ko-KR", "zh-CN", "zh-TW"]), restart_only: true, tag: None, impact: NONE },
 
+    // Gameplay
+    SettingSpec { section: Game, group: "Gameplay", key: "consolePreset", label: "Native presets.zmt override", hint: "Selects the title's internal presets.zmt quality table independently of memory layout.", default_val: "default", kind: Choice(&["default", "series-s", "series-x", "ps5-pro"]), restart_only: true, tag: None, impact: imp(2, 2, 0, 0) },
+
     // Camera
     SettingSpec { section: Game, group: "Camera", key: "first_person", label: "First-person view", hint: "Plays on foot and in vehicles from first person. F7 switches views in game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Game, group: "Camera", key: "first_person_fov", label: "First-person field of view", hint: "Base horizontal field of view at 16:9. Default leaves the camera alone.", default_val: "default", kind: Choice(FIRST_PERSON_FOV_CHOICES), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Game, group: "Camera", key: "firstPersonSuite", label: "Native first-person suite", hint: "Integrates first-person into the camera cycle, HUD, pool cue aim, bikes, and phone.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
 
     // Fixes
     SettingSpec { section: Game, group: "Fixes", key: "weatherFix", label: "Dynamic weather fix", hint: "Turn on if the weather stops changing.", default_val: "off", kind: Toggle, restart_only: true, tag: Some("Beta"), impact: NONE },
@@ -446,11 +471,24 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_scale", label: "Motion blur strength", hint: "Strength multiplier on motion blur length (title default is 1).", default_val: "default", kind: Choice(&["default", "0.25", "0.5", "0.75", "1", "1.5", "2"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Rendering", key: "motion_blur_limit", label: "Motion blur limit", hint: "Max motion blur length (title default is 16).", default_val: "default", kind: Choice(&["default", "4", "8", "12", "16", "24", "32"]), restart_only: false, tag: None, impact: NONE },
 
+    // GPU & rendering
+    SettingSpec { section: Advanced, group: "GPU & rendering", key: "occlusion_batch", label: "Occlusion box batching", hint: "Batch consecutive early-Z occlusion visibility boxes into one instanced draw.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(1, 0, 1, 0) },
+
     // Performance
     SettingSpec { section: Advanced, group: "Performance", key: "asyncCompute", label: "Async compute", hint: "Runs GPU work in parallel for higher FPS. Turn off if your driver crashes.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
     SettingSpec { section: Advanced, group: "Performance", key: "subrenderWorkers", label: "Rendering threads", hint: "How many CPU threads prepare frames for the GPU. Leave on auto unless testing.", default_val: "auto", kind: Choice(&["auto", "5", "6", "7", "8", "10", "12"]), restart_only: false, tag: None, impact: imp(0, 0, 3, 0) },
     SettingSpec { section: Advanced, group: "Performance", key: "lazyPipelines", label: "Compile shaders on demand", hint: "Starts faster, but each new area stutters the first time you see it.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Performance", key: "gpuCrashDiagnostics", label: "GPU crash diagnostics", hint: "Records extra detail for crash reports. Slightly lowers the frame rate.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+
+    // Engine & stability
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "blobPack", label: "Memory-mapped PSO blob pack", hint: "Packs compiled pipeline blobs into a single memory-mapped file for faster warm starts.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "tdrRecovery", label: "Post-TDR auto-purge & DRED", hint: "Automatically purges suspect pipelines and enables DRED breadcrumbs after a GPU reset.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "stabilityFixes", label: "High-FPS & X3D stability suite", hint: "Installs 64-bit pool guards, X3D thread fixes, and entity/task crash guards.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "spinFixes", label: "TTAS lock & frame-heap opts", hint: "Replaces blind lock spinning and slow frame-heap division loops on hot CPU paths.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 0, 2, 0) },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "mipStreamingOpt", label: "Adaptive mip pacer & prefetch", hint: "Smooths per-frame texture streaming, holds mips under pressure, and prefetches ahead.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 1, 1, 0) },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "detileGpuXor", label: "Full-swizzle XOR GPU detiler", hint: "Uses GPU compute shaders for full GFX10 XOR swizzle and packed mip-tail detiling.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 1, 0) },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "drawRecords80k", label: "80k draw-record pool", hint: "Expands the title's native draw-record pool to 80,000 entries for dense scenes.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 1, 0, 0) },
+    SettingSpec { section: Advanced, group: "Engine & stability", key: "constantHeapOverflow", label: "256 MiB constant-heap overflow", hint: "Appends a demand-committed 256 MiB overflow tail when the 18 MiB constant heap fills.", default_val: "off", kind: Toggle, restart_only: true, tag: Some("Beta"), impact: imp(0, 2, 0, 0) },
 
     // Memory
     SettingSpec { section: Advanced, group: "Memory", key: "cardBudget", label: "VRAM limit", hint: "VRAM budget cap in MB (min 512, e.g. 8192 for 8 GB). Leave blank for default.", default_val: "", kind: Text, restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
@@ -693,6 +731,32 @@ mod tests {
             "useVise",
             "rpcDiscordAppId",
             "rpcLocalApi",
+            "rt_parts_off",
+            "light_cache",
+            "colour_filter",
+            "occlusion_batch",
+            "fastLighting",
+            "sharpSunShadows",
+            "sunAlphaRt",
+            "rtNearRadius",
+            "rawReflections",
+            "rrGlassGuides",
+            "rrFireflyDamper",
+            "fastVrs",
+            "mipBiasStatic",
+            "fgRainFix",
+            "fgEdgeGuard",
+            "gpuPacer",
+            "firstPersonSuite",
+            "consolePreset",
+            "blobPack",
+            "tdrRecovery",
+            "stabilityFixes",
+            "spinFixes",
+            "mipStreamingOpt",
+            "detileGpuXor",
+            "drawRecords80k",
+            "constantHeapOverflow",
         ] {
             assert!(keys.contains(must_have), "missing key: {must_have}");
         }
@@ -729,9 +793,47 @@ mod tests {
 
     #[test]
     fn engine_settings_keys_count_and_overrides_valid() {
-        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 128);
+        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 132);
         let engine_set: HashSet<&str> = ENGINE_SETTINGS_KEYS.iter().copied().collect();
-        assert_eq!(engine_set.len(), 128, "duplicate key in ENGINE_SETTINGS_KEYS");
+        assert_eq!(engine_set.len(), 132, "duplicate key in ENGINE_SETTINGS_KEYS");
+
+        for live_key in ["rt_parts_off", "light_cache", "colour_filter", "occlusion_batch"] {
+            assert!(engine_set.contains(live_key), "missing live engine key: {live_key}");
+            let spec = ALL_SETTINGS
+                .iter()
+                .find(|s| s.key == live_key)
+                .unwrap_or_else(|| panic!("missing ALL_SETTINGS row for {live_key}"));
+            assert!(!spec.restart_only, "{live_key} must be live (restart_only: false)");
+        }
+        for env_key in [
+            "fastLighting",
+            "sharpSunShadows",
+            "sunAlphaRt",
+            "rtNearRadius",
+            "rawReflections",
+            "rrGlassGuides",
+            "rrFireflyDamper",
+            "fastVrs",
+            "mipBiasStatic",
+            "fgRainFix",
+            "fgEdgeGuard",
+            "gpuPacer",
+            "firstPersonSuite",
+            "consolePreset",
+            "blobPack",
+            "tdrRecovery",
+            "stabilityFixes",
+            "spinFixes",
+            "mipStreamingOpt",
+            "detileGpuXor",
+            "drawRecords80k",
+            "constantHeapOverflow",
+        ] {
+            assert!(
+                !engine_set.contains(env_key),
+                "launch-env key must not be in ENGINE_SETTINGS_KEYS: {env_key}"
+            );
+        }
 
         let top_keys: HashSet<&str> = ALL_SETTINGS.iter().map(|s| s.key).collect();
         let mut override_keys = HashSet::new();

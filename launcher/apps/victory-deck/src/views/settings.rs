@@ -91,9 +91,25 @@ fn format_choice(key: &str, opt: &str) -> String {
         ("motion_blur_limit", v) => format!("{v} px"),
         ("first_person_fov", "default") => "Game default".into(),
         ("first_person_fov", v) => format!("{v}°"),
-        ("console", "series-s") => "Series S".into(),
-        ("console", "series-x") => "Series X".into(),
-        ("console", "ps5-pro") => "PS5 Pro".into(),
+        ("console" | "consolePreset", "series-s") => "Series S".into(),
+        ("console" | "consolePreset", "series-x") => "Series X".into(),
+        ("console" | "consolePreset", "ps5-pro") => "PS5 Pro".into(),
+        ("consolePreset", "default") => "Auto".into(),
+        ("rt_parts_off", "default") => "Default".into(),
+        ("rt_parts_off", "all on") => "All on".into(),
+        ("rt_parts_off", "no shadows") => "No shadows".into(),
+        ("rt_parts_off", "no gi") => "No GI".into(),
+        ("rt_parts_off", "no gi + shadows") => "No GI + shadows".into(),
+        ("rt_parts_off", "no reflections") => "No reflections".into(),
+        ("rt_parts_off", "all off") => "All off".into(),
+        ("rtNearRadius", "off") => "Off".into(),
+        ("rtNearRadius", v) => format!("{v} m"),
+        ("fgEdgeGuard", "adaptive") => "Adaptive".into(),
+        ("fgEdgeGuard", "standard") => "Standard".into(),
+        ("fgEdgeGuard", "off") => "Off".into(),
+        ("gpuPacer", "auto") => "Auto".into(),
+        ("gpuPacer", "on") => "On".into(),
+        ("gpuPacer", "off") => "Off".into(),
         ("prompts", "auto") => "Auto".into(),
         ("prompts", "keys") => "Keys".into(),
         ("prompts", "xbox") => "Xbox".into(),
@@ -213,6 +229,9 @@ fn use_segmented(key: &str, opts: &[&str]) -> bool {
             | "taa"
             | "neural_rendering_scale"
             | "uiScale"
+            | "fgEdgeGuard"
+            | "gpuPacer"
+            | "consolePreset"
     )
 }
 
@@ -221,6 +240,10 @@ fn is_modified(app: &App, spec: &SettingSpec) -> bool {
         return false;
     }
     let cur = effective_setting_value(&app.cfg, spec.key, spec.default_val);
+    if spec.kind == SettingKind::Toggle {
+        return crate::toggle_is_on(&cur, spec.default_val)
+            != crate::toggle_is_on(spec.default_val, spec.default_val);
+    }
     !cur.eq_ignore_ascii_case(spec.default_val)
 }
 
@@ -1014,7 +1037,7 @@ fn build_control<'a>(
             .into()
         }
         SettingKind::Toggle => {
-            let is_on = cur.eq_ignore_ascii_case("on") || cur.eq_ignore_ascii_case("true");
+            let is_on = crate::toggle_is_on(&cur, spec.default_val);
             let t = app.anim.toggle_val(spec.key, is_on);
             let hovered = if app.hovered_setting == Some(spec.key) {
                 1.0
@@ -1949,4 +1972,78 @@ fn impact_meters<'a>(p: Palette, impact: SettingImpact) -> Option<Element<'a, Me
             .into()
         });
     Some(column(rows).spacing(4).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_labels_are_honest_for_wave_engine_and_launch_env_settings() {
+        for key in ["rt_parts_off", "light_cache", "colour_filter", "occlusion_batch"] {
+            assert_eq!(setting_target_label(key), "settings.ini", "{key}");
+        }
+        for key in [
+            "fastLighting",
+            "sharpSunShadows",
+            "sunAlphaRt",
+            "rtNearRadius",
+            "rawReflections",
+            "rrGlassGuides",
+            "rrFireflyDamper",
+            "fastVrs",
+            "mipBiasStatic",
+            "fgRainFix",
+            "fgEdgeGuard",
+            "gpuPacer",
+            "firstPersonSuite",
+            "consolePreset",
+            "blobPack",
+            "tdrRecovery",
+            "stabilityFixes",
+            "spinFixes",
+            "mipStreamingOpt",
+            "detileGpuXor",
+            "drawRecords80k",
+            "constantHeapOverflow",
+        ] {
+            assert_eq!(setting_target_label(key), "launch env", "{key}");
+        }
+    }
+
+    #[test]
+    fn choice_formatting_and_segmented_pills_match_curated_settings() {
+        assert_eq!(format_choice("rtNearRadius", "off"), "Off");
+        assert_eq!(format_choice("rtNearRadius", "150"), "150 m");
+        assert_eq!(format_choice("rtNearRadius", "250"), "250 m");
+        assert_eq!(format_choice("rtNearRadius", "400"), "400 m");
+        assert_eq!(format_choice("rtNearRadius", "600"), "600 m");
+
+        assert_eq!(format_choice("rt_parts_off", "default"), "Default");
+        assert_eq!(format_choice("rt_parts_off", "all on"), "All on");
+        assert_eq!(format_choice("rt_parts_off", "no gi"), "No GI");
+        assert_eq!(format_choice("rt_parts_off", "no gi + shadows"), "No GI + shadows");
+        assert_eq!(format_choice("rt_parts_off", "all off"), "All off");
+
+        assert_eq!(format_choice("consolePreset", "default"), "Auto");
+        assert_eq!(format_choice("consolePreset", "series-s"), "Series S");
+        assert_eq!(format_choice("consolePreset", "series-x"), "Series X");
+        assert_eq!(format_choice("consolePreset", "ps5-pro"), "PS5 Pro");
+
+        assert_eq!(format_choice("fgEdgeGuard", "adaptive"), "Adaptive");
+        assert_eq!(format_choice("fgEdgeGuard", "standard"), "Standard");
+        assert_eq!(format_choice("fgEdgeGuard", "off"), "Off");
+
+        assert_eq!(format_choice("gpuPacer", "auto"), "Auto");
+        assert_eq!(format_choice("gpuPacer", "on"), "On");
+        assert_eq!(format_choice("gpuPacer", "off"), "Off");
+
+        assert!(use_segmented("fgEdgeGuard", &["adaptive", "standard", "off"]));
+        assert!(use_segmented("gpuPacer", &["auto", "on", "off"]));
+        assert!(use_segmented(
+            "consolePreset",
+            &["default", "series-s", "series-x", "ps5-pro"]
+        ));
+        assert!(!use_segmented("rtNearRadius", &["off", "150", "250", "400", "600"]));
+    }
 }

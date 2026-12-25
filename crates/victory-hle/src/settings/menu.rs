@@ -1654,4 +1654,94 @@ mod tests {
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }
+
+    #[test]
+    fn live_gpu_controls_change_and_reset_live_through_f10_menu() {
+        const CHILD: &str = "VICTORY_TEST_F10_LIVE_GPU_CONTROLS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("VICTORY_COLOUR_FILTER")
+                .env_remove("VICTORY_RT_PARTS_OFF")
+                .env_remove("VICTORY_LIGHT_CACHE")
+                .env_remove("VICTORY_OCCLUSION_BATCH")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("victory-live-gpu-menu-{}.ini", std::process::id()));
+        let contents = concat!(
+            "[picture]\n",
+            "colour_filter = default\n",
+            "rt_parts_off = default\n",
+            "light_cache = default\n",
+            "occlusion_batch = default\n",
+            "; keep\n",
+        );
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+
+        let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
+        let colour = find(Target::ColourFilter);
+        let rt = find(Target::RtPartsOff);
+        let cache = find(Target::LightCache);
+        let occ = find(Target::OcclusionBatch);
+        let page0 = on_page(&s, 0);
+        for index in [colour, rt, cache, occ] {
+            let opt = &s.opts[index];
+            assert!(page0.contains(&index), "{}", opt.def.key);
+            assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{}", opt.def.key);
+            assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{}", opt.def.key);
+            assert_eq!(opt.when(false), When::Now, "{}", opt.def.key);
+        }
+
+        // Toggle all 4 live in F10 and confirm immediate GPU state + status line fit.
+        change(&mut s, colour, Some(1));
+        change(&mut s, rt, Some(3)); // "no gi + shadows" = 6
+        change(&mut s, cache, Some(1));
+        change(&mut s, occ, Some(1));
+        assert!(victory_gpu::colour_filter_enabled());
+        assert_eq!(victory_gpu::rt_parts_off(), 6);
+        assert!(victory_gpu::light_cache_enabled());
+        assert!(victory_gpu::occlusion_batch_enabled());
+        for index in [colour, rt, cache, occ] {
+            let status = crate::settings::ours_status(s.opts[index].def);
+            assert!(!status.is_empty() && status.chars().count() <= usize::from(COLUMNS - 2), "{status}");
+        }
+
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        assert!(saved.contains("colour_filter = on"));
+        assert!(saved.contains("rt_parts_off = no gi + shadows"));
+        assert!(saved.contains("light_cache = on"));
+        assert!(saved.contains("occlusion_batch = on"));
+
+        // Resetting back to default in F10 applies layer defaults live immediately.
+        change(&mut s, colour, None);
+        change(&mut s, rt, None);
+        change(&mut s, cache, None);
+        change(&mut s, occ, None);
+        assert!(!victory_gpu::colour_filter_enabled());
+        assert_eq!(victory_gpu::rt_parts_off(), 0);
+        assert!(!victory_gpu::light_cache_enabled());
+        assert!(!victory_gpu::occlusion_batch_enabled());
+
+        let reset = std::fs::read_to_string(&s.path).unwrap();
+        assert!(reset.contains("; keep"));
+        assert!(reset.contains("colour_filter = default"));
+        assert!(reset.contains("rt_parts_off = default"));
+        assert!(reset.contains("light_cache = default"));
+        assert!(reset.contains("occlusion_batch = default"));
+        std::fs::remove_file(s.path).unwrap();
+    }
 }

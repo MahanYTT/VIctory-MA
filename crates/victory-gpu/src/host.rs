@@ -3391,6 +3391,11 @@ pub(crate) struct HostList {
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
+    /// Per-list instanced early-Z occlusion-box batcher (`crate::occlusion_boxes`).
+    /// Checked behind `has_occlusion_boxes` so the hot path costs one relaxed load when empty/off.
+    has_occlusion_boxes: std::sync::atomic::AtomicBool,
+    occlusion_boxes_used: std::sync::atomic::AtomicBool,
+    occlusion_boxes: Mutex<crate::occlusion_boxes::Batcher>,
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
@@ -9928,6 +9933,9 @@ impl Host {
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
+                has_occlusion_boxes: std::sync::atomic::AtomicBool::new(false),
+                occlusion_boxes_used: std::sync::atomic::AtomicBool::new(false),
+                occlusion_boxes: Mutex::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -14424,6 +14432,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        self.flush_occlusion_boxes();
         self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
@@ -14591,6 +14600,12 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        self.has_occlusion_boxes.store(false, Ordering::Relaxed);
+        if self.occlusion_boxes_used.load(Ordering::Relaxed)
+            && self.occlusion_boxes_used.swap(false, Ordering::Relaxed)
+        {
+            self.occlusion_boxes.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
         crate::query::reset(self);
         self.zones.reset();
         if dirty & DIRTY_NAMED != 0 {
@@ -14668,6 +14683,64 @@ impl HostList {
         self.note_gpu_commands(|| false);
     }
 
+    /// Whether instanced occlusion-box draws are waiting to flush on this list.
+    #[inline(always)]
+    pub(crate) fn has_occlusion_boxes(&self) -> bool {
+        self.has_occlusion_boxes.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any queued instanced early-Z occlusion boxes onto this list.
+    /// Costs a single relaxed atomic load when off or empty.
+    #[inline(always)]
+    pub(crate) fn flush_occlusion_boxes(&self) -> bool {
+        if !self.has_occlusion_boxes.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.flush_occlusion_boxes_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_occlusion_boxes_slow(&self) -> bool {
+        if !self.has_occlusion_boxes.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        let mut batcher = self.occlusion_boxes.lock().unwrap_or_else(|e| e.into_inner());
+        let flushed = batcher.flush(self);
+        let still_pending = !batcher.is_empty();
+        drop(batcher);
+        if still_pending {
+            self.has_occlusion_boxes.store(true, Ordering::Relaxed);
+        }
+        if flushed {
+            self.pass_state.store(true, Ordering::Relaxed);
+        }
+        flushed
+    }
+
+    /// Enqueues a verified occlusion-box draw onto this list's batcher.
+    /// Returns `(absorbed, flushed)`.
+    pub(crate) fn enqueue_occlusion_box(
+        &self,
+        state: crate::occlusion_boxes::BatchState,
+        draw: crate::occlusion_boxes::BoxDraw,
+    ) -> (bool, bool) {
+        self.has_occlusion_boxes.store(false, Ordering::Relaxed);
+        self.occlusion_boxes_used.store(true, Ordering::Relaxed);
+        let mut flushed = false;
+        let mut batcher = self.occlusion_boxes.lock().unwrap_or_else(|e| e.into_inner());
+        let absorbed = batcher.enqueue(self, state, draw, &mut flushed);
+        let pending = !batcher.is_empty();
+        drop(batcher);
+        if pending {
+            self.has_occlusion_boxes.store(true, Ordering::Relaxed);
+        }
+        if flushed {
+            self.pass_state.store(true, Ordering::Relaxed);
+        }
+        (absorbed, flushed)
+    }
+
     /// Queues an enhanced barrier batch on this open list so back-to-back
     /// barriers with no intervening GPU work coalesce into one `Barrier` call.
     pub(crate) fn queue_barriers(
@@ -14675,6 +14748,7 @@ impl HostList {
         globals: &[crate::barriers::Global],
         textures: &[crate::barriers::Texture],
     ) {
+        self.flush_occlusion_boxes();
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.try_merge(globals, textures) {
             pending.record(&self.list7);
@@ -15058,6 +15132,7 @@ impl HostList {
         sub: [u32; 6],
         colour: bool,
     ) -> bool {
+        self.flush_occlusion_boxes();
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -15718,6 +15793,9 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
+        if matches!(what, crate::queue::Written::Answer(_)) {
+            self.flush_occlusion_boxes();
+        }
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
@@ -18888,6 +18966,7 @@ pub fn on_window_gone(end: fn()) {
 /// meanwhile show nothing.
 fn window_gone(hwnd: HWND) {
     tracing::error!(?hwnd, "present: game window handle is no longer valid; ending the title");
+    crate::light_cache::release();
     match ON_WINDOW_GONE.get() {
         Some(end) => end(),
         None => {

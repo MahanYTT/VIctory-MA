@@ -15,7 +15,8 @@ mod views;
 use anim::AnimState;
 use deck_config::saves::{self, ActiveSaves, BackupReason, ImportPreview, SaveBackup};
 use deck_config::{
-    DeckPaths, load_config, load_config_for_embedded, resolve_title_dir, save_config,
+    DeckPaths, build_launch_env, load_config, load_config_for_embedded, resolve_title_dir,
+    save_config,
 };
 use deck_core::palette::Palette;
 use deck_core::settings::{
@@ -1310,7 +1311,8 @@ impl App {
                     return Task::none();
                 }
                 self.persist();
-                match deck_platform::launch_victory(&exe, &self.cfg) {
+                let launch_cfg = cfg_for_launch(&self.cfg);
+                match deck_platform::launch_victory(&exe, &launch_cfg) {
                     Ok(child) => {
                         self.game_child = Some(child);
                         self.game_started_unix = Some(unix_now());
@@ -1913,14 +1915,35 @@ impl App {
     }
 }
 
+pub(crate) fn toggle_is_on(cur: &str, default_val: &str) -> bool {
+    let eff = if cur.eq_ignore_ascii_case("default") {
+        default_val
+    } else {
+        cur
+    };
+    eff.eq_ignore_ascii_case("on") || eff.eq_ignore_ascii_case("true") || eff == "1"
+}
+
+fn cfg_for_launch(cfg: &DeckConfig) -> DeckConfig {
+    let mut launch_cfg = cfg.clone();
+    let mut merged = build_launch_env(cfg);
+    for (k, v) in &cfg.env_overrides {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            merged.insert(trimmed.to_string(), v.clone());
+        }
+    }
+    launch_cfg.env_overrides = merged;
+    launch_cfg
+}
+
 fn compute_toggle_states(cfg: &DeckConfig) -> Vec<(&'static str, bool)> {
     ALL_SETTINGS
         .iter()
         .filter(|spec| spec.kind == SettingKind::Toggle)
         .map(|spec| {
             let cur = effective_setting_value(cfg, spec.key, spec.default_val);
-            let is_on = cur.eq_ignore_ascii_case("on") || cur.eq_ignore_ascii_case("true");
-            (spec.key, is_on)
+            (spec.key, toggle_is_on(&cur, spec.default_val))
         })
         .collect()
 }
@@ -2272,4 +2295,52 @@ fn tab_btn<'a>(
     .on_enter(Message::Hover(id, true))
     .on_exit(Message::Hover(id, false))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_is_on_respects_default_and_bool_words() {
+        assert!(!toggle_is_on("default", "off"));
+        assert!(toggle_is_on("default", "on"));
+        assert!(toggle_is_on("on", "off"));
+        assert!(toggle_is_on("true", "off"));
+        assert!(toggle_is_on("1", "off"));
+        assert!(!toggle_is_on("off", "on"));
+        assert!(!toggle_is_on("false", "on"));
+        assert!(!toggle_is_on("0", "on"));
+    }
+
+    #[test]
+    fn cfg_for_launch_merges_build_launch_env_with_manual_overrides_winning() {
+        let mut cfg = DeckConfig::default();
+        cfg.extra_ini.insert("fastLighting".into(), "on".into());
+        cfg.extra_ini.insert("blobPack".into(), "off".into());
+        cfg.extra_ini.insert("consolePreset".into(), "ps5-pro".into());
+        cfg.env_overrides
+            .insert("VICTORY_FAST_LIGHTING".into(), "0".into());
+        cfg.env_overrides
+            .insert("VICTORY_CUSTOM_TEST".into(), "42".into());
+
+        let launch = cfg_for_launch(&cfg);
+        assert_eq!(
+            launch.env_overrides.get("VICTORY_FAST_LIGHTING").map(String::as_str),
+            Some("0"),
+            "explicit manual env_overrides must win over UI launch env"
+        );
+        assert_eq!(
+            launch.env_overrides.get("VICTORY_BLOB_PACK").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            launch.env_overrides.get("VICTORY_CONSOLE_PRESET").map(String::as_str),
+            Some("ps5_pro")
+        );
+        assert_eq!(
+            launch.env_overrides.get("VICTORY_CUSTOM_TEST").map(String::as_str),
+            Some("42")
+        );
+    }
 }

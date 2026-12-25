@@ -66,6 +66,14 @@ const VALID_FRAME_RATES: &[&str] = &[
     "20", "30", "40", "60", "75", "90", "120", "144", "165", "240", "unlimited",
 ];
 const VALID_NEURAL_SCALES: &[&str] = &["100%", "75%", "50%", "25%"];
+const VALID_RT_PARTS_OFF: &[&str] = &[
+    "all on",
+    "no shadows",
+    "no gi",
+    "no gi + shadows",
+    "no reflections",
+    "all off",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextEncoding {
@@ -916,8 +924,119 @@ fn normalize_engine_value(key: &str, val: &str) -> Option<String> {
             .contains(&trimmed)
             .then(|| trimmed.to_owned()),
         "taa" => matches!(trimmed, "0" | "1" | "2").then(|| trimmed.to_owned()),
+        "rt_parts_off" => VALID_RT_PARTS_OFF
+            .contains(&lower.as_str())
+            .then_some(lower),
+        "light_cache" | "colour_filter" | "occlusion_batch" => {
+            parse_bool_word(&lower).map(|on| if on { "on" } else { "off" }.into())
+        }
         _ => Some(trimmed.to_owned()),
     }
+}
+
+fn extra_trimmed<'a>(cfg: &'a DeckConfig, key: &str) -> Option<&'a str> {
+    cfg.extra_ini
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// Maps curated Wave 1–3 launch-env settings persisted in `DeckConfig` to their
+/// exact `VICTORY_*` environment variables.
+///
+/// Only non-default values are emitted so untouched settings preserve the
+/// runtime's defaults and older `deck.json` configs produce an empty map.
+pub fn build_launch_env(cfg: &DeckConfig) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+
+    // Opt-in toggles (default off -> emit "=1" only when explicitly enabled).
+    for (key, var) in [
+        ("fastLighting", "VICTORY_FAST_LIGHTING"),
+        ("sharpSunShadows", "VICTORY_SHARP_SUN_SHADOWS"),
+        ("sunAlphaRt", "VICTORY_SUN_ALPHA_RT"),
+        ("rawReflections", "VICTORY_RAW_REFLECTIONS"),
+        ("fastVrs", "VICTORY_FAST_VRS"),
+        ("mipBiasStatic", "VICTORY_MIP_BIAS_STATIC"),
+        ("drawRecords80k", "VICTORY_DRAW_RECORDS_80K"),
+        ("constantHeapOverflow", "VICTORY_CONSTANT_HEAP_OVERFLOW"),
+    ] {
+        if extra_trimmed(cfg, key).and_then(parse_bool_word) == Some(true) {
+            env.insert(var.into(), "1".into());
+        }
+    }
+
+    // Opt-out toggles (default on -> emit "=0" only when explicitly disabled).
+    for (key, var) in [
+        ("rrGlassGuides", "VICTORY_RR_GLASS_GUIDES"),
+        ("rrFireflyDamper", "VICTORY_RR_FIREFLY_DAMPER"),
+        ("fgRainFix", "VICTORY_FG_RAIN_FIX"),
+        ("firstPersonSuite", "VICTORY_FIRST_PERSON_SUITE"),
+        ("blobPack", "VICTORY_BLOB_PACK"),
+        ("stabilityFixes", "VICTORY_STABILITY_FIXES"),
+        ("spinFixes", "VICTORY_SPIN_FIXES"),
+        ("detileGpuXor", "VICTORY_DETILE_GPU_XOR"),
+    ] {
+        if extra_trimmed(cfg, key).and_then(parse_bool_word) == Some(false) {
+            env.insert(var.into(), "0".into());
+        }
+    }
+
+    // Multi-switch opt-out toggles (default on -> disable companion switches when off).
+    if extra_trimmed(cfg, "tdrRecovery").and_then(parse_bool_word) == Some(false) {
+        env.insert("VICTORY_TDR_PURGE".into(), "0".into());
+        env.insert("VICTORY_AUTO_DRED".into(), "0".into());
+    }
+    if extra_trimmed(cfg, "mipStreamingOpt").and_then(parse_bool_word) == Some(false) {
+        env.insert("VICTORY_MIP_PACE".into(), "0".into());
+        env.insert("VICTORY_MIP_HOLD".into(), "0".into());
+        env.insert("VICTORY_MIP_AHEAD".into(), "0".into());
+    }
+
+    // Choice launch-env settings (emitted only when non-default).
+    if let Some(raw) = extra_trimmed(cfg, "rtNearRadius")
+        && !raw.eq_ignore_ascii_case("off")
+        && !raw.eq_ignore_ascii_case("default")
+        && let Ok(meters) = raw.parse::<u32>()
+        && meters > 0
+    {
+        env.insert("VICTORY_RT_NEAR_RADIUS".into(), meters.to_string());
+    }
+
+    if let Some(raw) = extra_trimmed(cfg, "fgEdgeGuard") {
+        let lower = raw.to_ascii_lowercase();
+        if matches!(lower.as_str(), "standard" | "off") {
+            env.insert("VICTORY_FG_EDGE_GUARD".into(), lower);
+        }
+    }
+
+    if let Some(raw) = extra_trimmed(cfg, "gpuPacer") {
+        match raw.to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => {
+                env.insert("VICTORY_GPU_PACER".into(), "1".into());
+            }
+            "off" | "0" | "false" => {
+                env.insert("VICTORY_GPU_PACER".into(), "0".into());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(raw) = extra_trimmed(cfg, "consolePreset") {
+        // `apps/victory/src/hooks.rs::parse_console_preset` expects underscore names
+        // (`series_s`, `series_x`, `ps5_pro`, `ps5`), not hyphenated profile slugs.
+        let mapped = match raw.to_ascii_lowercase().as_str() {
+            "series-s" | "series_s" | "seriess" => Some("series_s"),
+            "series-x" | "series_x" | "seriesx" => Some("series_x"),
+            "ps5-pro" | "ps5_pro" | "ps5pro" => Some("ps5_pro"),
+            "ps5" => Some("ps5"),
+            _ => None,
+        };
+        if let Some(preset) = mapped {
+            env.insert("VICTORY_CONSOLE_PRESET".into(), preset.into());
+        }
+    }
+
+    env
 }
 
 fn sync_settings_ini(paths: &DeckPaths, cfg: &DeckConfig) -> Result<(), DeckError> {
@@ -1226,9 +1345,212 @@ mod tests {
     }
 
     #[test]
-    fn uses_all_128_engine_keys_and_12_bindings_prefs() {
-        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 128);
+    fn uses_all_132_engine_keys_and_12_bindings_prefs() {
+        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 132);
         assert_eq!(BINDINGS_PREF_KEYS.len(), 12);
         assert_eq!(DEFAULT_BINDINGS_MAP.len(), 12);
+    }
+
+    #[test]
+    fn legacy_deck_json_deserializes_cleanly_with_empty_launch_env() {
+        let older_json = r#"{
+            "preset": "pretty",
+            "console": "series-x",
+            "upscaler": "dlss",
+            "upscaler_mode": "quality",
+            "frame_gen_mult": 2,
+            "output_width": 2560,
+            "output_height": 1440,
+            "extra_ini": {
+                "dlssPreset": "K",
+                "gameLanguage": "en-US"
+            }
+        }"#;
+        let cfg: DeckConfig = serde_json::from_str(older_json).unwrap();
+        assert_eq!(cfg.preset, QualityPreset::Pretty);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesX);
+        assert_eq!(cfg.extra_ini.get("dlssPreset").map(String::as_str), Some("K"));
+        assert!(build_launch_env(&cfg).is_empty());
+
+        let empty: DeckConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.preset, QualityPreset::Good);
+        assert_eq!(empty.console, ConsoleProfile::SeriesS);
+        assert!(build_launch_env(&empty).is_empty());
+    }
+
+    #[test]
+    fn build_launch_env_maps_all_22_curated_settings_and_skips_defaults() {
+        let mut cfg = DeckConfig::default();
+        assert!(build_launch_env(&cfg).is_empty());
+
+        // Explicit defaults must still emit zero env vars.
+        for (k, v) in [
+            ("fastLighting", "off"),
+            ("sharpSunShadows", "false"),
+            ("sunAlphaRt", "off"),
+            ("rtNearRadius", "off"),
+            ("rawReflections", "off"),
+            ("rrGlassGuides", "on"),
+            ("rrFireflyDamper", "true"),
+            ("fastVrs", "off"),
+            ("mipBiasStatic", "off"),
+            ("fgRainFix", "on"),
+            ("fgEdgeGuard", "adaptive"),
+            ("gpuPacer", "auto"),
+            ("firstPersonSuite", "on"),
+            ("consolePreset", "default"),
+            ("blobPack", "on"),
+            ("tdrRecovery", "on"),
+            ("stabilityFixes", "on"),
+            ("spinFixes", "on"),
+            ("mipStreamingOpt", "on"),
+            ("detileGpuXor", "on"),
+            ("drawRecords80k", "off"),
+            ("constantHeapOverflow", "off"),
+        ] {
+            cfg.extra_ini.insert(k.into(), v.into());
+        }
+        assert!(build_launch_env(&cfg).is_empty());
+
+        // Flip every single one of the 22 settings to a non-default value.
+        for (k, v) in [
+            ("fastLighting", "on"),
+            ("sharpSunShadows", "on"),
+            ("sunAlphaRt", "on"),
+            ("rtNearRadius", "250"),
+            ("rawReflections", "on"),
+            ("rrGlassGuides", "off"),
+            ("rrFireflyDamper", "off"),
+            ("fastVrs", "on"),
+            ("mipBiasStatic", "on"),
+            ("fgRainFix", "off"),
+            ("fgEdgeGuard", "standard"),
+            ("gpuPacer", "on"),
+            ("firstPersonSuite", "off"),
+            ("consolePreset", "ps5-pro"),
+            ("blobPack", "off"),
+            ("tdrRecovery", "off"),
+            ("stabilityFixes", "off"),
+            ("spinFixes", "off"),
+            ("mipStreamingOpt", "off"),
+            ("detileGpuXor", "off"),
+            ("drawRecords80k", "on"),
+            ("constantHeapOverflow", "on"),
+        ] {
+            cfg.extra_ini.insert(k.into(), v.into());
+        }
+        let env = build_launch_env(&cfg);
+        let expected = [
+            ("VICTORY_FAST_LIGHTING", "1"),
+            ("VICTORY_SHARP_SUN_SHADOWS", "1"),
+            ("VICTORY_SUN_ALPHA_RT", "1"),
+            ("VICTORY_RT_NEAR_RADIUS", "250"),
+            ("VICTORY_RAW_REFLECTIONS", "1"),
+            ("VICTORY_RR_GLASS_GUIDES", "0"),
+            ("VICTORY_RR_FIREFLY_DAMPER", "0"),
+            ("VICTORY_FAST_VRS", "1"),
+            ("VICTORY_MIP_BIAS_STATIC", "1"),
+            ("VICTORY_FG_RAIN_FIX", "0"),
+            ("VICTORY_FG_EDGE_GUARD", "standard"),
+            ("VICTORY_GPU_PACER", "1"),
+            ("VICTORY_FIRST_PERSON_SUITE", "0"),
+            ("VICTORY_CONSOLE_PRESET", "ps5_pro"),
+            ("VICTORY_BLOB_PACK", "0"),
+            ("VICTORY_TDR_PURGE", "0"),
+            ("VICTORY_AUTO_DRED", "0"),
+            ("VICTORY_STABILITY_FIXES", "0"),
+            ("VICTORY_SPIN_FIXES", "0"),
+            ("VICTORY_MIP_PACE", "0"),
+            ("VICTORY_MIP_HOLD", "0"),
+            ("VICTORY_MIP_AHEAD", "0"),
+            ("VICTORY_DETILE_GPU_XOR", "0"),
+            ("VICTORY_DRAW_RECORDS_80K", "1"),
+            ("VICTORY_CONSTANT_HEAP_OVERFLOW", "1"),
+        ];
+        assert_eq!(env.len(), expected.len());
+        for (var, val) in expected {
+            assert_eq!(
+                env.get(var).map(String::as_str),
+                Some(val),
+                "env mismatch for {var}"
+            );
+        }
+
+        // Verify alternate Choice values for fgEdgeGuard, gpuPacer, consolePreset, rtNearRadius.
+        cfg.extra_ini.insert("fgEdgeGuard".into(), "off".into());
+        cfg.extra_ini.insert("gpuPacer".into(), "off".into());
+        cfg.extra_ini.insert("consolePreset".into(), "series-x".into());
+        cfg.extra_ini.insert("rtNearRadius".into(), "600".into());
+        let env2 = build_launch_env(&cfg);
+        assert_eq!(env2.get("VICTORY_FG_EDGE_GUARD").map(String::as_str), Some("off"));
+        assert_eq!(env2.get("VICTORY_GPU_PACER").map(String::as_str), Some("0"));
+        assert_eq!(env2.get("VICTORY_CONSOLE_PRESET").map(String::as_str), Some("series_x"));
+        assert_eq!(env2.get("VICTORY_RT_NEAR_RADIUS").map(String::as_str), Some("600"));
+
+        cfg.extra_ini.insert("consolePreset".into(), "series-s".into());
+        assert_eq!(
+            build_launch_env(&cfg)
+                .get("VICTORY_CONSOLE_PRESET")
+                .map(String::as_str),
+            Some("series_s")
+        );
+    }
+
+    #[test]
+    fn new_live_engine_keys_normalize_and_sync_without_leaking_launch_env_keys() {
+        assert_eq!(normalize_engine_value("rt_parts_off", "default").as_deref(), Some("default"));
+        assert_eq!(normalize_engine_value("rt_parts_off", "no gi + shadows").as_deref(), Some("no gi + shadows"));
+        assert!(normalize_engine_value("rt_parts_off", "bogus").is_none());
+        for key in ["light_cache", "colour_filter", "occlusion_batch"] {
+            assert_eq!(normalize_engine_value(key, "default").as_deref(), Some("default"));
+            assert_eq!(normalize_engine_value(key, "on").as_deref(), Some("on"));
+            assert_eq!(normalize_engine_value(key, "off").as_deref(), Some("off"));
+            assert_eq!(normalize_engine_value(key, "1").as_deref(), Some("on"));
+            assert_eq!(normalize_engine_value(key, "0").as_deref(), Some("off"));
+            assert!(normalize_engine_value(key, "maybe").is_none());
+        }
+
+        let dir = std::env::temp_dir().join(format!("victory-deck-wave-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = DeckPaths {
+            victory_home: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            logs_dir: dir.clone(),
+            deck_config_path: dir.join("deck.json"),
+            settings_ini_path: dir.join("settings.ini"),
+            bindings_ini_path: dir.join("bindings.ini"),
+            victory_toml_path: dir.join("victory.toml"),
+            default_victory_exe: dir.join("victory.exe"),
+            rpc_status_path: dir.join("status.json"),
+        };
+        let mut cfg = DeckConfig::default();
+        cfg.extra_ini.insert("rt_parts_off".into(), "no shadows".into());
+        cfg.extra_ini.insert("light_cache".into(), "on".into());
+        cfg.extra_ini.insert("colour_filter".into(), "on".into());
+        cfg.extra_ini.insert("occlusion_batch".into(), "on".into());
+        cfg.extra_ini.insert("fastLighting".into(), "on".into());
+        cfg.extra_ini.insert("consolePreset".into(), "ps5-pro".into());
+        cfg.extra_ini.insert("blobPack".into(), "off".into());
+
+        sync_settings_ini(&paths, &cfg).unwrap();
+        let ini = fs::read_to_string(&paths.settings_ini_path).unwrap();
+        assert!(ini.contains("rt_parts_off = no shadows"));
+        assert!(ini.contains("light_cache = on"));
+        assert!(ini.contains("colour_filter = on"));
+        assert!(ini.contains("occlusion_batch = on"));
+        assert!(!ini.contains("fastLighting"));
+        assert!(!ini.contains("consolePreset"));
+        assert!(!ini.contains("blobPack"));
+
+        let mut hydrated = DeckConfig::default();
+        hydrate_from_ini(&paths, &mut hydrated);
+        assert_eq!(hydrated.extra_ini.get("rt_parts_off").map(String::as_str), Some("no shadows"));
+        assert_eq!(hydrated.extra_ini.get("light_cache").map(String::as_str), Some("on"));
+        assert_eq!(hydrated.extra_ini.get("colour_filter").map(String::as_str), Some("on"));
+        assert_eq!(hydrated.extra_ini.get("occlusion_batch").map(String::as_str), Some("on"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

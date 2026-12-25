@@ -92,10 +92,12 @@ mod formatviews;
 mod halves;
 mod host;
 mod indirect;
+mod light_cache;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod occlusion_boxes;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
@@ -152,6 +154,47 @@ pub mod wcdemand;
 mod writers;
 
 pub use draw::world_drawn_for;
+/// Live per-part ray-tracing disable mask (bit 0 = reflections, bit 1 = GI, bit 2 = shadows).
+pub fn set_rt_parts_off(mask: u32) {
+    draw::set_rt_parts_off(mask);
+}
+/// Current per-part ray-tracing disable mask.
+pub fn rt_parts_off() -> u32 {
+    draw::rt_parts_off()
+}
+/// Live toggle for the scene-only natural colour filter (`VICTORY_COLOUR_FILTER`).
+pub fn set_colour_filter(on: bool) {
+    planes::set_colour_filter(on);
+}
+/// Whether the scene-only natural colour filter is currently enabled.
+pub fn colour_filter_enabled() -> bool {
+    planes::colour_filter_enabled()
+}
+/// Live toggle for the opt-in world-space GPU radiance cache (`VICTORY_LIGHT_CACHE`).
+pub fn set_light_cache(on: bool) {
+    light_cache::set_enabled(on);
+}
+/// Whether the world-space GPU radiance cache is currently enabled.
+pub fn light_cache_enabled() -> bool {
+    light_cache::enabled()
+}
+/// Live telemetry snapshot for the GPU radiance cache: `(active, hits, skips)`.
+pub fn light_cache_stats() -> (bool, u64, u64) {
+    let s = light_cache::stats();
+    (s.active, s.hits, s.skips)
+}
+/// Live toggle for opt-in instanced early-Z occlusion-query box batching (`VICTORY_OCCLUSION_BATCH`).
+pub fn set_occlusion_batch(on: bool) {
+    occlusion_boxes::set_enabled(on);
+}
+/// Whether instanced early-Z occlusion-query box batching is currently enabled.
+pub fn occlusion_batch_enabled() -> bool {
+    occlusion_boxes::enabled()
+}
+/// Whether the vendor-agnostic D3D12 GPU timestamp pacer is currently pacing frames.
+pub fn pacer_is_active() -> bool {
+    pacer::is_active()
+}
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,

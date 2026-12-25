@@ -233,7 +233,8 @@ pub struct DeckConfig {
     pub proton_path: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
     pub window: WindowGeometry,
-    /// Arbitrary VIctory-MA engine keys mirrored cleanly to `settings.ini`.
+    /// Engine keys mirrored cleanly to `settings.ini` and curated launch-env
+    /// settings persisted in `deck.json`.
     pub extra_ini: std::collections::BTreeMap<String, String>,
     /// Arbitrary `VICTORY_*` overrides written only when set.
     pub env_overrides: std::collections::BTreeMap<String, String>,
@@ -402,4 +403,18 @@ pub enum DeckError {
     MissingGameExe,
     #[error("Process error: {0}")]
     Process(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_config_defaults_start_without_curated_overrides() {
+        let cfg = DeckConfig::default();
+        assert_eq!(cfg.preset, QualityPreset::Good);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+        assert!(cfg.extra_ini.is_empty());
+        assert!(cfg.env_overrides.is_empty());
+    }
 }

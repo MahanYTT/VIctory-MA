@@ -182,8 +182,12 @@ fn rt_parts_off_mask() -> u32 {
     RT_PARTS_OFF_MASK.load(Ordering::Relaxed)
 }
 
+/// Live getter for the per-part RT disable mask.
+pub(crate) fn rt_parts_off() -> u32 {
+    rt_parts_off_mask()
+}
+
 /// Live setter for the per-part RT disable mask (`RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS`).
-#[allow(dead_code)]
 pub(crate) fn set_rt_parts_off(mask: u32) {
     let _ = rt_parts_off_mask();
     RT_PARTS_OFF_MASK.store(mask & (RT_PART_REFLECTIONS | RT_PART_GI | RT_PART_SHADOWS), Ordering::Relaxed);
@@ -1003,6 +1007,23 @@ pub(crate) struct State {
     heap_pass_heap: usize,
     /// Indices in the current pass's spans requiring notes outside the batch lock.
     heap_use_notes: smallvec::SmallVec<[usize; 16]>,
+    /// Cached verified unit-box VB/IB geometry for `occlusion_boxes` on the current list epoch.
+    box_vb_cache: Option<BoxVbCache>,
+}
+
+/// Cached verified axis-aligned unit-box VB/IB geometry for `occlusion_boxes`
+/// scoped to `(list_id, indirect_epoch)`.
+#[derive(Clone, Copy)]
+struct BoxVbCache {
+    list_id: u64,
+    epoch: u64,
+    vb_addr: u64,
+    vb_stride: u32,
+    ib_addr: u64,
+    ib_format: u32,
+    first: u32,
+    base: i32,
+    geometry: Option<([f32; 3], [f32; 3], bool)>,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -5554,6 +5575,7 @@ impl State {
             heap_pass_owed,
             heap_pass_heap,
             heap_use_notes,
+            box_vb_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -5667,6 +5689,7 @@ impl State {
         *heap_pass_owed = 0;
         *heap_pass_heap = 0;
         heap_use_notes.clear();
+        *box_vb_cache = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -5761,6 +5784,13 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.topology_set && self.topology == topology {
+            if !self.pending_replay {
+                self.apply_topology(list);
+            }
+            return;
+        }
+        self.flush_occlusion_boxes(list);
         self.topology = topology;
         self.topology_set = true;
         if self.pending_replay {
@@ -5788,6 +5818,29 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    pub(crate) fn pipeline_differs(&self, pipeline: This) -> bool {
+        self.pipeline != pipeline as usize
+    }
+
+    /// Flushes any queued instanced early-Z occlusion boxes on `list` and
+    /// invalidates cached host draw/compute state when commands were emitted.
+    /// Single relaxed atomic load when empty or off.
+    #[inline(always)]
+    pub(crate) fn flush_occlusion_boxes(&mut self, list: &HostList) {
+        if list.has_occlusion_boxes() {
+            self.flush_occlusion_boxes_slow(list);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_occlusion_boxes_slow(&mut self, list: &HostList) {
+        if list.flush_occlusion_boxes() {
+            let _ = list.pass_state_left();
+            self.after_foreign(list);
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -6056,6 +6109,7 @@ impl State {
         if same {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -6208,6 +6262,7 @@ impl State {
         if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         if !self.pending_replay {
@@ -6219,6 +6274,7 @@ impl State {
         if !self.pending_replay && rects_eq(&self.scissors, rects) {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if !self.pending_replay {
@@ -6231,6 +6287,7 @@ impl State {
         if !self.pending_replay && self.blend.is_some_and(|cur| f32_array_eq(&cur, &next)) {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.blend = Some(next);
         if !self.pending_replay {
             crate::draw::blend_factor(list, Some(&next));
@@ -6241,6 +6298,7 @@ impl State {
         if !self.pending_replay && self.stencil == Some(reference) {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.stencil = Some(reference);
         if !self.pending_replay {
             crate::draw::stencil_ref(list, reference);
@@ -6252,6 +6310,7 @@ impl State {
         if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
             return;
         }
+        self.flush_occlusion_boxes(list);
         self.depth_bounds = Some(next);
         if !self.pending_replay {
             crate::draw::depth_bounds(list, min, max);
@@ -6275,6 +6334,7 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.place_slab.clear();
+        self.box_vb_cache = None;
         self.invalidate_bundle_views();
         self.raw_list = list.id();
         for block in &mut self.upload_blocks {
@@ -7659,6 +7719,7 @@ impl State {
     /// Settle while this part is still open. A previous owner may have
     /// unwound, or finished only an earlier frame's pass (victory #5504).
     pub(crate) fn settle_before_close(&mut self, list: &HostList) {
+        self.flush_occlusion_boxes(list);
         self.flush_kept(list);
         let owed = std::mem::take(&mut self.heap_pass_owed);
         let owed_heap = std::mem::take(&mut self.heap_pass_heap);
@@ -8069,6 +8130,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.flush_occlusion_boxes(list);
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -8105,6 +8167,10 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        let lc_step = Self::light_cache_step(p);
+        if let Some(step @ crate::light_cache::Step::Sorted) = lc_step {
+            self.light_cache_before_dispatch(list, step);
         }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
@@ -8164,6 +8230,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if let Some(step) = lc_step
+            && !matches!(step, crate::light_cache::Step::Sorted)
+        {
+            self.light_cache_after_dispatch(list, p, step);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -8951,6 +9022,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.flush_occlusion_boxes(list);
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -9107,6 +9179,868 @@ impl State {
             _ => None,
         };
         Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
+    }
+
+    /// Classifies `p` for the world-space radiance cache when enabled.
+    /// Single relaxed atomic load when `VICTORY_LIGHT_CACHE` is off.
+    #[inline(always)]
+    fn light_cache_step(p: &HostPipeline) -> Option<crate::light_cache::Step> {
+        if !crate::light_cache::enabled() {
+            return None;
+        }
+        Self::light_cache_step_slow(p)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn light_cache_step_slow(p: &HostPipeline) -> Option<crate::light_cache::Step> {
+        let stage = p.stages.first()?;
+        let pid = stage.shader.program_id()?;
+        crate::light_cache::step_for_program(pid)
+    }
+
+    fn lc_layer(&self, p: &HostPipeline) -> u32 {
+        let Some(stage) = p.stages.first() else {
+            return 0;
+        };
+        let mut iter = stage
+            .translated()
+            .host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Constants);
+        let Some(first) = iter.next() else {
+            return 0;
+        };
+        if iter.next().is_some() {
+            return 0;
+        }
+        self.user_value(true, first.slot, RootType::Constants, first.dword)
+    }
+
+    fn lc_buf_slice(
+        &self,
+        list: &HostList,
+        table: u64,
+        slot: u32,
+        stride: u32,
+        writable: bool,
+    ) -> Option<(crate::light_cache::BufSlice, u32, u64)> {
+        let view = crate::descriptor::view(table + u64::from(slot) * 32)?;
+        let (found, addr, len) = crate::descriptor::host::try_buffer_copy(&view).ok()??;
+        if len == 0 || found.left(addr) < len {
+            return None;
+        }
+        if writable
+            && (found.host_shape().1.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+        {
+            return None;
+        }
+        let count = u32::try_from(len / u64::from(stride)).ok()?;
+        let who = if writable { Who::TableUav } else { Who::TableSrv };
+        found.refresh(list, addr, len, Ask::sized(who, len));
+        if writable {
+            found.gpu_writes(list, addr, len);
+        }
+        Some((
+            crate::light_cache::BufSlice {
+                resource: found.buffer.clone(),
+                offset: found.offset(addr),
+                size: len,
+            },
+            count,
+            addr,
+        ))
+    }
+
+    fn lc_range_slice(
+        &self,
+        list: &HostList,
+        addr: u64,
+        len: u64,
+        writable: bool,
+    ) -> Option<crate::light_cache::BufSlice> {
+        if addr == 0 || len == 0 {
+            return None;
+        }
+        let found = crate::shadow::try_find(addr, len).ok()??;
+        if found.left(addr) < len {
+            return None;
+        }
+        if writable
+            && (found.host_shape().1.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+        {
+            return None;
+        }
+        let who = if writable { Who::TableUav } else { Who::TableSrv };
+        found.refresh(list, addr, len, Ask::sized(who, len));
+        if writable {
+            found.gpu_writes(list, addr, len);
+        }
+        Some(crate::light_cache::BufSlice {
+            resource: found.buffer.clone(),
+            offset: found.offset(addr),
+            size: len,
+        })
+    }
+
+    fn lc_cbv_slice(
+        &mut self,
+        list: &HostList,
+        table: u64,
+        slot: u32,
+        byte_offset: u64,
+        min_bytes: u64,
+    ) -> Option<crate::light_cache::BufSlice> {
+        let view = crate::descriptor::view(table + u64::from(slot) * 32)?;
+        let (addr, total_size, is_cbv) = match &view {
+            View::Constant(addr, size) => (*addr, u64::from(*size), true),
+            _ => {
+                let (addr, size) = crate::descriptor::host::buffer_range(&view)?;
+                (addr, size, false)
+            }
+        };
+        if addr == 0 || byte_offset.checked_add(min_bytes).is_none_or(|end| end > total_size) {
+            return None;
+        }
+        let slice_addr = addr.checked_add(byte_offset)?;
+        let slice_len = total_size - byte_offset;
+        if let Some((resource, offset, left)) = self.upload_view_resource(list, slice_addr)
+            && left >= min_bytes
+        {
+            return Some(crate::light_cache::BufSlice {
+                resource,
+                offset,
+                size: left.min(slice_len),
+            });
+        }
+        if !is_cbv
+            && let Some((found, view_addr, view_len)) =
+                crate::descriptor::host::try_buffer_copy(&view).ok().flatten()
+            && byte_offset.checked_add(min_bytes).is_some_and(|end| end <= view_len)
+            && let Some(at) = view_addr.checked_add(byte_offset)
+            && found.left(at) >= min_bytes
+        {
+            let span = found.left(at).min(view_len - byte_offset);
+            found.refresh(list, at, span, Ask::sized(Who::TableCbv, span));
+            return Some(crate::light_cache::BufSlice {
+                resource: found.buffer.clone(),
+                offset: found.offset(at),
+                size: span,
+            });
+        }
+        let slice_start = slice_addr as usize;
+        let slice_end = slice_start.saturating_add(min_bytes as usize);
+        let gpu_backed = crate::heapfeed::holds(slice_addr, min_bytes)
+            || crate::regions::owned(slice_start, min_bytes as usize)
+            || crate::pieces::holds(slice_addr, min_bytes)
+            || list.defers_gpu_write(slice_start, min_bytes as usize)
+            || (crate::host::late() && crate::host::flights_write(slice_start, slice_end));
+        if gpu_backed
+            && let Some(shadow) = self.memo.find(slice_addr, min_bytes, Asker::Constants)
+            && shadow.left(slice_addr) >= min_bytes
+            && (shadow.fed()
+                || shadow.owned()
+                || list.defers_gpu_write(slice_start, min_bytes as usize)
+                || (!shadow.writes_stay()
+                    && crate::host::flights_write_only(&shadow, slice_start, slice_end)))
+        {
+            let span = shadow.left(slice_addr).min(slice_len);
+            shadow.refresh(list, slice_addr, span, Ask::sized(Who::TableCbv, span));
+            return Some(crate::light_cache::BufSlice {
+                resource: shadow.buffer.clone(),
+                offset: shadow.offset(slice_addr),
+                size: span,
+            });
+        }
+        if crate::regions::touches_owned(slice_start, min_bytes as usize)
+            || crate::pieces::holds(slice_addr, min_bytes)
+        {
+            return None;
+        }
+        let (buffer, offset, _, to) = list.scratch_view(min_bytes)?;
+        list.defer_fill(
+            to,
+            slice_addr as *const u8,
+            min_bytes as usize,
+            crate::host::StepFrom::FillTable,
+        );
+        Some(crate::light_cache::BufSlice {
+            resource: buffer.to_owned(),
+            offset,
+            size: min_bytes,
+        })
+    }
+
+    fn lc_tex_view(
+        &self,
+        table: u64,
+        slot: u32,
+        allowed_formats: &[u32],
+        map_d32_to_r32: bool,
+    ) -> Option<crate::light_cache::TexView> {
+        let view = crate::descriptor::view(table + u64::from(slot) * 32)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let (r, view_fmt) = match view {
+            View::Shader(r, desc) => (r, desc.map_or(0, |d| d[0])),
+            View::Unordered(r, _, desc) => (r, desc.map_or(0, |d| d[0])),
+            _ => return None,
+        };
+        let copy = crate::resource::host_copy(r as This)?;
+        // SAFETY: live host texture held by `copy`.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
+            return None;
+        }
+        if map_d32_to_r32 && desc.Format.0 == 40 {
+            return None;
+        }
+        let raw_fmt = if crate::resource::stands_in(r as This) || view_fmt == 0 {
+            desc.Format.0 as u32
+        } else {
+            crate::resource::pc_format(view_fmt)
+        };
+        if !allowed_formats.contains(&raw_fmt) {
+            return None;
+        }
+        let host_fmt = if map_d32_to_r32 && raw_fmt == 40 {
+            41
+        } else {
+            raw_fmt
+        };
+        let width = u32::try_from(desc.Width).ok().filter(|&w| w > 0)?;
+        let height = desc.Height;
+        if height == 0 {
+            return None;
+        }
+        Some(crate::light_cache::TexView {
+            resource: copy.texture.clone(),
+            format: DXGI_FORMAT(host_fmt as i32),
+            width,
+            height,
+        })
+    }
+
+    /// Runs `Step::Sorted` cache lookup BEFORE the title's sort dispatch so
+    /// `lookup_main`/`reflect_main` can decrement `u_bins` and clear
+    /// `u_materials` ahead of sorting/shading.
+    #[cold]
+    #[inline(never)]
+    fn light_cache_before_dispatch(
+        &mut self,
+        list: &HostList,
+        step: crate::light_cache::Step,
+    ) {
+        use crate::light_cache::{SortedInputs, SortedMatch, Step, StepBindings};
+        if !matches!(step, Step::Sorted) {
+            return;
+        }
+        let Some(&Root::Table(pass)) = self.roots_ref(true).get(1) else {
+            return;
+        };
+        let Some(bins_view) = crate::descriptor::view(pass + 32) else {
+            return;
+        };
+        let Some((bins_key, bins_len)) = crate::descriptor::host::buffer_range(&bins_view) else {
+            return;
+        };
+        if bins_len < 4 {
+            return;
+        }
+        let Some(matched) = crate::light_cache::peek_sorted(list, bins_key) else {
+            return;
+        };
+        let off = rt_parts_off();
+        let (radiance, objects, object_count) = match matched {
+            SortedMatch::Gi { radiance, objects } => {
+                if (off & RT_PART_GI) != 0 {
+                    return;
+                }
+                let rad = radiance.and_then(|(a, l)| self.lc_range_slice(list, a, l, true));
+                let (obj, count) = match objects
+                    .and_then(|(a, l, c)| self.lc_range_slice(list, a, l, false).map(|s| (s, c)))
+                {
+                    Some((s, c)) => (Some(s), c),
+                    None => (None, 0),
+                };
+                (rad, obj, count)
+            }
+            SortedMatch::Reflected { objects } => {
+                if (off & RT_PART_REFLECTIONS) != 0 {
+                    return;
+                }
+                let (obj, count) = match objects
+                    .and_then(|(a, l, c)| self.lc_range_slice(list, a, l, false).map(|s| (s, c)))
+                {
+                    Some((s, c)) => (Some(s), c),
+                    None => (None, 0),
+                };
+                (None, obj, count)
+            }
+        };
+        let inputs = SortedInputs {
+            bins_key,
+            radiance,
+            objects,
+            object_count,
+            allow_serve_without_objects: false,
+        };
+        if crate::light_cache::record_step(list, step, StepBindings::Sorted(inputs)) {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Runs `Step::Traced`, `Step::Reflected`, `Step::Missed`, or `Step::Shaded`
+    /// radiance-cache steps AFTER the title's compute dispatch.
+    #[cold]
+    #[inline(never)]
+    fn light_cache_after_dispatch(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        step: crate::light_cache::Step,
+    ) {
+        use crate::light_cache::{
+            MissedInputs, ReflectedInputs, ShadedInputs, Step, StepBindings, TracedInputs,
+        };
+        let (global, pass) = match (self.roots_ref(true).first(), self.roots_ref(true).get(1)) {
+            (Some(&Root::Table(g)), Some(&Root::Table(p_tbl))) => (g, p_tbl),
+            _ => return,
+        };
+        let off = rt_parts_off();
+        let recorded = match step {
+            Step::Traced { binned } => {
+                if (off & RT_PART_GI) != 0 {
+                    return;
+                }
+                let at = |s: u32| if binned { s } else { s - 2 };
+                let Some((probes, probe_count, _)) =
+                    self.lc_buf_slice(list, pass, at(7), 12, false)
+                else {
+                    return;
+                };
+                if probe_count == 0 || probe_count > 65_535 {
+                    return;
+                }
+                let Some(rays) = probe_count.checked_mul(128) else {
+                    return;
+                };
+                let Some(min_hits) = rays.checked_mul(3) else {
+                    return;
+                };
+                let Some((requests, req_count, requests_key)) =
+                    self.lc_buf_slice(list, global, 7, 4, false)
+                else {
+                    return;
+                };
+                let Some((distances, dist_count, _)) =
+                    self.lc_buf_slice(list, pass, at(4), 2, true)
+                else {
+                    return;
+                };
+                let Some((materials, mat_count, _)) =
+                    self.lc_buf_slice(list, pass, at(10), 2, true)
+                else {
+                    return;
+                };
+                let Some((hits, hit_count, _)) = self.lc_buf_slice(list, pass, at(11), 4, false)
+                else {
+                    return;
+                };
+                let Some((bins, bin_count, bins_key)) =
+                    self.lc_buf_slice(list, pass, at(8), 4, true)
+                else {
+                    return;
+                };
+                if req_count < rays
+                    || dist_count < rays
+                    || mat_count < rays
+                    || hit_count < min_hits
+                    || bin_count == 0
+                {
+                    return;
+                }
+                let Some(view) = self.lc_cbv_slice(list, pass, at(5), 0, 0x54) else {
+                    return;
+                };
+                let Some(world) = self.lc_cbv_slice(list, pass, at(13), 0xc0, 0x10) else {
+                    return;
+                };
+                let Some(exposure) = self.lc_cbv_slice(list, global, 23, 0, 12) else {
+                    return;
+                };
+                let Some(sun) = self.lc_cbv_slice(list, global, 28, 0xec, 12) else {
+                    return;
+                };
+                crate::light_cache::record_step(
+                    list,
+                    step,
+                    StepBindings::Traced(Box::new(TracedInputs {
+                        probes,
+                        probe_count,
+                        requests,
+                        distances,
+                        materials,
+                        hits,
+                        bins,
+                        bin_count,
+                        view,
+                        world,
+                        exposure,
+                        sun,
+                        bins_key,
+                        requests_key,
+                    })),
+                )
+            }
+            Step::Reflected { binned } => {
+                if (off & RT_PART_REFLECTIONS) != 0 {
+                    return;
+                }
+                let layer = self.lc_layer(p);
+                if layer != 0 {
+                    return;
+                }
+                let at = |s: u32| if binned { s } else { s - 1 };
+                let Some(rays_tex) = self.lc_tex_view(pass, at(20), &[42], false) else {
+                    return;
+                };
+                let Some((hits, hit_count, _)) = self.lc_buf_slice(list, pass, at(16), 4, false)
+                else {
+                    return;
+                };
+                let Some((bins, bin_count, bins_key)) =
+                    self.lc_buf_slice(list, pass, at(15), 4, true)
+                else {
+                    return;
+                };
+                let Some((special, special_count, _)) =
+                    self.lc_buf_slice(list, pass, at(11), 4, true)
+                else {
+                    return;
+                };
+                if hit_count < 3 || bin_count == 0 || special_count == 0 {
+                    return;
+                }
+                let Some(depths_tex) = self.lc_tex_view(pass, at(10), &[40, 41], true) else {
+                    return;
+                };
+                let Some(surfaces_tex) = self.lc_tex_view(pass, at(9), &[87], false) else {
+                    return;
+                };
+                let Some(materials_tex) = self.lc_tex_view(pass, at(19), &[57], false) else {
+                    return;
+                };
+                if depths_tex.width != rays_tex.width
+                    || depths_tex.height != rays_tex.height
+                    || materials_tex.width != rays_tex.width
+                    || materials_tex.height != rays_tex.height
+                {
+                    return;
+                }
+                let Some(view) = self.lc_cbv_slice(list, pass, at(6), 0, 0x54) else {
+                    return;
+                };
+                let Some(world) = self.lc_cbv_slice(list, pass, at(21), 0xc0, 0x10) else {
+                    return;
+                };
+                let Some(exposure) = self.lc_cbv_slice(list, global, 22, 0, 12) else {
+                    return;
+                };
+                let Some(sun) = self.lc_cbv_slice(list, global, 25, 0xec, 12) else {
+                    return;
+                };
+                let Some(screen) = self.lc_cbv_slice(list, global, 129, 0, 0x208) else {
+                    return;
+                };
+                crate::light_cache::record_step(
+                    list,
+                    step,
+                    StepBindings::Reflected(Box::new(ReflectedInputs {
+                        layer,
+                        hits,
+                        hit_count,
+                        bins,
+                        bin_count,
+                        special,
+                        special_count,
+                        view,
+                        world,
+                        exposure,
+                        sun,
+                        screen,
+                        rays_tex,
+                        depths_tex,
+                        surfaces_tex,
+                        materials_tex,
+                        bins_key,
+                        global_key: global,
+                    })),
+                )
+            }
+            Step::Missed => {
+                if (off & RT_PART_REFLECTIONS) != 0 {
+                    return;
+                }
+                let layer = self.lc_layer(p);
+                if layer != 0 {
+                    return;
+                }
+                let Some(output) = self.lc_tex_view(pass, 13, &[2, 10, 26], false) else {
+                    return;
+                };
+                crate::light_cache::record_step(
+                    list,
+                    step,
+                    StepBindings::Missed(MissedInputs {
+                        layer,
+                        global_key: global,
+                        shaded_tex: output.clone(),
+                        lit_tex: output,
+                    }),
+                )
+            }
+            Step::Shaded => {
+                if (off & RT_PART_GI) != 0 {
+                    return;
+                }
+                let Some((_, _, requests_key)) = self.lc_buf_slice(list, global, 7, 4, false)
+                else {
+                    return;
+                };
+                let Some((radiance, _, rad_addr)) = self.lc_buf_slice(list, pass, 4, 4, true)
+                else {
+                    return;
+                };
+                let rad_len = radiance.size;
+                let (objects, object_count, objects_range) =
+                    match self.lc_buf_slice(list, pass, 7, 64, false) {
+                        Some((s, c, a)) if c > 0 => {
+                            let len = s.size;
+                            (Some(s), c, Some((a, len, c)))
+                        }
+                        _ => (None, 0, None),
+                    };
+                crate::light_cache::remember_shaded_ranges(
+                    requests_key,
+                    (rad_addr, rad_len),
+                    objects_range,
+                );
+                crate::light_cache::record_step(
+                    list,
+                    step,
+                    StepBindings::Shaded(ShadedInputs {
+                        requests_key,
+                        radiance,
+                        objects,
+                        object_count,
+                    }),
+                )
+            }
+            Step::Sorted => false,
+        };
+        if recorded {
+            self.after_foreign(list);
+        }
+    }
+
+    fn read_box_cb_matrix(
+        &self,
+        list: &HostList,
+        root_slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+    ) -> Option<[[f32; 4]; 4]> {
+        let &Root::Table(table) = self.roots_ref(false).get(usize::from(root_slot))? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4)?;
+        let (addr, size) = match &view {
+            View::Constant(addr, size) => (*addr, u64::from(*size)),
+            View::Placed(_, resource, desc) if resource[0] == 1 => {
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                (addr, size)
+            }
+            _ => crate::descriptor::host::buffer_range(&view)?,
+        };
+        if byte_offset.checked_add(64).is_none_or(|end| end > size) {
+            return None;
+        }
+        let at = addr.checked_add(byte_offset)?;
+        if !cpu_readable_range(list, at, 64) {
+            return None;
+        }
+        let mut bytes = [0u8; 64];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            return None;
+        }
+        let mat: [[f32; 4]; 4] = std::array::from_fn(|row| {
+            std::array::from_fn(|col| {
+                let off = (row * 4 + col) * 4;
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            })
+        });
+        if !mat.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(mat)
+    }
+
+    fn extract_box_vb_geometry(
+        &mut self,
+        list: &HostList,
+        first: u32,
+        base: i32,
+    ) -> Option<([f32; 3], [f32; 3], bool)> {
+        let vb = self.vertex[0];
+        let ib = self.index;
+        let list_id = list.id();
+        let epoch = list.indirect_epoch();
+        if let Some(c) = self.box_vb_cache
+            && c.list_id == list_id
+            && c.epoch == epoch
+            && c.vb_addr == vb.address
+            && c.vb_stride == vb.stride
+            && c.ib_addr == ib.address
+            && c.ib_format == ib.format
+            && c.first == first
+            && c.base == base
+        {
+            return c.geometry;
+        }
+        let geometry = (|| -> Option<([f32; 3], [f32; 3], bool)> {
+            if vb.address == 0 || vb.stride < 12 || ib.address == 0 {
+                return None;
+            }
+            let idx_size: u64 = match ib.format {
+                57 => 2,
+                42 => 4,
+                _ => return None,
+            };
+            let ib_off = u64::from(first).checked_mul(idx_size)?;
+            let ib_bytes = 36u64 * idx_size;
+            if ib_off.checked_add(ib_bytes)? > u64::from(ib.size) {
+                return None;
+            }
+            let ib_at = ib.address.checked_add(ib_off)?;
+            if !cpu_readable_range(list, ib_at, ib_bytes) {
+                return None;
+            }
+            let mut ib_buf = [0u8; 36 * 4];
+            if !crate::host::read_into(ib_at as *const u8, &mut ib_buf[..ib_bytes as usize]) {
+                return None;
+            }
+            let mut unique = [0u32; 8];
+            let mut unique_len = 0usize;
+            let mut tris = [[0usize; 3]; 12];
+            for (tri, dst_tri) in tris.iter_mut().enumerate() {
+                for (corner, dst_slot) in dst_tri.iter_mut().enumerate() {
+                    let k = tri * 3 + corner;
+                    let raw = if idx_size == 2 {
+                        u32::from(u16::from_le_bytes([ib_buf[k * 2], ib_buf[k * 2 + 1]]))
+                    } else {
+                        u32::from_le_bytes([
+                            ib_buf[k * 4],
+                            ib_buf[k * 4 + 1],
+                            ib_buf[k * 4 + 2],
+                            ib_buf[k * 4 + 3],
+                        ])
+                    };
+                    let vi = u32::try_from(i64::from(raw) + i64::from(base)).ok()?;
+                    let slot = if let Some(pos) = unique[..unique_len].iter().position(|&v| v == vi)
+                    {
+                        pos
+                    } else {
+                        if unique_len >= 8 {
+                            return None;
+                        }
+                        let pos = unique_len;
+                        unique[pos] = vi;
+                        unique_len += 1;
+                        pos
+                    };
+                    *dst_slot = slot;
+                }
+            }
+            if unique_len != 8 {
+                return None;
+            }
+            let mut verts = [[0.0f32; 3]; 8];
+            let stride = u64::from(vb.stride);
+            for (dst, &vi) in verts.iter_mut().zip(&unique) {
+                let v_off = u64::from(vi).checked_mul(stride)?;
+                if v_off.checked_add(12)? > u64::from(vb.size) {
+                    return None;
+                }
+                let v_at = vb.address.checked_add(v_off)?;
+                if !cpu_readable_range(list, v_at, 12) {
+                    return None;
+                }
+                let mut v_bytes = [0u8; 12];
+                if !crate::host::read_into(v_at as *const u8, &mut v_bytes) {
+                    return None;
+                }
+                *dst = [
+                    f32::from_le_bytes([v_bytes[0], v_bytes[1], v_bytes[2], v_bytes[3]]),
+                    f32::from_le_bytes([v_bytes[4], v_bytes[5], v_bytes[6], v_bytes[7]]),
+                    f32::from_le_bytes([v_bytes[8], v_bytes[9], v_bytes[10], v_bytes[11]]),
+                ];
+            }
+            verify_aabb_box_mesh(&verts, &tris)
+        })();
+        self.box_vb_cache = Some(BoxVbCache {
+            list_id,
+            epoch,
+            vb_addr: vb.address,
+            vb_stride: vb.stride,
+            ib_addr: ib.address,
+            ib_format: ib.format,
+            first,
+            base,
+            geometry,
+        });
+        geometry
+    }
+
+    /// Attempts to absorb a 36-index single-instance occlusion-box draw into
+    /// `list`'s instanced early-Z batcher. Fails closed cleanly (`false`) on
+    /// any unsupported state, unverified geometry, or missing PSO so the caller
+    /// executes the normal title draw unchanged.
+    #[cold]
+    #[inline(never)]
+    fn try_batch_occlusion_box(
+        &mut self,
+        list: &HostList,
+        indices: u32,
+        first: u32,
+        base: i32,
+    ) -> bool {
+        if list.compute
+            || self.quad_mask.is_some()
+            || self.topology != 4
+            || !crate::occlusion_boxes::ready()
+        {
+            return false;
+        }
+        if list.pass_state_left() {
+            self.mark_replay_needed(true);
+        }
+        self.flush_replay(list);
+
+        if !self.targets.is_empty()
+            || self.depth == 0
+            || self.depth_state != DEPTH_READ
+            || self.viewports.len() != 1
+            || self.scissors.len() != 1
+        {
+            return false;
+        }
+        let Some(p) = Self::direct_pipeline(self.pipeline as This, false) else {
+            return false;
+        };
+        if p.compute || p.mesh || p.rects != RectMode::None || p.stages.len() != 2 {
+            return false;
+        }
+        let (Some(vs_id), Some(ps_id)) = (
+            p.stages[0].shader.program_id(),
+            p.stages[1].shader.program_id(),
+        ) else {
+            return false;
+        };
+        if !crate::occlusion_boxes::is_box_draw_eligible(
+            vs_id,
+            ps_id,
+            indices,
+            1,
+            0,
+            self.targets.len() as u32,
+            false,
+            true,
+        ) {
+            return false;
+        }
+        let Some((depth_func, cull_mode, front_ccw)) = parse_box_pso_state(&p.state) else {
+            return false;
+        };
+        let Some(record) = self.depth_view else {
+            return false;
+        };
+        let dd = record.depth_desc();
+        let Some(dsv_fmt) = dd
+            .as_ref()
+            .map(|d| d.Format)
+            .filter(|f| f.0 != 0)
+            .or_else(|| {
+                let tex = crate::resource::host_resource(record.resource)?;
+                // SAFETY: live host depth texture held by the title resource.
+                let desc = unsafe { tex.GetDesc() };
+                Some(concrete_dsv_format(desc.Format))
+            })
+        else {
+            return false;
+        };
+        let Some((center, half, flip_winding)) = self.extract_box_vb_geometry(list, first, base)
+        else {
+            return false;
+        };
+        let batch_state = crate::occlusion_boxes::BatchState {
+            dsv_handle: dsv_state_key(self.depth, dsv_fmt, dd.as_ref()),
+            pso: crate::occlusion_boxes::PsoKey::new(
+                dsv_fmt,
+                D3D12_COMPARISON_FUNC(depth_func),
+                D3D12_CULL_MODE(cull_mode),
+                p.samples,
+                front_ccw ^ flip_winding,
+            ),
+            viewport: crate::occlusion_boxes::ViewportKey::from_viewport(&self.viewports[0]),
+            scissor: crate::occlusion_boxes::ScissorKey::from_rect(&self.scissors[0]),
+            depth_write_enabled: false,
+            rtv_count: 0,
+        };
+        if !batch_state.is_supported(false) {
+            return false;
+        }
+        let table_slot = p.stages[0]
+            .translated()
+            .used
+            .iter()
+            .find(|u| u.root == RootType::Table && u.table_offset_dwords == 0)
+            .map_or(0, |u| u.slot);
+        let Some(placed) = self.read_box_cb_matrix(list, table_slot, 0, 0) else {
+            return false;
+        };
+        let Some(seen) = self.read_box_cb_matrix(list, table_slot, 16, 352) else {
+            return false;
+        };
+        let Some(mvp) = compose_box_mvp(placed, seen, center, half) else {
+            return false;
+        };
+        let Some((answers, query_slot, answer_ptr, fresh)) =
+            list.queries().single_open_occlusion()
+        else {
+            return false;
+        };
+        let draw = crate::occlusion_boxes::BoxDraw {
+            mvp,
+            answer_ptr,
+            query_slot,
+            answers: Some(answers),
+            fresh,
+            binary: false,
+            unit_01: false,
+        };
+        let (absorbed, flushed) = list.enqueue_occlusion_box(batch_state, draw);
+        if flushed {
+            let _ = list.pass_state_left();
+            self.after_foreign(list);
+        }
+        if !absorbed {
+            list.queries().undo_single_open_occlusion(query_slot, fresh);
+            return false;
+        }
+        inc_drawn();
+        true
     }
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
@@ -12230,6 +13164,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.flush_occlusion_boxes(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare_for(list, false);
@@ -12412,6 +13347,16 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if crate::occlusion_boxes::enabled()
+            && indices == crate::occlusion_boxes::BOX_INDEX_COUNT
+            && instances == 1
+            && first_instance == 0
+            && list.queries().open()
+            && self.try_batch_occlusion_box(list, indices, first, base)
+        {
+            return;
+        }
+        self.flush_occlusion_boxes(list);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
@@ -12499,6 +13444,7 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
+        self.flush_occlusion_boxes(list);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -12723,6 +13669,14 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
+        let lc_step = if exec_kind == DISPATCH {
+            Self::light_cache_step(p)
+        } else {
+            None
+        };
+        if let Some(step @ crate::light_cache::Step::Sorted) = lc_step {
+            self.light_cache_before_dispatch(list, step);
+        }
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -12813,11 +13767,271 @@ impl State {
         if kind == DISPATCH {
             inc_dispatched();
             self.keep_rr_water(list, p);
+            if let Some(step) = lc_step
+                && !matches!(step, crate::light_cache::Step::Sorted)
+            {
+                self.light_cache_after_dispatch(list, p, step);
+            }
         } else {
             inc_drawn();
         }
         true
     }
+}
+
+/// Parses `BuiltPipeline::state` for an early-Z occlusion-box pipeline:
+/// requires depth enabled, depth write disabled (`write 0`), stencil disabled,
+/// no depth bounds test, valid depth comparison (`1..=8`), and valid cull mode (`1..=3`).
+fn parse_box_pso_state(state: &str) -> Option<(i32, i32, bool)> {
+    let mut parts = state.split(';').map(str::trim);
+    let depth_part = parts.next()?;
+    let stencil_part = parts.next()?;
+    let cull_part = parts.next()?;
+
+    let mut dt = depth_part.split_ascii_whitespace();
+    if dt.next()? != "depth" || dt.next()? != "true" {
+        return None;
+    }
+    if dt.next()? != "write" || dt.next()? != "0" {
+        return None;
+    }
+    if dt.next()? != "func" {
+        return None;
+    }
+    let depth_func = dt.next()?.parse::<i32>().ok()?;
+    if !(1..=8).contains(&depth_func) {
+        return None;
+    }
+    while let Some(tok) = dt.next() {
+        if tok == "bounds" && dt.next() == Some("true") {
+            return None;
+        }
+    }
+
+    let mut st = stencil_part.split_ascii_whitespace();
+    if st.next()? != "stencil" || st.next()? != "false" {
+        return None;
+    }
+
+    let mut ct = cull_part.split_ascii_whitespace();
+    if ct.next()? != "cull" {
+        return None;
+    }
+    let cull_mode = ct.next()?.parse::<i32>().ok()?;
+    if !(1..=3).contains(&cull_mode) {
+        return None;
+    }
+    if ct.next()? != "front-ccw" {
+        return None;
+    }
+    let front_ccw = match ct.next()? {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    Some((depth_func, cull_mode, front_ccw))
+}
+
+fn concrete_dsv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match fmt {
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_D32_FLOAT,
+        DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_D16_UNORM,
+        other => other,
+    }
+}
+
+fn dsv_state_key(
+    depth_res: usize,
+    dsv_fmt: DXGI_FORMAT,
+    desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+) -> u64 {
+    let mut h = (depth_res as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(dsv_fmt.0 as u32);
+    if let Some(d) = desc {
+        h = (h ^ (u64::from(d.ViewDimension.0 as u32) << 32) ^ u64::from(d.Flags.0 as u32))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // SAFETY: union arm matches `d.ViewDimension`.
+        let sub: u64 = unsafe {
+            match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE2D => u64::from(d.Anonymous.Texture2D.MipSlice),
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = d.Anonymous.Texture2DArray;
+                    u64::from(a.MipSlice)
+                        | (u64::from(a.FirstArraySlice) << 16)
+                        | (u64::from(a.ArraySize) << 40)
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = d.Anonymous.Texture2DMSArray;
+                    u64::from(a.FirstArraySlice) | (u64::from(a.ArraySize) << 32)
+                }
+                _ => 0,
+            }
+        };
+        h = (h ^ sub).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    h | 1
+}
+
+fn cpu_readable_range(list: &HostList, addr: u64, len: u64) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let (a, l, e) = (addr as usize, len as usize, end as usize);
+    !crate::regions::touches_owned(a, l)
+        && !crate::pieces::holds(addr, len)
+        && !list.defers_gpu_write(a, l)
+        && !(crate::host::late() && crate::host::flights_write(a, e))
+}
+
+/// Verifies an 8-vertex, 12-triangle mesh is an exact axis-aligned box with
+/// consistent face winding, returning `(center, half_extents, flip_winding)`.
+fn verify_aabb_box_mesh(
+    verts: &[[f32; 3]; 8],
+    tris: &[[usize; 3]; 12],
+) -> Option<([f32; 3], [f32; 3], bool)> {
+    if !verts.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in verts {
+        for ((lo, hi), &coord) in min.iter_mut().zip(&mut max).zip(v) {
+            *lo = lo.min(coord);
+            *hi = hi.max(coord);
+        }
+    }
+    let extent = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    if extent.iter().any(|&e| !e.is_finite() || e <= 1e-6) {
+        return None;
+    }
+    let max_extent = extent[0].max(extent[1]).max(extent[2]);
+    let tol = 1e-4 * max_extent;
+    let mut seen_corners = 0u8;
+    for v in verts {
+        let mut mask = 0u8;
+        for (axis, ((&coord, &lo), &hi)) in v.iter().zip(&min).zip(&max).enumerate() {
+            let near_min = (coord - lo).abs() <= tol;
+            let near_max = (coord - hi).abs() <= tol;
+            if near_min == near_max {
+                return None;
+            }
+            if near_max {
+                mask |= 1u8 << axis;
+            }
+        }
+        seen_corners |= 1u8 << mask;
+    }
+    if seen_corners != u8::MAX {
+        return None;
+    }
+    let center = [
+        0.5 * (min[0] + max[0]),
+        0.5 * (min[1] + max[1]),
+        0.5 * (min[2] + max[2]),
+    ];
+    let half = [0.5 * extent[0], 0.5 * extent[1], 0.5 * extent[2]];
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let min_vol = 1e-7 * extent[0] * extent[1] * extent[2];
+    let mut pos = 0u32;
+    let mut neg = 0u32;
+    for &[i0, i1, i2] in tris {
+        if i0 >= 8 || i1 >= 8 || i2 >= 8 || i0 == i1 || i1 == i2 || i2 == i0 {
+            return None;
+        }
+        let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
+        let n = cross(sub(v1, v0), sub(v2, v0));
+        let centroid = [
+            (v0[0] + v1[0] + v2[0]) / 3.0 - center[0],
+            (v0[1] + v1[1] + v2[1]) / 3.0 - center[1],
+            (v0[2] + v1[2] + v2[2]) / 3.0 - center[2],
+        ];
+        let d = dot(n, centroid);
+        if !d.is_finite() || d.abs() <= min_vol {
+            return None;
+        }
+        if d > 0.0 {
+            pos += 1;
+        } else {
+            neg += 1;
+        }
+    }
+    if pos == 12 {
+        Some((center, half, false))
+    } else if neg == 12 {
+        Some((center, half, true))
+    } else {
+        None
+    }
+}
+
+/// Folds local AABB `(center, half)` and world-from-local `placed` with
+/// clip-from-world `seen` into the row-major `BOXES_VS` matrix matching
+/// `clip[k] = dot(mvp[k], float4(at, 1))` for `at in [-1, 1]^3`.
+fn compose_box_mvp(
+    placed: [[f32; 4]; 4],
+    seen: [[f32; 4]; 4],
+    center: [f32; 3],
+    half: [f32; 3],
+) -> Option<[[f32; 4]; 4]> {
+    let p0 = [
+        placed[0][0] * half[0],
+        placed[0][1] * half[0],
+        placed[0][2] * half[0],
+    ];
+    let p1 = [
+        placed[1][0] * half[1],
+        placed[1][1] * half[1],
+        placed[1][2] * half[1],
+    ];
+    let p2 = [
+        placed[2][0] * half[2],
+        placed[2][1] * half[2],
+        placed[2][2] * half[2],
+    ];
+    let p3 = [
+        placed[3][0]
+            + placed[0][0] * center[0]
+            + placed[1][0] * center[1]
+            + placed[2][0] * center[2],
+        placed[3][1]
+            + placed[0][1] * center[0]
+            + placed[1][1] * center[1]
+            + placed[2][1] * center[2],
+        placed[3][2]
+            + placed[0][2] * center[0]
+            + placed[1][2] * center[1]
+            + placed[2][2] * center[2],
+    ];
+    let mul_vec = |v: [f32; 3], add_w: bool| -> [f32; 4] {
+        std::array::from_fn(|k| {
+            let base = seen[0][k] * v[0] + seen[1][k] * v[1] + seen[2][k] * v[2];
+            if add_w { base + seen[3][k] } else { base }
+        })
+    };
+    let rows = [
+        mul_vec(p0, false),
+        mul_vec(p1, false),
+        mul_vec(p2, false),
+        mul_vec(p3, true),
+    ];
+    let mvp = crate::occlusion_boxes::transpose_4x4(rows);
+    if !mvp.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(mvp)
 }
 
 fn window_fence_setting(value: Option<&str>) -> bool {
@@ -16928,5 +18142,217 @@ mod promoted_stage_cache_tests {
             .promoted_stage_cache
             .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
             .is_none());
+    }
+
+    #[test]
+    fn box_mvp_and_vb_aabb_folding_matches_world_and_clip_corners_with_winding() {
+        let unit_tris: [[usize; 3]; 12] = std::array::from_fn(|t| {
+            let base = t * 3;
+            [
+                usize::from(crate::occlusion_boxes::UNIT_BOX_INDICES[base]),
+                usize::from(crate::occlusion_boxes::UNIT_BOX_INDICES[base + 1]),
+                usize::from(crate::occlusion_boxes::UNIT_BOX_INDICES[base + 2]),
+            ]
+        });
+        let (c, h, flip) =
+            verify_aabb_box_mesh(&crate::occlusion_boxes::UNIT_BOX_CORNERS, &unit_tris)
+                .expect("canonical [-1, 1]^3 cube");
+        assert_eq!((c, h, flip), ([0.0; 3], [1.0; 3], false));
+
+        // Asymmetric [0, 1]^3-like box with reversed winding.
+        let asym_verts: [[f32; 3]; 8] = crate::occlusion_boxes::UNIT_BOX_CORNERS.map(|v| {
+            [
+                1.0 + 3.0 * v[0],  // [-2, 4] -> center 1, half 3
+                3.0 + 2.0 * v[1],  // [1, 5]  -> center 3, half 2
+                -1.0 + 2.0 * v[2], // [-3, 1] -> center -1, half 2
+            ]
+        });
+        let rev_tris = unit_tris.map(|[a, b, c]| [a, c, b]);
+        let (center, half, flip_rev) =
+            verify_aabb_box_mesh(&asym_verts, &rev_tris).expect("asymmetric reversed box");
+        assert!(flip_rev);
+        for (&got, &want) in center.iter().zip(&[1.0f32, 3.0, -1.0]) {
+            assert!((got - want).abs() < 1e-5);
+        }
+        for (&got, &want) in half.iter().zip(&[3.0f32, 2.0, 2.0]) {
+            assert!((got - want).abs() < 1e-5);
+        }
+
+        // Perturbed corner or mixed winding must fail closed.
+        let mut bad_verts = asym_verts;
+        bad_verts[0][0] += 0.25;
+        assert!(verify_aabb_box_mesh(&bad_verts, &unit_tris).is_none());
+        let mut mixed_tris = unit_tris;
+        mixed_tris[0] = [mixed_tris[0][0], mixed_tris[0][2], mixed_tris[0][1]];
+        assert!(verify_aabb_box_mesh(&asym_verts, &mixed_tris).is_none());
+
+        // Verify `compose_box_mvp` against direct `seen * (placed * local_vertex)` on all 8 corners.
+        let placed = [
+            [0.8, 0.6, 0.0, 0.0],
+            [-0.6, 0.8, 0.0, 0.0],
+            [0.0, 0.0, 1.5, 0.0],
+            [12.0, -4.0, 7.5, 1.0],
+        ];
+        let seen = [
+            [1.2, 0.0, 0.0, 0.0],
+            [0.0, 2.1, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.3, -0.5, 0.1, 2.0],
+        ];
+        let mvp = compose_box_mvp(placed, seen, center, half).expect("valid mvp");
+        for (corner, &local) in crate::occlusion_boxes::UNIT_BOX_CORNERS
+            .iter()
+            .zip(&asym_verts)
+        {
+            let world = [
+                placed[3][0]
+                    + placed[0][0] * local[0]
+                    + placed[1][0] * local[1]
+                    + placed[2][0] * local[2],
+                placed[3][1]
+                    + placed[0][1] * local[0]
+                    + placed[1][1] * local[1]
+                    + placed[2][1] * local[2],
+                placed[3][2]
+                    + placed[0][2] * local[0]
+                    + placed[1][2] * local[1]
+                    + placed[2][2] * local[2],
+            ];
+            let expected: [f32; 4] = std::array::from_fn(|k| {
+                seen[0][k] * world[0] + seen[1][k] * world[1] + seen[2][k] * world[2] + seen[3][k]
+            });
+            let p = [corner[0], corner[1], corner[2], 1.0];
+            let actual: [f32; 4] = std::array::from_fn(|row| {
+                mvp[row][0] * p[0]
+                    + mvp[row][1] * p[1]
+                    + mvp[row][2] * p[2]
+                    + mvp[row][3] * p[3]
+            });
+            for (k, (&act, &exp)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (act - exp).abs() < 1e-4,
+                    "corner {corner:?} comp {k}: actual={act} expected={exp}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_box_pso_state_accepts_early_z_boxes_and_rejects_incompatible_states() {
+        let ok = "depth true write 0 func 7; stencil false read 0xff write 0xff front [fail 1 depth-fail 1 pass 1 func 8] back [fail 1 depth-fail 1 pass 1 func 8]; cull 3 front-ccw false; blend false src 2 dst 1 op 1 mask 0x0";
+        assert_eq!(parse_box_pso_state(ok), Some((7, 3, false)));
+
+        let ok_ccw = "depth true write 0 func 4; stencil false read 0xff write 0xff front [x] back [x]; cull 1 front-ccw true; blend false";
+        assert_eq!(parse_box_pso_state(ok_ccw), Some((4, 1, true)));
+
+        // Reject depth disabled, depth writes enabled, depth bounds, stencil enabled, bad func/cull.
+        assert!(parse_box_pso_state("depth false write 0 func 7; stencil false; cull 3 front-ccw false").is_none());
+        assert!(parse_box_pso_state("depth true write 1 func 7; stencil false; cull 3 front-ccw false").is_none());
+        assert!(parse_box_pso_state("depth true write 0 func 7 bounds true; stencil false; cull 3 front-ccw false").is_none());
+        assert!(parse_box_pso_state("depth true write 0 func 7; stencil true; cull 3 front-ccw false").is_none());
+        assert!(parse_box_pso_state("depth true write 0 func 9; stencil false; cull 3 front-ccw false").is_none());
+        assert!(parse_box_pso_state("depth true write 0 func 7; stencil false; cull 4 front-ccw false").is_none());
+    }
+
+    #[test]
+    fn occlusion_box_state_change_invariants_split_and_flush_cleanly() {
+        use crate::occlusion_boxes::{BatchState, Batcher, BoxDraw, PsoKey, ScissorKey, ViewportKey};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+
+        let mut state = State::default();
+        let pso_a = 0x1110 as This;
+        let pso_b = 0x2220 as This;
+        state.set_pipeline(pso_a);
+        assert!(!state.pipeline_differs(pso_a));
+        assert!(state.pipeline_differs(pso_b));
+
+        // Populate VB cache and confirm `clear()` resets it cleanly.
+        state.box_vb_cache = Some(BoxVbCache {
+            list_id: 1,
+            epoch: 2,
+            vb_addr: 0x3000,
+            vb_stride: 12,
+            ib_addr: 0x4000,
+            ib_format: 57,
+            first: 0,
+            base: 0,
+            geometry: Some(([0.0; 3], [1.0; 3], false)),
+        });
+        state.clear();
+        assert!(state.box_vb_cache.is_none());
+
+        // Verify viewport, scissor, DSV, winding, and non-box states all trigger flush-on-change.
+        let base_vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let half_vp = D3D12_VIEWPORT { Width: 960.0, Height: 540.0, ..base_vp };
+        let base_sc = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let half_sc = RECT { left: 0, top: 0, right: 960, bottom: 540 };
+        let make_state = |dsv, vp, sc, front_ccw| BatchState {
+            dsv_handle: dsv_state_key(dsv, DXGI_FORMAT_D32_FLOAT, None),
+            pso: PsoKey::new(
+                DXGI_FORMAT_D32_FLOAT,
+                D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                D3D12_CULL_MODE_BACK,
+                1,
+                front_ccw,
+            ),
+            viewport: ViewportKey::from_viewport(&vp),
+            scissor: ScissorKey::from_rect(&sc),
+            depth_write_enabled: false,
+            rtv_count: 0,
+        };
+        let make_draw = |slot| BoxDraw {
+            mvp: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            answer_ptr: 0x1000 + slot as usize * 8,
+            query_slot: slot,
+            answers: None,
+            fresh: true,
+            binary: false,
+            unit_01: false,
+        };
+
+        let mut batcher = Batcher::new();
+        let mut flushed_counts = Vec::new();
+        let s0 = make_state(0x100, base_vp, base_sc, false);
+        assert!(batcher.push_or_split(s0, make_draw(0), |_, d| flushed_counts.push(d.len())));
+        assert!(batcher.push_or_split(s0, make_draw(1), |_, d| flushed_counts.push(d.len())));
+        assert!(flushed_counts.is_empty());
+        assert_eq!(batcher.pending(), 2);
+
+        // Viewport change splits & flushes the prior 2 boxes.
+        let s_vp = make_state(0x100, half_vp, base_sc, false);
+        assert!(batcher.push_or_split(s_vp, make_draw(2), |_, d| flushed_counts.push(d.len())));
+        assert_eq!(flushed_counts, [2]);
+
+        // Scissor change splits & flushes.
+        let s_sc = make_state(0x100, half_vp, half_sc, false);
+        assert!(batcher.push_or_split(s_sc, make_draw(3), |_, d| flushed_counts.push(d.len())));
+        assert_eq!(flushed_counts, [2, 1]);
+
+        // Winding change splits & flushes.
+        let s_ccw = make_state(0x100, half_vp, half_sc, true);
+        assert!(batcher.push_or_split(s_ccw, make_draw(4), |_, d| flushed_counts.push(d.len())));
+        assert_eq!(flushed_counts, [2, 1, 1]);
+
+        // DSV change splits & flushes.
+        let s_dsv = make_state(0x200, half_vp, half_sc, true);
+        assert!(batcher.push_or_split(s_dsv, make_draw(5), |_, d| flushed_counts.push(d.len())));
+        assert_eq!(flushed_counts, [2, 1, 1, 1]);
+
+        // Explicit flush (e.g. non-box draw / barrier / close) drains the tail.
+        assert!(batcher.drain_with(|_, d| flushed_counts.push(d.len())));
+        assert_eq!(flushed_counts, [2, 1, 1, 1, 1]);
+        assert!(batcher.is_empty());
     }
 }

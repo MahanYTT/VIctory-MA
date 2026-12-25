@@ -524,6 +524,43 @@ impl Shader {
         })
     }
 
+    /// Lazily computes and caches the 32-bit FNV-1a program ID of this
+    /// shader's native GFX10 machine code (for `crate::light_cache` and
+    /// `crate::occlusion_boxes`). Stored in a side table so `struct Shader`'s
+    /// layout stays unchanged, and never computed while both features are off.
+    pub(crate) fn program_id(&self) -> Option<u32> {
+        if self.container.is_empty() {
+            return None;
+        }
+        type Key = (usize, usize, usize, u64, u64);
+        static PROGRAM_IDS: std::sync::LazyLock<
+            std::sync::RwLock<crate::host::FastMap<Key, Option<u32>>>,
+        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(crate::host::FastMap::default()));
+        let len = self.container.len();
+        let edge = |slice: &[u8]| -> u64 {
+            let mut buf = [0u8; 8];
+            let n = slice.len().min(8);
+            buf[..n].copy_from_slice(&slice[..n]);
+            u64::from_le_bytes(buf)
+        };
+        let key: Key = (
+            std::ptr::from_ref(self) as usize,
+            self.container.as_ptr() as usize,
+            len,
+            edge(&self.container),
+            edge(&self.container[len.saturating_sub(8)..]),
+        );
+        if let Some(&cached) = PROGRAM_IDS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return cached;
+        }
+        let computed = compute_program_id(self.stage, &self.container);
+        PROGRAM_IDS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, computed);
+        computed
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -584,6 +621,30 @@ impl Shader {
             },
         )
     }
+}
+
+#[cold]
+#[inline(never)]
+fn compute_program_id(stage: &'static str, container: &[u8]) -> Option<u32> {
+    use victory_shader::{Container, FourCC, HwStage, native_programs};
+    let parsed = Container::parse(container).ok()?;
+    let part = parsed.part(FourCC::DXIL)?;
+    let programs = native_programs(part.data).ok()?;
+    let wanted = match stage {
+        "vertex" => Some(HwStage::Vs),
+        "pixel" => Some(HwStage::Ps),
+        "compute" => Some(HwStage::Cs),
+        "mesh" => Some(HwStage::Ms),
+        _ => None,
+    };
+    let chosen = wanted
+        .and_then(|s| programs.iter().find(|p| p.stage == s))
+        .or_else(|| {
+            programs
+                .iter()
+                .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        })?;
+    Some(crate::occlusion_boxes::program_id(&chosen.code))
 }
 
 /// Only a read of the persisted variant can justify dropping the held bytes.
