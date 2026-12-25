@@ -2011,6 +2011,9 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
         p.reset_cadence();
     }
+    if p.window.1 != format {
+        p.edge_refused = false;
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let step = p.cadence.arrive(arrival, focused_window(swap_chain));
@@ -2118,28 +2121,30 @@ pub(crate) fn present(
     let mut rain_held: Option<(ID3D12Resource, ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap)> = None;
     let mut rain_failed = false;
     let edge_mode = edge::mode();
-    let edge_params = if edge_mode != edge::Mode::Off && !p.edge_refused && each == 1 {
-        let alloc_d = [depth_desc.Width as u32, depth_desc.Height];
-        let alloc_m = [mv_desc.Width as u32, mv_desc.Height];
+    let edge_params = if edge_mode != edge::Mode::Off
+        && !p.edge_refused
+        && each == 1
+        && edge::is_single_sample_2d(depth_desc)
+        && edge::is_single_sample_2d(mv_desc)
+    {
         edge::Params::new(
             size,
             format,
             crate::hdr::hdr_active(),
             inputs.render,
-            alloc_d,
-            alloc_m,
-            mv_desc.Format,
+            inputs.vectors_size,
+            depth_desc,
+            mv_desc,
             inputs.vectors_scale,
             inputs.planes,
             inputs.depth_inverted,
-            inputs.vectors_at_output,
         )
-        .map(|params| (alloc_m, mv_desc.Format, params))
+        .map(|params| (mv_desc.Format, params))
     } else {
         None
     };
     let mut edge_pass = p.edge_pass.take();
-    let mut edge_held: Option<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, Option<ID3D12Resource>)> = None;
+    let mut edge_held: Option<edge::Held> = None;
     let mut edge_failed = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
@@ -2232,37 +2237,54 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
+                let edge_depth_fmt = if cleaned.is_some() {
+                    Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT)
+                } else {
+                    rain::depth_srv_format(depth_desc.Format)
+                };
                 if failure.is_none()
-                    && let Some((mv_alloc, mv_fmt, params)) = edge_params
+                    && !reset
+                    && let Some((mv_fmt, params)) = edge_params
+                    && let Some(edge_depth_fmt) = edge_depth_fmt
                 {
-                    let edge_depth_fmt = if cleaned.is_some() {
-                        Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT)
-                    } else {
-                        rain::depth_srv_format(depth_desc.Format)
-                    };
-                    if let Some(edge_depth_fmt) = edge_depth_fmt {
-                        match edge::Pass::ensure(&mut edge_pass, &host.device) {
-                            Ok(pass) => {
-                                edge_held = pass.record(
-                                    &host.device,
-                                    list,
-                                    &pictures.generated[0],
-                                    &pictures.kept,
-                                    format,
-                                    fg_depth,
-                                    edge_depth_fmt,
-                                    fg_vectors,
-                                    mv_alloc,
-                                    mv_fmt,
-                                    params,
-                                    edge_mode == edge::Mode::Adaptive,
-                                    reset,
-                                );
-                            }
+                    match edge::check_available(&host.device, format) {
+                        Ok(()) => match edge::Pass::ensure(&mut edge_pass, &host.device) {
+                            Ok(pass) => match pass.record(
+                                &host.device,
+                                list,
+                                &pictures.generated[0],
+                                &pictures.kept,
+                                format,
+                                fg_depth,
+                                edge_depth_fmt,
+                                fg_vectors,
+                                mv_fmt,
+                                params,
+                                edge_mode == edge::Mode::Adaptive,
+                                reset,
+                            ) {
+                                edge::Outcome::Ran(held) => edge_held = Some(held),
+                                edge::Outcome::Skipped => {}
+                                edge::Outcome::Unsupported => {
+                                    tracing::warn!(
+                                        format = format.0,
+                                        "FSR frame generation: edge guard unsupported, leaving midpoint untouched"
+                                    );
+                                    edge_failed = true;
+                                }
+                            },
                             Err(why) => {
                                 tracing::warn!(%why, "FSR frame generation: edge guard unavailable, leaving midpoint untouched");
                                 edge_failed = true;
                             }
+                        },
+                        Err(why) => {
+                            tracing::warn!(
+                                format = format.0,
+                                why,
+                                "FSR frame generation: edge guard unavailable, leaving midpoint untouched"
+                            );
+                            edge_failed = true;
                         }
                     }
                 } else if let Some(pass) = edge_pass.as_mut() {
@@ -2288,6 +2310,9 @@ pub(crate) fn present(
     }
     if edge_failed {
         p.edge_refused = true;
+        if let Some(old_pass) = edge_pass {
+            p.retire(Box::new(old_pass));
+        }
     } else {
         p.edge_pass = edge_pass;
     }

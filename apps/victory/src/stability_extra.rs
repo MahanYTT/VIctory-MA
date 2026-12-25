@@ -333,7 +333,7 @@ mod world_clear_sync {
 /// 10. Physics CCD pair-list sentinel, bounds, generation, and null guards.
 mod ccd_pair_lookup {
     use super::{patch_rel8, patch_rel32, restore_site};
-    use crate::patch_util::{absolute_jump, holds, jump_near_stub, matches_fnv64};
+    use crate::patch_util::{absolute_jump, holds, jump_near_stub, matches_fnv64, within};
 
     const PH_LEVEL_RVA: usize = 0xABB_F348;
 
@@ -583,6 +583,10 @@ mod ccd_pair_lookup {
     }
 
     pub(super) unsafe fn install(base: usize, size: usize) {
+        if !within(size, PH_LEVEL_RVA, 8) {
+            tracing::warn!("ccd pair lookup: physics level global outside image; skipped");
+            return;
+        }
         // SAFETY: caller guarantees mapped readable image.
         let ok = unsafe {
             BYTE_ANCHORS.iter().all(|&(rva, bytes)| holds(base, size, rva, bytes))
@@ -745,11 +749,14 @@ mod secmo_colliders {
         code.extend_from_slice(&(base.wrapping_add(REBUILD_PROLOGUE_AT) as u64).to_le_bytes());
         code.extend_from_slice(&[
             0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x30, 0x80, 0xA3, 0x04, 0x02, 0x00, 0x00, 0xBF, 0x48,
-            0x89, 0xD9, 0xEB, 0x00,
+            0x89, 0xD9, 0x49, 0x89, 0xF0, 0xEB, 0x00,
         ]);
         let jmp_back = code.len() - 1;
         let rel = (after_rebuild as isize) - ((jmp_back + 1) as isize);
-        debug_assert!((-128..=127).contains(&rel));
+        assert!(
+            (isize::from(i8::MIN)..=isize::from(i8::MAX)).contains(&rel),
+            "overlap_rebuild_stub rel8 displacement out of range: {rel}"
+        );
         code[jmp_back] = rel as i8 as u8;
         code
     }
@@ -832,7 +839,7 @@ mod secmo_colliders {
 
 /// 12. Leg/Foot IK solver null-bound guards across all six solver functions.
 mod leg_ik_bound {
-    use super::restore_site;
+    use super::{patch_rel8, restore_site};
     use crate::patch_util::{absolute_jump, holds, jump_near_stub};
 
     const ASYNC_PELVIS_CHECK_AT: usize = 0x202_15C5;
@@ -921,30 +928,47 @@ mod leg_ik_bound {
 
     fn state_bound_check_stub(base: usize, load_modrm: u8, cont: usize, fallback: usize) -> Vec<u8> {
         let mut code = Vec::with_capacity(64);
+        // push rax
+        code.push(0x50);
+        // mov rax, qword ptr [rsi/rdi + 8]; test rax, rax; je fb
         code.extend_from_slice(&[0x48, 0x8B, load_modrm, 0x08, 0x48, 0x85, 0xC0, 0x74, 0x00]);
         let je_null_comp = code.len() - 1;
+        // cmp qword ptr [rax + 0x928], 0; je fb
         code.extend_from_slice(&[0x48, 0x83, 0xB8, 0x28, 0x09, 0x00, 0x00, 0x00, 0x74, 0x00]);
         let je_null_bound = code.len() - 1;
+        // pop rax; jmp cont
+        code.push(0x58);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(cont)));
         let fb = code.len();
+        // pop rax; jmp fallback
+        code.push(0x58);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(fallback)));
-        code[je_null_comp] = (fb - (je_null_comp + 1)) as u8;
-        code[je_null_bound] = (fb - (je_null_bound + 1)) as u8;
+        patch_rel8(&mut code, je_null_comp, fb);
+        patch_rel8(&mut code, je_null_bound, fb);
         code
     }
 
     fn pelvis_deref_stub(base: usize, vfmsub_bytes: &[u8; 5], cont: usize) -> Vec<u8> {
         let mut code = Vec::with_capacity(64);
-        code.extend_from_slice(&[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00]);
+        // vfmsub213ss (pure XMM; touches neither rax nor RFLAGS; must run before null_bound)
         code.extend_from_slice(vfmsub_bytes);
+        // test rax, rax; je null_bound
         code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x00]);
-        let je_null = code.len() - 1;
+        let je_null_comp = code.len() - 1;
+        // mov rax, qword ptr [rax + 0x928]; test rax, rax; je null_bound
+        code.extend_from_slice(&[
+            0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00,
+        ]);
+        let je_null_bound = code.len() - 1;
+        // vaddss xmm0, xmm1, dword ptr [rax + 0x28]
         code.extend_from_slice(&[0xC5, 0xF2, 0x58, 0x40, 0x28]);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(cont)));
         let null_bound = code.len();
+        // vmovaps xmm0, xmm1
         code.extend_from_slice(&[0xC5, 0xF8, 0x28, 0xC1]);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(cont)));
-        code[je_null] = (null_bound - (je_null + 1)) as u8;
+        patch_rel8(&mut code, je_null_comp, null_bound);
+        patch_rel8(&mut code, je_null_bound, null_bound);
         code
     }
 
@@ -955,16 +979,21 @@ mod leg_ik_bound {
         cont: usize,
     ) -> Vec<u8> {
         let mut code = Vec::with_capacity(64);
+        // test rax, rax; je null_bound
+        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x00]);
+        let je_null_comp = code.len() - 1;
+        // mov rax, qword ptr [rax + 0x928]; test rax, rax; je null_bound
         code.extend_from_slice(&[
             0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00,
         ]);
-        let je_null = code.len() - 1;
+        let je_null_bound = code.len() - 1;
         code.extend_from_slice(vmovss_bytes);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(cont)));
         let null_bound = code.len();
         code.extend_from_slice(vxorps_bytes);
         code.extend_from_slice(&absolute_jump(base.wrapping_add(cont)));
-        code[je_null] = (null_bound - (je_null + 1)) as u8;
+        patch_rel8(&mut code, je_null_comp, null_bound);
+        patch_rel8(&mut code, je_null_bound, null_bound);
         code
     }
 
@@ -1181,5 +1210,108 @@ mod tests {
         let ik = leg_ik_bound::build_patches(base);
         assert_eq!(ik.len(), 11);
         assert!(ik.iter().all(|p| !p.stub.is_empty() && p.old.len() >= 5));
+    }
+
+    #[test]
+    fn secmo_overlap_rebuild_stub_restores_r8_and_jumps_back_cleanly() {
+        let base = 0x1_4000_0000usize;
+        let stub = secmo_colliders::overlap_rebuild_stub(base);
+        assert_eq!(stub.len(), 137);
+        // Entry saves r8 in rsi (`mov rsi, r8`) and branches to rebuild at offset 39.
+        assert_eq!(&stub[0..3], &[0x4C, 0x89, 0xC6]);
+        assert_eq!(stub[13], 0x75);
+        assert_eq!(15 + usize::from(stub[14]), 39);
+        // `after_rebuild` starts at offset 15 with the displaced collider loads.
+        assert_eq!(
+            &stub[15..25],
+            &[0x8B, 0x59, 0x78, 0x4C, 0x8B, 0xB1, 0x80, 0x00, 0x00, 0x00]
+        );
+        // Tail restores rcx (`mov rcx, rbx`), restores r8 (`mov r8, rsi`), and jumps to offset 15.
+        assert_eq!(&stub[129..132], &[0x48, 0x89, 0xD9]);
+        assert_eq!(&stub[132..135], &[0x49, 0x89, 0xF0]);
+        assert_eq!(stub[135], 0xEB);
+        let rel = stub[136] as i8;
+        assert_eq!(rel, -122);
+        assert_eq!((stub.len() as isize) + isize::from(rel), 15);
+    }
+
+    #[test]
+    fn leg_ik_state_bound_check_stubs_preserve_rax_on_both_exits() {
+        let base = 0x1_4000_0000usize;
+        let patches = leg_ik_bound::build_patches(base);
+        for (idx, expected_modrm) in [(0usize, 0x46u8), (2, 0x47), (4, 0x46), (6, 0x47)] {
+            let stub = &patches[idx].stub;
+            assert_eq!(stub.len(), 50, "site {}", patches[idx].name);
+            // Entry: push rax; mov rax, [rsi/rdi + 8]; test rax, rax; je fb (+0x19 -> 35)
+            assert_eq!(stub[0], 0x50);
+            assert_eq!(&stub[1..5], &[0x48, 0x8B, expected_modrm, 0x08]);
+            assert_eq!(&stub[5..9], &[0x48, 0x85, 0xC0, 0x74]);
+            assert_eq!(10 + usize::from(stub[9]), 35);
+            // cmp qword ptr [rax + 0x928], 0; je fb (+0x0F -> 35)
+            assert_eq!(&stub[10..19], &[0x48, 0x83, 0xB8, 0x28, 0x09, 0x00, 0x00, 0x00, 0x74]);
+            assert_eq!(20 + usize::from(stub[19]), 35);
+            // Cont exit: pop rax; jmp [rip+0]
+            assert_eq!(stub[20], 0x58);
+            assert_eq!(&stub[21..27], &[0xFF, 0x25, 0, 0, 0, 0]);
+            // Fallback exit (offset 35): pop rax; jmp [rip+0]
+            assert_eq!(stub[35], 0x58);
+            assert_eq!(&stub[36..42], &[0xFF, 0x25, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn leg_ik_deref_stubs_guard_comp_and_bound_with_test_rax() {
+        let base = 0x1_4000_0000usize;
+        let patches = leg_ik_bound::build_patches(base);
+
+        // Pelvis deref stubs: vfmsub first, then test rax / je null_bound, then deref + test rax / je null_bound.
+        for (idx, vfmsub) in [
+            (1usize, [0xC4u8, 0xE2, 0x49, 0xAB, 0xC8]),
+            (5, [0xC4, 0xE2, 0x41, 0xAB, 0xC8]),
+        ] {
+            let stub = &patches[idx].stub;
+            assert_eq!(stub.len(), 59, "site {}", patches[idx].name);
+            assert_eq!(&stub[0..5], &vfmsub);
+            assert_eq!(&stub[5..9], &[0x48, 0x85, 0xC0, 0x74]);
+            assert_eq!(10 + usize::from(stub[9]), 41);
+            assert_eq!(&stub[10..17], &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00]);
+            assert_eq!(&stub[17..21], &[0x48, 0x85, 0xC0, 0x74]);
+            assert_eq!(22 + usize::from(stub[21]), 41);
+            assert_eq!(&stub[22..27], &[0xC5, 0xF2, 0x58, 0x40, 0x28]);
+            // null_bound (offset 41): vmovaps xmm0, xmm1
+            assert_eq!(&stub[41..45], &[0xC5, 0xF8, 0x28, 0xC1]);
+        }
+
+        // Foot deref stubs: test rax / je null_bound before deref, then deref + test rax / je null_bound.
+        for (idx, vmovss, vxorps) in [
+            (
+                3usize,
+                [0xC5u8, 0x7A, 0x10, 0x58, 0x28],
+                [0xC4u8, 0x41, 0x20, 0x57, 0xDB],
+            ),
+            (
+                7,
+                [0xC5, 0x7A, 0x10, 0x50, 0x28],
+                [0xC4, 0x41, 0x28, 0x57, 0xD2],
+            ),
+        ] {
+            let stub = &patches[idx].stub;
+            assert_eq!(stub.len(), 55, "site {}", patches[idx].name);
+            assert_eq!(&stub[0..4], &[0x48, 0x85, 0xC0, 0x74]);
+            assert_eq!(5 + usize::from(stub[4]), 36);
+            assert_eq!(&stub[5..12], &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00]);
+            assert_eq!(&stub[12..16], &[0x48, 0x85, 0xC0, 0x74]);
+            assert_eq!(17 + usize::from(stub[16]), 36);
+            assert_eq!(&stub[17..22], &vmovss);
+            assert_eq!(&stub[36..41], &vxorps);
+        }
+    }
+
+    #[test]
+    fn ccd_pair_lookup_skips_when_ph_level_outside_image() {
+        let image = [0u8; 64];
+        // SAFETY: `image` is a valid readable slice; `PH_LEVEL_RVA` lies outside `image.len()`,
+        // so `install` returns early before reading or patching any address.
+        unsafe { ccd_pair_lookup::install(image.as_ptr() as usize, image.len()) };
     }
 }

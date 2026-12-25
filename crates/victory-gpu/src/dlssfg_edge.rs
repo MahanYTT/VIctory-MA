@@ -15,10 +15,11 @@
 //!   motion patches using current + previous motion vectors and blends the real
 //!   endpoint cleanly with motion-aligned inward feathering.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::rain;
 
@@ -109,6 +110,12 @@ pub(super) struct Params {
 }
 const _: () = assert!(std::mem::size_of::<Params>() == (WORDS as usize) * 4);
 
+/// Returns `true` when `desc` describes a single-sampled 2D texture, which is
+/// required by the edge guard's `Texture2D` SRVs and subresource-0 copies.
+pub(super) fn is_single_sample_2d(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1
+}
+
 impl Params {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -116,24 +123,27 @@ impl Params {
         out_format: DXGI_FORMAT,
         hdr_active: bool,
         render: [u32; 2],
-        depth_alloc: [u32; 2],
-        mv_alloc: [u32; 2],
-        mv_format: DXGI_FORMAT,
+        mv_size: [u32; 2],
+        depth_desc: &D3D12_RESOURCE_DESC,
+        mv_desc: &D3D12_RESOURCE_DESC,
         motion_scale: [f32; 2],
         planes: [f32; 2],
         depth_inverted: bool,
-        vectors_at_output: bool,
     ) -> Option<Self> {
-        if !sdr_uav_format(out_format, hdr_active) || !rain::supported_mv_format(mv_format) {
+        if !sdr_uav_format(out_format, hdr_active) || !rain::supported_mv_format(mv_desc.Format) {
+            return None;
+        }
+        if !is_single_sample_2d(depth_desc) || !is_single_sample_2d(mv_desc) {
             return None;
         }
         if out_size[0] < 2 || out_size[1] < 2 {
             return None;
         }
+        let depth_alloc = [u32::try_from(depth_desc.Width).ok()?, depth_desc.Height];
+        let mv_alloc = [u32::try_from(mv_desc.Width).ok()?, mv_desc.Height];
         if (0..2).any(|i| render[i] == 0 || render[i] > depth_alloc[i]) {
             return None;
         }
-        let mv_size = if vectors_at_output { out_size } else { render };
         if (0..2).any(|i| {
             mv_size[i] == 0
                 || mv_size[i] > mv_alloc[i]
@@ -243,7 +253,7 @@ float inverse_depth(float2 uv) {
 }
 
 float depth_sep(float a, float b) {
-    return abs(a - b) / max(a, b);
+    return abs(a - b) / max(max(a, b), 1e-12);
 }
 
 void include_patch(int2 q, int2 last, inout float3 lo, inout float3 hi) {
@@ -278,11 +288,12 @@ float road_weight(float3 lo, float3 hi) {
 float shadow_ramp(float2 uv, float2 road, float2 size, float3 local_hi) {
     float2 span = (uv - road) * size;
     float dist_px = length(span);
+    [branch]
     if (dist_px < 12.0) {
         return 0.0;
     }
     int2 last = int2(size) - int2(1, 1);
-    float2 delta = span * (3.0 / dist_px);
+    float2 delta = span * (3.0 / max(dist_px, 12.0));
     float2 q = road * size;
     float3 outer  = real_frame.Load(int3(clamp(int2(q), int2(0, 0), last), 0)).rgb;
     float3 middle = real_frame.Load(int3(clamp(int2(q + delta), int2(0, 0), last), 0)).rgb;
@@ -301,19 +312,22 @@ bool limit_border_leak(
 ) {
     float3 here = real_frame.Load(int3(p, 0)).rgb;
     float high = peak3(fg.rgb);
+    [branch]
     if (peak3(here) >= 0.32 || high - peak3(here) <= 0.075) {
         return false;
     }
     float2 slow = displacement(probe);
+    [branch]
     if (!valid_mv(slow) || !inside_uv(probe + slow)) {
         return false;
     }
-    float ratio = length(slow * size * 0.5) / travel;
+    float ratio = length(slow * size * 0.5) / max(travel, 1e-5);
     float weight = smoothstep(12.0, 22.0, travel) * (1.0 - smoothstep(0.35, 0.55, ratio));
     weight *= smoothstep(0.015, 0.055, depth_sep(z, near_z));
     float2 anchor = uv - 0.5 * slow;
     float2 source = uv - 0.5 * mv;
     float2 border = clamp(source, 0.5 / size, 1.0 - 0.5 / size);
+    [branch]
     if (weight <= 0.0 || !inside_uv(anchor)) {
         return false;
     }
@@ -321,12 +335,14 @@ bool limit_border_leak(
     float dz = max(depth_sep(z, inverse_depth(anchor)), depth_sep(z, border_z));
     float2 a = displacement(anchor);
     float2 b = displacement(border);
+    [branch]
     if (!valid_mv(a) || !valid_mv(b)) {
         return false;
     }
-    float residual = max(length((a - mv) * size), length((b - mv) * size)) / (2.0 * travel);
+    float residual = max(length((a - mv) * size), length((b - mv) * size)) / max(2.0 * travel, 1e-5);
     weight *= 1.0 - smoothstep(0.08, 0.16, dz);
     weight *= 1.0 - smoothstep(0.15, 0.30, residual);
+    [branch]
     if (weight <= 0.0) {
         return false;
     }
@@ -336,6 +352,7 @@ bool limit_border_leak(
     int2 last = int2(size) - int2(1, 1);
     include_patch(p, last, local_lo, local_hi);
     include_patch(int2(anchor * size), last, local_lo, local_hi);
+    [branch]
     if (peak3(local_hi) >= 0.32 || peak3(local_hi - local_lo) >= 0.18) {
         return false;
     }
@@ -364,6 +381,7 @@ bool limit_border_leak(
         if (!follows_road(halfway, 0.5 * (mv + b), 0.5 * (z + border_z), size, travel)) {
             shade = 0.0;
         }
+        [branch]
         if (shade > 0.0) {
             float3 mid = real_frame.Load(int3(clamp(int2(halfway * size), int2(0, 0), last), 0)).rgb;
             shade *= 1.0 - smoothstep(0.04, 0.10, peak3(abs(mid - local_hi)));
@@ -375,9 +393,11 @@ bool limit_border_leak(
                 if (!follows_road(road, b, border_z, size, travel)) {
                     shade = 0.0;
                 }
+                [branch]
                 if (shade > 0.0) {
                     int2 road_px = int2(road * size);
                     int2 border_px = int2(border * size);
+                    [branch]
                     if (road_px.x != border_px.x || road_px.y != border_px.y) {
                         float3 refined_lo = float3(1.0, 1.0, 1.0);
                         float3 refined_hi = float3(0.0, 0.0, 0.0);
@@ -386,6 +406,7 @@ bool limit_border_leak(
                     }
                 }
             }
+            [branch]
             if (shade > 0.0) {
                 shade *= shadow_ramp(uv, road, size, local_hi);
             }
@@ -404,6 +425,7 @@ bool road_seam(
     int2 p, float2 uv, float2 size, float4 fg, float2 mv,
     float2 probe, float travel, float z, float near_z, inout float3 result
 ) {
+    [branch]
     if (z <= 0.0 || near_z <= 0.0 || size.x < 2.0 || size.y < 2.0) {
         return false;
     }
@@ -416,6 +438,7 @@ bool road_seam(
     float weight = smoothstep(0.28, 0.48, reach) * (1.0 - smoothstep(0.60, 0.81, reach));
     weight *= smoothstep(12.0, 24.0, travel) * (1.0 - smoothstep(80.0, 96.0, travel));
     weight *= smoothstep(0.20, 0.27, peak3(fg.rgb));
+    [branch]
     if (weight <= 0.0) {
         return false;
     }
@@ -426,6 +449,7 @@ bool road_seam(
     float lit = smoothstep(0.30, 0.42, high);
     float excess = smoothstep(0.06, 0.12, peak3(fg.rgb) - peak3(here));
     weight *= max(lit, excess);
+    [branch]
     if (weight <= 0.0 || high >= 0.92 || chroma >= 0.19) {
         return false;
     }
@@ -434,6 +458,7 @@ bool road_seam(
     float2 at = clamp(uv - 0.5 * mv, margin, 1.0 - margin);
     float2 refined = displacement(at);
     float2 inward = displacement(probe);
+    [branch]
     if (!valid_mv(refined) || !valid_mv(inward)) {
         return false;
     }
@@ -441,7 +466,8 @@ bool road_seam(
     float dz = max(depth_sep(z, near_z), depth_sep(z, inverse_depth(at)));
     float err = max(length((refined - mv) * size), length((inward - mv) * size));
     weight *= 1.0 - smoothstep(0.09, 0.15, dz);
-    weight *= 1.0 - smoothstep(0.17, 0.26, err / (2.0 * travel));
+    weight *= 1.0 - smoothstep(0.17, 0.26, err / max(2.0 * travel, 1e-5));
+    [branch]
     if (weight <= 0.0) {
         return false;
     }
@@ -456,14 +482,16 @@ bool road_seam(
         float2 middle = lerp(uv, centre, 0.5);
         float2 mid_flow = displacement(middle);
         float depth = (i == 0) ? inverse_depth(source) : near_z;
+        [branch]
         if (!valid_mv(flow) || !valid_mv(mid_flow) || depth <= 0.0 || !inside_uv(centre + flow)) {
             return false;
         }
         dz = depth_sep(0.5 * (z + depth), inverse_depth(middle));
         err = length((mid_flow - 0.5 * (mv + flow)) * size);
         if (i == 0) {
-            float2 delta = mv / max(abs(mv.x), abs(mv.y));
+            float2 delta = mv / max(max(abs(mv.x), abs(mv.y)), 1e-7);
             float2 other = displacement(centre + delta / float2(mv_size));
+            [branch]
             if (!valid_mv(other)) {
                 return false;
             }
@@ -472,6 +500,7 @@ bool road_seam(
         }
         weight *= 1.0 - smoothstep(0.015, 0.045, dz);
         weight *= 1.0 - smoothstep(1.0, 3.0, err);
+        [branch]
         if (weight <= 0.0) {
             return false;
         }
@@ -495,6 +524,7 @@ bool road_seam(
     for (int k = 0; k < 4; ++k) {
         float2 delta = float2(CROSS_OFFSETS[k]);
         float2 other = displacement(uv + delta / float2(mv_size));
+        [branch]
         if (!valid_mv(other)) {
             return false;
         }
@@ -555,30 +585,36 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
 
     float speed = smoothstep(0.006, 0.045, length(mv));
     float band = smoothstep(lerp(0.88, 0.56, speed), 1.0, edge);
+    [branch]
     if (speed * band <= 0.0) {
         return;
     }
 
     float2 at = uv - mv * 0.5;
+    [branch]
     if (!inside_uv(at)) {
         return;
     }
     float2 refined = displacement(at);
+    [branch]
     if (!valid_mv(refined)) {
         return;
     }
     float disagreement = length(refined - mv) / max(length(mv), 1e-5);
     float confidence = 1.0 - smoothstep(0.12, 0.45, disagreement);
+    [branch]
     if (confidence <= 0.0) {
         return;
     }
     int2 q = int2(floor((uv - refined * 0.5) * float2(size)));
+    [branch]
     if (q.x < 1 || q.y < 1 || q.x >= size.x - 1 || q.y >= size.y - 1) {
         return;
     }
 
     float3 reference = real_frame.Load(int3(q, 0)).rgb;
     float supported = peak3(reference);
+    [branch]
     if (high - supported <= 0.10) {
         return;
     }
@@ -586,7 +622,9 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
     for (int j = -1; j <= 1; ++j) {
         [unroll]
         for (int i = -1; i <= 1; ++i) {
-            supported = max(supported, peak3(real_frame.Load(int3(q + int2(i, j), 0)).rgb));
+            if (i != 0 || j != 0) {
+                supported = max(supported, peak3(real_frame.Load(int3(q + int2(i, j), 0)).rgb));
+            }
         }
     }
     float excess = smoothstep(0.10, 0.38, high - supported);
@@ -598,6 +636,7 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
 }
 
 void gather_border(uint lane) {
+    [branch]
     if (lane < 18u) {
         uint n = lane / 3u;
         float delta = (float(lane % 3u) - 1.0) * 0.024;
@@ -631,6 +670,7 @@ float border_weight(float2 uv, float2 size, out float2 band) {
     float expansion = 0.5 * (corner.x + corner.y);
     float amount = smoothstep(0.012, 0.045, 0.5 * (down.x + down.y))
                  * smoothstep(0.008, 0.03, expansion);
+    [branch]
     if (amount <= 0.0) {
         return 0.0;
     }
@@ -655,38 +695,44 @@ float border_weight(float2 uv, float2 size, out float2 band) {
 float3 align_border(float3 fallback, float2 uv, float2 size, float2 band) {
     float inward = band.x;
     float width = 0.10 * size.y;
+    [branch]
     if (band.y <= 0.0 || inward <= 0.0 || inward >= width) {
         return fallback;
     }
     float2 mv = displacement(uv);
+    [branch]
     if (!valid_mv(mv)) {
         return fallback;
     }
     float half_px = 0.5 * length(mv * size);
     float trust = band.y * smoothstep(3.0, 12.0, half_px);
-    trust *= 1.0 - smoothstep(0.54, 0.66, half_px / width);
+    trust *= 1.0 - smoothstep(0.54, 0.66, half_px / max(width, 1e-5));
+    [branch]
     if (trust <= 0.0) {
         return fallback;
     }
     float phase = smoothstep(0.0, width, inward);
     float2 at = uv - 0.5 * phase * mv;
+    [branch]
     if (!inside_uv(at - 0.5 / size) || !inside_uv(at + 0.5 / size)) {
         return fallback;
     }
     float2 flow = displacement(at);
     float z = inverse_depth(uv);
+    [branch]
     if (!valid_mv(flow) || z <= 0.0) {
         return fallback;
     }
     trust *= 1.0 - smoothstep(0.08, 0.20, depth_sep(z, inverse_depth(at)));
-    trust *= 1.0 - smoothstep(0.12, 0.3, length((mv - flow) * size) / (2.0 * half_px));
-    trust *= 1.0 - smoothstep(0.70, 1.0, inward / width);
+    trust *= 1.0 - smoothstep(0.12, 0.3, length((mv - flow) * size) / max(2.0 * half_px, 1e-5));
+    trust *= 1.0 - smoothstep(0.70, 1.0, inward / max(width, 1e-5));
+    [branch]
     if (trust <= 0.0) {
         return fallback;
     }
-    float2 coord = at * size - 0.5;
-    int2 q = clamp(int2(floor(coord)), int2(0, 0), int2(size) - int2(2, 2));
-    float2 f = frac(coord);
+    float2 pos = clamp(at * size - 0.5, float2(0.0, 0.0), size - 1.0);
+    int2 q = min(int2(pos), int2(size) - int2(2, 2));
+    float2 f = pos - float2(q);
     float3 c00 = real_frame.Load(int3(q, 0)).rgb;
     float3 c10 = real_frame.Load(int3(q + int2(1, 0), 0)).rgb;
     float3 c01 = real_frame.Load(int3(q + int2(0, 1), 0)).rgb;
@@ -718,10 +764,15 @@ void main(
     float edge = max(ecc.x, ecc.y);
     float2 band = float2(0.0, 0.0);
     float hold = 0.0;
-    if (mask_tile && uv.y > 0.43) {
-        hold = border_weight(uv, fsize, band);
+    [branch]
+    if (mask_tile) {
+        [branch]
+        if (uv.y > 0.43) {
+            hold = border_weight(uv, fsize, band);
+        }
     }
     bool do_align = (correction == 2u) && (band.y > 0.0) && (band.x > 0.0) && (band.x < 0.10 * fsize.y);
+    [branch]
     if (edge <= 0.56 && hold <= 0.0 && !do_align) {
         return;
     }
@@ -735,6 +786,7 @@ void main(
             ordinary(p, size, uv, edge, mv, fg, result);
         }
     }
+    [branch]
     if (hold > 0.0) {
         float3 real = real_frame.Load(int3(p, 0)).rgb;
         result = lerp(result, real, hold);
@@ -743,6 +795,7 @@ void main(
     if (do_align) {
         result = align_border(result, uv, fsize, band);
     }
+    [branch]
     if (any(result != fg.rgb)) {
         midpoint[p] = float4(result, fg.a);
     }
@@ -816,10 +869,29 @@ fn make_pipeline(device: &ID3D12Device) -> Result<Pipeline, String> {
     Ok(Pipeline { root, pso })
 }
 
-fn supports_typed_uav_load(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+fn is_r32_format(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT)
+}
+
+fn check_typed_uav_load(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    if !is_r32_format(format) {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: plain D3D12_FEATURE_D3D12_OPTIONS query on a live device.
+        let opts_ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok();
+        if !opts_ok || !options.TypedUAVLoadAdditionalFormats.as_bool() {
+            return false;
+        }
+    }
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-    // SAFETY: plain feature query on live device.
-    let ok = unsafe {
+    // SAFETY: plain D3D12_FEATURE_FORMAT_SUPPORT query on a live device.
+    let fmt_ok = unsafe {
         device.CheckFeatureSupport(
             D3D12_FEATURE_FORMAT_SUPPORT,
             (&raw mut support).cast(),
@@ -827,8 +899,55 @@ fn supports_typed_uav_load(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         )
     }
     .is_ok();
-    ok && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0) != 0
-        && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0) != 0
+    let required_s2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+    fmt_ok
+        && (support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0) != 0
+        && (support.Support2.0 & required_s2) == required_s2
+}
+
+pub(super) fn supports_typed_uav_load(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    static CACHE: Mutex<Vec<(usize, i32, bool)>> = Mutex::new(Vec::new());
+    let dev_key = device.as_raw() as usize;
+    let fmt_key = format.0;
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, _, supported)) = cache.iter().find(|&&(d, f, _)| d == dev_key && f == fmt_key) {
+            return supported;
+        }
+    }
+    let supported = check_typed_uav_load(device, format);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|&(d, f, _)| d == dev_key && f == fmt_key) {
+        cache.push((dev_key, fmt_key, supported));
+    }
+    supported
+}
+
+/// Verifies device typed-UAV load/store support for `format` and compute
+/// pipeline availability before [`Pass::ensure`] allocates the descriptor heap.
+pub(super) fn check_available(device: &ID3D12Device, format: DXGI_FORMAT) -> Result<(), &'static str> {
+    if !supports_typed_uav_load(device, format) {
+        return Err("typed UAV load/store unsupported for swap-chain format");
+    }
+    if pipeline(device).is_none() {
+        return Err("compute pipeline unavailable");
+    }
+    Ok(())
+}
+
+/// Resources referenced by or replaced during an edge-guard dispatch, kept
+/// alive until the submitting `Presenting` fence completes.
+pub(super) struct Held {
+    _heap: ID3D12DescriptorHeap,
+    _prev_mv: Option<ID3D12Resource>,
+    _replaced_prev_mv: Option<ID3D12Resource>,
+}
+
+/// Result of attempting to record the edge-guard pass on a command list.
+pub(super) enum Outcome {
+    Ran(Held),
+    Skipped,
+    Unsupported,
 }
 
 const RING_SLOTS: usize = 8;
@@ -883,12 +1002,16 @@ impl Pass {
         self.last = None;
     }
 
+    /// Ensures `self.prev_mv` matches `(alloc_size, mv_format)`. Returns the
+    /// active history texture (if available) plus any replaced texture for the
+    /// caller to retire on `Presenting`'s fence.
     fn ensure_prev_mv(
         &mut self,
         device: &ID3D12Device,
         alloc_size: [u32; 2],
         mv_format: DXGI_FORMAT,
-    ) -> Option<ID3D12Resource> {
+    ) -> (Option<ID3D12Resource>, Option<ID3D12Resource>) {
+        let mut replaced = None;
         if self
             .prev_mv
             .as_ref()
@@ -920,19 +1043,22 @@ impl Pass {
                 )
             }
             .is_ok();
-            let tex = if ok { resource? } else { return None };
+            let Some(tex) = (if ok { resource } else { None }) else {
+                return (None, None);
+            };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &tex);
-            if let Some(old) = self.prev_mv.replace((tex, alloc_size, mv_format)) {
-                crate::host::retire(old);
+            if let Some((old, _, _)) = self.prev_mv.replace((tex, alloc_size, mv_format)) {
+                replaced = Some(old);
             }
         }
-        self.prev_mv.as_ref().map(|(r, _, _)| r.clone())
+        (self.prev_mv.as_ref().map(|(r, _, _)| r.clone()), replaced)
     }
 
     /// Records the edge-guard compute pass in-place on `midpoint` (which must
     /// already be in `UNORDERED_ACCESS`, with `real_frame`, `depth`, and `vectors`
-    /// in `NON_PIXEL_SHADER_RESOURCE`). Returns resources to hold until the list
-    /// completes on the GPU, or `None` when skipped/unavailable.
+    /// in `NON_PIXEL_SHADER_RESOURCE`). Returns [`Outcome::Ran`] with resources
+    /// to retire on `Presenting`'s fence, [`Outcome::Skipped`] for a transient
+    /// skip, or [`Outcome::Unsupported`] when the device/format lacks support.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,
@@ -944,26 +1070,55 @@ impl Pass {
         depth: &ID3D12Resource,
         depth_srv_fmt: DXGI_FORMAT,
         vectors: &ID3D12Resource,
-        mv_alloc: [u32; 2],
         mv_format: DXGI_FORMAT,
         mut params: Params,
         adaptive: bool,
         reset: bool,
-    ) -> Option<(ID3D12DescriptorHeap, Option<ID3D12Resource>)> {
-        if reset || !supports_typed_uav_load(device, out_format) {
+    ) -> Outcome {
+        if reset {
             self.last = None;
-            return None;
+            return Outcome::Skipped;
         }
-        let pipe = pipeline(device)?;
+        if !supports_typed_uav_load(device, out_format) {
+            self.last = None;
+            return Outcome::Unsupported;
+        }
+        let Some(pipe) = pipeline(device) else {
+            self.last = None;
+            return Outcome::Unsupported;
+        };
+        // SAFETY: live D3D12 resources.
+        let (depth_desc, mv_desc) = unsafe { (depth.GetDesc(), vectors.GetDesc()) };
+        if !is_single_sample_2d(&depth_desc)
+            || !is_single_sample_2d(&mv_desc)
+            || mv_desc.Format != mv_format
+            || params.depth_size[0] == 0
+            || params.depth_size[1] == 0
+            || params.mv_size[0] == 0
+            || params.mv_size[1] == 0
+            || u64::from(params.depth_size[0]) > depth_desc.Width
+            || params.depth_size[1] > depth_desc.Height
+            || u64::from(params.mv_size[0]) > mv_desc.Width
+            || params.mv_size[1] > mv_desc.Height
+        {
+            self.last = None;
+            return Outcome::Skipped;
+        }
+        let Ok(mv_w) = u32::try_from(mv_desc.Width) else {
+            self.last = None;
+            return Outcome::Skipped;
+        };
+        let mv_alloc = [mv_w, mv_desc.Height];
+
         self.frame = self.frame.wrapping_add(1);
         let cur_frame = self.frame;
 
-        let prev_tex = if adaptive {
+        let (prev_tex, replaced_prev_mv) = if adaptive {
             self.ensure_prev_mv(device, mv_alloc, mv_format)
         } else {
-            None
+            (None, None)
         };
-        let use_prev = prev_tex.as_ref().is_some()
+        let use_prev = prev_tex.is_some()
             && self.last.is_some_and(|(prev_id, prev_params)| {
                 prev_id.checked_add(1) == Some(cur_frame) && params.is_compatible_history(&prev_params)
             });
@@ -971,7 +1126,7 @@ impl Pass {
             params = params.with_adaptive(prev_params.uv_scale);
         }
         let old_mv_res: &ID3D12Resource = if use_prev {
-            prev_tex.as_ref().unwrap()
+            prev_tex.as_ref().unwrap_or(vectors)
         } else {
             vectors
         };
@@ -997,7 +1152,9 @@ impl Pass {
         let words = params.words();
         // SAFETY: live device, open command list, valid descriptors in our ring slot,
         // `midpoint` is in UAV (synchronized with a UAV barrier before dispatch),
-        // and all four SRVs are in `NON_PIXEL_SHADER_RESOURCE`.
+        // all four SRVs are single-sampled 2D textures in `NON_PIXEL_SHADER_RESOURCE`,
+        // and both `CopyTextureRegion` locations borrow live 2D resources at subresource 0
+        // with `src_box` verified in-bounds for both `vectors` and `dst`.
         unsafe {
             device.CreateShaderResourceView(real_frame, Some(&srv_desc(out_format)), cpu(0));
             device.CreateShaderResourceView(vectors, Some(&srv_desc(mv_format)), cpu(1));
@@ -1014,11 +1171,29 @@ impl Pass {
             list.Dispatch(params.out_size[0].div_ceil(8), params.out_size[1].div_ceil(8), 1);
 
             if let Some(ref dst) = prev_tex {
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(dst),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(vectors),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_box = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: params.mv_size[0],
+                    bottom: params.mv_size[1],
+                    back: 1,
+                };
                 list.ResourceBarrier(&[
                     crate::host::transition(dst, super::INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
                     crate::host::transition(vectors, super::INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 ]);
-                list.CopyResource(dst, vectors);
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
                 list.ResourceBarrier(&[
                     crate::host::transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, super::INPUT_REST),
                     crate::host::transition(vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, super::INPUT_REST),
@@ -1030,13 +1205,30 @@ impl Pass {
         } else {
             self.last = None;
         }
-        Some((self.heap.clone(), prev_tex))
+        Outcome::Ran(Held {
+            _heap: self.heap.clone(),
+            _prev_mv: prev_tex,
+            _replaced_prev_mv: replaced_prev_mv,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tex2d(width: u32, height: u32, format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn mode_parses_default_and_overrides() {
@@ -1054,18 +1246,20 @@ mod tests {
 
     #[test]
     fn params_rejects_hdr_and_invalid_dimensions_and_accepts_sdr() {
+        let depth_desc = tex2d(1712, 960, DXGI_FORMAT_R32_TYPELESS);
+        let mv_desc = tex2d(1712, 960, DXGI_FORMAT_R16G16_FLOAT);
+
         assert!(Params::new(
             [2560, 1440],
             DXGI_FORMAT_R16G16B16A16_FLOAT,
             false,
             [1712, 960],
             [1712, 960],
-            [1712, 960],
-            DXGI_FORMAT_R16G16_FLOAT,
+            &depth_desc,
+            &mv_desc,
             [-1712.0, -960.0],
             [0.15, 10000.0],
             true,
-            false,
         )
         .is_none());
         assert!(Params::new(
@@ -1074,12 +1268,58 @@ mod tests {
             true,
             [1712, 960],
             [1712, 960],
-            [1712, 960],
-            DXGI_FORMAT_R16G16_FLOAT,
+            &depth_desc,
+            &mv_desc,
             [-1712.0, -960.0],
             [0.15, 10000.0],
             true,
+        )
+        .is_none());
+
+        // Rejects non-2D and MSAA depth/MV descriptors.
+        let mut msaa_depth = depth_desc;
+        msaa_depth.SampleDesc.Count = 4;
+        assert!(Params::new(
+            [2560, 1440],
+            DXGI_FORMAT_R8G8B8A8_UNORM,
             false,
+            [1712, 960],
+            [1712, 960],
+            &msaa_depth,
+            &mv_desc,
+            [-1712.0, -960.0],
+            [10000.0, 0.15],
+            true,
+        )
+        .is_none());
+        let mut tex3d_mv = mv_desc;
+        tex3d_mv.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(Params::new(
+            [2560, 1440],
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+            [1712, 960],
+            [1712, 960],
+            &depth_desc,
+            &tex3d_mv,
+            [-1712.0, -960.0],
+            [10000.0, 0.15],
+            true,
+        )
+        .is_none());
+
+        // Rejects mv_size exceeding mv_alloc.
+        assert!(Params::new(
+            [2560, 1440],
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+            [1712, 960],
+            [1920, 1080],
+            &depth_desc,
+            &mv_desc,
+            [-1920.0, -1080.0],
+            [10000.0, 0.15],
+            true,
         )
         .is_none());
 
@@ -1089,12 +1329,11 @@ mod tests {
             false,
             [1712, 960],
             [1712, 960],
-            [1712, 960],
-            DXGI_FORMAT_R16G16_FLOAT,
+            &depth_desc,
+            &mv_desc,
             [-1712.0, -960.0],
             [10000.0, 0.15],
             true,
-            false,
         )
         .expect("valid SDR params");
         assert_eq!(p.mv_size, [1712, 960]);
@@ -1103,6 +1342,26 @@ mod tests {
         assert!((p.uv_scale[1] + 1.0).abs() < 1e-6);
         assert!((p.near_over_far - (0.15 / 10000.0)).abs() < 1e-8);
         assert_eq!(p.flags, 1 | (1 << 1));
+
+        // Uses explicit mv_size directly for mv_size and uv_scale even when it
+        // differs from both render and out_size.
+        let mv_upscale = tex2d(2048, 1152, DXGI_FORMAT_R16G16_FLOAT);
+        let p_upscale = Params::new(
+            [2560, 1440],
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+            [1712, 960],
+            [1920, 1080],
+            &depth_desc,
+            &mv_upscale,
+            [-1920.0, -1080.0],
+            [10000.0, 0.15],
+            true,
+        )
+        .expect("valid SDR params with distinct mv_size");
+        assert_eq!(p_upscale.mv_size, [1920, 1080]);
+        assert!((p_upscale.uv_scale[0] + 1.0).abs() < 1e-6);
+        assert!((p_upscale.uv_scale[1] + 1.0).abs() < 1e-6);
 
         let p2 = p.with_adaptive(p.uv_scale);
         assert_eq!(p2.flags, 1 | (2 << 1));

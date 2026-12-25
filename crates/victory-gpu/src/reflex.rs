@@ -262,7 +262,7 @@ pub fn status() -> String {
     match API.get() {
         Some(Err(_)) if crate::pacer::is_active() => "Pacing via D3D12 GPU timestamps.".to_owned(),
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted == Mode::Off as u8 && crate::pacer::is_active() => {
+        _ if !ACTIVE.load(Relaxed) && crate::pacer::is_active() => {
             "Pacing via D3D12 GPU timestamps.".to_owned()
         }
         _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),

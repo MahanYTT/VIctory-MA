@@ -1382,7 +1382,7 @@ fn chunk_by_components(
             while let Some(u) = stack.pop() {
                 members.push(u);
                 for v in 0..n {
-                    if !visited[v] && classes[v] == class && shares[u][v] {
+                    if !visited[v] && classes[v] == class && (shares[u][v] || shares[v][u]) {
                         visited[v] = true;
                         stack.push(v);
                     }
@@ -2219,5 +2219,18 @@ mod tiled_layout_tests {
         let (big_bins, big_classes) = chunk_by_components(&big_sizes, &[0, 0], &big_pages, &big_shares, 1, 512 * MIB);
         assert_eq!(big_bins, vec![0, 0]);
         assert_eq!(big_classes, vec![0]);
+
+        // Asymmetric `shares` entries still keep both endpoints in one component.
+        let mut asym_shares = vec![vec![false; 2]; 2];
+        asym_shares[1][0] = true;
+        let (asym_bins, _) = chunk_by_components(
+            &[300 * MIB, 300 * MIB],
+            &[0, 0],
+            &[vec![[5, 0]], vec![[5, 0]]],
+            &asym_shares,
+            1,
+            512 * MIB,
+        );
+        assert_eq!(asym_bins[0], asym_bins[1]);
     }
 }

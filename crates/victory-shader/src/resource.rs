@@ -12,6 +12,8 @@
 //! memory address is traced through the SSA values back to those
 //! parameters, by data flow: copies, phis that agree, and additions.
 
+use std::collections::HashSet;
+
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -155,6 +157,12 @@ pub struct Resources {
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
     pub bvh: Vec<(Site, BvhNodes)>,
+    /// Patchup SOP2 instruction sites that rewrite a loaded buffer descriptor
+    /// into raw byte-addressed form, as `(load_site, patch_op_site)` pairs.
+    pub patched_ops: Vec<(Site, Site)>,
+    /// Consumer untyped buffer instruction sites whose descriptor came through
+    /// the 6-op raw-buffer patchup (`STRIDE = 0`, raw byte OOB).
+    pub patched_raw: HashSet<Site>,
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -236,7 +244,18 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, site).map_err(fail)?;
+                let mut patched = Vec::new();
+                let source = t
+                    .descriptor(inst, op, site, role, &mut patched)
+                    .map_err(fail)?;
+                if !patched.is_empty() {
+                    out.patched_raw.insert(site);
+                    for (load, ops) in patched {
+                        for patch_site in ops {
+                            out.patched_ops.push((load, patch_site));
+                        }
+                    }
+                }
                 if let Some(reads) = t.first_lane_words(inst, op) {
                     if !t.kept_per_lane(inst, op) {
                         first_lane.extend(reads);
@@ -340,6 +359,8 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    out.patched_ops.sort_unstable();
+    out.patched_ops.dedup();
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -429,11 +450,34 @@ struct Tracer<'a> {
     /// The guard of the access whose descriptor is being traced, where it has one: the lanes
     /// in EXEC there ([`Self::only_edge_in_exec`]).
     exec: std::cell::Cell<Option<Bool>>,
+    /// Whether the descriptor currently being traced is a [`Role::Resource`] of
+    /// an untyped buffer instruction (`buffer_*` without `_format_`, or
+    /// `s_buffer_*`), so [`Self::patched_raw_buffer`] is allowed to match.
+    allow_patched: std::cell::Cell<bool>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
 /// its negation where not.
 type Known = Vec<(Bool, bool)>;
+
+/// Matched 6-op raw-buffer descriptor patchups `(load_site, [patch_op_sites; 6])`.
+type Patched = Vec<(Site, [Site; 6])>;
+
+/// Whether `role` on `inst` is an untyped buffer resource (`buffer_*` without
+/// `_format_`, or `s_buffer_*`), eligible for the 6-op raw-buffer descriptor
+/// patchup.
+fn is_untyped_buffer(inst: &Inst, role: Role) -> bool {
+    if role != Role::Resource {
+        return false;
+    }
+    match &inst.fields {
+        Fields::Buffer { .. } => {
+            inst.name().starts_with("buffer_") && !inst.name().contains("_format_")
+        }
+        Fields::Smem { .. } => inst.name().starts_with("s_buffer_"),
+        _ => false,
+    }
+}
 
 const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;
@@ -497,6 +541,7 @@ impl<'a> Tracer<'a> {
             rpo,
             at: Default::default(),
             exec: Default::default(),
+            allow_patched: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -1131,7 +1176,14 @@ impl<'a> Tracer<'a> {
     }
 
     /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, site: Site) -> Result<Source, &'static str> {
+    fn descriptor(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        site: Site,
+        role: Role,
+        patched: &mut Patched,
+    ) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1144,7 +1196,9 @@ impl<'a> Tracer<'a> {
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
         // and of those only the lanes in EXEC there ([`Self::phi`]).
         self.exec.set(self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten()));
-        let source = self.classify(&words, &mut Vec::new(), &mut known);
+        self.allow_patched.set(is_untyped_buffer(inst, role));
+        let source = self.classify(&words, &mut Vec::new(), &mut known, patched);
+        self.allow_patched.set(false);
         self.exec.set(None);
         source
     }
@@ -1156,11 +1210,12 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Source, &'static str> {
-        if let Some(source) = self.phi(words, joins, known)? {
+        if let Some(source) = self.phi(words, joins, known, patched)? {
             return Ok(source);
         }
-        if let Some(source) = self.select(words, joins, known)? {
+        if let Some(source) = self.select(words, joins, known, patched)? {
             return Ok(source);
         }
         let read = |w: &Term| match *w {
@@ -1175,7 +1230,7 @@ impl<'a> Tracer<'a> {
             // Read from the first active lane, as a waterfall loop does: the
             // dwords each lane holds.
             let lanes: Vec<Term> = sources.into_iter().map(Term::Value).collect();
-            return self.per_lane(&lanes, joins, known);
+            return self.per_lane(&lanes, joins, known, patched);
         }
         if words.iter().any(|w| read(w).is_some()) {
             return Err("a descriptor partly read from the first lane");
@@ -1190,7 +1245,7 @@ impl<'a> Tracer<'a> {
         {
             return Ok(Source::Constant(consts));
         }
-        if let Some(source) = self.loaded(words) {
+        if let Some(source) = self.loaded(words, patched) {
             return Ok(source);
         }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
@@ -1318,6 +1373,7 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
         let phi_of = |w: &Term| match *w {
             Term::Value(v) => self.phis[v.0 as usize],
@@ -1347,8 +1403,9 @@ impl<'a> Tracer<'a> {
                 })
                 .collect()
         };
+        let saved = patched.len();
         let args = (0..self.p.blocks[block].preds.len())
-            .map(|j| self.classify(&edge(j), joins, known))
+            .map(|j| self.classify(&edge(j), joins, known, patched))
             .collect::<Result<_, _>>();
         let source = match args {
             Ok(args) => Ok(Source::Phi { block, args }),
@@ -1358,13 +1415,17 @@ impl<'a> Tracer<'a> {
             // has no lane left that reads it), if that can be named where
             // it is read.
             Err(e) => {
+                patched.truncate(saved);
                 let only = self
                     .only_edge(block, known)
                     .or_else(|| self.only_edge_in_exec(block, known));
                 match only {
-                    Some(j) => match self.classify(&edge(j), joins, known) {
+                    Some(j) => match self.classify(&edge(j), joins, known, patched) {
                         Ok(source) if self.anywhere(&source) => Ok(source),
-                        _ => Err(e),
+                        _ => {
+                            patched.truncate(saved);
+                            Err(e)
+                        }
                     },
                     None => Err(e),
                 }
@@ -1398,6 +1459,7 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
         let picks: Vec<_> = words
             .iter()
@@ -1434,12 +1496,20 @@ impl<'a> Tracer<'a> {
                 })
                 .collect()
         };
+        let saved = patched.len();
         let args = [true, false]
             .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
+            .map(|set| self.classify(&side(set), joins, known, patched))
             .collect::<Result<_, _>>();
         joins.pop();
-        Ok(Some(Source::Select { scc, args: args? }))
+        let args = match args {
+            Ok(args) => args,
+            Err(e) => {
+                patched.truncate(saved);
+                return Err(e);
+            }
+        };
+        Ok(Some(Source::Select { scc, args }))
     }
 
     /// For `v` written by `s_cselect_b32`/`_b64` or `s_cmov_b32`/`_b64`:
@@ -1671,6 +1741,7 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Source, &'static str> {
         let words = words
             .iter()
@@ -1678,15 +1749,15 @@ impl<'a> Tracer<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let words = &words[..];
         let Some(&lane) = words.iter().find(|&&w| self.varies(w)) else {
-            return self.classify(words, joins, known);
+            return self.classify(words, joins, known, patched);
         };
         if let Some(source) = self.fetched(words, known)? {
             return Ok(source);
         }
-        if let Some(source) = self.lane_select(words, joins, known)? {
+        if let Some(source) = self.lane_select(words, joins, known, patched)? {
             return Ok(source);
         }
-        if let Some(source) = self.lane_phi(words, joins, known)? {
+        if let Some(source) = self.lane_phi(words, joins, known, patched)? {
             return Ok(source);
         }
         let Term::Value(v) = lane else { unreachable!() };
@@ -1768,6 +1839,7 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
         let picks: Vec<_> = words
             .iter()
@@ -1811,18 +1883,26 @@ impl<'a> Tracer<'a> {
                 })
                 .collect()
         };
+        let saved = patched.len();
         let args = [true, false]
             .into_iter()
             .map(|set| {
                 let n = known.len();
                 known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known);
+                let arg = self.per_lane(&side(set), joins, known, patched);
                 known.truncate(n);
                 arg
             })
             .collect::<Result<_, _>>();
         joins.pop();
-        Ok(Some(Source::Lanes { mask, args: args? }))
+        let args = match args {
+            Ok(args) => args,
+            Err(e) => {
+                patched.truncate(saved);
+                return Err(e);
+            }
+        };
+        Ok(Some(Source::Lanes { mask, args }))
     }
 
     /// For `v` written by a plain `v_cndmask_b32`: the low dword of the
@@ -1866,6 +1946,7 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+        patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
         let phi_of = |w: &Term| match *w {
             Term::Value(v) => self.phis[v.0 as usize],
@@ -1905,6 +1986,7 @@ impl<'a> Tracer<'a> {
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
+        let saved = patched.len();
         let mut args = Vec::new();
         for (j, &q) in preds.iter().enumerate() {
             let n = known.len();
@@ -1926,7 +2008,7 @@ impl<'a> Tracer<'a> {
                         None => *w,
                     })
                     .collect();
-                self.per_lane(&edge, joins, known).map(Some)
+                self.per_lane(&edge, joins, known, patched).map(Some)
             } else {
                 Ok(None)
             };
@@ -1934,6 +2016,7 @@ impl<'a> Tracer<'a> {
             match arg {
                 Ok(a) => args.push(a),
                 Err(e) => {
+                    patched.truncate(saved);
                     joins.pop();
                     return Err(e);
                 }
@@ -2211,10 +2294,11 @@ impl<'a> Tracer<'a> {
         })
     }
 
-    /// Consecutive dwords of one scalar load, or a 4-dword structured buffer
-    /// descriptor patched in-place into raw byte-addressed form (`STRIDE = 0`,
-    /// `NUM_RECORDS *= max(STRIDE, 1)`, `OOB_SELECT = 3`).
-    fn loaded(&self, words: &[Term]) -> Option<Source> {
+    /// Consecutive dwords of one scalar load, or (for untyped buffer resource
+    /// uses) a 4-dword structured buffer descriptor patched in-place into raw
+    /// byte-addressed form (`STRIDE = 0`, `NUM_RECORDS *= max(STRIDE, 1)`,
+    /// `OOB_SELECT = 3`).
+    fn loaded(&self, words: &[Term], patched: &mut Patched) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
             return None;
         };
@@ -2229,61 +2313,95 @@ impl<'a> Tracer<'a> {
                 .get(first + k)
                 .is_some_and(|x| *w == Term::Value(x.1))
         });
-        if same || self.patched_raw_buffer(load, first, words) {
-            Some(Source::Loaded {
+        if same {
+            return Some(Source::Loaded {
                 load,
                 first: first as u8,
-            })
-        } else {
-            None
+            });
         }
+        if self.allow_patched.get()
+            && let Some(ops) = self.patched_raw_buffer(load, first, words)
+        {
+            patched.push((load, ops));
+            return Some(Source::Loaded {
+                load,
+                first: first as u8,
+            });
+        }
+        None
     }
 
     /// Recognizes the console compiler's 6-op structured-to-byte buffer
     /// descriptor rewrite so byte-addressed bindless compute buffer fetches
-    /// resolve to the underlying `s_load_dwordx4` descriptor.
-    fn patched_raw_buffer(&self, load: Site, first: usize, words: &[Term]) -> bool {
+    /// resolve to the underlying `s_load_dwordx4` descriptor. Returns the
+    /// six patchup SOP2 sites on a match.
+    fn patched_raw_buffer(&self, load: Site, first: usize, words: &[Term]) -> Option<[Site; 6]> {
         let inst = self.inst(load);
         if words.len() != 4 || inst.writes.len() < first + 4 {
-            return false;
+            return None;
         }
         let d1 = Term::Value(inst.writes[first + 1].1);
         let d2 = Term::Value(inst.writes[first + 2].1);
         let d3 = Term::Value(inst.writes[first + 3].1);
-        let matches_comm = |v: Term, op: &str, a: Term, b: Term| -> bool {
-            let Term::Value(v) = v else { return false };
-            self.sop2(v, &[op])
-                .is_some_and(|(_, [x, y])| (x == a && y == b) || (x == b && y == a))
-        };
-        if !matches_comm(words[1], "s_and_b32", d1, Term::Const(0xc000_ffff)) {
-            return false;
-        }
-        let w2_ok = matches!(words[2], Term::Value(v) if self.sop2(v, &["s_mul_i32"]).is_some_and(|(_, [x, y])| {
-            let stride = if x == d2 { y } else if y == d2 { x } else { return false };
-            let Term::Value(s) = stride else { return false };
-            self.sop2(s, &["s_max_u32"]).is_some_and(|(_, [a, b])| {
-                let bfe = if a == Term::Const(1) { b } else if b == Term::Const(1) { a } else { return false };
-                let Term::Value(bf) = bfe else { return false };
-                self.sop2(bf, &["s_bfe_u32"])
-                    .is_some_and(|(_, [src, spec])| src == d1 && spec == Term::Const(0x000e_0010))
-            })
-        }));
-        if !w2_ok {
-            return false;
-        }
-        let Term::Value(w3) = words[3] else {
-            return false;
-        };
-        self.sop2(w3, &["s_or_b32"]).is_some_and(|(_, [a, b])| {
-            let cleared = if a == Term::Const(0x3000_0000) {
-                b
-            } else if b == Term::Const(0x3000_0000) {
-                a
+        let comm_site = |v: Term, op: &str, a: Term, b: Term| -> Option<Site> {
+            let Term::Value(v) = v else { return None };
+            let (_, [x, y]) = self.sop2(v, &[op])?;
+            if (x == a && y == b) || (x == b && y == a) {
+                self.defs[v.0 as usize]
             } else {
-                return false;
-            };
-            matches_comm(cleared, "s_and_b32", d3, Term::Const(0xcfff_ffff))
-        })
+                None
+            }
+        };
+        let s_and1 = comm_site(words[1], "s_and_b32", d1, Term::Const(0xc000_ffff))?;
+
+        let Term::Value(v_mul) = words[2] else {
+            return None;
+        };
+        let (_, [mx, my]) = self.sop2(v_mul, &["s_mul_i32"])?;
+        let stride = if mx == d2 {
+            my
+        } else if my == d2 {
+            mx
+        } else {
+            return None;
+        };
+        let Term::Value(v_max) = stride else {
+            return None;
+        };
+        let (_, [xa, xb]) = self.sop2(v_max, &["s_max_u32"])?;
+        let bfe = if xa == Term::Const(1) {
+            xb
+        } else if xb == Term::Const(1) {
+            xa
+        } else {
+            return None;
+        };
+        let Term::Value(v_bfe) = bfe else {
+            return None;
+        };
+        let (_, [bsrc, bspec]) = self.sop2(v_bfe, &["s_bfe_u32"])?;
+        if bsrc != d1 || bspec != Term::Const(0x000e_0010) {
+            return None;
+        }
+        let s_mul = self.defs[v_mul.0 as usize]?;
+        let s_max = self.defs[v_max.0 as usize]?;
+        let s_bfe = self.defs[v_bfe.0 as usize]?;
+
+        let Term::Value(v_or3) = words[3] else {
+            return None;
+        };
+        let (_, [oa, ob]) = self.sop2(v_or3, &["s_or_b32"])?;
+        let cleared = if oa == Term::Const(0x3000_0000) {
+            ob
+        } else if ob == Term::Const(0x3000_0000) {
+            oa
+        } else {
+            return None;
+        };
+        let s_and3 = comm_site(cleared, "s_and_b32", d3, Term::Const(0xcfff_ffff))?;
+        let s_or3 = self.defs[v_or3.0 as usize]?;
+
+        Some([s_bfe, s_max, s_and3, s_mul, s_or3, s_and1])
     }
 
     /// A descriptor the code keeps per lane: every dword of `words` is the
@@ -2554,7 +2672,104 @@ fn compute_buffer_waterfall_with_wrexec_scc1_and_stride_patchup_is_proven() {
         assert_eq!(res.waterfall.reads.len(), 1, "patched={patched}");
         assert_eq!(res.waterfall.compares.len(), 1, "patched={patched}");
         assert_eq!(res.waterfall.loads.len(), 1, "patched={patched}");
+        if patched {
+            let load = res.waterfall.loads[0];
+            assert_eq!(res.patched_ops.len(), 6);
+            assert!(res.patched_ops.iter().all(|&(l, _)| l == load));
+            assert_eq!(res.patched_raw.len(), 1);
+            assert!(res.patched_raw.contains(&res.descriptors[0].site));
+        } else {
+            assert!(res.patched_ops.is_empty());
+            assert!(res.patched_raw.is_empty());
+        }
     }
+}
+
+#[test]
+fn patched_raw_buffer_matches_only_untyped_buffer_resources() {
+    let run = |consumer: &[u32], extra_prefix: &[u32]| -> (Program, Result<Resources, ShaderError>) {
+        let mut words = vec![
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0xF408_0200, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0
+        ];
+        words.extend_from_slice(extra_prefix);
+        words.extend_from_slice(&[
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0x9384_FF09, 0x000E_0010, // s_bfe_u32 s4, s9, 0x000e0010
+            0x8484_8104,              // s_max_u32 s4, s4, 1
+            0x870B_FF0B, 0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
+            0x930A_040A,              // s_mul_i32 s10, s10, s4
+            0x880B_FF0B, 0x3000_0000, // s_or_b32  s11, s11, 0x30000000
+            0x8709_FF09, 0xC000_FFFF, // s_and_b32 s9, s9, 0xc000ffff
+        ]);
+        words.extend_from_slice(consumer);
+        words.push(0xBF81_0000); // s_endpgm
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, false, 16).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let layout = [RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let res = track(&program, &layout, HwStage::Cs, Some(&structured));
+        (program, res)
+    };
+
+    // Untyped vector buffer load (`buffer_load_dword`) and scalar buffer load
+    // (`s_buffer_load_dword`) match and record all 6 patchup SOP2 ops + consumer.
+    for consumer in [
+        [0xE030_1000, 0x8002_0102], // buffer_load_dword v1, v2, s[8:11], 0 offen
+        [0xF420_0304, 0xFA00_0000], // s_buffer_load_dword s12, s[8:11], 0
+    ] {
+        let (program, res) = run(&consumer, &[]);
+        let res = res.unwrap();
+        assert_eq!(res.descriptors.len(), 1);
+        let Source::Loaded { load, first } = res.descriptors[0].source else {
+            panic!("expected Source::Loaded, got {:?}", res.descriptors[0].source);
+        };
+        assert_eq!(first, 0);
+        assert_eq!(program.blocks[load.0].insts[load.1].name(), "s_load_dwordx4");
+        assert_eq!(res.patched_raw, HashSet::from([res.descriptors[0].site]));
+        assert_eq!(res.patched_ops.len(), 6);
+        assert!(res.patched_ops.iter().all(|&(l, _)| l == load));
+        let mut names: Vec<_> = res
+            .patched_ops
+            .iter()
+            .map(|&(_, op)| program.blocks[op.0].insts[op.1].name())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["s_and_b32", "s_and_b32", "s_bfe_u32", "s_max_u32", "s_mul_i32", "s_or_b32"]
+        );
+    }
+
+    // Typed `_format_` buffer load must NOT match `patched_raw_buffer`.
+    let (_, typed) = run(&[0xE000_2000, 0x8002_0102], &[]); // buffer_load_format_x v1, v2, s[8:11], 0 idxen
+    assert!(matches!(
+        typed,
+        Err(ShaderError::Unsupported {
+            what: "a descriptor changed after loading",
+            ..
+        })
+    ));
+
+    // Sampler role on an image sample must NOT match `patched_raw_buffer`.
+    let (_, sampler) = run(
+        &[0xF09C_0100, 0x0044_0102], // image_sample_lz v1, v2, s[16:23], s[8:11]
+        &[0xF40C_0400, 0xFA00_0020], // s_load_dwordx8 s[16:23], s[0:1], 0x20
+    );
+    assert!(matches!(
+        sampler,
+        Err(ShaderError::Unsupported {
+            what: "a descriptor changed after loading",
+            ..
+        })
+    ));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

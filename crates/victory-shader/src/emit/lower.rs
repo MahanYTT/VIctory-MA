@@ -1178,6 +1178,9 @@ pub(super) struct Readers {
     pub(super) loaded_uses: HashMap<Site, Vec<(Site, u8)>>,
     /// The scalar loads whose dwords make a leaf of a sampler's descriptor.
     pub(super) sampler_loads: HashSet<Site>,
+    /// Patchup SOP2 instruction sites that rewrite a loaded buffer descriptor
+    /// into raw byte-addressed form ([`Resources::patched_ops`]).
+    pub(super) patched_ops: HashSet<Site>,
 }
 
 impl Readers {
@@ -1188,6 +1191,7 @@ impl Readers {
             taken: HashMap::new(),
             loaded_uses: HashMap::new(),
             sampler_loads: HashSet::new(),
+            patched_ops: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -1222,6 +1226,10 @@ impl Readers {
                 }
             }
         }
+        for &(load, op) in &res.patched_ops {
+            r.taken.entry(load).or_default().insert(op);
+            r.patched_ops.insert(op);
+        }
         r
     }
 
@@ -1233,6 +1241,7 @@ impl Readers {
             taken: HashMap::new(),
             loaded_uses: HashMap::new(),
             sampler_loads: HashSet::new(),
+            patched_ops: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -3433,6 +3442,7 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 
 /// The refusal of a descriptor load that no instruction uses.
 pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
+const OTHER: Why = "a descriptor's address or format read as data";
 
 thread_local! {
     /// See [`with_measured_descriptors`].
@@ -9571,6 +9581,14 @@ impl<'a> Lower<'a> {
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
+        if self.readers.patched_ops.contains(&(b, i)) {
+            for &(_, v) in &inst.writes {
+                self.vals.insert(v, Val::Missing(OTHER));
+                self.floats.remove(&v);
+                self.stale.insert(v);
+            }
+            return Ok(());
+        }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
@@ -10677,7 +10695,6 @@ impl<'a> Lower<'a> {
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -14323,7 +14340,7 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
-                    23 if !self.fast_fp() => {
+                    23 => {
                         // RDNA2 flushes f32 subnormals to zero on `v_log_f32`,
                         // yielding -inf instead of IEEE-denorm host GPUs' -127..-149.
                         let bits = self.as_int(a);
@@ -17707,7 +17724,10 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
             l.i32_of(v)
         };
-        let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
+        // A descriptor rewritten by the 6-op raw-buffer patchup has STRIDE = 0
+        // and raw byte OOB, so `vindex * 0 == 0` on RDNA2 even when `idxen` is set.
+        let patched_raw = self.x.res.patched_raw.contains(&site);
+        let index = if *idxen && !patched_raw { Some(vaddr(self, 0)?) } else { None };
         let mut off = self.s.m.i32(u32::from(*offset));
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;

@@ -318,10 +318,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_DRIVER_CACHE_WARM",
     "VICTORY_SUBRENDER_DEFER_WAKE",
     "VICTORY_LIGHTING_A1_SYNC",
-    "VICTORY_DSTORAGE_STORE_ZLIB",
     "VICTORY_PLACED_DROP_EVICT",
     "VICTORY_KEPT_HOLES_CREDIT",
-    "VICTORY_RT_FULL_TLAS",
     "VICTORY_ANISO_16",
     "VICTORY_FULL_REFLECTIONS",
     "VICTORY_TEXTURE_SHARPNESS",
@@ -360,6 +358,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_VISUAL_FIXES",
     "VICTORY_GLASS_SCENE",
     "VICTORY_RAW_REFLECTIONS",
+    "VICTORY_TITLE_DENOISERS",
     "VICTORY_DRAW_RECORDS_80K",
     "VICTORY_CONSOLE_PRESET",
     "VICTORY_HOLD_WATCHDOG",
@@ -1227,6 +1226,14 @@ mod tests {
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
+        }
+    }
+
+    #[test]
+    fn runtime_only_has_no_duplicates() {
+        let mut seen = std::collections::HashSet::with_capacity(RUNTIME_ONLY.len());
+        for &name in RUNTIME_ONLY {
+            assert!(seen.insert(name), "duplicate RUNTIME_ONLY entry: {name}");
         }
     }
 

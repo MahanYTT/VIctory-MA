@@ -144,7 +144,9 @@ impl Calibration {
     fn device_to_host_ns(&self, device_ts: u64) -> i64 {
         let delta_ticks = device_ts.wrapping_sub(self.base_device_ts) as i64;
         let delta_ns = (delta_ticks as f64 * self.timestamp_period_ns) as i128;
-        (self.base_host_ns as i128).saturating_add(delta_ns) as i64
+        (self.base_host_ns as i128)
+            .saturating_add(delta_ns)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 }
 
@@ -190,7 +192,9 @@ impl Controller {
         let next_deadline = if self.prev_input_begin == 0 {
             now
         } else {
-            self.prev_input_begin.saturating_add(delay)
+            self.prev_input_begin
+                .saturating_add(delay)
+                .min(now.saturating_add(MAX_SLEEP_NS))
         };
         let should_recalibrate = next_deadline > self.recalibrate_when;
         if should_recalibrate {
@@ -221,6 +225,8 @@ struct PacerState {
     queries: VecDeque<QuerySlot>,
     next_slot: usize,
     slot_fence: [u64; MAX_SUBMISSIONS],
+    slot_in_use: [bool; MAX_SUBMISSIONS],
+    frame_gen: u64,
     fence_value: u64,
     calibration: Calibration,
 }
@@ -250,7 +256,8 @@ struct GpuPacer {
 }
 
 // SAFETY: D3D12 COM objects and readback mapping live for the process lifetime;
-// every access to `readback_ptr` reads only slots whose GPU fence has completed.
+// every access to `readback_ptr` reads only slots whose GPU fence has completed
+// while `slot_in_use` prevents reuse under `self.state`.
 unsafe impl Send for GpuPacer {}
 // SAFETY: all mutable state is guarded by internal mutexes.
 unsafe impl Sync for GpuPacer {}
@@ -361,6 +368,8 @@ impl GpuPacer {
                     queries: VecDeque::with_capacity(MAX_SUBMISSIONS),
                     next_slot: 0,
                     slot_fence: [0; MAX_SUBMISSIONS],
+                    slot_in_use: [false; MAX_SUBMISSIONS],
+                    frame_gen: 0,
                     fence_value: 0,
                     calibration: Calibration::new(dev_ts, host_ns, timestamp_period_ns),
                 }),
@@ -370,8 +379,20 @@ impl GpuPacer {
         }
     }
 
+    fn disable_state(st: &mut PacerState) {
+        RECORDING.store(false, Ordering::Release);
+        st.enabled = false;
+        st.frame_gen = st.frame_gen.wrapping_add(1);
+        st.active_frame = None;
+        st.frames.clear();
+        for q in st.queries.drain(..) {
+            st.slot_in_use[q.slot] = false;
+        }
+    }
+
     fn enable(&self) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
         if st.enabled {
             return true;
         }
@@ -379,9 +400,12 @@ impl GpuPacer {
             return false;
         };
         st.calibration = Calibration::new(dev_ts, host_ns, self.timestamp_period_ns);
+        st.frame_gen = st.frame_gen.wrapping_add(1);
         st.frames.clear();
-        st.queries.clear();
-        st.active_frame = Some(FrameRecord::default());
+        for q in st.queries.drain(..) {
+            st.slot_in_use[q.slot] = false;
+        }
+        st.active_frame = None;
         st.enabled = true;
         RECORDING.store(true, Ordering::Release);
         tracing::info!(
@@ -397,11 +421,7 @@ impl GpuPacer {
         if !st.enabled && !RECORDING.load(Ordering::Relaxed) {
             return;
         }
-        RECORDING.store(false, Ordering::Release);
-        st.enabled = false;
-        st.active_frame = None;
-        st.frames.clear();
-        st.queries.clear();
+        Self::disable_state(&mut st);
         ctrl.reset();
         *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
     }
@@ -411,6 +431,7 @@ impl GpuPacer {
         if !st.enabled {
             return;
         }
+        st.frame_gen = st.frame_gen.wrapping_add(1);
         if let Some(finished) = st.active_frame.take()
             && finished.pairs > 0
         {
@@ -445,6 +466,7 @@ impl GpuPacer {
                 if frame.incomplete
                     || frame.pairs >= MAX_SUBMISSIONS / 2
                     || st.queries.len() >= MAX_SUBMISSIONS
+                    || st.slot_in_use[slot]
                     || st.slot_fence[slot] > completed
                 {
                     frame.incomplete = true;
@@ -454,10 +476,12 @@ impl GpuPacer {
                     let signal_value = st.fence_value + 1;
                     st.fence_value = signal_value;
                     st.next_slot = (slot + 1) % MAX_SUBMISSIONS;
+                    st.slot_in_use[slot] = true;
                     st.slot_fence[slot] = signal_value;
                     Some((
                         slot,
                         signal_value,
+                        st.frame_gen,
                         self.begin_lists[slot].clone(),
                         self.end_lists[slot].clone(),
                     ))
@@ -466,7 +490,7 @@ impl GpuPacer {
                 None
             }
         };
-        let Some((slot, signal_value, begin_cl, end_cl)) = reserved else {
+        let Some((slot, signal_value, frame_gen, begin_cl, end_cl)) = reserved else {
             // SAFETY: forwarded from caller.
             unsafe { crate::residency::execute(queue, lists) };
             return;
@@ -485,27 +509,51 @@ impl GpuPacer {
             queue.Signal(&self.fence, signal_value).is_ok()
         };
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if signalled && st.enabled {
-            if let Some(mut frame) = st.active_frame {
+        let disable_after = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if signalled
+                && st.enabled
+                && st.frame_gen == frame_gen
+                && let Some(mut frame) = st.active_frame
+            {
                 st.queries.push_back(QuerySlot { slot, submit_ts });
-                frame.signal_value = signal_value;
+                frame.signal_value = frame.signal_value.max(signal_value);
                 frame.pairs += 1;
                 st.active_frame = Some(frame);
+                false
+            } else {
+                st.slot_in_use[slot] = false;
+                if !signalled {
+                    st.slot_fence[slot] = u64::MAX;
+                    Self::disable_state(&mut st);
+                    true
+                } else {
+                    false
+                }
             }
-        } else {
-            st.slot_fence[slot] = 0;
-            if let Some(mut frame) = st.active_frame {
-                frame.incomplete = true;
-                st.active_frame = Some(frame);
+        };
+        if disable_after {
+            {
+                let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.enabled {
+                    ctrl.reset();
+                    *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
+                }
             }
+            tracing::warn!(
+                slot,
+                signal_value,
+                "GPU pacer: queue.Signal failed after ExecuteCommandLists; poisoning slot and disabling pacer"
+            );
         }
     }
 
     fn evaluate(&self, ctrl: &mut Controller) -> bool {
         loop {
-            let (frame, calibration, slots) = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (frame, calibration, slots, pairs) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = &mut *guard;
                 if !st.enabled {
                     return false;
                 }
@@ -520,36 +568,31 @@ impl GpuPacer {
                 if completed < frame.signal_value {
                     return true;
                 }
-                let slots: SmallVec<[QuerySlot; 32]> = st.queries.iter().take(frame.pairs).copied().collect();
-                (frame, st.calibration, slots)
-            };
-
-            let mut pairs: SmallVec<[(u64, u64); 32]> = SmallVec::with_capacity(slots.len());
-            if !frame.incomplete {
-                for slot in &slots {
-                    let q0 = slot.slot * 2;
-                    // SAFETY: `fence.GetCompletedValue() >= frame.signal_value` guarantees GPU
-                    // `ResolveQueryData` for `q0..q0 + 2` has finished writing into the
-                    // persistently-mapped readback buffer.
-                    let (t0, t1) = unsafe {
-                        (
-                            std::ptr::read_volatile(self.readback_ptr.add(q0)),
-                            std::ptr::read_volatile(self.readback_ptr.add(q0 + 1)),
-                        )
-                    };
-                    pairs.push((t0, t1));
-                }
-            }
-
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.frames.pop_front();
                 let drain_n = frame.pairs.min(st.queries.len());
-                st.queries.drain(..drain_n);
-                if st.active_frame.is_none() && st.frames.len() < MAX_FRAMES && st.enabled {
-                    st.active_frame = Some(FrameRecord::default());
+                let cap = if frame.incomplete { 0 } else { drain_n };
+                let mut slots: SmallVec<[QuerySlot; 32]> = SmallVec::with_capacity(cap);
+                let mut pairs: SmallVec<[(u64, u64); 32]> = SmallVec::with_capacity(cap);
+                for q in st.queries.drain(..drain_n) {
+                    if !frame.incomplete {
+                        let q0 = q.slot * 2;
+                        // SAFETY: `fence.GetCompletedValue() >= frame.signal_value` guarantees GPU
+                        // `ResolveQueryData` for `q0..q0 + 2` has finished writing into the
+                        // persistently-mapped readback buffer, and `slot_in_use[q.slot]` remains
+                        // `true` under `self.state` until after these reads complete.
+                        let (t0, t1) = unsafe {
+                            (
+                                std::ptr::read_volatile(self.readback_ptr.add(q0)),
+                                std::ptr::read_volatile(self.readback_ptr.add(q0 + 1)),
+                            )
+                        };
+                        slots.push(q);
+                        pairs.push((t0, t1));
+                    }
+                    st.slot_in_use[q.slot] = false;
                 }
-            }
+                (frame, st.calibration, slots, pairs)
+            };
 
             if frame.incomplete {
                 continue;
@@ -621,6 +664,9 @@ fn read_calibrated_pair(queue: &ID3D12CommandQueue) -> Option<(u64, u64)> {
         let mut cpu_qpc = 0u64;
         // SAFETY: live graphics queue and valid out-pointers.
         unsafe { queue.GetClockCalibration(&mut gpu_ts, &mut cpu_qpc) }.ok()?;
+        if cpu_qpc == 0 {
+            return None;
+        }
         Some((gpu_ts, qpc_to_ns(cpu_qpc, qpc_freq())))
     }
     #[cfg(not(windows))]
@@ -641,10 +687,10 @@ fn compute_frame_metrics(
     for (slot, &(begin_gpu, end_gpu)) in slots.iter().zip(pairs.iter()) {
         if end_gpu > begin_gpu {
             intervals.push((begin_gpu, end_gpu));
+            let begin_host_ns = calibration.device_to_host_ns(begin_gpu);
+            let submission_delay = begin_host_ns.saturating_sub(slot.submit_ts as i64);
+            min_delay = min_delay.min(submission_delay);
         }
-        let begin_host_ns = calibration.device_to_host_ns(begin_gpu);
-        let submission_delay = begin_host_ns.saturating_sub(slot.submit_ts as i64);
-        min_delay = min_delay.min(submission_delay);
     }
 
     if intervals.is_empty() {
@@ -702,10 +748,23 @@ pub(crate) fn suspend() {
     }
 }
 
+const fn should_suspend(mode: Mode, xefg_reserves: bool, fg_running: bool) -> bool {
+    match mode {
+        Mode::Off => true,
+        Mode::Auto => xefg_reserves || fg_running,
+        Mode::On => xefg_reserves,
+    }
+}
+
 /// Runs one tick of the vendor-agnostic GPU timestamp pacer when NVIDIA Reflex
-/// and Intel XeLL are inactive.
+/// and Intel XeLL are inactive (and, in `auto` mode, when frame generation is
+/// inactive).
 pub(crate) fn tick_sleep() {
-    if configured_mode() == Mode::Off || crate::xefg::reserves_latency() {
+    if should_suspend(
+        configured_mode(),
+        crate::xefg::reserves_latency(),
+        crate::dlssfg::running().is_some(),
+    ) {
         suspend();
         return;
     }
@@ -814,5 +873,76 @@ mod tests {
         let (d1, recal1) = ctrl.next_deadline(1_005_000_000, 0);
         assert_eq!(d1, 1_000_000_000 + uncapped);
         assert!(!recal1);
+    }
+
+    #[test]
+    fn controller_recovers_after_hitch_without_multi_frame_stalls() {
+        let mut ctrl = Controller::default();
+        let mut now = 1_000 * ONE_MS_NS;
+        for _ in 0..8 {
+            ctrl.on_frame(8 * ONE_MS_NS, 0);
+            let (deadline, _) = ctrl.next_deadline(now, 0);
+            now = now.max(deadline) + 8 * ONE_MS_NS;
+        }
+        // A 250 ms hitch must clamp `next_deadline` and `prev_input_begin` to
+        // `now + MAX_SLEEP_NS` instead of drifting further into the future.
+        ctrl.on_frame(250 * ONE_MS_NS, 250 * ONE_MS_NS);
+        let (hitch_deadline, _) = ctrl.next_deadline(now, 0);
+        assert!(
+            hitch_deadline <= now + MAX_SLEEP_NS,
+            "deadline drifted past MAX_SLEEP_NS: +{} ms",
+            hitch_deadline.saturating_sub(now) / ONE_MS_NS
+        );
+        assert_eq!(ctrl.prev_input_begin, hitch_deadline);
+        now = now.max(hitch_deadline.min(now + MAX_SLEEP_NS));
+
+        // Once GPU frame time returns to 8 ms, no subsequent frame may stall at 100 ms.
+        let mut last_sleep = u64::MAX;
+        for step in 0..6 {
+            ctrl.on_frame(8 * ONE_MS_NS, 0);
+            let (deadline, _) = ctrl.next_deadline(now, 0);
+            let sleep = deadline.saturating_sub(now);
+            assert!(
+                sleep < MAX_SLEEP_NS,
+                "frame {step} after hitch stalled at {} ms",
+                sleep / ONE_MS_NS
+            );
+            now = now.max(deadline);
+            last_sleep = sleep;
+        }
+        assert!(
+            last_sleep <= 12 * ONE_MS_NS,
+            "expected convergence near 8 ms, got {last_sleep}"
+        );
+    }
+
+    #[test]
+    fn auto_mode_suspends_for_frame_generation_while_on_forces_pacer() {
+        assert!(should_suspend(Mode::Off, false, false));
+        assert!(!should_suspend(Mode::Auto, false, false));
+        assert!(should_suspend(Mode::Auto, true, false));
+        assert!(should_suspend(Mode::Auto, false, true));
+        assert!(!should_suspend(Mode::On, false, true));
+        assert!(should_suspend(Mode::On, true, false));
+    }
+
+    #[test]
+    fn calibration_clamps_extreme_timestamps_and_metrics_ignore_invalid_pairs() {
+        let cal_hi = Calibration::new(0, u64::MAX - 10, 10.0);
+        assert_eq!(cal_hi.device_to_host_ns(1_000), i64::MAX);
+        let cal_lo = Calibration::new(1u64 << 62, 0, 10.0);
+        assert_eq!(cal_lo.device_to_host_ns(0), i64::MIN);
+
+        let cal = Calibration::new(0, 0, 10.0);
+        let slots = [
+            QuerySlot { slot: 0, submit_ts: 1_000_000 },
+            QuerySlot { slot: 1, submit_ts: 2_000_000 },
+            QuerySlot { slot: 2, submit_ts: 1_000_000 },
+        ];
+        // (0, 0) and inverted (500_000, 400_000) must not poison `min_delay`.
+        let pairs = [(0, 0), (500_000, 400_000), (400_000, 900_000)];
+        let (busy, min_delay) = compute_frame_metrics(&slots, &pairs, &cal).unwrap();
+        assert_eq!(busy, 5 * ONE_MS_NS);
+        assert_eq!(min_delay, 3 * ONE_MS_NS);
     }
 }

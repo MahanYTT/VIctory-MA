@@ -222,9 +222,12 @@ pub mod conv {
     const FFT_LOG2: u32 = N.trailing_zeros();
     const IFFT_SCALE: f32 = 2.0 / N as f32;
 
+    const _: () = assert!(N.is_power_of_two() && FFT_LOG2 >= 3 && (FFT_LOG2 - 3).is_multiple_of(2));
+
     /// Precomputed twiddle tables for one fused radix-4 stage of stride `s`
     /// (combining radix-2 stages of half-sizes `s` and `2s` into one pass over
     /// blocks of `4s`).
+    #[cfg(target_arch = "x86_64")]
     struct Radix4Twiddles {
         stride: usize,
         w1_re: Vec<f32>,
@@ -241,12 +244,15 @@ pub mod conv {
         fwd_im: Vec<f32>,
         inv_re: Vec<f32>,
         inv_im: Vec<f32>,
+        #[cfg(target_arch = "x86_64")]
         r4_fwd: Vec<Radix4Twiddles>,
+        #[cfg(target_arch = "x86_64")]
         r4_inv: Vec<Radix4Twiddles>,
     }
 
     static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
+    #[cfg(target_arch = "x86_64")]
     fn build_radix4_twiddles(stride: usize, sign: f64) -> Radix4Twiddles {
         let len = (4 * stride) as f64;
         let mut w1_re = Vec::with_capacity(stride);
@@ -304,22 +310,28 @@ pub mod conv {
             }
             // Fuse stages (3,4), (5,6), (7,8), (9,10) into four radix-4 passes
             // (strides 8, 32, 128, 512 — every stride a multiple of AVX2's 8 lanes).
-            let mut r4_fwd = Vec::with_capacity(4);
-            let mut r4_inv = Vec::with_capacity(4);
-            let mut stage = 3u32;
-            while stage + 1 < FFT_LOG2 {
-                let stride = 1usize << stage;
-                r4_fwd.push(build_radix4_twiddles(stride, -1.0));
-                r4_inv.push(build_radix4_twiddles(stride, 1.0));
-                stage += 2;
-            }
+            #[cfg(target_arch = "x86_64")]
+            let (r4_fwd, r4_inv) = {
+                let mut r4_fwd = Vec::with_capacity(4);
+                let mut r4_inv = Vec::with_capacity(4);
+                let mut stage = 3u32;
+                while stage + 1 < FFT_LOG2 {
+                    let stride = 1usize << stage;
+                    r4_fwd.push(build_radix4_twiddles(stride, -1.0));
+                    r4_inv.push(build_radix4_twiddles(stride, 1.0));
+                    stage += 2;
+                }
+                (r4_fwd, r4_inv)
+            };
             FftPlan {
                 bit_rev,
                 fwd_re,
                 fwd_im,
                 inv_re,
                 inv_im,
+                #[cfg(target_arch = "x86_64")]
                 r4_fwd,
+                #[cfg(target_arch = "x86_64")]
                 r4_inv,
             }
         })
@@ -455,7 +467,17 @@ pub mod conv {
             let step = 4 * s;
             let s2 = 2 * s;
             let s3 = 3 * s;
-            debug_assert!(s >= 8 && s.is_multiple_of(8) && N.is_multiple_of(step));
+            assert!(
+                s >= 8
+                    && s.is_multiple_of(8)
+                    && N.is_multiple_of(step)
+                    && tw.w1_re.len() == s
+                    && tw.w1_im.len() == s
+                    && tw.w2_re.len() == s
+                    && tw.w2_im.len() == s
+                    && tw.w3_re.len() == s
+                    && tw.w3_im.len() == s
+            );
             for start in (0..N).step_by(step) {
                 for k in (0..s).step_by(8) {
                     let i0 = start + k;

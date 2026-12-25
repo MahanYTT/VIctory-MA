@@ -1465,21 +1465,11 @@ void comp_main()
     uint _4908 = _1103 ? ((_1080 + (_1103 ? (_1072 << 3u) : _1053)) << 2u) : _1053;
     uint _4911 = _1103 ? (((_1103 ? ((_4786 & 4294901760u) | ((((_4862 > 2139095040u) ? (((_4862 >> 13u) & 1023u) | 32256u) : ((_4862 < 947912704u) ? (_4881 + (((_4880 >> _4882) & 1u) & (uint((_4880 & ((1u << _4882) - 1u)) != 0u) | (_4881 & 1u)))) : ((_4862 == 2139095040u) ? 31744u : ((_4868 >= 31744u) ? 31744u : _4868)))) | ((_4854 >> 16u) & 32768u)) & 65535u)) : _4786) & 65535u) | _1051) : _4786;
     bool _4915 = _665 && (_926 ? false : (10.0f < _545));
-    uint _4917 = _4915 ? (4294967294u + _1072) : _4908;
-    uint _4919 = (int(_1080) < int(0u)) ? _1080 : 0u;
-    uint _4921 = (int(_1080) > int(0u)) ? _1080 : 0u;
-    uint _4923 = (int(_4921) < int(7u)) ? _4921 : 7u;
-    uint _4928 = (int(_4917) < int(0u)) ? _4917 : 0u;
-    uint _4930 = (int(_4917) > int(0u)) ? _4917 : 0u;
-    uint _4932 = (int(_4930) < int(7u)) ? _4930 : 7u;
-    uint _4935 = _4915 ? ((int(_4928) > int(_4932)) ? _4928 : _4932) : _4908;
-    uint _4937 = _4915 ? ((_4915 ? ((int(_4919) > int(_4923)) ? _4919 : _4923) : _1077) << 3u) : _4780;
-    uint _4939 = _4915 ? (_4937 + _4935) : _1077;
     // 0x220c-0x23e4: depth-aware bilateral 3x3 stride-2 LDS filter over the lane's 4 x 8 tile half.
     // Each lane publishes its filtered shadow value (`_4854`) and linear depth (`_924`, or 0.0 for
-    // radius-0 early-out lanes). After one barrier, lanes with `_4915` blend only same-tile-half
-    // neighbours within 0.25% relative depth so wide penumbra smoothing neither bleeds across
-    // silhouettes nor crosses between the two independent tiles sharing this 64-lane group.
+    // radius-0 early-out lanes). After one barrier, lanes with `_4915` blend only in-bounds
+    // same-tile-half neighbours within 0.25% relative depth so wide penumbra smoothing neither bleeds
+    // across silhouettes nor crosses between the two independent tiles sharing this 64-lane group.
     xch[_336] = _4854;
     xch_z[_336] = _1103 ? _924 : 0.0f;
     GroupMemoryBarrierWithGroupSync();
@@ -1489,42 +1479,43 @@ void comp_main()
     {
         int _bx = int(_1072);
         int _by = int(_1080);
-        uint _bx0 = uint(clamp(_bx - 2, 0, 7));
-        uint _bx1 = uint(clamp(_bx + 2, 0, 7));
-        uint _by0 = uint(clamp(_by - 2, 0, 7)) << 3u;
-        uint _by1 = uint(clamp(_by + 2, 0, 7)) << 3u;
-        uint _byc = uint(clamp(_by, 0, 7)) << 3u;
-        uint _bxc = uint(clamp(_bx, 0, 7));
-        uint _taps[8] = {
-            _byc + _bx0, _byc + _bx1, _by1 + _bxc, _by0 + _bxc,
-            _by0 + _bx0, _by1 + _bx1, _by1 + _bx0, _by0 + _bx1
-        };
         uint _tile_half = _73 & 4u;
+        int _xmin = int(_tile_half);
+        int _xmax = _xmin + 3;
+        const int2 _offs[8] = {
+            int2(-2, 0), int2(2, 0), int2(0, 2), int2(0, -2),
+            int2(-2, -2), int2(2, 2), int2(-2, 2), int2(2, -2)
+        };
         float _rcp_z = (_924 > 0.0f) ? (1.0f / _924) : 0.0f;
         [unroll]
         for (uint _ti = 0u; _ti < 8u; ++_ti)
         {
-            uint _idx = _taps[_ti];
-            if ((_idx & 4u) == _tile_half)
+            int _nx = _bx + _offs[_ti].x;
+            int _ny = _by + _offs[_ti].y;
+            if (_nx >= _xmin && _nx <= _xmax && _ny >= 0 && _ny <= 7)
             {
+                uint _idx = (uint(_ny) << 3u) | uint(_nx);
                 float _nz = xch_z[_idx];
                 if (_nz > 0.0f && abs(_nz * _rcp_z - 1.0f) < 0.0025f)
                 {
-                    _bilat_sum += asfloat(xch[_idx]);
-                    _bilat_cnt += 1.0f;
+                    float _nv = asfloat(xch[_idx]);
+                    if (_nv >= 0.0f && _nv <= 1.0f)
+                    {
+                        _bilat_sum += _nv;
+                        _bilat_cnt += 1.0f;
+                    }
                 }
             }
         }
     }
-    uint _5305 = _4915 ? asuint(_bilat_sum) : _1072;
-    float _5349 = _bilat_sum / _bilat_cnt;
+    float _5349 = saturate(_bilat_sum / _bilat_cnt);
     uint _5351 = _4915 ? asuint(_5349) : _4854;
     float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
-    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
+    uint _5379 = (min(_1103 ? uint(mad(63.0f, sqrt(saturate(asfloat(_5351))), 0.5f)) : 0u, 63u) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
     if (_1103)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));
+        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_328 | _1079, _1078 + _1080)] = float4(asfloat(_5379), asfloat(_5379), asfloat(_5379), asfloat(_5379));
     }
 }
 
