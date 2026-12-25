@@ -110,6 +110,7 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -340,6 +341,7 @@ struct State {
     exposure_multiplier: f32,
     /// Only a successful immediately preceding dispatch preserves history.
     evaluated: bool,
+    zero_mask: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -474,7 +476,13 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    // Prebuild the responsive-mask pipeline variant so worldprops or a title
+    // mask can bind without recompiling pipelines on the first dispatch.
+    let predicted = if crate::worldprops::enabled() {
+        init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0) | RESPONSIVE_PIXEL_MASK
+    } else {
+        init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0)
+    };
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -510,13 +518,128 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    pub title_mask: This,
+    pub title_mask_state: Option<u32>,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
     pub render: [u32; 2],
     pub upscale: [u32; 2],
+    pub planes: [f32; 2],
+    pub fov: f32,
     pub pre_exposure: f32,
+    pub hdr: bool,
+    pub depth_inverted: bool,
     pub reset: bool,
+}
+
+fn resolve_init_flags(ctx_flags: u32, has_exposure: bool, has_mask: bool) -> u32 {
+    let mut flags = init_flags(ctx_flags, has_exposure);
+    if has_mask {
+        flags |= RESPONSIVE_PIXEL_MASK;
+    }
+    flags
+}
+
+fn fits_xess_mask(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    render: [u32; 2],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        && desc.Width >= u64::from(render[0])
+        && desc.Height >= render[1]
+        && matches!(desc.Format, DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_TYPELESS)
+}
+
+fn responsive_mask_for_execute(flags: u32, mask_ptr: Option<*mut c_void>) -> Option<*mut c_void> {
+    if flags & RESPONSIVE_PIXEL_MASK != 0 {
+        mask_ptr
+    } else {
+        Some(std::ptr::null_mut())
+    }
+}
+
+fn ensure_zero_mask(
+    s: &mut State,
+    list: &crate::host::HostList,
+    max_render: [u32; 2],
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if list.compute {
+        return None;
+    }
+    if s.zero_mask.is_none() {
+        let host = crate::host::host()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let w = max_render[0].max(1);
+        let h = max_render[1].max(1);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: committed zero-initialized default-heap R8_UNORM fallback mask texture
+        // (no CREATE_NOT_ZEROED flag, so D3D12 zeroes backing memory on creation).
+        let created = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex,
+            )
+        };
+        match created {
+            Ok(()) => {
+                if let Some(ref t) = tex {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, t);
+                }
+                s.zero_mask = tex;
+            }
+            Err(err) => {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        err = ?err,
+                        w,
+                        h,
+                        "XeSS: failed to create zero responsive mask texture (said once)"
+                    );
+                }
+                return None;
+            }
+        }
+    }
+    let tex = s.zero_mask.clone()?;
+    // Per-dispatch COMMON -> SHADER_RESOURCE (restored after execute) avoids a
+    // recording-time readiness latch breaking if an earlier command list is dropped.
+    list.note_gpu_work();
+    list.flush_pending_barriers();
+    crate::barriers::record_textures(
+        &list.list,
+        &[crate::barriers::whole_texture(
+            &tex,
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL_SHADING],
+            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_SHADER_RESOURCE],
+            [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_SHADER_RESOURCE],
+        )],
+    );
+    Some(tex)
 }
 
 /// The jitter as passed: the title's, or flipped (`VICTORY_XESS_JITTER=negate`).
@@ -558,8 +681,8 @@ pub(crate) fn dispatch(
         return Err(());
     }
     let found = (
-        crate::dlss::input_resource(list, d.color),
-        crate::dlss::input_resource(list, d.depth),
+        crate::dlss::input_resource(list, d.color).cloned(),
+        crate::dlss::input_resource(list, d.depth).cloned(),
         crate::dlss::input_resource(list, d.vectors),
         crate::dlss::output_resource(list, d.output),
     );
@@ -579,112 +702,214 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
-    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-    let reset = s.begin(d.reset);
-    let flags = match s.initialised {
-        Some(flags) => flags,
-        None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
-            let params = InitParams {
-                output: ctx.output,
-                quality: ctx.quality,
-                flags,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-                temp_buffer_heap: std::ptr::null_mut(),
-                buffer_heap_offset: 0,
-                temp_texture_heap: std::ptr::null_mut(),
-                texture_heap_offset: 0,
-                pipeline_library: std::ptr::null_mut(),
-            };
-            let memory = |when| {
-                if let Some(host) = crate::host::host() {
-                    host.log_video_memory(when);
-                }
-            };
-            memory("right before the XeSS context is initialised");
-            // SAFETY: a context the runtime made and parameters alive for
-            // the call.
-            let result = unsafe { (api.init)(runtime.handle, &params) };
-            memory("right after the XeSS context is initialised");
-            if result < SUCCESS {
-                once_failed("initialising", result);
-                return Err(());
-            }
-            tracing::info!(
-                init_flags = format_args!("{flags:#x}"),
-                exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
-                auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
-                result = %result_name(result),
-                "XeSS: context initialised"
-            );
-            s.initialised = Some(flags);
-            flags
-        }
-    };
-    let scale = [
-        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
-        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
-    ];
-    // SAFETY: both setters use the initialised context under its state lock.
-    set_changed(&mut s.velocity_scale, scale, || unsafe {
-        (api.velocity_scale)(runtime.handle, scale[0], scale[1])
-    }).map_err(|code| once_failed("setting velocity scale", code))?;
-    let multiplier =
-        if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
-    set_changed(&mut s.exposure_multiplier, multiplier, || unsafe {
-        (api.exposure_multiplier)(runtime.handle, multiplier)
-    }).map_err(|code| once_failed("setting exposure multiplier", code))?;
-    let jitter = crate::dlss::signed_jitter(d.jitter, negate_jitter());
-    let exposure_texture = if flags & EXPOSURE_SCALE_TEXTURE != 0 {
-        match exposure {
-            Some(e) => e.as_raw(),
-            None => {
-                SKIPPED.fetch_add(1, Relaxed);
+    crate::dlss::with_title_reactive(list, d.title_mask, d.title_mask_state, |title_reactive| {
+        // `d.jitter` is the title's un-negated pixel jitter (matching XeSS's projection convention).
+        let wp_out = crate::worldprops::compose(
+            list,
+            state,
+            crate::worldprops::ComposeArgs {
+                scene_color: &color,
+                scene_depth: &depth,
+                title_reactive,
+                render: d.render,
+                planes: d.planes,
+                fov_rad: d.fov,
+                jitter: d.jitter,
+                pre_exposure: d.pre_exposure,
+                hdr: d.hdr,
+                depth_inverted: d.depth_inverted,
+            },
+        );
+        let eff_color = wp_out.as_ref().map_or(color.as_raw(), |wp| wp.color.as_raw());
+        let valid_title_reactive = title_reactive.filter(|r| {
+            // SAFETY: live title reactive resource for this dispatch.
+            let desc = unsafe { r.GetDesc() };
+            let ok = fits_xess_mask(&desc, d.render);
+            if !ok {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Relaxed) {
                     tracing::warn!(
-                        "XeSS: a dispatch without the exposure texture the context was initialised for recorded \
-                         nothing (said once; counted)"
+                        format = desc.Format.0,
+                        w = desc.Width,
+                        h = desc.Height,
+                        render_w = d.render[0],
+                        render_h = d.render[1],
+                        "XeSS: ignoring incompatible title reactive mask and using zero fallback (said once)"
                     );
                 }
-                return Err(());
             }
+            ok
+        });
+        let eff_reactive = wp_out.as_ref().map(|wp| &wp.reactive).or(valid_title_reactive);
+
+        let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = s.begin(d.reset);
+        let mut used_zero_mask = None;
+        let mask_ptr = if let Some(r) = eff_reactive {
+            Some(r.as_raw())
+        } else if crate::worldprops::enabled() {
+            if let Some(z) = ensure_zero_mask(&mut s, list, ctx.max_render) {
+                let raw_z = z.as_raw();
+                list.keep(&z);
+                used_zero_mask = Some(z);
+                Some(raw_z)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let flags = match s.initialised {
+            Some(flags) => flags,
+            None => {
+                let flags = resolve_init_flags(ctx.flags, exposure.is_some(), mask_ptr.is_some());
+                if mask_ptr.is_none() && crate::worldprops::enabled() {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(
+                            "XeSS: context initialised without RESPONSIVE_PIXEL_MASK because no mask was available; reactive masks will be ignored for this context (said once)"
+                        );
+                    }
+                }
+                let params = InitParams {
+                    output: ctx.output,
+                    quality: ctx.quality,
+                    flags,
+                    creation_node_mask: 1,
+                    visible_node_mask: 1,
+                    temp_buffer_heap: std::ptr::null_mut(),
+                    buffer_heap_offset: 0,
+                    temp_texture_heap: std::ptr::null_mut(),
+                    texture_heap_offset: 0,
+                    pipeline_library: std::ptr::null_mut(),
+                };
+                let memory = |when| {
+                    if let Some(host) = crate::host::host() {
+                        host.log_video_memory(when);
+                    }
+                };
+                memory("right before the XeSS context is initialised");
+                // SAFETY: a context the runtime made and parameters alive for
+                // the call.
+                let result = unsafe { (api.init)(runtime.handle, &params) };
+                memory("right after the XeSS context is initialised");
+                if result < SUCCESS {
+                    once_failed("initialising", result);
+                    return Err(());
+                }
+                tracing::info!(
+                    init_flags = format_args!("{flags:#x}"),
+                    exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+                    responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
+                    auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+                    result = %result_name(result),
+                    "XeSS: context initialised"
+                );
+                s.initialised = Some(flags);
+                flags
+            }
+        };
+        let scale = [
+            if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
+            if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
+        ];
+        // SAFETY: both setters use the initialised context under its state lock.
+        set_changed(&mut s.velocity_scale, scale, || unsafe {
+            (api.velocity_scale)(runtime.handle, scale[0], scale[1])
+        })
+        .map_err(|code| once_failed("setting velocity scale", code))?;
+        let multiplier =
+            if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
+        set_changed(&mut s.exposure_multiplier, multiplier, || unsafe {
+            (api.exposure_multiplier)(runtime.handle, multiplier)
+        })
+        .map_err(|code| once_failed("setting exposure multiplier", code))?;
+        let jitter = crate::dlss::signed_jitter(d.jitter, negate_jitter());
+        let exposure_texture = if flags & EXPOSURE_SCALE_TEXTURE != 0 {
+            match exposure {
+                Some(e) => e.as_raw(),
+                None => {
+                    SKIPPED.fetch_add(1, Relaxed);
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(
+                            "XeSS: a dispatch without the exposure texture the context was initialised for recorded \
+                             nothing (said once; counted)"
+                        );
+                    }
+                    return Err(());
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        let Some(responsive_mask) = responsive_mask_for_execute(flags, mask_ptr) else {
+            if let Some(ref z) = used_zero_mask {
+                crate::barriers::record_textures(
+                    &list.list,
+                    &[crate::barriers::whole_texture(
+                        z,
+                        [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL],
+                        [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COMMON],
+                        [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_COMMON],
+                    )],
+                );
+            }
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "XeSS: a dispatch without the responsive pixel mask the context was initialised for recorded \
+                     nothing (said once; counted)"
+                );
+            }
+            return Err(());
+        };
+        let params = ExecuteParams {
+            color: eff_color,
+            velocity: vectors.as_raw(),
+            depth: depth.as_raw(),
+            exposure_scale: exposure_texture,
+            responsive_mask,
+            output: output.as_raw(),
+            jitter,
+            exposure: 1.0,
+            reset_history: u32::from(reset),
+            input: d.render,
+            color_base: [0, 0],
+            velocity_base: [0, 0],
+            depth_base: [0, 0],
+            responsive_mask_base: [0, 0],
+            reserved0: [0, 0],
+            output_base: [0, 0],
+            descriptor_heap: std::ptr::null_mut(),
+            descriptor_heap_offset: 0,
+        };
+        crate::cardzones::own(list, "layer: upscaler (XeSS)");
+        list.flush_pending_barriers();
+        // SAFETY: an initialised context, an open host list and live host
+        // resources in the states the runtime asks.
+        let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+        if let Some(ref z) = used_zero_mask {
+            crate::barriers::record_textures(
+                &list.list,
+                &[crate::barriers::whole_texture(
+                    z,
+                    [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL],
+                    [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COMMON],
+                    [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_COMMON],
+                )],
+            );
         }
-    } else {
-        std::ptr::null_mut()
-    };
-    let params = ExecuteParams {
-        color: color.as_raw(),
-        velocity: vectors.as_raw(),
-        depth: depth.as_raw(),
-        exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
-        jitter,
-        exposure: 1.0,
-        reset_history: u32::from(reset),
-        input: d.render,
-        color_base: [0, 0],
-        velocity_base: [0, 0],
-        depth_base: [0, 0],
-        responsive_mask_base: [0, 0],
-        reserved0: [0, 0],
-        output_base: [0, 0],
-        descriptor_heap: std::ptr::null_mut(),
-        descriptor_heap_offset: 0,
-    };
-    crate::cardzones::own(list, "layer: upscaler (XeSS)");
-    // SAFETY: an initialised context, an open host list and live host
-    // resources in the states the runtime asks.
-    let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
-    let recorded = finish_attempt(s, result, Recorded { reset, jitter }, || {
-        // The runtime may have recorded commands even on failure.
-        state.after_foreign(list);
-        list.hold(Box::new(runtime.clone()));
-    }).map_err(|code| once_failed("executing", code))?;
-    EVALUATED.fetch_add(1, Relaxed);
-    Ok(recorded)
+        let recorded = finish_attempt(s, result, Recorded { reset, jitter }, || {
+            // The runtime may have recorded commands even on failure.
+            state.after_foreign(list);
+            list.hold(Box::new(runtime.clone()));
+        })
+        .map_err(|code| once_failed("executing", code))?;
+        EVALUATED.fetch_add(1, Relaxed);
+        Ok(recorded)
+    })
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).
@@ -774,5 +999,53 @@ mod tests {
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+
+    #[test]
+    fn responsive_mask_flags_and_requirement_check() {
+        assert_eq!(resolve_init_flags(0x29, false, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(
+            resolve_init_flags(0x29, false, true),
+            INVERTED_DEPTH | ENABLE_AUTOEXPOSURE | RESPONSIVE_PIXEL_MASK
+        );
+        assert_eq!(
+            resolve_init_flags(FFX_DEPTH_INVERTED, true, true),
+            LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE | RESPONSIVE_PIXEL_MASK
+        );
+        assert_eq!(responsive_mask_for_execute(INVERTED_DEPTH, None), Some(std::ptr::null_mut()));
+        assert_eq!(responsive_mask_for_execute(INVERTED_DEPTH | RESPONSIVE_PIXEL_MASK, None), None);
+        let dummy = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            responsive_mask_for_execute(INVERTED_DEPTH | RESPONSIVE_PIXEL_MASK, Some(dummy)),
+            Some(dummy)
+        );
+    }
+
+    #[test]
+    fn xess_mask_validation_checks_format_dimension_and_size() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1280,
+            Height: 720,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(fits_xess_mask(&desc, [1280, 720]));
+        desc.Format = DXGI_FORMAT_R8_TYPELESS;
+        assert!(fits_xess_mask(&desc, [640, 360]));
+        assert!(!fits_xess_mask(&desc, [1920, 1080]));
+        desc.Format = DXGI_FORMAT_R16_FLOAT;
+        assert!(!fits_xess_mask(&desc, [1280, 720]));
+        desc.Format = DXGI_FORMAT_R8_UNORM;
+        desc.SampleDesc.Count = 2;
+        assert!(!fits_xess_mask(&desc, [1280, 720]));
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert!(!fits_xess_mask(&desc, [1280, 720]));
     }
 }

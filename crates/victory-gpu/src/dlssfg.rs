@@ -429,6 +429,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Reads the title's camera on the title thread recording the upscaler
+/// dispatch. Returns an unsynchronised two-read snapshot (`matrix` and
+/// `perspective`) with no freshness timestamp, so callers validate consistency.
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: Streamline, set up when the host device was made, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:

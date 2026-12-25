@@ -119,6 +119,7 @@ pub use sampler::{
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+mod worldprops;
 mod memory;
 mod shadow;
 mod safecopy;

@@ -396,6 +396,29 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
             let output = d.resources[OUTPUT].resource;
             let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
+            let depth_inverted = ctx_flags & DEPTH_INVERTED != 0;
+            let wp_out = host[0].zip(host[1]).and_then(|(c, d)| {
+                crate::worldprops::compose(
+                    list,
+                    state,
+                    crate::worldprops::ComposeArgs {
+                        scene_color: c,
+                        scene_depth: d,
+                        title_reactive: host[4],
+                        render: title.render,
+                        planes: title.planes,
+                        fov_rad: title.fov,
+                        jitter: title.jitter,
+                        pre_exposure: title.pre_exposure,
+                        hdr,
+                        depth_inverted,
+                    },
+                )
+            });
+            if let Some(ref wp) = wp_out {
+                d.resources[0] = ffx::resource(&wp.color, ffx::STATE_COMPUTE_READ);
+                d.resources[4] = ffx::resource(&wp.reactive, ffx::STATE_COMPUTE_READ);
+            }
             let mode = crate::sharpen::mode();
             let strength = crate::sharpen::strength();
             let external = if mode == crate::sharpen::Mode::Nis && strength > 0.0 {
@@ -413,6 +436,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            list.flush_pending_barriers();
             let dispatched = context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.

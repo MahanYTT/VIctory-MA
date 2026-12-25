@@ -1993,6 +1993,22 @@ fn reactive_input<T, F: Fn(u32, u32)>(
     }
 }
 
+pub(crate) fn with_title_reactive<R>(
+    list: &crate::host::HostList,
+    title_mask: This,
+    mask_state: Option<u32>,
+    f: impl FnOnce(Option<&ID3D12Resource>) -> R,
+) -> R {
+    let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+    let (title_reactive, _restore_mask) = reactive_input(
+        mask_state,
+        mask_alias.is_some(),
+        |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+        || resolved_input(list, title_mask, mask_alias),
+    );
+    f(title_reactive)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -2018,8 +2034,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let jitter = signed_jitter(
-        [read(desc, 0x168), read(desc, 0x16C)],
+        raw_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2084,19 +2101,32 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
         let mut ran = false;
+        let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+        let fov = read(desc, 0x1A4);
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
+            let title_mask_state = (!title_mask.is_null()
+                && crate::resource::host_side(title_mask).is_some())
+                .then(|| read::<u32>(desc, MASK_STATE));
             let asked = crate::xess::Dispatch {
                 color,
                 depth,
                 vectors,
                 exposure,
+                title_mask,
+                title_mask_state,
                 output: out,
-                jitter,
+                jitter: raw_jitter,
                 vectors_scale: scale,
                 render,
                 upscale,
+                planes,
+                fov,
                 pre_exposure,
+                hdr,
+                depth_inverted,
                 reset,
             };
             let Ok(recorded) = crate::xess::dispatch(xess, list, state, &asked) else {
@@ -2115,9 +2145,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_scale: scale,
                     jitter: recorded.jitter,
                     reset: recorded.reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    planes,
+                    fov,
+                    depth_inverted,
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
@@ -2190,6 +2220,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+        let wp_out = color_res.as_ref().zip(depth_res.as_ref()).and_then(|(c, d)| {
+            // `raw_jitter` matches the title projection convention; `dlss_negates` only flips the NGX argument.
+            crate::worldprops::compose(
+                list,
+                state,
+                crate::worldprops::ComposeArgs {
+                    scene_color: c,
+                    scene_depth: d,
+                    title_reactive,
+                    render,
+                    planes,
+                    fov_rad: fov,
+                    jitter: raw_jitter,
+                    pre_exposure,
+                    hdr,
+                    depth_inverted,
+                },
+            )
+        });
+        let color = wp_out.as_ref().map_or(color, |wp| wp.color.as_raw());
+        let wp_reactive = wp_out.as_ref().map(|wp| wp.reactive.as_raw());
+        let reactive = wp_reactive.or(reactive);
+        let eff_color_res = wp_out.as_ref().map(|w| &w.color).or(color_res.as_ref());
+        let eff_reactive_res = wp_out.as_ref().map(|w| &w.reactive).or(title_reactive);
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
             list.keep(r);
@@ -2210,14 +2264,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             |from, to| crate::barriers::title_transition(list, transparency as usize, u32::MAX, from, to),
             || resolved_input(list, transparency, glass_alias),
         );
-        let masks = rr_mask_pair(title_reactive, glass, |texture| {
-            // SAFETY: title resources remain alive throughout dispatch recording.
+        let masks = rr_mask_pair(eff_reactive_res, glass, |texture| {
+            // SAFETY: title and worldprops resources remain alive throughout dispatch recording.
             let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+            crate::rr::gather(list, render, ctx.flags, eff_color_res, depth_res.as_ref())
         });
         drop(restore_glass);
         if let Some(guides) = guides {
@@ -2231,7 +2285,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let rr_reset = reset || crate::rr::switching(true);
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
                 let title = if combining { generated.or(reactive) } else { reactive };
-                let rr_reactive = bias_mask::for_dispatch(true, title, generated);
+                let rr_reactive = if wp_reactive.is_some() {
+                    generated.or(wp_reactive)
+                } else {
+                    bias_mask::for_dispatch(true, title, generated)
+                };
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
@@ -2293,9 +2351,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if evaluated_reset.is_none()
             && crate::rr::menu_frame()
             && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
-            && let Some(color) = color_res.as_ref()
+            && let Some(color) = eff_color_res
         {
-            // SAFETY: title colour input stays live throughout dispatch recording.
+            // SAFETY: title or composited colour input stays live throughout dispatch recording.
             let own = unsafe { color.GetDesc() }.Format;
             let format = if crate::rr::typeless(own.0 as u32) {
                 crate::resource::view_format(title_color)
@@ -2323,7 +2381,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
-            let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
+            let sr_reactive = if wp_reactive.is_some() {
+                wp_reactive
+            } else {
+                bias_mask::for_dispatch(false, reactive, None)
+            };
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
