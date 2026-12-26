@@ -337,7 +337,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
 
     // Frame generation
     SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generation", label: "Frame generation", hint: "Inserts generated frames between rendered ones for smoother motion (2x to 4x).", default_val: "2x", kind: Choice(&["off", "2x", "3x", "4x"]), restart_only: false, tag: None, impact: imp(1, 2, 0, 2) },
-    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generator", label: "Frame generation type", hint: "DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.", default_val: "default", kind: Choice(&["default", "dlss", "fsr", "xess"]), restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Frame generation", key: "frame_generator", label: "Frame generation type", hint: "DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.", default_val: "default", kind: Choice(&["default", "dlss", "fsr", "xess"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Frame generation", key: "fgRainFix", label: "FG rain depth/MV stripper", hint: "Strips rain streaks from frame-generation depth and motion vectors to prevent ghosting.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Frame generation", key: "fgEdgeGuard", label: "FSR-FG midpoint edge guard", hint: "Suppresses border streaks and seam artefacts on FSR 2× interpolated frames.", default_val: "adaptive", kind: Choice(&["adaptive", "standard", "off"]), restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Frame generation", key: "gpuPacer", label: "GPU timestamp frame pacer", hint: "Vendor-agnostic GPU-timed input pacing when NVIDIA Reflex and Intel XeLL are inactive.", default_val: "auto", kind: Choice(&["auto", "on", "off"]), restart_only: true, tag: None, impact: imp(0, 0, 0, 2) },
@@ -439,7 +439,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
 
     // ============================= LAUNCHER =============================
     // Appearance
-    SettingSpec { section: Launcher, group: "Appearance", key: "uiScale", label: "Interface size", hint: "Make text and buttons bigger or smaller.", default_val: "100%", kind: Choice(&["90%", "100%", "110%", "125%"]), restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Launcher, group: "Appearance", key: "uiScale", label: "Interface size", hint: "Make text and buttons bigger or smaller.", default_val: "100%", kind: Choice(&["90%", "100%", "110%", "125%", "150%"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Launcher, group: "Appearance", key: "theme", label: "Theme", hint: "Switch launcher accent palette.", default_val: "dark", kind: Choice(&["dark", "light", "amber"]), restart_only: false, tag: None, impact: NONE },
 
     // Behavior
@@ -507,6 +507,210 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Advanced, group: "Overrides", key: "shaderReplace", label: "Shader replacements folder", hint: "Leave blank to use bundled shader-replace/.", default_val: "", kind: Path, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Overrides", key: "driverProfile", label: "NVIDIA driver profile", hint: "Applies recommended 2048 MB shader heap to the NVIDIA driver (asks for admin approval).", default_val: "", kind: Action, restart_only: false, tag: None, impact: NONE },
 ];
+
+/// When a change made in the launcher reaches the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applies {
+    /// Launcher preference: takes hold as soon as it is changed.
+    RightAway,
+    /// `bindings.ini`, which `mnk.rs` reads again whenever it is saved.
+    WhenSaved,
+    /// Read once when the game starts.
+    NextLaunch,
+    /// Read once when the game starts, and the in-game F10 menu can change it
+    /// while playing.
+    NextLaunchOrF10,
+}
+
+/// Where a setting is written, under which name, and what it reaches
+/// `victory.exe` as. The settings inspector shows exactly this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingTarget {
+    /// File holding the value.
+    pub file: &'static str,
+    /// Name of the entry in that file.
+    pub entry: &'static str,
+    /// Environment variables carrying it. Next to a `settings.ini` entry this
+    /// is the variable that wins over the file when it is set.
+    pub env: &'static [&'static str],
+    /// `victory.exe play` flag carrying it, where it travels as one.
+    pub flag: Option<&'static str>,
+    pub applies: Applies,
+}
+
+const DECK: &str = "deck.json";
+const SETTINGS_INI: &str = "settings.ini";
+const BINDINGS_INI: &str = "bindings.ini";
+
+/// The variable `victory-game::settings::SETTINGS` lets win over each
+/// `settings.ini` key; keys it has none for are absent.
+const ENGINE_ENV: &[(&str, &[&str])] = &[
+    ("resolution", &["VICTORY_RESOLUTION"]),
+    ("display_mode", &["VICTORY_DISPLAY_MODE"]),
+    ("hdr", &["VICTORY_HDR"]),
+    ("hdr_paper_white", &["VICTORY_HDR_PAPER_WHITE"]),
+    ("frame_rate", &["VICTORY_FRAME_RATE"]),
+    ("upscaler", &["VICTORY_UPSCALER"]),
+    ("upscaler_mode", &["VICTORY_UPSCALER_SCALE"]),
+    ("upscaler_sharpening", &["VICTORY_SHARPENING"]),
+    ("upscaler_sharpener", &["VICTORY_SHARPENER"]),
+    ("ray_reconstruction", &["VICTORY_RR"]),
+    ("frame_generation", &["VICTORY_FRAME_GENERATION"]),
+    ("frame_generator", &["VICTORY_FRAME_GENERATOR"]),
+    ("reflex", &["VICTORY_REFLEX"]),
+    ("frame_warp_reach", &["VICTORY_FRAME_WARP_MAX_DEG"]),
+    ("texture_detail", &["VICTORY_TEXTURE_DETAIL"]),
+    ("depth_of_field", &["VICTORY_DEPTH_OF_FIELD"]),
+    ("texture_sharpness", &["VICTORY_SECONDARY_MIP_BIAS"]),
+    ("anisotropic_filtering", &["VICTORY_ANISO_16"]),
+    ("full_reflections", &["VICTORY_FULL_REFLECTIONS"]),
+    ("first_person", &["VICTORY_FIRST_PERSON"]),
+    ("vignette", &["VICTORY_VIGNETTE"]),
+    ("aim_vignette", &["VICTORY_AIM_VIGNETTE"]),
+    ("dark_edges", &["VICTORY_DARK_EDGES"]),
+    ("heat_haze", &["VICTORY_HEAT_HAZE"]),
+    ("draw_scale", &["VICTORY_DRAW_SCALE"]),
+    ("crowd_density", &["VICTORY_CROWD_DENSITY"]),
+    ("traffic_density", &["VICTORY_TRAFFIC_DENSITY"]),
+    ("panel_scale", &["VICTORY_PANEL_SCALE"]),
+];
+
+/// Settings kept in `deck.json` and handed to `victory.exe` as environment
+/// variables at launch (`deck-config::build_launch_env`,
+/// `deck-platform::apply_backed_env`).
+pub const LAUNCH_ENV: &[(&str, &[&str])] = &[
+    ("fastLighting", &["VICTORY_FAST_LIGHTING"]),
+    ("sharpSunShadows", &["VICTORY_SHARP_SUN_SHADOWS"]),
+    ("sunAlphaRt", &["VICTORY_SUN_ALPHA_RT"]),
+    ("rawReflections", &["VICTORY_RAW_REFLECTIONS"]),
+    ("fastVrs", &["VICTORY_FAST_VRS"]),
+    ("mipBiasStatic", &["VICTORY_MIP_BIAS_STATIC"]),
+    ("drawRecords80k", &["VICTORY_DRAW_RECORDS_80K"]),
+    ("constantHeapOverflow", &["VICTORY_CONSTANT_HEAP_OVERFLOW"]),
+    ("rrGlassGuides", &["VICTORY_RR_GLASS_GUIDES"]),
+    ("rrFireflyDamper", &["VICTORY_RR_FIREFLY_DAMPER"]),
+    ("fgRainFix", &["VICTORY_FG_RAIN_FIX"]),
+    ("firstPersonSuite", &["VICTORY_FIRST_PERSON_SUITE"]),
+    ("blobPack", &["VICTORY_BLOB_PACK"]),
+    ("stabilityFixes", &["VICTORY_STABILITY_FIXES"]),
+    ("spinFixes", &["VICTORY_SPIN_FIXES"]),
+    ("detileGpuXor", &["VICTORY_DETILE_GPU_XOR"]),
+    ("tdrRecovery", &["VICTORY_TDR_PURGE", "VICTORY_AUTO_DRED"]),
+    ("mipStreamingOpt", &["VICTORY_MIP_PACE", "VICTORY_MIP_HOLD", "VICTORY_MIP_AHEAD"]),
+    ("rtNearRadius", &["VICTORY_RT_NEAR_RADIUS"]),
+    ("fgEdgeGuard", &["VICTORY_FG_EDGE_GUARD"]),
+    ("gpuPacer", &["VICTORY_GPU_PACER"]),
+    ("consolePreset", &["VICTORY_CONSOLE_PRESET"]),
+    ("vsync", &["VICTORY_VSYNC"]),
+    ("allowTearing", &["VICTORY_NO_TEARING"]),
+    ("ultrawide", &["VICTORY_ULTRAWIDE"]),
+    ("weatherFix", &["VICTORY_WEATHER_FIX"]),
+    ("gameLanguage", &["VICTORY_GAME_LANGUAGE"]),
+    ("ultimateEdition", &["VICTORY_OWNED"]),
+    ("dlssPreset", &["VICTORY_DLSS_PRESET"]),
+    ("dlssInt8", &["VICTORY_DLSS_INT8"]),
+    ("asyncCompute", &["VICTORY_ASYNC_COMPUTE"]),
+    ("subrenderWorkers", &["VICTORY_SUBRENDER_WORKERS"]),
+    ("lazyPipelines", &["VICTORY_LAZY_PIPELINES"]),
+    ("gpuCrashDiagnostics", &["VICTORY_D3D12_DRED"]),
+    ("keptMipsMb", &["VICTORY_KEPT_MIPS_MB"]),
+    ("mipBias", &["VICTORY_MIP_BIAS"]),
+    ("dstorageCacheGb", &["VICTORY_DSTORAGE_CACHE_GB"]),
+    ("hidePipelineBanner", &["VICTORY_HIDE_PIPELINE_BANNER"]),
+    ("dsInput", &["VICTORY_DUALSENSE", "VICTORY_DS_SDL"]),
+    ("dsTriggers", &["VICTORY_DS_TRIGGERS"]),
+    ("dsTriggerStrength", &["VICTORY_DS_TRIGGER_STRENGTH"]),
+    ("dsHaptics", &["VICTORY_DS_HAPTICS"]),
+    ("dsLightbar", &["VICTORY_DS_LIGHTBAR"]),
+    ("mfgUnlocker", &["VICTORY_MFG_UNLOCKER"]),
+    ("shaderReplace", &["VICTORY_SHADER_REPLACE"]),
+    ("bindings", &["VICTORY_MNK_BINDINGS"]),
+];
+
+/// `deck.json` fields whose name differs from the setting key.
+const DECK_FIELDS: &[(&str, &str)] = &[
+    ("weatherFix", "weather_fix"),
+    ("dsLightbar", "dualsense_color"),
+    ("mfgUnlocker", "mfg_unlocker_path"),
+    ("shaderReplace", "shader_replace_dir"),
+    ("bindings", "bindings_path"),
+    ("uiScale", "ui_scale_pct"),
+    ("autoMinimize", "auto_minimize"),
+    ("autoRuntimes", "auto_runtimes"),
+    ("autoCheckUpdates", "auto_check_updates"),
+    ("useVise", "use_vise"),
+    ("rememberWindowState", "remember_window"),
+    ("rpcDiscord", "rpc_discord_enabled"),
+    ("rpcDiscordAppId", "rpc_discord_app_id"),
+    ("rpcLocalApi", "rpc_local_enabled"),
+    ("rpcShowGpu", "rpc_show_gpu"),
+    ("rpcShowButtons", "rpc_show_buttons"),
+];
+
+const PREF_ENTRIES: &[(&str, &str)] = &[
+    ("nativeAim", "NativeAim"),
+    ("aimSensitivity", "AimSensitivity"),
+    ("sensitivity", "Sensitivity"),
+    ("invertY", "InvertY"),
+    ("menuMouse", "MenuMouse"),
+    ("wheelWeaponSwitch", "WheelWeaponSwitch"),
+    ("prompts", "Prompts"),
+    ("nativeActions", "NativeActions"),
+    ("autoPadLayout", "AutoPadLayout"),
+    ("keyboardDriving", "KeyboardDriving"),
+    ("vehicleAutoCenter", "VehicleAutoCenter"),
+    ("sprintMode", "SprintMode"),
+];
+
+fn pick<T: Copy>(table: &[(&'static str, T)], key: &str) -> Option<T> {
+    table.iter().find(|(k, _)| *k == key).map(|&(_, v)| v)
+}
+
+/// Where `key` is stored and how it reaches the game; `None` for the rows that
+/// only open a page or run an action, and for `preset`, which is a shorthand
+/// for the settings it fills in.
+pub fn setting_target(key: &str) -> Option<SettingTarget> {
+    let at = |file, entry, env, applies| SettingTarget { file, entry, env, flag: None, applies };
+    let flagged = |entry, flag| SettingTarget {
+        file: DECK,
+        entry,
+        env: &[],
+        flag: Some(flag),
+        applies: Applies::NextLaunch,
+    };
+    match key {
+        "console" => return Some(at("menu_style.ini", "console", &[], Applies::NextLaunch)),
+        "perfOverlay" => {
+            let env: &[&str] = &["VICTORY_PERF_OVERLAY"];
+            return Some(at("menu_style.ini", "perf_overlay", env, Applies::NextLaunch));
+        }
+        "dataDir" => return Some(at("victory.toml", "data_dir", &["VICTORY_DATA_DIR"], Applies::NextLaunch)),
+        "cacheDir" => return Some(at("victory.toml", "cache_dir", &["VICTORY_CACHE_DIR"], Applies::NextLaunch)),
+        "cardBudget" => return Some(flagged("cardBudget", "--card-budget")),
+        "streamBudget" => return Some(flagged("streamBudget", "--stream-budget")),
+        "useVise" => return Some(flagged("use_vise", "--no-vise")),
+        "autoRuntimes" => return Some(flagged("auto_runtimes", "--no-auto-fetch")),
+        _ => {}
+    }
+    if let Some(k) = ENGINE_SETTINGS_KEYS.iter().copied().find(|k| *k == key) {
+        let live = ALL_SETTINGS.iter().any(|s| s.key == key && !s.restart_only);
+        let applies = if live { Applies::NextLaunchOrF10 } else { Applies::NextLaunch };
+        return Some(at(SETTINGS_INI, k, pick(ENGINE_ENV, key).unwrap_or(&[]), applies));
+    }
+    if let Some(entry) = pick(PREF_ENTRIES, key) {
+        let env: &[&str] = if key == "prompts" { &["VICTORY_PROMPTS"] } else { &[] };
+        return Some(at(BINDINGS_INI, entry, env, Applies::WhenSaved));
+    }
+    let spec = ALL_SETTINGS.iter().find(|s| s.key == key)?;
+    if key == "preset" || matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
+        return None;
+    }
+    let entry = pick(DECK_FIELDS, key).unwrap_or(spec.key);
+    Some(match pick(LAUNCH_ENV, key) {
+        Some(env) => at(DECK, entry, env, Applies::NextLaunch),
+        None => at(DECK, entry, &[], Applies::RightAway),
+    })
+}
 
 /// 5 groups + 51 console engine override keys matching `victory-game::settings::SETTINGS`.
 pub struct EngineOverrideSpec {
@@ -850,6 +1054,33 @@ mod tests {
         assert_eq!(ENGINE_OVERRIDES.len(), 51);
         let exp = ALL_SETTINGS.iter().find(|s| s.key == "experimental").unwrap();
         assert_eq!(exp.tag, Some(format!("{} keys", ENGINE_OVERRIDES.len()).as_str()));
+    }
+
+    #[test]
+    fn every_setting_names_where_it_is_stored() {
+        for spec in ALL_SETTINGS {
+            let target = setting_target(spec.key);
+            let has_none = spec.key == "preset"
+                || matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action);
+            assert_eq!(target.is_none(), has_none, "{}", spec.key);
+            let Some(t) = target else { continue };
+            // A value the game gets by variable or flag cannot take hold before
+            // the next launch, whatever the row says.
+            if t.file == DECK && (!t.env.is_empty() || t.flag.is_some()) {
+                assert_eq!(t.applies, Applies::NextLaunch, "{}", spec.key);
+            }
+        }
+        for (key, _) in LAUNCH_ENV {
+            assert!(ALL_SETTINGS.iter().any(|s| s.key == *key), "no row for {key}");
+        }
+        for (key, _) in ENGINE_ENV {
+            assert!(ENGINE_SETTINGS_KEYS.contains(key), "not an engine key: {key}");
+        }
+        assert_eq!(PREF_ENTRIES.len(), BINDINGS_PREF_KEYS.len());
+        let mode = setting_target("upscaler_mode").unwrap();
+        assert_eq!((mode.file, mode.entry), ("settings.ini", "upscaler_mode"));
+        assert_eq!(mode.env, ["VICTORY_UPSCALER_SCALE"]);
+        assert_eq!(setting_target("dataDir").unwrap().file, "victory.toml");
     }
 
     #[test]

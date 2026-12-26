@@ -184,7 +184,10 @@ impl DeckPaths {
             victory_toml_path: victory_home.join("victory.toml"),
             default_victory_exe: victory_home.join("bin").join("victory.exe"),
             rpc_status_path: victory_home.join("rpc").join("status.json"),
-            deck_config_path: deck_dir.join("deck.json"),
+            // A second profile, e.g. to try a build without touching this one.
+            deck_config_path: std::env::var_os("VICTORY_DECK_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| deck_dir.join("deck.json"), PathBuf::from),
             data_dir,
             cache_dir,
             logs_dir,
@@ -1264,6 +1267,27 @@ mod tests {
         assert_eq!(kv.get("dsLightbar").map(String::as_str), Some("#9bf06a"));
         assert_eq!(kv.get("other").map(String::as_str), Some("val"));
         assert_eq!(kv.get("semi").map(String::as_str), Some("a;b"));
+    }
+
+    /// The settings inspector names a variable for each launch-time setting.
+    /// Hold it to what [`build_launch_env`] really emits.
+    #[test]
+    fn launch_env_table_names_the_variables_really_built() {
+        use deck_core::settings::{ALL_SETTINGS, LAUNCH_ENV, SettingKind};
+        for (key, vars) in &LAUNCH_ENV[..22] {
+            let spec = ALL_SETTINGS.iter().find(|s| s.key == *key).unwrap();
+            let options: &[&str] = match spec.kind {
+                SettingKind::Choice(options) => options,
+                _ => &["on", "off"],
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for value in options {
+                let mut cfg = DeckConfig::default();
+                cfg.extra_ini.insert((*key).into(), (*value).into());
+                seen.extend(build_launch_env(&cfg).into_keys());
+            }
+            assert_eq!(seen, vars.iter().map(|v| (*v).to_owned()).collect(), "{key}");
+        }
     }
 
     #[test]

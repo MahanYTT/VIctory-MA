@@ -1,30 +1,40 @@
-//! VIctory-MA settings editor: exact-width tab underline, smart controls
-//! (segmented pills for 2–4 short options, dropdowns for long lists, smooth
-//! switches, snapped sliders, swatches), zero fake FPS/VRAM guesses, and an
-//! honest inspector showing each setting's exact config target.
+//! Settings editor: six sections of grouped rows on the left, a fixed inspector
+//! on the right.
+//!
+//! The inspector states where a setting is stored, what it reaches the game as
+//! and when it takes hold, from `deck_core::settings::setting_target`; what it
+//! affects is given in the catalogue's relative levels, never as an FPS or VRAM
+//! estimate. It keeps the
+//! last row pointed at, because clearing it between rows made it flicker and
+//! put its contents out of reach of the pointer.
 
-use crate::halftone::{PresetRail, ToggleSwitch};
+use super::parts::{Kind, action, body, chip, clipped, divider, eyebrow, mono, plural, title};
+use super::play::preset_rail;
+use crate::controls::{PresetRail, RailLook, Stop, Tactile, ToggleSwitch, tactile};
+use crate::halftone::{Glyph, icon};
 use crate::smooth_scroll::smooth_scroll;
 use crate::theme::{
-    FONT_BODY, FONT_BODY_BOLD, FONT_BODY_SEMI, FONT_MONO, FONT_MONO_BOLD, FONT_PIXEL,
-    btn_ghost_anim, btn_preset_clear, btn_seg, btn_seg_inner, c3, c3a, c4, card_style,
-    input_style, pick_list_style, pick_menu_style, slider_style, tag_style, tag_tinted,
+    CONTROL_H, FONT_BODY, FONT_BODY_SEMI, FONT_MONO, FONT_MONO_BOLD, T_BODY, T_LABEL, T_MICRO, T_SMALL, bare_skin, c3,
+    card_style, card_tinted, ghost_skin, input_style, mix, pick_list_style, pick_menu_style, row_skin, slider_style,
+    solid_skin,
 };
-use crate::{App, Message, effective_setting_value};
+use crate::{App, Message, SEARCH_ID, effective_setting_value, is_modified, override_value, toggle_is_on};
 use deck_core::palette::Palette;
 use deck_core::settings::{
-    ALL_SETTINGS, BINDINGS_PREF_KEYS, ENGINE_OVERRIDES, ENGINE_SETTINGS_KEYS, KEYBIND_GROUPS,
-    SettingImpact, SettingKind, SettingSpec, SettingsSection, SettingsSubview,
+    ALL_SETTINGS, Applies, ENGINE_OVERRIDES, EngineOverrideSpec, KEYBIND_GROUPS, KeybindActionSpec, SettingImpact,
+    SettingKind, SettingSpec, SettingsSection, SettingsSubview, setting_target,
 };
-use deck_core::{DeckTab, QualityPreset, ThemeKind, VALID_DENSITY_STEPS, VALID_DRAW_SCALE_STEPS};
-use iced::widget::{
-    Space, button, canvas, column, container, mouse_area, pick_list, row, rule, slider, stack,
-    text, text_input,
-};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use deck_core::{DeckConfig, DeckTab, QualityPreset, ThemeKind, VALID_DENSITY_STEPS, VALID_DRAW_SCALE_STEPS};
+use iced::widget::{Space, column, container, pick_list, row, slider, stack, text, text_input};
+use iced::{Alignment, Border, Color, Element, Length, Padding};
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+
+/// Width of the inspector column.
+const INSPECTOR_W: f32 = 280.0;
+/// Width of dropdowns, sliders and text fields, so their left edges line up.
+const FIELD_W: f32 = 216.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChoiceItem {
@@ -40,6 +50,7 @@ impl fmt::Display for ChoiceItem {
 
 fn format_choice(key: &str, opt: &str) -> String {
     match (key, opt) {
+        ("preset", "max-fps") => "Max FPS".into(),
         ("upscaler", "default") => "Auto".into(),
         ("upscaler", "off") => "Off".into(),
         ("upscaler", "xess") => "XeSS".into(),
@@ -169,1809 +180,830 @@ fn format_choice(key: &str, opt: &str) -> String {
     }
 }
 
-/// Exact config file/mechanism written for each setting key (honest inspector metadata).
-fn setting_target_label(key: &str) -> &'static str {
-    if matches!(key, "console" | "perfOverlay") {
-        "menu_style.ini"
-    } else if matches!(
-        key,
-        "theme"
-            | "uiScale"
-            | "autoMinimize"
-            | "autoRuntimes"
-            | "autoCheckUpdates"
-            | "useVise"
-            | "rememberWindowState"
-            | "rpcDiscord"
-            | "rpcDiscordAppId"
-            | "rpcLocalApi"
-            | "rpcShowGpu"
-            | "rpcShowButtons"
-            | "dataDir"
-            | "cacheDir"
-            | "bindings"
-    ) {
-        "deck.json"
-    } else if BINDINGS_PREF_KEYS.contains(&key) || key == "keybinds" {
-        "bindings.ini"
-    } else if ENGINE_SETTINGS_KEYS.contains(&key) {
-        "settings.ini"
-    } else {
-        "launch env"
-    }
-}
-
-/// Keys shown as crisp segmented pill tracks instead of dropdowns.
+/// Few enough short options to show all of them side by side.
 fn use_segmented(key: &str, opts: &[&str]) -> bool {
-    if opts.len() > 4 {
-        return false;
-    }
-    matches!(
-        key,
-        "console"
-            | "upscaler"
-            | "upscaler_sharpener"
-            | "frame_generation"
-            | "frame_generator"
-            | "reflex"
-            | "texture_detail"
-            | "texture_sharpness"
-            | "display_mode"
-            | "perfOverlay"
-            | "prompts"
-            | "vehicleAutoCenter"
-            | "sprintMode"
-            | "dsInput"
-            | "dsTriggerStrength"
-            | "left_stick_curve"
-            | "right_stick_curve"
-            | "rain_fix"
-            | "taa"
-            | "neural_rendering_scale"
-            | "uiScale"
-            | "fgEdgeGuard"
-            | "gpuPacer"
-            | "consolePreset"
-    )
+    opts.len() <= 5 && opts.iter().map(|o| format_choice(key, o).chars().count()).sum::<usize>() <= 28
 }
 
-fn is_modified(app: &App, spec: &SettingSpec) -> bool {
-    if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
-        return false;
+/// Whether the game accepts what was typed. Text it cannot read is ignored at
+/// launch (`deck-platform`), so the field says so instead of looking set.
+fn text_is_valid(key: &str, value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return true;
     }
-    let cur = effective_setting_value(&app.cfg, spec.key, spec.default_val);
-    if spec.kind == SettingKind::Toggle {
-        return crate::toggle_is_on(&cur, spec.default_val)
-            != crate::toggle_is_on(spec.default_val, spec.default_val);
+    match key {
+        "cardBudget" | "streamBudget" | "keptMipsMb" | "dstorageCacheGb" => v.parse::<u64>().is_ok_and(|n| n > 0),
+        "aimSensitivity" | "sensitivity" => v.parse::<f32>().is_ok_and(|n| n.is_finite() && n > 0.0),
+        "mipBias" => {
+            matches!(v.to_ascii_lowercase().as_str(), "auto" | "auto-soft") || v.parse::<f32>().is_ok_and(f32::is_finite)
+        }
+        "rpcDiscordAppId" => (17..=21).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()),
+        _ => true,
     }
-    !cur.eq_ignore_ascii_case(spec.default_val)
 }
 
-fn total_modified_count(app: &App) -> usize {
-    ALL_SETTINGS.iter().filter(|s| is_modified(app, s)).count()
+fn override_modified(cfg: &DeckConfig, key: &str) -> bool {
+    !override_value(cfg, key).eq_ignore_ascii_case("default")
 }
 
-fn experimental_override_count(app: &App) -> usize {
-    ENGINE_OVERRIDES
-        .iter()
-        .filter(|ov| {
-            app.cfg
-                .extra_ini
-                .get(ov.key)
-                .is_some_and(|v| !v.eq_ignore_ascii_case("default"))
-        })
-        .count()
+fn active_overrides(cfg: &DeckConfig) -> usize {
+    ENGINE_OVERRIDES.iter().filter(|o| override_modified(cfg, o.key)).count()
+}
+
+fn total_modified(cfg: &DeckConfig) -> usize {
+    ALL_SETTINGS.iter().filter(|s| is_modified(cfg, s)).count() + active_overrides(cfg)
+}
+
+/// The key bound to an action; empty when it is unbound.
+fn bound_key<'a>(cfg: &'a DeckConfig, act: &'a KeybindActionSpec) -> &'a str {
+    let bind = cfg.keybinds.get(act.key).map_or(act.default_bind, String::as_str);
+    if bind.eq_ignore_ascii_case("none") { "" } else { bind }
+}
+
+fn key_changed(cfg: &DeckConfig, act: &KeybindActionSpec) -> bool {
+    let default = if act.default_bind == "none" { "" } else { act.default_bind };
+    !bound_key(cfg, act).eq_ignore_ascii_case(default)
+}
+
+fn changed_keys(cfg: &DeckConfig) -> usize {
+    KEYBIND_GROUPS.iter().flat_map(|g| g.actions).filter(|a| key_changed(cfg, a)).count()
+}
+
+fn id_of(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
-    let filtering = !app.settings_search.trim().is_empty() || app.settings_changed_only;
+    let query = app.settings_search.trim().to_lowercase();
+    let filtering = !query.is_empty() || app.settings_changed_only;
 
-    // ---- 1. Section tabs with exact-width per-tab active underlines (zero slot misalignment) ----
-    let tab_ids = ["stab_0", "stab_1", "stab_2", "stab_3", "stab_4", "stab_5"];
-    let tab_row = row(SettingsSection::ALL.into_iter().enumerate().map(|(i, sec)| {
-        let active = !filtering && app.settings_section == sec;
-        let hover = app.anim.hover(tab_ids[i]);
-        let id = tab_ids[i];
-        let label_col = if active {
-            p.ink_1
-        } else {
-            crate::anim::lerp_rgb(p.ink_3, p.ink_1, hover)
-        };
-        let underline = container(Space::new().width(Length::Fill).height(2.0)).style(move |_| {
-            container::Style {
-                background: if active {
-                    Some(c3(p.green).into())
-                } else if hover > 0.05 {
-                    Some(c3a(p.ink_1, 0.22 * hover).into())
-                } else {
-                    None
-                },
-                border: Border {
-                    radius: 1.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        });
-        mouse_area(
-            button(
-                column![
-                    container(text(sec.pro_label()).size(14.5).font(FONT_BODY_SEMI).color(c3(label_col)))
-                        .padding(Padding {
-                            top: 10.0,
-                            right: 12.0,
-                            bottom: 9.0,
-                            left: 12.0,
-                        }),
-                    underline,
-                ]
-                .width(Length::Shrink)
-                .spacing(0),
-            )
-            .padding(0)
-            .style(|_, _| button::Style {
-                background: None,
-                ..Default::default()
-            })
-            .on_press(Message::SetSettingsSection(sec)),
-        )
-        .on_enter(Message::Hover(id, true))
-        .on_exit(Message::Hover(id, false))
-        .into()
-    }))
-    .spacing(6)
-    .align_y(Alignment::End);
+    let sections = SettingsSection::ALL
+        .into_iter()
+        .map(|s| {
+            Stop::new(text(s.pro_label()).size(T_LABEL).font(FONT_BODY_SEMI), Message::SetSettingsSection(s))
+        })
+        .collect();
+    let current = SettingsSection::ALL.iter().position(|s| *s == app.settings_section);
+    let tabs = PresetRail::new(p, RailLook::Underline, sections, current.filter(|_| !filtering)).slot(CONTROL_H + 6.0, 12.0);
 
-    let search = text_input("Find a setting...", &app.settings_search)
-        .on_input(Message::SettingsSearchChanged)
-        .padding([7, 11])
-        .size(12.5)
-        .font(FONT_BODY)
-        .width(204)
-        .style(move |_, status| {
-            let focused = matches!(status, text_input::Status::Focused { .. });
-            text_input::Style {
-                background: Background::Color(c3(p.bg_surface)),
-                border: Border {
-                    color: if focused {
-                        c3a(p.green, 0.58)
-                    } else {
-                        c4(p.line_subtle)
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                icon: c3(p.ink_3),
-                placeholder: c3(p.ink_3),
-                value: c3(p.ink_1),
-                selection: c3a(p.green, 0.30),
-            }
-        });
-
-    let mut search_wrap = row![search].spacing(4).align_y(Alignment::Center);
+    let mut search = stack![
+        text_input("Find a setting", &app.settings_search)
+            .id(SEARCH_ID)
+            .on_input(Message::SettingsSearchChanged)
+            .padding(Padding { top: 8.0, right: 32.0, bottom: 8.0, left: 32.0 })
+            .size(T_BODY)
+            .font(FONT_BODY)
+            .width(212)
+            .style(input_style(p, true)),
+        container(icon(Glyph::Search, 14.0).colour(c3(p.ink_3)))
+            .center_y(Length::Fill)
+            .padding(Padding { left: 11.0, ..Padding::ZERO }),
+    ];
     if !app.settings_search.is_empty() {
-        search_wrap = search_wrap.push(
-            mouse_area(
-                button(text("×").size(13).font(FONT_MONO).color(c3(p.ink_2)))
-                    .padding([5, 8])
-                    .style(btn_ghost_anim(p, app.anim.hover("clear_search")))
+        search = search.push(
+            container(
+                tactile(p, icon(Glyph::Close, 12.0), bare_skin(p, p.ink_1))
+                    .width(26)
+                    .height(26)
                     .on_press(Message::SettingsSearchChanged(String::new())),
             )
-            .on_enter(Message::Hover("clear_search", true))
-            .on_exit(Message::Hover("clear_search", false)),
+            .align_right(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(Padding { right: 4.0, ..Padding::ZERO }),
         );
     }
 
-    let tabs_bar = column![
-        row![tab_row, Space::new().width(Length::Fill), search_wrap]
-            .padding(Padding {
-                top: 0.0,
-                right: 2.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
+    let header = column![
+        row![tabs, Space::new().width(Length::Fill), container(search).padding(Padding { bottom: 6.0, ..Padding::ZERO })]
             .align_y(Alignment::Center),
-        rule::horizontal(1),
-    ]
-    .spacing(0);
+        divider(p),
+    ];
 
-    // ---- 2. Scrolled content with clean right gutter (no scrollbar overlap) ----
-    let mut scroll_inner: Vec<Element<'_, Message>> = Vec::new();
-
-    if !filtering && app.settings_subview != SettingsSubview::None {
-        scroll_inner.push(breadcrumb(app, p, app.settings_subview));
-    }
-
-    if !filtering
-        && app.settings_subview == SettingsSubview::None
-        && app.settings_section == SettingsSection::Graphics
-    {
-        scroll_inner.push(graphics_top(app, p));
-    }
-
-    let main_rows = build_content(app, p, filtering);
-    let inspector = build_inspector(app, p, filtering);
-
-    scroll_inner.push(
-        row![main_rows, inspector]
-            .spacing(28)
-            .width(Length::Fill)
-            .align_y(Alignment::Start)
-            .into(),
-    );
-
-    let mut hasher = DefaultHasher::new();
-    app.settings_search.trim().to_ascii_lowercase().hash(&mut hasher);
-    app.settings_changed_only.hash(&mut hasher);
-    let search_hash = hasher.finish();
-    let reset_key = search_hash
-        ^ ((app.settings_section as u64) << 8)
-        ^ (app.settings_subview as u64);
-
-    let scroller = smooth_scroll(
-        container(column(scroll_inner).spacing(14).width(Length::Fill)).padding(Padding {
-            top: 14.0,
-            right: 16.0,
-            bottom: 24.0,
-            left: 2.0,
-        }),
+    let rows = if filtering {
+        filtered(app, p, &query)
+    } else {
+        match app.settings_subview {
+            SettingsSubview::None => section(app, p),
+            SettingsSubview::Keybinds => keybinds(app, p),
+            SettingsSubview::Experimental => overrides(app, p),
+            SettingsSubview::Version => version(app, p),
+        }
+    };
+    let place = id_of((&query, app.settings_changed_only, app.settings_section as u8, app.settings_subview as u8));
+    let list = smooth_scroll(
+        container(column(rows).spacing(14)).padding(Padding { top: 2.0, right: 16.0, bottom: 20.0, left: 0.0 }),
         p,
-        reset_key,
+        place,
     )
     .width(Length::Fill)
     .height(Length::Fill);
 
-    column![tabs_bar, scroller]
-        .spacing(0)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn breadcrumb<'a>(app: &'a App, p: Palette, sub: SettingsSubview) -> Element<'a, Message> {
-    let parent = sub.parent().unwrap_or(app.settings_section);
-    row![
-        button(
-            text(format!("‹  {}", parent.pro_label()))
-                .size(13.5)
-                .font(FONT_BODY_SEMI)
-                .color(c3(p.ink_2)),
-        )
-        .padding([4, 8])
-        .style(move |_, status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(c3a(p.ink_1, if h { 0.07 } else { 0.0 }).into()),
-                border: Border {
-                    radius: 7.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        })
-        .on_press(Message::SetSettingsSubview(SettingsSubview::None)),
-        text(sub.label())
-            .size(21)
-            .font(FONT_PIXEL)
-            .color(c3(p.ink_1)),
-        Space::new().width(Length::Fill),
+    column![
+        header,
+        toolbar(app, p, filtering, &query),
+        row![list, inspector(app, p)].spacing(8).height(Length::Fill),
     ]
-    .spacing(12)
-    .align_y(Alignment::Center)
     .into()
 }
 
-/// Graphics header: 4 clickable presets + compact CUSTOM badge when customized (never a fake button).
-fn graphics_top<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
-    let is_custom = app.cfg.preset == QualityPreset::Custom;
-
-    let mut hdr = row![
-        column![
-            row![
-                text("Quality preset")
-                    .size(18)
-                    .font(FONT_BODY_BOLD)
-                    .color(c3(p.ink_1)),
-                if is_custom {
-                    Element::from(
-                        container(
-                            text("CUSTOM")
-                                .size(9.5)
-                                .font(FONT_MONO_BOLD)
-                                .color(c3(p.green_soft)),
-                        )
-                        .padding([2, 8])
-                        .style(move |_| tag_tinted(p.green, 0.14, 0.42)),
-                    )
-                } else {
-                    Space::new().into()
-                },
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            text("Sets profile, resolution, upscaling mode, frame generation, textures, draw distance, and crowd/traffic density.")
-                .size(12)
-                .font(FONT_BODY)
-                .color(c3(p.ink_3)),
-        ]
-        .spacing(2),
-        Space::new().width(Length::Fill),
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center);
-
-    if app.preset_undo.is_some() {
-        hdr = hdr.push(
-            mouse_area(
-                button(text("Undo preset").size(12).font(FONT_BODY_SEMI))
-                    .padding([6, 12])
-                    .style(btn_ghost_anim(p, app.anim.hover("undo_preset")))
-                    .on_press(Message::UndoPreset),
-            )
-            .on_enter(Message::Hover("undo_preset", true))
-            .on_exit(Message::Hover("undo_preset", false)),
-        );
+/// What the list shows, and what can be done to all of it.
+fn toolbar<'a>(app: &'a App, p: Palette, filtering: bool, query: &str) -> Element<'a, Message> {
+    let changed = total_modified(&app.cfg);
+    let label = |s: String| text(s).size(T_BODY).font(FONT_BODY_SEMI);
+    let filter = {
+        let content = row![label("Modified".into()), text(changed.to_string()).size(T_SMALL).font(FONT_MONO_BOLD)]
+            .spacing(7)
+            .align_y(Alignment::Center);
+        if app.settings_changed_only {
+            tactile(p, content, solid_skin(p))
+        } else {
+            tactile(p, content, ghost_skin(p))
+        }
     }
+    .height(30)
+    .padding([0, 12])
+    .on_press_maybe((changed > 0 || app.settings_changed_only).then_some(Message::ToggleChangedOnly));
 
-    let pids = ["sp_fast", "sp_good", "sp_pretty", "sp_max"];
-    let preset_btns = row(QualityPreset::ALL.into_iter().enumerate().map(|(i, pr)| {
-        let active = app.cfg.preset == pr;
-        let hover = app.anim.hover(pids[i]);
-        let id = pids[i];
-        mouse_area(
-            button(
-                container(
-                    column![
-                        text(pr.label())
-                            .size(14.5)
-                            .font(FONT_PIXEL)
-                            .color(c3(if active {
-                                p.green
-                            } else {
-                                crate::anim::lerp_rgb(p.ink_2, p.ink_1, hover)
-                            })),
-                        text(pr.short_hint())
-                            .size(10)
-                            .font(FONT_MONO)
-                            .color(c3(if active {
-                                p.green_soft
-                            } else {
-                                crate::anim::lerp_rgb(p.ink_3, p.ink_2, hover)
-                            })),
-                    ]
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .spacing(2),
+    let undo = tactile(
+        p,
+        row![icon(Glyph::Undo, 14.0), label(app.undo_label().map_or("Undo".into(), |l| format!("Undo {}", clipped(l, 22))))]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        ghost_skin(p),
+    )
+    .height(30)
+    .padding([0, 12])
+    .on_press_maybe(app.undo_label().map(|_| Message::Undo));
+
+    let mut bar = row![].spacing(8).height(50).align_y(Alignment::Center);
+    let mut reset = None;
+    if filtering {
+        let found = count_matches(app, query);
+        bar = bar.push(body(p, plural(found, "setting")));
+    } else if app.settings_subview == SettingsSubview::None {
+        let section = app.settings_section;
+        reset = Some((format!("Reset {}", section.pro_label()), Message::ResetSettingsSection(section)));
+    } else {
+        let parent = app.settings_subview.parent().unwrap_or(app.settings_section);
+        bar = bar
+            .push(
+                tactile(
+                    p,
+                    row![icon(Glyph::ChevronLeft, 13.0), label(parent.pro_label().into())]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    ghost_skin(p),
                 )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
+                .height(30)
+                .padding([0, 12])
+                .on_press(Message::SetSettingsSubview(SettingsSubview::None)),
             )
-            .width(Length::Fill)
-            .height(48)
-            .padding([0, 6])
-            .style(btn_preset_clear(p, active, hover))
-            .on_press(Message::SelectPreset(pr)),
-        )
-        .on_enter(Message::Hover(id, true))
-        .on_exit(Message::Hover(id, false))
-        .into()
-    }))
-    .spacing(6)
-    .padding(5)
-    .width(Length::Fill)
-    .align_y(Alignment::Center);
-
-    let preset_strip = container(stack![
-        canvas(PresetRail {
-            palette: p,
-            pos: app.anim.preset_pos,
-            visible: !is_custom,
-        })
-        .width(Length::Fill)
-        .height(58),
-        preset_btns,
-    ])
-    .height(58)
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(c3(p.bg_surface).into()),
-        border: Border {
-            color: c4(p.line_subtle),
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    });
-
-    column![hdr, preset_strip]
-        .spacing(10)
-        .width(Length::Fill)
-        .into()
-}
-
-fn build_content<'a>(app: &'a App, p: Palette, filtering: bool) -> Element<'a, Message> {
-    if !filtering && app.settings_subview != SettingsSubview::None {
-        return match app.settings_subview {
-            SettingsSubview::Keybinds => build_keybinds_subview(app, p),
-            SettingsSubview::Experimental => build_experimental_subview(app, p),
-            SettingsSubview::Version => build_version_subview(app, p),
-            SettingsSubview::None => unreachable!(),
+            .push(title(p, app.settings_subview.label()));
+        reset = match app.settings_subview {
+            SettingsSubview::Keybinds => Some(("Reset all keys".into(), Message::ResetKeybinds)),
+            SettingsSubview::Experimental => Some(("Clear overrides".into(), Message::ResetExperimental)),
+            _ => None,
         };
     }
-
-    let q = app.settings_search.trim().to_lowercase();
-    let hdr_on = effective_setting_value(&app.cfg, "hdr", "off").eq_ignore_ascii_case("on");
-    let overlay_on =
-        !effective_setting_value(&app.cfg, "perfOverlay", "off").eq_ignore_ascii_case("off");
-
-    let mut sections_ui: Vec<Element<'a, Message>> = Vec::new();
-
-    let matching: Vec<&'static SettingSpec> = ALL_SETTINGS
-        .iter()
-        .filter(|spec| {
-            if app.settings_changed_only && !is_modified(app, spec) {
-                return false;
-            }
-            if !q.is_empty() {
-                return spec.label.to_lowercase().contains(&q)
-                    || spec.key.to_lowercase().contains(&q)
-                    || spec.hint.to_lowercase().contains(&q)
-                    || spec.group.to_lowercase().contains(&q)
-                    || spec.section.pro_label().to_lowercase().contains(&q);
-            }
-            if app.settings_changed_only {
-                return true;
-            }
-            if spec.section != app.settings_section {
-                return false;
-            }
-            if spec.section == SettingsSection::Graphics && spec.key == "preset" {
-                return false;
-            }
-            if !hdr_on
-                && matches!(
-                    spec.key,
-                    "hdr_peak_brightness"
-                        | "hdr_paper_white"
-                        | "hdr_black_level"
-                        | "hdr_brightness"
-                )
-            {
-                return false;
-            }
-            if !overlay_on && spec.key == "panel_scale" {
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    if matching.is_empty() {
-        sections_ui.push(
-            container(
-                text(if !q.is_empty() {
-                    format!("No settings match \"{q}\".")
-                } else {
-                    "All settings are at default.".into()
-                })
-                .size(13.5)
-                .font(FONT_BODY)
-                .color(c3(p.ink_3)),
-            )
-            .padding([18, 12])
-            .into(),
-        );
-    } else {
-        let mut grouped: Vec<(&'static str, Vec<&'static SettingSpec>)> = Vec::new();
-        for spec in matching {
-            let group_label = if filtering {
-                spec.section.pro_label()
-            } else if spec.section == SettingsSection::Graphics && spec.key == "console" {
-                ""
-            } else {
-                spec.group
-            };
-            if let Some((_, list)) = grouped.iter_mut().find(|(g, _)| *g == group_label) {
-                list.push(spec);
-            } else {
-                grouped.push((group_label, vec![spec]));
-            }
-        }
-
-        for (gi, (group_name, specs)) in grouped.into_iter().enumerate() {
-            if !group_name.is_empty() {
-                let top_pad = if gi == 0 && sections_ui.is_empty() {
-                    0.0
-                } else {
-                    18.0
-                };
-                sections_ui.push(
-                    container(
-                        text(group_name)
-                            .size(11.5)
-                            .font(FONT_MONO_BOLD)
-                            .color(c3(p.ink_3)),
-                    )
-                    .padding(Padding {
-                        top: top_pad,
-                        right: 10.0,
-                        bottom: 4.0,
-                        left: 10.0,
-                    })
-                    .into(),
-                );
-                if !filtering
-                    && app.settings_section == SettingsSection::Launcher
-                    && group_name == "Folders"
-                {
-                    sections_ui.push(detected_game_folder_row(app, p));
-                }
-            }
-            for spec in specs {
-                sections_ui.push(setting_row(app, p, spec));
-            }
-        }
+    bar = bar.push(filter).push(undo).push(Space::new().width(Length::Fill));
+    if let Some((name, message)) = reset {
+        bar = bar.push(action(p, Kind::Ghost, name, Some(message)).height(30).padding([0, 12]));
     }
-
-    column(sections_ui).spacing(2).width(Length::Fill).into()
+    bar.into()
 }
 
-fn detected_game_folder_row<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
-    let found = app.cfg.has_valid_game_dir();
-    let display_path = app
-        .cfg
-        .game_dir
-        .as_ref()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Put victory.exe beside game_scarlett_master.exe".into());
-
-    container(
-        row![
-            column![
-                text("Game folder (auto-detected)")
-                    .size(14.5)
-                    .font(FONT_BODY)
-                    .color(c3(p.ink_1)),
-                text(display_path)
-                    .size(11)
-                    .font(FONT_MONO)
-                    .color(if found {
-                        c3(p.ink_3)
-                    } else {
-                        c3(p.partner_soft)
-                    }),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            container(
-                text(if found { "DETECTED" } else { "MISSING" })
-                    .size(9.5)
-                    .font(FONT_MONO_BOLD)
-                    .color(if found {
-                        c3(p.green_soft)
-                    } else {
-                        c3(p.partner_soft)
-                    }),
-            )
-            .padding([3, 8])
-            .style(move |_| tag_style(p, !found)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding([7, 10])
-    .width(Length::Fill)
+/// A card of rows under a caption.
+fn group<'a>(p: Palette, name: impl text::IntoFragment<'a>, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut lines = column![].padding(4);
+    for (i, line) in rows.into_iter().enumerate() {
+        if i > 0 {
+            lines = lines.push(container(divider(p)).padding([0, 10]));
+        }
+        lines = lines.push(line);
+    }
+    column![
+        container(eyebrow(p, name)).padding(Padding { left: 14.0, ..Padding::ZERO }),
+        container(lines).width(Length::Fill).style(move |_| card_style(p)),
+    ]
+    .spacing(7)
     .into()
+}
+
+/// One row: changed-marker, name, reset, control. The marker and the reset keep
+/// their place when absent, so nothing shifts as a value changes.
+fn frame<'a>(
+    p: Palette,
+    label: Element<'a, Message>,
+    reset: Option<Message>,
+    control: Element<'a, Message>,
+) -> Tactile<'a, Message> {
+    let marked = reset.is_some();
+    let marker = container(Space::new().width(3).height(18)).style(move |_| container::Style {
+        background: marked.then(|| c3(p.accent).into()),
+        border: Border { radius: 1.5.into(), ..Border::default() },
+        ..Default::default()
+    });
+    let undo: Element<'a, Message> = match reset {
+        Some(message) => tactile(p, icon(Glyph::Reset, 14.0), bare_skin(p, p.accent))
+            .width(28)
+            .height(28)
+            .on_press(message)
+            .into(),
+        None => Space::new().width(28).into(),
+    };
+    tactile(
+        p,
+        // The strut gives every row one height, whatever control it holds.
+        row![marker, container(label).width(Length::Fill), undo, control, Space::new().height(32)]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        row_skin(p),
+    )
+    .width(Length::Fill)
+    .padding(Padding { top: 6.0, right: 2.0, bottom: 6.0, left: 6.0 })
+    .hoverable()
+}
+
+fn name<'a>(p: Palette, label: &'a str, tag: Option<String>) -> Element<'a, Message> {
+    let mut line = row![text(label).size(T_LABEL).font(FONT_BODY).color(c3(p.ink_1))].spacing(8).align_y(Alignment::Center);
+    if let Some(tag) = tag {
+        line = line.push(chip(p, p.ink_3, tag));
+    }
+    line.into()
 }
 
 fn setting_row<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec) -> Element<'a, Message> {
     let cur = effective_setting_value(&app.cfg, spec.key, spec.default_val);
-    let modified = is_modified(app, spec);
-    let focused = app.hovered_setting == Some(spec.key);
-
-    let mut label_row = row![
-        text(spec.label)
-            .size(14.5)
-            .font(FONT_BODY)
-            .color(c3(p.ink_1)),
-    ]
-    .spacing(7)
-    .align_y(Alignment::Center);
-
-    if modified {
-        label_row = label_row.push(
-            container(Space::new().width(5).height(5)).style(move |_| container::Style {
-                background: Some(c3(p.green).into()),
-                border: Border {
-                    radius: 2.5.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        );
-    }
-
-    let tag_text: Option<String> = if spec.key == "experimental" {
-        Some(format!("{} keys", ENGINE_OVERRIDES.len()))
-    } else {
-        spec.tag.map(str::to_string)
+    let reset = is_modified(&app.cfg, spec).then_some(Message::ResetSetting(spec.key));
+    let tag = match spec.key {
+        "experimental" => Some(format!("{} keys", ENGINE_OVERRIDES.len())),
+        _ => spec.tag.map(str::to_owned),
     };
-    if let Some(tag) = tag_text {
-        label_row = label_row.push(
-            container(
-                text(tag)
-                    .size(9.5)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.ink_2)),
-            )
-            .padding([2, 6])
-            .style(move |_| container::Style {
-                background: Some(c3(p.bg_elevated).into()),
-                border: Border {
-                    color: c4(p.line_subtle),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            }),
-        );
-    }
-
-    let control = build_control(app, p, spec, cur);
-
-    let row_box = container(
-        row![container(label_row).width(Length::Fill), control]
-            .spacing(16)
-            .align_y(Alignment::Center),
-    )
-    .padding([6, 10])
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: if focused {
-            Some(c3(p.bg_surface).into())
-        } else {
-            None
-        },
-        border: Border {
-            color: if focused {
-                c4(p.line_default)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
-
-    mouse_area(row_box)
-        .on_enter(Message::FocusSetting(Some(spec.key)))
-        .on_exit(Message::FocusSetting(None))
+    frame(p, name(p, spec.label, tag), reset, control(app, p, spec, cur))
+        .on_enter(Message::FocusSetting(spec.key))
         .into()
 }
 
-fn build_control<'a>(
-    app: &'a App,
-    p: Palette,
-    spec: &'static SettingSpec,
-    cur: String,
-) -> Element<'a, Message> {
-    if spec.key == "theme" {
-        let options = [
-            (ThemeKind::DotMatrixDark, "dark", "Dark"),
-            (ThemeKind::MaLightMist, "light", "Light"),
-            (ThemeKind::PhosphorAmber, "amber", "Amber"),
-        ];
-        return row(options.into_iter().map(|(kind, val, name)| {
-            let tp = Palette::for_theme(kind);
-            let active = app.cfg.theme == kind;
-            button(
-                row![
-                    container(Space::new().width(10).height(16)).style(move |_| {
-                        container::Style {
-                            background: Some(c3(tp.bg_canvas).into()),
-                            border: Border {
-                                color: c4(p.line_subtle),
-                                width: 0.5,
-                                radius: iced::border::Radius {
-                                    top_left: 3.0,
-                                    bottom_left: 3.0,
-                                    top_right: 0.0,
-                                    bottom_right: 0.0,
-                                },
-                            },
-                            ..Default::default()
-                        }
-                    }),
-                    container(Space::new().width(8).height(16)).style(move |_| {
-                        let accent = if kind == ThemeKind::PhosphorAmber {
-                            tp.partner
-                        } else {
-                            tp.green
-                        };
-                        container::Style {
-                            background: Some(c3(accent).into()),
-                            border: Border {
-                                radius: iced::border::Radius {
-                                    top_left: 0.0,
-                                    bottom_left: 0.0,
-                                    top_right: 3.0,
-                                    bottom_right: 3.0,
-                                },
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }
-                    }),
-                    Space::new().width(6),
-                    text(name)
-                        .size(12)
-                        .font(FONT_BODY_SEMI)
-                        .color(c3(if active { p.ink_1 } else { p.ink_2 })),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 10])
-            .style(move |_, status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(c3(if active {
-                        p.bg_elevated
-                    } else if h {
-                        p.bg_surface
-                    } else {
-                        p.bg_canvas
-                    })
-                    .into()),
-                    border: Border {
-                        color: if active {
-                            c3(p.green)
-                        } else {
-                            c4(p.line_default)
-                        },
-                        width: if active { 1.5 } else { 1.0 },
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(Message::SetExtraIni(spec.key.into(), val.into()))
-            .into()
-        }))
-        .spacing(6)
-        .into();
-    }
+fn override_row<'a>(app: &'a App, p: Palette, ov: &'static EngineOverrideSpec) -> Element<'a, Message> {
+    let reset = override_modified(&app.cfg, ov.key).then_some(Message::ResetSetting(ov.key));
+    let control = choice(p, ov.key, ov.choices, override_value(&app.cfg, ov.key));
+    frame(p, name(p, ov.label, None), reset, control).on_enter(Message::FocusSetting(ov.key)).into()
+}
 
-    if spec.key == "dsLightbar" {
-        let presets: [([u8; 3], &'static str); 4] = [
-            ([155, 240, 106], "#9bf06a"),
-            ([255, 93, 77], "#ff5d4d"),
-            ([255, 196, 87], "#ffc457"),
-            ([243, 247, 241], "#f3f7f1"),
-        ];
-        return row(presets.into_iter().map(|(rgb, hex)| {
-            let active = app.cfg.dualsense_color == rgb;
-            let col = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
-            button(Space::new().width(22).height(22))
-                .padding(0)
-                .style(move |_, _| button::Style {
-                    background: Some(col.into()),
-                    border: Border {
-                        color: if active {
-                            c3(p.ink_1)
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                        width: 2.0,
-                        radius: 11.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .on_press(Message::SetExtraIni(spec.key.into(), hex.into()))
-                .into()
-        }))
-        .spacing(8)
-        .into();
+/// Rows that only matter while another setting is on.
+fn is_dormant(cfg: &DeckConfig, spec: &SettingSpec) -> bool {
+    let off = |key| {
+        let def = ALL_SETTINGS.iter().find(|s| s.key == key).map_or("off", |s| s.default_val);
+        effective_setting_value(cfg, key, def).eq_ignore_ascii_case("off")
+    };
+    match spec.key {
+        "hdr_peak_brightness" | "hdr_paper_white" | "hdr_black_level" | "hdr_brightness" => off("hdr"),
+        "panel_scale" => off("perfOverlay"),
+        "neural_rendering_scale" => off("neural_rendering"),
+        "frame_warp_reach" => off("frame_warp"),
+        "frame_generator" => off("frame_generation"),
+        "upscaler_mode" => off("upscaler"),
+        "dsTriggerStrength" => off("dsTriggers"),
+        _ => false,
     }
+}
 
-    // Exact-step sliders matching `victory-game::settings::SETTINGS`.
-    if let Some(el) = build_slider_control(p, spec, &cur) {
-        return el;
+fn section<'a>(app: &'a App, p: Palette) -> Vec<Element<'a, Message>> {
+    let mut out = Vec::new();
+    if app.settings_section == SettingsSection::Graphics {
+        let mut caption = row![eyebrow(p, "QUALITY PRESET"), Space::new().width(Length::Fill)].align_y(Alignment::Center);
+        if app.cfg.preset == QualityPreset::Custom {
+            caption = caption.push(chip(p, p.accent, "CUSTOM"));
+        }
+        let caption = container(caption.height(18)).padding(Padding { left: 14.0, ..Padding::ZERO });
+        out.push(column![caption, preset_rail(app, p, false)].spacing(5).into());
     }
+    let mut groups: Vec<(&'static str, Vec<Element<'a, Message>>)> = Vec::new();
+    for spec in ALL_SETTINGS {
+        if spec.section != app.settings_section || spec.key == "preset" || is_dormant(&app.cfg, spec) {
+            continue;
+        }
+        let caption = if spec.key == "console" { "Console" } else { spec.group };
+        match groups.iter_mut().find(|(g, _)| *g == caption) {
+            Some((_, rows)) => rows.push(setting_row(app, p, spec)),
+            None => groups.push((caption, vec![setting_row(app, p, spec)])),
+        }
+    }
+    for (caption, mut rows) in groups {
+        if caption == "Folders" {
+            rows.insert(0, game_folder(app, p));
+        }
+        out.push(group(p, caption.to_uppercase(), rows));
+    }
+    out
+}
 
-    match spec.kind {
-        SettingKind::Choice(opts) if use_segmented(spec.key, opts) => {
-            let segs = row(opts.iter().map(|&opt| {
-                let active = cur.eq_ignore_ascii_case(opt);
-                button(
-                    text(format_choice(spec.key, opt))
-                        .size(12.5)
-                        .font(FONT_BODY_SEMI),
+fn matches_query(query: &str, words: &[&str], key: &str) -> bool {
+    let env = setting_target(key).map_or(&[][..], |t| t.env);
+    words.iter().chain(std::iter::once(&key)).chain(env).any(|w| w.to_lowercase().contains(query))
+}
+
+fn shown_settings<'a>(app: &'a App, query: &str) -> impl Iterator<Item = &'static SettingSpec> + use<'a> {
+    let query = query.to_owned();
+    ALL_SETTINGS.iter().filter(move |s| {
+        (!app.settings_changed_only || is_modified(&app.cfg, s))
+            && matches_query(&query, &[s.label, s.hint, s.group, s.section.pro_label()], s.key)
+    })
+}
+
+fn shown_overrides<'a>(app: &'a App, query: &str) -> impl Iterator<Item = &'static EngineOverrideSpec> + use<'a> {
+    let query = query.to_owned();
+    ENGINE_OVERRIDES.iter().filter(move |o| {
+        (!app.settings_changed_only || override_modified(&app.cfg, o.key))
+            && matches_query(&query, &[o.label, o.group, "engine override"], o.key)
+    })
+}
+
+fn count_matches(app: &App, query: &str) -> usize {
+    shown_settings(app, query).count() + shown_overrides(app, query).count()
+}
+
+fn filtered<'a>(app: &'a App, p: Palette, query: &str) -> Vec<Element<'a, Message>> {
+    let mut out = Vec::new();
+    for section in SettingsSection::ALL {
+        let rows: Vec<_> =
+            shown_settings(app, query).filter(|s| s.section == section).map(|s| setting_row(app, p, s)).collect();
+        if !rows.is_empty() {
+            out.push(group(p, section.pro_label().to_uppercase(), rows));
+        }
+    }
+    let rows: Vec<_> = shown_overrides(app, query).map(|o| override_row(app, p, o)).collect();
+    if !rows.is_empty() {
+        out.push(group(p, "ENGINE OVERRIDES", rows));
+    }
+    if out.is_empty() {
+        let label = if query.is_empty() {
+            "Every setting is at its default.".to_owned()
+        } else {
+            format!("Nothing matches \u{201c}{query}\u{201d}.")
+        };
+        out.push(container(body(p, label)).padding([22, 14]).into());
+    }
+    out
+}
+
+fn game_folder<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
+    let found = app.cfg.has_valid_game_dir();
+    let path = match &app.cfg.game_dir {
+        Some(dir) => super::parts::short_path(dir, 52),
+        None => format!("Put victory.exe beside {}", deck_core::GAME_EXE_NAME),
+    };
+    let label = column![name(p, "Game folder", None), mono(p, path)].spacing(2);
+    let state = if found { chip(p, p.accent, "FOUND") } else { chip(p, p.partner_soft, "NOT FOUND") };
+    frame(p, label.into(), None, state).into()
+}
+
+fn choice<'a>(p: Palette, key: &'static str, opts: &'static [&'static str], cur: &str) -> Element<'a, Message> {
+    let at = opts.iter().position(|o| o.eq_ignore_ascii_case(cur));
+    if use_segmented(key, opts) {
+        let stops = opts
+            .iter()
+            .map(|&o| {
+                Stop::new(
+                    text(format_choice(key, o)).size(T_BODY).font(FONT_BODY_SEMI),
+                    Message::SetExtraIni(key.into(), o.into()),
                 )
-                .padding([6, 12])
-                .style(btn_seg_inner(p, active))
-                .on_press(Message::SetExtraIni(spec.key.into(), opt.into()))
-                .into()
-            }))
-            .spacing(2)
-            .align_y(Alignment::Center);
+            })
+            .collect();
+        return PresetRail::new(p, RailLook::Solid, stops, at).key(id_of(key)).slot(26.0, 10.0).into();
+    }
+    let items: Vec<ChoiceItem> =
+        opts.iter().map(|&value| ChoiceItem { value, label: format_choice(key, value) }).collect();
+    let selected = at.map(|i| items[i].clone());
+    pick_list(items, selected, move |item| Message::SetExtraIni(key.into(), item.value.into()))
+        // A value outside the list (typed into the file, or a custom preset) is
+        // shown as what it is, not as the first option.
+        .placeholder(format_choice(key, cur))
+        .width(FIELD_W)
+        .menu_height(Length::Shrink)
+        .padding([7, 12])
+        .text_size(T_BODY)
+        .font(FONT_BODY_SEMI)
+        .style(pick_list_style(p))
+        .menu_style(pick_menu_style(p))
+        .into()
+}
 
-            container(segs)
-                .padding(3)
-                .style(move |_| container::Style {
-                    background: Some(c3(p.bg_surface).into()),
-                    border: Border {
-                        color: c4(p.line_subtle),
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
-        }
-        SettingKind::Choice(opts) => {
-            let items: Vec<ChoiceItem> = opts
-                .iter()
-                .map(|&opt| ChoiceItem {
-                    value: opt,
-                    label: format_choice(spec.key, opt),
-                })
-                .collect();
-            let selected = items
-                .iter()
-                .find(|it| it.value.eq_ignore_ascii_case(&cur))
-                .cloned()
-                .or_else(|| items.first().cloned());
-            let key = spec.key;
-            pick_list(items, selected, move |item| {
-                Message::SetExtraIni(key.into(), item.value.into())
-            })
-            .width(220)
-            .padding([7, 12])
-            .text_size(13.0)
-            .font(FONT_BODY_SEMI)
-            .style(pick_list_style(p))
-            .menu_style(pick_menu_style(p))
-            .into()
-        }
+fn control<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec, cur: String) -> Element<'a, Message> {
+    let key = spec.key;
+    match key {
+        "theme" => return theme_choice(app, p),
+        "dsLightbar" => return lightbar_choice(app, p),
+        _ => {}
+    }
+    if let Some(slider) = step_slider(p, key, &cur) {
+        return slider;
+    }
+    match spec.kind {
+        SettingKind::Choice(opts) => choice(p, key, opts, &cur),
         SettingKind::Toggle => {
-            let is_on = crate::toggle_is_on(&cur, spec.default_val);
-            let t = app.anim.toggle_val(spec.key, is_on);
-            let hovered = if app.hovered_setting == Some(spec.key) {
-                1.0
-            } else {
-                0.0
-            };
-            button(
-                canvas(ToggleSwitch {
-                    palette: p,
-                    t,
-                    hover: hovered,
-                })
-                .width(44)
-                .height(24),
-            )
-            .padding(0)
-            .style(|_, _| button::Style {
-                background: None,
-                ..Default::default()
-            })
-            .on_press(Message::SetExtraIni(
-                spec.key.into(),
-                if is_on { "off".into() } else { "on".into() },
-            ))
-            .into()
+            let on = toggle_is_on(&cur, spec.default_val);
+            let next = if on { "off" } else { "on" };
+            ToggleSwitch::new(p, on, id_of(key), Message::SetExtraIni(key.into(), next.into())).into()
         }
         SettingKind::Subview(sub) => {
             let summary = match sub {
-                SettingsSubview::Keybinds => {
-                    let bound = app
-                        .cfg
-                        .keybinds
-                        .values()
-                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
-                        .count();
-                    format!("{bound} custom")
-                }
-                SettingsSubview::Experimental => {
-                    let n = experimental_override_count(app);
-                    if n == 0 {
-                        "Default".into()
-                    } else {
-                        format!("{n} active")
-                    }
-                }
-                SettingsSubview::Version => app
-                    .embedded_build
-                    .as_deref()
-                    .or(app.installed_tag.as_deref())
-                    .unwrap_or("Local build")
-                    .to_string(),
-                SettingsSubview::None => String::new(),
+                SettingsSubview::Keybinds => match changed_keys(&app.cfg) {
+                    0 => "Default keys".into(),
+                    n => format!("{n} changed"),
+                },
+                SettingsSubview::Experimental => match active_overrides(&app.cfg) {
+                    0 => "None set".into(),
+                    n => format!("{n} set"),
+                },
+                _ => app.running_tag().to_owned(),
             };
-            button(
-                row![
-                    text(summary).size(12.5).font(FONT_BODY_SEMI).color(c3(p.ink_2)),
-                    text("›").size(15).font(FONT_BODY).color(c3(p.ink_3)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+            tactile(
+                p,
+                row![text(summary).size(T_BODY).font(FONT_BODY_SEMI), icon(Glyph::ChevronRight, 12.0)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ghost_skin(p),
             )
-            .padding([7, 13])
-            .style(move |_, status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(c3a(p.ink_1, if h { 0.09 } else { 0.045 }).into()),
-                    border: Border {
-                        color: c4(if h { p.line_default } else { p.line_subtle }),
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                }
-            })
+            .height(CONTROL_H - 2.0)
+            .padding([0, 12])
             .on_press(Message::SetSettingsSubview(sub))
             .into()
         }
-        SettingKind::Action => mouse_area(
-            button(
-                text(if app.nv_fix_busy {
-                    "Applying..."
-                } else {
-                    "Apply NV Profile"
-                })
-                .size(12.5)
-                .font(FONT_BODY_SEMI),
-            )
-            .padding([7, 14])
-            .style(btn_ghost_anim(p, app.anim.hover("nv_prof")))
-            .on_press_maybe(if app.nv_fix_busy {
-                None
-            } else {
-                Some(Message::FixNvidiaHeap)
-            }),
-        )
-        .on_enter(Message::Hover("nv_prof", true))
-        .on_exit(Message::Hover("nv_prof", false))
-        .into(),
+        SettingKind::Action => {
+            let label = if app.nv_fix_busy { "Applying…" } else { "Apply profile" };
+            action(p, Kind::Ghost, label, (!app.nv_fix_busy).then_some(Message::FixNvidiaHeap))
+                .height(CONTROL_H - 2.0)
+                .into()
+        }
         SettingKind::Path => {
-            let is_dir = matches!(spec.key, "dataDir" | "cacheDir" | "shaderReplace");
-            let browse_id: &'static str = match spec.key {
-                "dataDir" => "browse_data",
-                "cacheDir" => "browse_cache",
-                "bindings" => "browse_bindings",
-                "mfgUnlocker" => "browse_mfg",
-                "shaderReplace" => "browse_shader",
-                _ => "browse_path",
-            };
+            let is_dir = matches!(key, "dataDir" | "cacheDir" | "shaderReplace");
             row![
-                text_input("Default", &cur)
-                    .on_input(|val| Message::SetExtraIni(spec.key.into(), val))
-                    .padding([6, 10])
-                    .size(11.5)
-                    .font(FONT_MONO)
-                    .width(196)
-                    .style(input_style(p)),
-                mouse_area(
-                    button(text("Browse").size(12).font(FONT_BODY_SEMI))
-                        .padding([6, 11])
-                        .style(btn_ghost_anim(p, app.anim.hover(browse_id)))
-                        .on_press(Message::PickSettingPath(spec.key, is_dir)),
-                )
-                .on_enter(Message::Hover(browse_id, true))
-                .on_exit(Message::Hover(browse_id, false)),
+                field(p, "Default", &cur, true, move |val| Message::SetExtraIni(key.into(), val)).width(FIELD_W - 8.0),
+                action(p, Kind::Ghost, "Browse", Some(Message::PickSettingPath(key, is_dir))).height(CONTROL_H - 2.0),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
             .into()
         }
-        SettingKind::Text => text_input(
-            if spec.default_val.is_empty() {
-                "Default"
-            } else {
-                spec.default_val
-            },
-            &cur,
-        )
-        .on_input(|val| Message::SetExtraIni(spec.key.into(), val))
-        .padding([6, 10])
-        .size(12)
-        .font(FONT_MONO)
-        .width(220)
-        .style(input_style(p))
-        .into(),
+        SettingKind::Text => {
+            let hint = if spec.default_val.is_empty() { "Default" } else { spec.default_val };
+            field(p, hint, &cur, text_is_valid(key, &cur), move |val| Message::SetExtraIni(key.into(), val)).into()
+        }
     }
 }
 
-fn build_slider_control<'a>(
+fn field<'a>(
     p: Palette,
-    spec: &'static SettingSpec,
-    cur: &str,
-) -> Option<Element<'a, Message>> {
-    let key = spec.key;
-    match key {
-        "draw_scale" => {
-            let pct = cur.trim().trim_end_matches('%').parse::<u8>().unwrap_or(80);
-            let idx = VALID_DRAW_SCALE_STEPS
-                .iter()
-                .position(|&s| s == pct)
-                .unwrap_or(6) as u8;
-            let sl = slider(0..=(VALID_DRAW_SCALE_STEPS.len() as u8 - 1), idx, move |i| {
-                let val = VALID_DRAW_SCALE_STEPS[i as usize];
-                Message::SetExtraIni(key.into(), format!("{val}%"))
-            })
-            .step(1u8)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), format!("{pct}%")))
-        }
-        "crowd_density" | "traffic_density" => {
-            let pct = cur.trim().trim_end_matches('%').parse::<u8>().unwrap_or(75);
-            let idx = VALID_DENSITY_STEPS
-                .iter()
-                .position(|&s| s == pct)
-                .unwrap_or(6) as u8;
-            let sl = slider(0..=(VALID_DENSITY_STEPS.len() as u8 - 1), idx, move |i| {
-                let val = VALID_DENSITY_STEPS[i as usize];
-                Message::SetExtraIni(key.into(), format!("{val}%"))
-            })
-            .step(1u8)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), format!("{pct}%")))
+    hint: &str,
+    value: &str,
+    valid: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> text_input::TextInput<'a, Message> {
+    text_input(hint, value)
+        .on_input(on_input)
+        .padding([8, 10])
+        .size(T_SMALL)
+        .font(FONT_MONO)
+        .width(FIELD_W)
+        .style(input_style(p, valid))
+}
+
+fn theme_choice<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
+    const THEMES: [(ThemeKind, &str, &str); 3] = [
+        (ThemeKind::DotMatrixDark, "dark", "Dark"),
+        (ThemeKind::MaLightMist, "light", "Light"),
+        (ThemeKind::PhosphorAmber, "amber", "Amber"),
+    ];
+    let half = |colour: [f32; 3], left: f32, right: f32| {
+        container(Space::new().width(8).height(14)).style(move |_| container::Style {
+            background: Some(c3(colour).into()),
+            border: Border {
+                color: c3(mix(p.bg_surface, p.ink_1, 0.30)),
+                width: 1.0,
+                radius: iced::border::Radius { top_left: left, bottom_left: left, top_right: right, bottom_right: right },
+            },
+            ..Default::default()
+        })
+    };
+    let stops = THEMES
+        .into_iter()
+        .map(|(kind, value, label)| {
+            let own = Palette::for_theme(kind);
+            let accent = if kind == ThemeKind::PhosphorAmber { own.partner } else { own.accent };
+            Stop::new(
+                row![half(own.bg_canvas, 3.0, 0.0), half(accent, 0.0, 3.0), Space::new().width(7), text(label).size(T_BODY).font(FONT_BODY_SEMI)]
+                    .align_y(Alignment::Center),
+                Message::SetExtraIni("theme".into(), value.into()),
+            )
+        })
+        .collect();
+    let at = THEMES.iter().position(|(kind, ..)| *kind == app.cfg.theme);
+    PresetRail::new(p, RailLook::Tint, stops, at).key(id_of("theme")).slot(26.0, 10.0).into()
+}
+
+fn lightbar_choice<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
+    const COLOURS: [([u8; 3], &str); 4] = [
+        ([155, 240, 106], "#9bf06a"),
+        ([255, 93, 77], "#ff5d4d"),
+        ([255, 196, 87], "#ffc457"),
+        ([243, 247, 241], "#f3f7f1"),
+    ];
+    row(COLOURS.into_iter().map(|(rgb, hex)| {
+        let active = app.cfg.dualsense_color == rgb;
+        let fill = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+        tactile(p, Space::new(), move |feel| crate::controls::Skin {
+            fill: Some(fill),
+            border: Border {
+                color: c3(mix(p.bg_surface, p.ink_1, if active { 1.0 } else { 0.25 + 0.45 * feel.hover })),
+                width: if active { 2.0 } else { 1.0 },
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(32)
+        .height(32)
+        .inset(4.0)
+        .on_press(Message::SetExtraIni("dsLightbar".into(), hex.into()))
+        .into()
+    }))
+    .spacing(2)
+    .into()
+}
+
+/// Sliders over exactly the steps `victory-game::settings::SETTINGS` accepts.
+fn step_slider<'a>(p: Palette, key: &'static str, cur: &str) -> Option<Element<'a, Message>> {
+    let auto = cur.eq_ignore_ascii_case("default");
+    let number = |fallback: u8| cur.trim().trim_end_matches('%').parse::<u8>().unwrap_or(fallback);
+    let send = move |value: String| Message::SetExtraIni(key.into(), value);
+    let bar = |max: u8, at: u8, step: u8, to: Box<dyn Fn(u8) -> String + 'a>| {
+        slider(0..=max, at, move |i| send(to(i))).step(step).width(FIELD_W - 62.0).height(28).style(slider_style(p))
+    };
+    let (bar, readout) = match key {
+        "draw_scale" | "crowd_density" | "traffic_density" => {
+            let steps = if key == "draw_scale" { VALID_DRAW_SCALE_STEPS } else { VALID_DENSITY_STEPS };
+            let pct = number(80);
+            let at = steps.iter().position(|s| *s == pct).unwrap_or(6) as u8;
+            let to = Box::new(move |i: u8| format!("{}%", steps[usize::from(i)]));
+            (bar(steps.len() as u8 - 1, at, 1, to), format!("{pct}%"))
         }
         "upscaler_sharpening" => {
-            let val = if cur.eq_ignore_ascii_case("off") {
-                0.0
-            } else {
-                cur.trim().parse::<f32>().unwrap_or(0.2).clamp(0.0, 1.0)
-            };
-            let readout = if val < 0.05 {
-                "Off".to_string()
-            } else if val >= 0.95 {
-                "1.0".to_string()
-            } else {
-                format!("{val:.1}")
-            };
-            let sl = slider(0.0..=1.0, val, move |v| {
-                let rounded = (v * 10.0).round() / 10.0;
-                let s = if rounded <= 0.0 {
-                    "off".to_string()
-                } else if rounded >= 1.0 {
-                    "1".to_string()
-                } else {
-                    format!("{rounded:.1}")
-                };
-                Message::SetExtraIni(key.into(), s)
-            })
-            .step(0.1_f32)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), readout))
+            let at = (cur.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0) * 10.0).round() as u8;
+            let to = Box::new(|i: u8| match i {
+                0 => "off".into(),
+                10 => "1".into(),
+                i => format!("0.{i}"),
+            });
+            (bar(10, at, 1, to), if at == 0 { "Off".into() } else { format!("{:.1}", f32::from(at) / 10.0) })
         }
         "gamma" => {
-            let is_default = cur.eq_ignore_ascii_case("default");
-            let val = if is_default {
-                15u8
-            } else {
-                cur.trim().parse::<u8>().unwrap_or(15).min(30)
-            };
-            let readout = if is_default {
-                "Auto".to_string()
-            } else {
-                format!("{:.1}", f32::from(val) * 0.0533 + 1.6)
-            };
-            let sl = slider(0u8..=30u8, val, move |v| {
-                Message::SetExtraIni(key.into(), v.to_string())
-            })
-            .step(1u8)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), readout))
+            let at = number(15).min(30);
+            let label = if auto { "Auto".into() } else { format!("{:.1}", f32::from(at) * 0.0533 + 1.6) };
+            (bar(30, at, 1, Box::new(|i| i.to_string())), label)
         }
         "hdr_brightness" | "hdr_black_level" => {
-            let is_default = cur.eq_ignore_ascii_case("default");
-            let val = if is_default {
-                50u8
-            } else {
-                cur.trim().parse::<u8>().unwrap_or(50).min(100)
-            };
-            let readout = if is_default {
-                "Auto".to_string()
-            } else {
-                format!("{val}")
-            };
-            let sl = slider(0u8..=100u8, val, move |v| {
-                Message::SetExtraIni(key.into(), v.to_string())
-            })
-            .step(5u8)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), readout))
+            let at = number(50).min(100);
+            (bar(100, at, 5, Box::new(|i| i.to_string())), if auto { "Auto".into() } else { at.to_string() })
         }
         "first_person_fov" => {
-            let is_default = cur.eq_ignore_ascii_case("default");
-            let val = if is_default {
-                78u8
-            } else {
-                cur.trim().parse::<u8>().unwrap_or(78).clamp(70, 120)
-            };
-            let readout = if is_default {
-                "Auto".to_string()
-            } else {
-                format!("{val}°")
-            };
-            let sl = slider(70u8..=120u8, val, move |v| {
-                Message::SetExtraIni(key.into(), v.to_string())
-            })
-            .step(1u8)
-            .width(156)
-            .style(slider_style(p));
-            Some(slider_row(p, sl.into(), readout))
+            let at = number(78).clamp(70, 120);
+            let label = if auto { "Auto".into() } else { format!("{at}°") };
+            (bar(50, at - 70, 1, Box::new(|i| (i + 70).to_string())), label)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let readout = container(text(readout).size(T_SMALL).font(FONT_MONO_BOLD).color(c3(p.ink_1))).width(50).align_x(Alignment::End);
+    Some(row![bar, readout].spacing(12).align_y(Alignment::Center).into())
 }
 
-fn slider_row<'a>(p: Palette, sl: Element<'a, Message>, readout: String) -> Element<'a, Message> {
-    row![
-        sl,
-        container(
-            text(readout)
-                .size(12)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.ink_1)),
-        )
-        .width(56)
-        .padding([4, 6])
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center)
-        .style(move |_| container::Style {
-            background: Some(c3(p.bg_surface).into()),
-            border: Border {
-                color: c4(p.line_subtle),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..Default::default()
-        }),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn build_keybinds_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
-    let mut items: Vec<Element<'a, Message>> = vec![
-        row![
-            Space::new().width(Length::Fill),
-            mouse_area(
-                button(text("Reset all keys").size(12).font(FONT_BODY_SEMI))
-                    .padding([7, 13])
-                    .style(btn_ghost_anim(p, app.anim.hover("reset_kb")))
-                    .on_press(Message::ResetKeybinds),
-            )
-            .on_enter(Message::Hover("reset_kb", true))
-            .on_exit(Message::Hover("reset_kb", false)),
-        ]
-        .into(),
-    ];
-
-    for (gi, grp) in KEYBIND_GROUPS.iter().enumerate() {
-        if grp.collapsible {
-            let arrow = if app.look_keys_open { "▾" } else { "▸" };
-            items.push(
-                button(
-                    row![
-                        text(format!("{arrow}  {}", grp.title))
-                            .size(14.5)
-                            .font(FONT_BODY_SEMI)
-                            .color(c3(p.ink_1)),
-                        Space::new().width(Length::Fill),
-                        text("Alt + mouse or I/J/K/L")
-                            .size(11)
-                            .font(FONT_MONO)
-                            .color(c3(p.ink_3)),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([12, 10])
-                .style(|_, _| button::Style {
-                    background: None,
-                    ..Default::default()
-                })
-                .on_press(Message::ToggleLookKeys)
-                .into(),
-            );
-            if !app.look_keys_open {
-                continue;
-            }
-        } else {
-            items.push(
-                container(
-                    text(grp.title)
-                        .size(11.5)
-                        .font(FONT_MONO_BOLD)
-                        .color(c3(p.ink_3)),
-                )
-                .padding(Padding {
-                    top: if gi == 0 { 0.0 } else { 18.0 },
-                    right: 10.0,
-                    bottom: 4.0,
-                    left: 10.0,
-                })
-                .into(),
-            );
-        }
-
-        for act in grp.actions {
-            let raw = app
-                .cfg
-                .keybinds
-                .get(act.key)
-                .map(String::as_str)
-                .unwrap_or(act.default_bind);
-            let cur = if raw.eq_ignore_ascii_case("none") {
-                ""
-            } else {
-                raw
-            };
-            let k = act.key.to_string();
-            items.push(
-                row![
-                    row![
-                        text(act.label).size(14).font(FONT_BODY).color(c3(p.ink_1)),
-                        container(text(act.pad).size(10).font(FONT_MONO).color(c3(p.ink_3)))
-                            .padding([2, 6])
-                            .style(move |_| tag_style(p, false)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                    text_input("Unbound", cur)
-                        .on_input(move |val| Message::SetKeybind(k.clone(), val))
-                        .padding([6, 10])
-                        .size(12)
-                        .font(FONT_MONO)
-                        .width(140)
-                        .style(input_style(p)),
-                ]
-                .padding([6, 10])
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-    }
-
-    column(items).spacing(2).width(Length::Fill).into()
-}
-
-fn build_experimental_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
-    let count = experimental_override_count(app);
-    let mut items: Vec<Element<'a, Message>> = vec![
-        container(
-            row![
-                column![
-                    text("Untested engine settings")
-                        .size(14)
-                        .font(FONT_BODY_BOLD)
-                        .color(c3(p.amber)),
-                    text(if count == 0 {
-                        "Untested on PC. May cause rendering errors.".to_string()
-                    } else {
-                        format!("{count} experimental overrides active")
-                    })
-                    .size(12)
-                    .font(FONT_BODY)
-                    .color(c3(p.ink_2)),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                mouse_area(
-                    button(text("Reset all").size(12).font(FONT_BODY_SEMI))
-                        .padding([7, 13])
-                        .style(btn_ghost_anim(p, app.anim.hover("reset_exp")))
-                        .on_press(Message::ResetExperimental),
-                )
-                .on_enter(Message::Hover("reset_exp", true))
-                .on_exit(Message::Hover("reset_exp", false)),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 14])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(c3a(p.amber, 0.08).into()),
-            border: Border {
-                color: c3a(p.amber, 0.34),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
-        .into(),
-    ];
-
-    for gname in [
-        "Shadows and ray tracing",
-        "Lighting and fog",
-        "Water and reflections",
-        "Textures and distance",
-        "World, vehicles and people",
-    ] {
-        let ovs: Vec<_> = ENGINE_OVERRIDES.iter().filter(|o| o.group == gname).collect();
-        if ovs.is_empty() {
-            continue;
-        }
-        items.push(
-            container(
-                text(gname)
-                    .size(11.5)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.ink_3)),
-            )
-            .padding(Padding {
-                top: 18.0,
-                right: 10.0,
-                bottom: 4.0,
-                left: 10.0,
-            })
-            .into(),
-        );
-        for ov in ovs {
-            let cur = app
-                .cfg
-                .extra_ini
-                .get(ov.key)
-                .map(String::as_str)
-                .unwrap_or("default");
-            let modified = !cur.eq_ignore_ascii_case("default");
-            let focused = app.hovered_setting == Some(ov.key);
-            let choice_items: Vec<ChoiceItem> = ov
-                .choices
-                .iter()
-                .map(|&opt| ChoiceItem {
-                    value: opt,
-                    label: format_choice(ov.key, opt),
-                })
-                .collect();
-            let selected = choice_items
-                .iter()
-                .find(|it| it.value.eq_ignore_ascii_case(cur))
-                .cloned()
-                .or_else(|| choice_items.first().cloned());
-            let key = ov.key;
-
-            let mut lbl = row![text(ov.label).size(14).font(FONT_BODY).color(c3(p.ink_1))]
-                .spacing(7)
-                .align_y(Alignment::Center)
-                .width(Length::Fill);
-            if modified {
-                lbl = lbl.push(
-                    container(Space::new().width(5).height(5)).style(move |_| container::Style {
-                        background: Some(c3(p.amber).into()),
-                        border: Border {
-                            radius: 2.5.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                );
-            }
-
-            let ov_row = container(
-                row![
-                    lbl,
-                    pick_list(choice_items, selected, move |item| {
-                        Message::SetExtraIni(key.into(), item.value.into())
-                    })
-                    .width(180)
-                    .padding([6, 11])
-                    .text_size(12.5)
-                    .font(FONT_BODY_SEMI)
-                    .style(pick_list_style(p))
-                    .menu_style(pick_menu_style(p)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: if focused {
-                    Some(c3(p.bg_surface).into())
-                } else {
-                    None
-                },
-                border: Border {
-                    color: if focused {
-                        c4(p.line_default)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
+fn keybinds<'a>(app: &'a App, p: Palette) -> Vec<Element<'a, Message>> {
+    KEYBIND_GROUPS
+        .iter()
+        .map(|grp| {
+            let rows = grp.actions.iter().map(|act| {
+                let key = act.key;
+                let reset =
+                    key_changed(&app.cfg, act).then(|| Message::SetKeybind(key.into(), act.default_bind.into()));
+                let input = field(p, "Unbound", bound_key(&app.cfg, act), true, move |v| Message::SetKeybind(key.into(), v));
+                frame(p, name(p, act.label, Some(act.pad.into())), reset, input.width(160).into()).into()
             });
-
-            items.push(
-                mouse_area(ov_row)
-                    .on_enter(Message::FocusSetting(Some(ov.key)))
-                    .on_exit(Message::FocusSetting(None))
-                    .into(),
-            );
-        }
-    }
-
-    column(items).spacing(2).width(Length::Fill).into()
-}
-
-fn build_version_subview<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
-    let running_build = app
-        .embedded_build
-        .as_deref()
-        .or(app.installed_tag.as_deref())
-        .unwrap_or("Unknown build");
-
-    let mut actions = row![
-        button(text("Check for updates").size(13).font(FONT_BODY_SEMI))
-            .padding([9, 16])
-            .style(btn_seg(p, true))
-            .on_press(Message::RefreshReleases),
-        mouse_area(
-            button(text("Open Updates tab").size(13).font(FONT_BODY_SEMI))
-                .padding([9, 16])
-                .style(btn_ghost_anim(p, app.anim.hover("open_dl")))
-                .on_press(Message::SwitchTab(DeckTab::Downloads)),
-        )
-        .on_enter(Message::Hover("open_dl", true))
-        .on_exit(Message::Hover("open_dl", false)),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    if let Some(ref tag) = app.pending_restart_tag {
-        actions = actions.push(
-            button(text(format!("Restart to apply {tag}")).size(13).font(FONT_BODY_SEMI))
-                .padding([9, 16])
-                .style(btn_seg(p, false))
-                .on_press(Message::RestartApp),
-        );
-    }
-
-    let mut col = column![
-        text(format!("Running {running_build}"))
-            .size(22)
-            .font(FONT_PIXEL)
-            .color(c3(p.ink_1)),
-        text(if let Some(ref tag) = app.pending_restart_tag {
-            format!("Staged update ready: {tag}")
-        } else if let Some(ref rel) = app.available_update {
-            format!("Newer release available: {}", rel.tag)
-        } else {
-            "Check GitHub Releases for newer builds or install an older release.".into()
-        })
-        .size(13)
-        .font(FONT_MONO)
-        .color(c3(p.ink_2)),
-        actions,
-    ]
-    .spacing(14)
-    .padding([6, 10])
-    .width(Length::Fill);
-
-    if let Some(ref msg) = app.dl_message {
-        col = col.push(text(msg).size(12).font(FONT_MONO).color(c3(p.ink_3)));
-    }
-
-    col.into()
-}
-
-/// Sticky right inspector (`292px`): honest metadata & active setup (zero guessed FPS/VRAM).
-fn build_inspector<'a>(app: &'a App, p: Palette, filtering: bool) -> Element<'a, Message> {
-    let focused_spec = app
-        .hovered_setting
-        .and_then(|k| ALL_SETTINGS.iter().find(|s| s.key == k));
-    let focused_override = if focused_spec.is_none() {
-        app.hovered_setting
-            .and_then(|k| ENGINE_OVERRIDES.iter().find(|ov| ov.key == k))
-    } else {
-        None
-    };
-
-    let info_body: Element<'a, Message> = if let Some(spec) = focused_spec {
-        let modified = is_modified(app, spec);
-        let target = setting_target_label(spec.key);
-        let mut col = column![
-            row![
-                text(target)
-                    .size(9.5)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.green_soft)),
-                Space::new().width(Length::Fill),
-                if spec.restart_only {
-                    Element::from(
-                        container(
-                            text("NEXT LAUNCH")
-                                .size(9)
-                                .font(FONT_MONO_BOLD)
-                                .color(c3(p.amber)),
-                        )
-                        .padding([2, 6])
-                        .style(move |_| tag_tinted(p.amber, 0.12, 0.36)),
-                    )
-                } else {
-                    Element::from(
-                        container(
-                            text("LIVE")
-                                .size(9)
-                                .font(FONT_MONO_BOLD)
-                                .color(c3(p.ink_3)),
-                        )
-                        .padding([2, 6])
-                        .style(move |_| tag_tinted(p.ink_3, 0.08, 0.22)),
-                    )
-                },
-            ]
-            .align_y(Alignment::Center),
-            text(spec.label)
-                .size(16)
-                .font(FONT_BODY_BOLD)
-                .color(c3(p.ink_1)),
-            text(spec.hint).size(12.5).font(FONT_BODY).color(c3(p.ink_2)),
-        ]
-        .spacing(7);
-
-        if let Some(meters) = impact_meters(p, spec.impact) {
-            col = col.push(Space::new().height(2));
-            col = col.push(meters);
-        }
-        if modified {
-            col = col.push(Space::new().height(2));
-            col = col.push(
-                mouse_area(
-                    button(text("Reset to default").size(12).font(FONT_BODY_SEMI))
-                        .padding([6, 12])
-                        .style(btn_ghost_anim(p, app.anim.hover("reset_insp")))
-                        .on_press(Message::ResetSetting(spec.key)),
-                )
-                .on_enter(Message::Hover("reset_insp", true))
-                .on_exit(Message::Hover("reset_insp", false)),
-            );
-        }
-        col.into()
-    } else if let Some(ov) = focused_override {
-        let cur = app
-            .cfg
-            .extra_ini
-            .get(ov.key)
-            .map(String::as_str)
-            .unwrap_or("default");
-        let modified = !cur.eq_ignore_ascii_case("default");
-        let mut col = column![
-            text("settings.ini")
-                .size(9.5)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.amber)),
-            text(ov.label)
-                .size(16)
-                .font(FONT_BODY_BOLD)
-                .color(c3(p.ink_1)),
-            text(ov.key)
-                .size(11.5)
-                .font(FONT_MONO)
-                .color(c3(p.ink_3)),
-            cost_row(p, "Group", ov.group),
-            text("Untested console engine override. Leave on Auto unless testing rendering behaviour.")
-                .size(12)
-                .font(FONT_BODY)
-                .color(c3(p.amber)),
-        ]
-        .spacing(6);
-        if modified {
-            col = col.push(
-                mouse_area(
-                    button(text("Reset to default").size(12).font(FONT_BODY_SEMI))
-                        .padding([6, 12])
-                        .style(btn_ghost_anim(p, app.anim.hover("reset_insp")))
-                        .on_press(Message::ResetSetting(ov.key)),
-                )
-                .on_enter(Message::Hover("reset_insp", true))
-                .on_exit(Message::Hover("reset_insp", false)),
-            );
-        }
-        col.into()
-    } else {
-        column![
-            text("ACTIVE SETUP")
-                .size(9.5)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.ink_3)),
-            text(app.cfg.preset.label())
-                .size(16)
-                .font(FONT_BODY_BOLD)
-                .color(c3(p.ink_1)),
-            cost_row(p, "Profile", app.cfg.console.label()),
-            cost_row(p, "Resolution", &app.cfg.resolution_label()),
-            cost_row(p, "Upscaler", app.cfg.upscaler.label()),
-            cost_row(
+            if !grp.collapsible {
+                return group(p, grp.title.to_uppercase(), rows.collect());
+            }
+            let open = app.look_keys_open;
+            let toggle = tactile(
                 p,
-                "Mode",
-                &format_choice("upscaler_mode", app.cfg.upscaler_mode.ini_value())
-            ),
-            cost_row(
-                p,
-                "Frame gen",
-                if app.cfg.frame_gen_mult <= 1 {
-                    "Off"
-                } else {
-                    match app.cfg.frame_gen_mult {
-                        2 => "2×",
-                        3 => "3×",
-                        _ => "4×",
-                    }
-                }
-            ),
-            cost_row(p, "Draw distance", &format!("{}%", app.cfg.draw_scale_pct)),
-            cost_row(p, "Pedestrians", &format!("{}%", app.cfg.crowd_density_pct)),
-            cost_row(p, "Traffic", &format!("{}%", app.cfg.traffic_density_pct)),
-        ]
-        .spacing(3)
-        .into()
-    };
-
-    let hw_card = container(
-        column![
-            text("HARDWARE")
-                .size(9.5)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.ink_3)),
-            text(app.hw.gpu_name.as_str())
-                .size(12.5)
-                .font(FONT_BODY_SEMI)
-                .color(c3(p.ink_1)),
-            text(format!(
-                "{:.1} GB VRAM · {:.0} GB RAM",
-                app.hw.vram_gb(),
-                app.hw.ram_mb as f32 / 1024.0
-            ))
-            .size(11)
-            .font(FONT_MONO)
-            .color(c3(p.ink_3)),
-        ]
-        .spacing(3),
-    )
-    .padding([10, 14])
-    .width(Length::Fill)
-    .style(move |_| card_style(p));
-
-    let row_info = container(info_body)
-        .padding([12, 14])
-        .width(Length::Fill)
-        .style(move |_| card_style(p));
-
-    let changed_n = total_modified_count(app);
-    let tools = column![
-        row![
-            button(
                 row![
-                    text("Show changed").size(12.5).font(FONT_BODY_SEMI),
-                    text(format!("({changed_n})"))
-                        .size(12)
-                        .font(FONT_MONO_BOLD)
-                        .color(c3(if app.settings_changed_only {
-                            p.green_ink
-                        } else {
-                            p.green
-                        })),
+                    icon(if open { Glyph::ChevronDown } else { Glyph::ChevronRight }, 13.0),
+                    text(grp.title).size(T_LABEL).font(FONT_BODY).color(c3(p.ink_1)).width(Length::Fill),
+                    mono(p, "Alt + mouse, or I J K L"),
                 ]
-                .spacing(5)
+                .spacing(10)
                 .align_y(Alignment::Center),
-            )
-            .padding([6, 12])
-            .style(btn_seg(p, app.settings_changed_only))
-            .on_press(Message::ToggleChangedOnly),
-            if !filtering && app.settings_subview == SettingsSubview::None {
-                Element::from(
-                    mouse_area(
-                        button(text("Reset section").size(12.5).font(FONT_BODY_SEMI))
-                            .padding([6, 11])
-                            .style(btn_ghost_anim(p, app.anim.hover("reset_sec")))
-                            .on_press(Message::ResetSettingsSection(app.settings_section)),
-                    )
-                    .on_enter(Message::Hover("reset_sec", true))
-                    .on_exit(Message::Hover("reset_sec", false)),
-                )
-            } else {
-                Space::new().into()
-            },
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-        mouse_area(
-            button(
-                container(text("Open config folder").size(11.5).font(FONT_MONO))
-                    .width(Length::Fill)
-                    .align_x(iced::alignment::Horizontal::Center),
+                row_skin(p),
             )
             .width(Length::Fill)
-            .padding([6, 10])
-            .style(btn_ghost_anim(p, app.anim.hover("open_cfg")))
-            .on_press(Message::OpenConfigFolder),
-        )
-        .on_enter(Message::Hover("open_cfg", true))
-        .on_exit(Message::Hover("open_cfg", false)),
-    ]
-    .spacing(7);
-
-    column![row_info, hw_card, tools]
-        .spacing(8)
-        .width(292)
-        .into()
+            .padding([11, 10])
+            .on_press(Message::ToggleLookKeys);
+            let mut lines = vec![toggle.into()];
+            if open {
+                lines.extend(rows);
+            }
+            group(p, "RIGHT STICK", lines)
+        })
+        .collect()
 }
 
-fn cost_row<'a>(p: Palette, k: &'static str, v: &str) -> Element<'a, Message> {
-    row![
-        text(k).size(12.5).font(FONT_BODY).color(c3(p.ink_3)),
-        Space::new().width(Length::Fill),
-        text(v.to_string())
-            .size(12.5)
-            .font(FONT_BODY_SEMI)
-            .color(c3(p.ink_1)),
+fn overrides<'a>(app: &'a App, p: Palette) -> Vec<Element<'a, Message>> {
+    let notice = row![
+        icon(Glyph::Alert, 16.0).colour(c3(p.amber)),
+        body(p, "Console engine settings that nobody has tested on PC. They can break rendering; leave them on Auto unless you are looking for something."),
     ]
-    .align_y(Alignment::Center)
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let mut out: Vec<Element<'a, Message>> = vec![
+        container(notice).padding([12, 16]).width(Length::Fill).style(move |_| card_tinted(p, p.amber)).into(),
+    ];
+    let mut groups: Vec<(&'static str, Vec<Element<'a, Message>>)> = Vec::new();
+    for ov in ENGINE_OVERRIDES {
+        match groups.iter_mut().find(|(g, _)| *g == ov.group) {
+            Some((_, rows)) => rows.push(override_row(app, p, ov)),
+            None => groups.push((ov.group, vec![override_row(app, p, ov)])),
+        }
+    }
+    out.extend(groups.into_iter().map(|(caption, rows)| group(p, caption.to_uppercase(), rows)));
+    out
+}
+
+fn version<'a>(app: &'a App, p: Palette) -> Vec<Element<'a, Message>> {
+    let status = if let Some(tag) = &app.pending_restart_tag {
+        format!("{tag} is staged. Restart to apply it.")
+    } else if let Some(rel) = &app.available_update {
+        format!("{} is available.", rel.tag)
+    } else if app.checking_releases {
+        "Checking GitHub…".into()
+    } else if let Some(problem) = &app.dl_message {
+        problem.clone()
+    } else if app.releases.is_empty() {
+        "Not checked yet.".into()
+    } else {
+        "No newer release on GitHub.".into()
+    };
+    let mut actions = row![
+        action(p, Kind::Ghost, "Check now", (!app.checking_releases).then_some(Message::RefreshReleases)),
+        action(p, Kind::Ghost, "All versions", Some(Message::SwitchTab(DeckTab::Downloads))),
+    ]
+    .spacing(8);
+    if app.pending_restart_tag.is_some() {
+        actions = actions.push(action(p, Kind::Partner, "Restart", (!app.is_game_running()).then_some(Message::RestartApp)));
+    }
+    let content = column![eyebrow(p, "RUNNING"), title(p, app.running_tag()), body(p, status), actions].spacing(10);
+    vec![super::parts::card(p, content).into()]
+}
+
+fn fact<'a>(p: Palette, label: &'static str, value: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    column![eyebrow(p, label), text(value).size(T_SMALL).font(FONT_MONO).color(c3(p.ink_1))].spacing(2).into()
+}
+
+fn inspector<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
+    let shown = app.hovered_setting;
+    let spec = shown.and_then(|k| ALL_SETTINGS.iter().find(|s| s.key == k));
+    let over = shown.and_then(|k| ENGINE_OVERRIDES.iter().find(|o| o.key == k));
+    let content = match (spec, over) {
+        (Some(spec), _) => inspect_setting(p, spec),
+        (None, Some(ov)) => column![
+            eyebrow(p, ov.group.to_uppercase()),
+            title(p, ov.label),
+            body(p, "Untested console engine setting. Auto leaves the choice to the game."),
+            target_facts(p, ov.key),
+        ]
+        .spacing(10)
+        .into(),
+        (None, None) => active_setup(app, p),
+    };
+    let card = smooth_scroll(container(content).padding([16, 16]), p, id_of(shown)).width(Length::Fill).height(Length::Fill);
+    column![
+        container(card).width(Length::Fill).height(Length::Fill).padding(1).style(move |_| card_style(p)),
+        action(p, Kind::Ghost, "Open config folder", Some(Message::OpenConfigFolder)).width(Length::Fill),
+    ]
+    .spacing(8)
+    .width(INSPECTOR_W)
     .into()
 }
 
-fn impact_meters<'a>(p: Palette, impact: SettingImpact) -> Option<Element<'a, Message>> {
-    let entries = [
-        ("GPU", impact.gpu),
-        ("VRAM", impact.vram),
-        ("CPU", impact.cpu),
-        ("Latency", impact.latency),
-    ];
-    if !entries.iter().any(|(_, v)| *v > 0) {
-        return None;
+fn inspect_setting<'a>(p: Palette, spec: &'static SettingSpec) -> Element<'a, Message> {
+    let mut content = column![
+        eyebrow(p, format!("{} / {}", spec.section.pro_label(), spec.group).to_uppercase()),
+        title(p, spec.label),
+        body(p, spec.hint),
+    ]
+    .spacing(10);
+    if let Some(affects) = affects(p, spec.impact) {
+        content = content.push(affects);
     }
-    let rows = entries
-        .into_iter()
-        .filter(|(_, v)| *v > 0)
-        .map(|(lbl, level)| {
-            let col = if level >= 3 {
-                p.partner
-            } else if level == 2 {
-                p.amber
-            } else {
-                p.green
-            };
-            let pips = row((0..3u8).map(|i| {
-                let on = i < level;
-                container(Space::new().width(14).height(5))
-                    .style(move |_| container::Style {
-                        background: Some(if on { c3(col) } else { c3a(p.ink_1, 0.10) }.into()),
-                        border: Border {
-                            radius: 2.0.into(),
+    if !spec.default_val.is_empty() {
+        content = content.push(fact(p, "DEFAULT", format_choice(spec.key, spec.default_val)));
+    }
+    content.push(target_facts(p, spec.key)).into()
+}
+
+/// Where the setting is kept, what carries it to the game, and when it counts.
+fn target_facts<'a>(p: Palette, key: &str) -> Element<'a, Message> {
+    let mut facts = column![].spacing(10);
+    let Some(target) = setting_target(key) else {
+        return facts.into();
+    };
+    facts = facts.push(fact(p, "STORED IN", format!("{}\n{}", target.file, target.entry)));
+    let carried = target.env.iter().copied().chain(target.flag).collect::<Vec<_>>().join("\n");
+    if !carried.is_empty() {
+        // Beside an entry of the game's own file, the variable is an override
+        // the player may have set; otherwise it is how the value gets there.
+        let wins = matches!(target.file, "settings.ini" | "victory.toml");
+        facts = facts.push(fact(p, if wins { "OVERRIDDEN BY" } else { "PASSED AS" }, carried));
+    }
+    let when = match target.applies {
+        Applies::RightAway => "Right away",
+        Applies::WhenSaved => "Right away, in a running game too",
+        Applies::NextLaunch => "On the next launch",
+        Applies::NextLaunchOrF10 => "On the next launch, or from the F10 menu while playing",
+    };
+    facts.push(column![eyebrow(p, "TAKES EFFECT"), text(when).size(T_BODY).font(FONT_BODY).color(c3(p.ink_1))].spacing(2)).into()
+}
+
+fn active_setup<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
+    let cfg = &app.cfg;
+    let line = |label: &'static str, value: String| {
+        row![
+            text(label).size(T_BODY).font(FONT_BODY).color(c3(p.ink_3)).width(Length::Fill),
+            text(value).size(T_BODY).font(FONT_BODY_SEMI).color(c3(p.ink_1)),
+        ]
+        .spacing(8)
+    };
+    let frame_gen = if cfg.frame_gen_mult > 1 { format!("{}×", cfg.frame_gen_mult) } else { "Off".into() };
+    column![
+        eyebrow(p, "ACTIVE SETUP"),
+        title(p, format_preset(cfg.preset)),
+        column![
+            line("Profile", cfg.console.label().into()),
+            line("Resolution", cfg.resolution_label()),
+            line("Upscaler", cfg.upscaler.label().into()),
+            line("Mode", format_choice("upscaler_mode", cfg.upscaler_mode.ini_value())),
+            line("Frame generation", frame_gen),
+            line("Draw distance", format!("{}%", cfg.draw_scale_pct)),
+            line("Pedestrians", format!("{}%", cfg.crowd_density_pct)),
+            line("Traffic", format!("{}%", cfg.traffic_density_pct)),
+        ]
+        .spacing(6),
+        mono(p, "Point at a setting to see what it does and where it is stored."),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn format_preset(preset: QualityPreset) -> &'static str {
+    match preset {
+        QualityPreset::Fast => "Max FPS",
+        QualityPreset::Good => "Performance",
+        QualityPreset::Pretty => "Balanced",
+        QualityPreset::Max => "Quality",
+        QualityPreset::Custom => "Custom",
+    }
+}
+
+/// What the setting bears on, in the catalogue's three relative levels. One
+/// colour for all: Reflex moves latency as much as VSync does, for the better.
+fn affects<'a>(p: Palette, impact: SettingImpact) -> Option<Element<'a, Message>> {
+    let parts: Vec<Element<'a, Message>> =
+        [("GPU", impact.gpu), ("VRAM", impact.vram), ("CPU", impact.cpu), ("Latency", impact.latency)]
+            .into_iter()
+            .filter(|(_, level)| *level > 0)
+            .map(|(label, level)| {
+                let word = ["low", "medium", "high"][usize::from(level.min(3)) - 1];
+                let pips = row((0..3u8).map(|i| {
+                    let colour = if i < level { p.accent } else { mix(p.bg_surface, p.ink_1, 0.14) };
+                    container(Space::new().width(16).height(4))
+                        .style(move |_| container::Style {
+                            background: Some(c3(colour).into()),
+                            border: Border { radius: 2.0.into(), ..Border::default() },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                    .into()
-            }))
-            .spacing(3);
-            row![
-                text(lbl).size(12.5).font(FONT_BODY).color(c3(p.ink_3)),
-                Space::new().width(Length::Fill),
-                pips,
-            ]
-            .align_y(Alignment::Center)
-            .into()
-        });
-    Some(column(rows).spacing(4).into())
+                        })
+                        .into()
+                }))
+                .spacing(3);
+                row![
+                    text(label).size(T_BODY).font(FONT_BODY).color(c3(p.ink_2)).width(Length::Fill),
+                    pips,
+                    text(word).size(T_MICRO).font(FONT_MONO).color(c3(p.ink_3)).width(42),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            })
+            .collect();
+    (!parts.is_empty()).then(|| column![eyebrow(p, "AFFECTS"), column(parts).spacing(4)].spacing(4).into())
 }
 
 #[cfg(test)]
@@ -1979,71 +1011,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn target_labels_are_honest_for_wave_engine_and_launch_env_settings() {
-        for key in ["rt_parts_off", "light_cache", "colour_filter", "occlusion_batch"] {
-            assert_eq!(setting_target_label(key), "settings.ini", "{key}");
-        }
-        for key in [
-            "fastLighting",
-            "sharpSunShadows",
-            "sunAlphaRt",
-            "rtNearRadius",
-            "rawReflections",
-            "rrGlassGuides",
-            "rrFireflyDamper",
-            "fastVrs",
-            "mipBiasStatic",
-            "fgRainFix",
-            "fgEdgeGuard",
-            "gpuPacer",
-            "firstPersonSuite",
-            "consolePreset",
-            "blobPack",
-            "tdrRecovery",
-            "stabilityFixes",
-            "spinFixes",
-            "mipStreamingOpt",
-            "detileGpuXor",
-            "drawRecords80k",
-            "constantHeapOverflow",
+    fn choice_labels_and_control_kinds_match_the_catalogue() {
+        assert_eq!(format_choice("rtNearRadius", "off"), "Off");
+        assert_eq!(format_choice("rtNearRadius", "150"), "150 m");
+        assert_eq!(format_choice("rt_parts_off", "no gi + shadows"), "No GI + shadows");
+        assert_eq!(format_choice("consolePreset", "default"), "Auto");
+        assert_eq!(format_choice("consolePreset", "ps5-pro"), "PS5 Pro");
+        assert_eq!(format_choice("fgEdgeGuard", "adaptive"), "Adaptive");
+        assert_eq!(format_choice("preset", "custom"), "Custom");
+        assert!(use_segmented("fgEdgeGuard", &["adaptive", "standard", "off"]));
+        assert!(use_segmented("gpuPacer", &["auto", "on", "off"]));
+        assert!(use_segmented("consolePreset", &["default", "series-s", "series-x", "ps5-pro"]));
+        assert!(!use_segmented("upscaler_mode", &["ultra performance", "performance", "balanced", "quality"]));
+    }
+
+    #[test]
+    fn text_the_game_would_ignore_is_flagged() {
+        for (key, good, bad) in [
+            ("cardBudget", "8192", "8 GB"),
+            ("mipBias", "-0.5", "sharp"),
+            ("mipBias", "auto", "nan"),
+            ("aimSensitivity", "0.0015", "fast"),
+            ("rpcDiscordAppId", "123456789012345678", "1234"),
         ] {
-            assert_eq!(setting_target_label(key), "launch env", "{key}");
+            assert!(text_is_valid(key, good), "{key} {good}");
+            assert!(!text_is_valid(key, bad), "{key} {bad}");
+            assert!(text_is_valid(key, "  "), "{key} left blank");
         }
     }
 
     #[test]
-    fn choice_formatting_and_segmented_pills_match_curated_settings() {
-        assert_eq!(format_choice("rtNearRadius", "off"), "Off");
-        assert_eq!(format_choice("rtNearRadius", "150"), "150 m");
-        assert_eq!(format_choice("rtNearRadius", "250"), "250 m");
-        assert_eq!(format_choice("rtNearRadius", "400"), "400 m");
-        assert_eq!(format_choice("rtNearRadius", "600"), "600 m");
-
-        assert_eq!(format_choice("rt_parts_off", "default"), "Default");
-        assert_eq!(format_choice("rt_parts_off", "all on"), "All on");
-        assert_eq!(format_choice("rt_parts_off", "no gi"), "No GI");
-        assert_eq!(format_choice("rt_parts_off", "no gi + shadows"), "No GI + shadows");
-        assert_eq!(format_choice("rt_parts_off", "all off"), "All off");
-
-        assert_eq!(format_choice("consolePreset", "default"), "Auto");
-        assert_eq!(format_choice("consolePreset", "series-s"), "Series S");
-        assert_eq!(format_choice("consolePreset", "series-x"), "Series X");
-        assert_eq!(format_choice("consolePreset", "ps5-pro"), "PS5 Pro");
-
-        assert_eq!(format_choice("fgEdgeGuard", "adaptive"), "Adaptive");
-        assert_eq!(format_choice("fgEdgeGuard", "standard"), "Standard");
-        assert_eq!(format_choice("fgEdgeGuard", "off"), "Off");
-
-        assert_eq!(format_choice("gpuPacer", "auto"), "Auto");
-        assert_eq!(format_choice("gpuPacer", "on"), "On");
-        assert_eq!(format_choice("gpuPacer", "off"), "Off");
-
-        assert!(use_segmented("fgEdgeGuard", &["adaptive", "standard", "off"]));
-        assert!(use_segmented("gpuPacer", &["auto", "on", "off"]));
-        assert!(use_segmented(
-            "consolePreset",
-            &["default", "series-s", "series-x", "ps5-pro"]
-        ));
-        assert!(!use_segmented("rtNearRadius", &["off", "150", "250", "400", "600"]));
+    fn binds_count_as_changed_only_when_they_differ() {
+        let mut cfg = DeckConfig::default();
+        assert_eq!(changed_keys(&cfg), 0);
+        crate::reset_keybinds_to_default(&mut cfg);
+        assert_eq!(changed_keys(&cfg), 0, "defaults read back from the file are not custom");
+        cfg.keybinds.insert("Sprint".into(), "Z".into());
+        assert_eq!(changed_keys(&cfg), 1);
     }
 }

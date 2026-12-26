@@ -1,4 +1,7 @@
 //! Cross-platform hardware detection (DXGI/Win32 on Windows, sysfs/procfs on Linux).
+//!
+//! Whatever could not be read stays `0` or empty and is shown as unknown. It is
+//! never filled in with a plausible number: these are printed as this PC's.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +37,11 @@ impl GpuVendor {
 pub struct HardwareSpecs {
     pub gpu_name: String,
     pub gpu_vendor: GpuVendor,
+    /// Dedicated video memory; `0` when unknown.
     pub vram_mb: u64,
+    /// Installed memory; `0` when unknown.
     pub ram_mb: u64,
+    /// Empty when unknown.
     pub cpu_brand: String,
     pub logical_cpus: usize,
     pub cpu_mhz: Option<u32>,
@@ -74,9 +80,9 @@ impl HardwareSpecs {
             Self {
                 gpu_name: "Unknown GPU".into(),
                 gpu_vendor: GpuVendor::Unknown,
-                vram_mb: 8192,
-                ram_mb: 16384,
-                cpu_brand: "Unknown CPU".into(),
+                vram_mb: 0,
+                ram_mb: 0,
+                cpu_brand: String::new(),
                 logical_cpus,
                 cpu_mhz: None,
                 has_avx2,
@@ -87,14 +93,61 @@ impl HardwareSpecs {
         }
     }
 
-    pub fn vram_gb(&self) -> f32 {
-        self.vram_mb as f32 / 1024.0
+    /// GPU name without the vendor boilerplate.
+    pub fn gpu_short(&self) -> String {
+        trim_name(&self.gpu_name, &["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel "])
+    }
+
+    /// CPU name without the vendor, core-count and clock boilerplate.
+    pub fn cpu_short(&self) -> String {
+        if self.cpu_brand.is_empty() {
+            return "Unknown CPU".into();
+        }
+        trim_name(&self.cpu_brand, &["AMD ", "Intel ", "12th Gen Intel ", "13th Gen Intel ", "11th Gen Intel "])
+    }
+
+    pub fn vram_label(&self) -> Option<String> {
+        size_label(self.vram_mb)
+    }
+
+    pub fn ram_label(&self) -> Option<String> {
+        size_label(self.ram_mb)
     }
 
     pub fn needs_nv_heap_fix(&self) -> bool {
         self.gpu_vendor == GpuVendor::Nvidia
             && self.nvidia_shader_heap_mb.unwrap_or(512) < 1024
             && cfg!(target_os = "windows")
+    }
+}
+
+fn trim_name(full: &str, vendors: &[&str]) -> String {
+    let plain = full.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    let plain = plain.split(" @ ").next().unwrap_or(&plain);
+    let mut words: Vec<&str> = plain.split_whitespace().collect();
+    if words.last() == Some(&"Processor") {
+        words.pop();
+    }
+    if words.last().is_some_and(|w| w.ends_with("-Core")) {
+        words.pop();
+    }
+    if words.last() == Some(&"CPU") {
+        words.pop();
+    }
+    let joined = words.join(" ");
+    let short = vendors.iter().filter_map(|v| joined.strip_prefix(v)).min_by_key(|s| s.len());
+    short.map_or_else(|| joined.clone(), str::to_owned)
+}
+
+/// Memory as sold: a "32 GB" machine reports 31.7 GiB usable and a "12 GB" card
+/// 11.99, so whole sizes round and small ones keep a decimal.
+fn size_label(mb: u64) -> Option<String> {
+    let gb = mb as f64 / 1024.0;
+    match mb {
+        0 => None,
+        1..1024 => Some(format!("{mb} MB")),
+        1024..4096 => Some(format!("{gb:.1} GB")),
+        _ => Some(format!("{gb:.0} GB")),
     }
 }
 
@@ -105,7 +158,7 @@ fn detect_windows(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Har
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-    let mut ram_mb = 16384u64;
+    let mut ram_mb = 0u64;
     // SAFETY: MEMORYSTATUSEX is plain-old-data with `dwLength` initialized.
     unsafe {
         let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
@@ -115,9 +168,9 @@ fn detect_windows(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Har
         }
     }
 
-    let mut best_name = "DirectX 12 GPU".to_string();
+    let mut best_name = "Unknown GPU".to_string();
     let mut best_vendor = GpuVendor::Unknown;
-    let mut best_vram = 0u64;
+    let mut best_vram = None::<u64>;
 
     // SAFETY: Standard DXGI factory enumeration via `windows` COM wrappers (auto-released on drop).
     unsafe {
@@ -127,8 +180,8 @@ fn detect_windows(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Har
                 if let Ok(desc) = adapter.GetDesc1() {
                     let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
                     let vram = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
-                    if !is_sw && vram > best_vram {
-                        best_vram = vram;
+                    if !is_sw && best_vram.is_none_or(|best| vram > best) {
+                        best_vram = Some(vram);
                         best_vendor = GpuVendor::from_pci_id(desc.VendorId);
                         let end = desc
                             .Description
@@ -146,14 +199,14 @@ fn detect_windows(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Har
     }
 
     let (cpu_brand, cpu_mhz) = read_win_cpu_info();
-    let cpu_brand = cpu_brand.unwrap_or_else(|| format!("{logical_cpus}-thread x86-64"));
+    let cpu_brand = cpu_brand.unwrap_or_default();
     // Left unknown until the host supplies a live DRS query via `LaunchHost::nv_heap_mb`.
     let nvidia_shader_heap_mb = None;
 
     HardwareSpecs {
         gpu_name: best_name,
         gpu_vendor: best_vendor,
-        vram_mb: best_vram.max(1024),
+        vram_mb: best_vram.unwrap_or(0),
         ram_mb,
         cpu_brand,
         logical_cpus,
@@ -226,14 +279,14 @@ fn detect_linux(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Hardw
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|kb| kb.parse::<u64>().ok())
         .map(|kb| kb / 1024)
-        .unwrap_or(16384);
+        .unwrap_or(0);
 
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let cpu_brand = cpuinfo
         .lines()
         .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim() == "model name"))
         .map(|(_, v)| v.trim().to_string())
-        .unwrap_or_else(|| format!("{logical_cpus}-thread Linux CPU"));
+        .unwrap_or_default();
     let cpu_mhz = cpuinfo
         .lines()
         .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim() == "cpu MHz"))
@@ -241,7 +294,7 @@ fn detect_linux(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Hardw
         .map(|f| f.round() as u32);
 
     let mut gpu_vendor = GpuVendor::Unknown;
-    let mut vram_mb = 8192u64;
+    let mut vram_mb = 0u64;
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
             let dev = entry.path().join("device");
@@ -273,5 +326,32 @@ fn detect_linux(logical_cpus: usize, has_avx2: bool, is_hyprland: bool) -> Hardw
         os_label: "Linux (Proton/umu)".into(),
         is_hyprland,
         nvidia_shader_heap_mb: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_lose_boilerplate_but_not_the_model() {
+        let gpu = |n: &str| trim_name(n, &["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel "]);
+        assert_eq!(gpu("NVIDIA GeForce RTX 5070 Ti Laptop GPU"), "RTX 5070 Ti Laptop GPU");
+        assert_eq!(gpu("AMD Radeon RX 7900 XTX"), "Radeon RX 7900 XTX");
+        assert_eq!(gpu("Intel(R) Arc(TM) A770 Graphics"), "Arc A770 Graphics");
+        assert_eq!(gpu("NVIDIA RTX A2000"), "RTX A2000");
+        let cpu = |n: &str| trim_name(n, &["AMD ", "Intel ", "13th Gen Intel "]);
+        assert_eq!(cpu("AMD Ryzen 9 9955HX3D 16-Core Processor"), "Ryzen 9 9955HX3D");
+        assert_eq!(cpu("Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz"), "Core i7-9700K");
+        assert_eq!(cpu("13th Gen Intel(R) Core(TM) i5-13600K"), "Core i5-13600K");
+    }
+
+    #[test]
+    fn unknown_sizes_are_not_given_a_number() {
+        assert_eq!(size_label(0), None);
+        assert_eq!(size_label(128).as_deref(), Some("128 MB"));
+        assert_eq!(size_label(12_282).as_deref(), Some("12 GB"));
+        assert_eq!(size_label(32_490).as_deref(), Some("32 GB"));
+        assert_eq!(size_label(2048).as_deref(), Some("2.0 GB"));
     }
 }

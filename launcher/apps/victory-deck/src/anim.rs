@@ -1,20 +1,28 @@
-//! Frame-rate-independent GPU animation state (exponential damping).
+//! Frame-rate-independent motion primitives.
 //!
-//! Drives button hover/press blends, smooth toggle flips, sliding preset pill,
-//! download progress smoothing, and palette cross-fades with zero fake metrics.
+//! Every moving part steps by elapsed time, never by frame count, so 60 Hz and
+//! 240 Hz panels show the same motion. Widgets own their motion state and ask
+//! for the next frame themselves (`controls`, `halftone`, `smooth_scroll`); the
+//! one thing animated by the application is the palette cross-fade, because it
+//! recolours the whole tree.
+//!
+//! Everything here lands *exactly* on its target. A value that only approaches
+//! it would keep requesting frames forever, and a settled launcher draws none.
 
 use deck_core::palette::Palette;
-use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
-/// Exponentially damp `current` toward `target` using frame time `dt` (seconds).
+/// Seconds a palette cross-fade takes.
+const FADE_SECS: f32 = 0.20;
+/// First step of a motion that starts from rest.
+const FIRST_FRAME: f32 = 1.0 / 120.0;
+/// Longest step taken in one frame, so a stall resumes instead of teleporting.
+const LONGEST_FRAME: f32 = 0.05;
+
+/// Exponentially damps `current` toward `target` over `dt` seconds.
 pub fn damp(current: f32, target: f32, lambda: f32, dt: f32) -> f32 {
-    let alpha = 1.0 - (-lambda * dt.clamp(0.0, 0.05)).exp();
-    let next = current + (target - current) * alpha;
-    if (next - target).abs() < 0.001 {
-        target
-    } else {
-        next
-    }
+    let next = current + (target - current) * (1.0 - (-lambda * dt).exp());
+    if (next - target).abs() < 0.001 { target } else { next }
 }
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -34,198 +42,192 @@ pub fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
-pub fn lerp_palette(cur: Palette, tgt: Palette, alpha: f32) -> Palette {
-    let next_canvas = lerp_rgb(cur.bg_canvas, tgt.bg_canvas, alpha);
-    Palette {
-        bg_void: lerp_rgb(cur.bg_void, tgt.bg_void, alpha),
-        bg_canvas: next_canvas,
-        bg_surface: lerp_rgb(cur.bg_surface, tgt.bg_surface, alpha),
-        bg_elevated: lerp_rgb(cur.bg_elevated, tgt.bg_elevated, alpha),
-        bg_panel: lerp_rgb(cur.bg_panel, tgt.bg_panel, alpha),
-        line_subtle: lerp_rgba(cur.line_subtle, tgt.line_subtle, alpha),
-        line_default: lerp_rgba(cur.line_default, tgt.line_default, alpha),
-        ink_1: lerp_rgb(cur.ink_1, tgt.ink_1, alpha),
-        ink_2: lerp_rgb(cur.ink_2, tgt.ink_2, alpha),
-        ink_3: lerp_rgb(cur.ink_3, tgt.ink_3, alpha),
-        green: lerp_rgb(cur.green, tgt.green, alpha),
-        green_soft: lerp_rgb(cur.green_soft, tgt.green_soft, alpha),
-        green_deep: lerp_rgb(cur.green_deep, tgt.green_deep, alpha),
-        green_ink: lerp_rgb(cur.green_ink, tgt.green_ink, alpha),
-        partner: lerp_rgb(cur.partner, tgt.partner, alpha),
-        partner_soft: lerp_rgb(cur.partner_soft, tgt.partner_soft, alpha),
-        partner_deep: lerp_rgb(cur.partner_deep, tgt.partner_deep, alpha),
-        partner_ink: lerp_rgb(cur.partner_ink, tgt.partner_ink, alpha),
-        amber: lerp_rgb(cur.amber, tgt.amber, alpha),
-        is_dark: if cur.is_dark == tgt.is_dark {
-            tgt.is_dark
-        } else {
-            let lum = 0.2126 * next_canvas[0] + 0.7152 * next_canvas[1] + 0.0722 * next_canvas[2];
-            lum < 0.5
-        },
+/// Frame clock of one motion.
+///
+/// A widget that has been still for a minute must not see that minute as its
+/// first `dt`: the motion would begin with a jump over most of its distance.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Clock(Option<Instant>);
+
+impl Clock {
+    /// Seconds since this motion's previous frame.
+    pub fn tick(&mut self, now: Instant) -> f32 {
+        let dt = self.0.map_or(FIRST_FRAME, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32().min(LONGEST_FRAME)
+        });
+        self.0 = Some(now);
+        dt
+    }
+
+    /// Marks the motion as finished.
+    pub fn rest(&mut self) {
+        self.0 = None;
     }
 }
 
+/// Damped spring stepped by its closed-form solution, so a long frame lands
+/// where many short ones would.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spring {
+    pub pos: f32,
+    vel: f32,
+}
+
+impl Spring {
+    pub fn snap(&mut self, pos: f32) {
+        *self = Self { pos, vel: 0.0 };
+    }
+
+    /// Steps toward `target`; `stiffness` is the angular frequency in rad/s and
+    /// `damping` the ratio, below 1. Returns whether it is still moving.
+    pub fn step(&mut self, target: f32, stiffness: f32, damping: f32, dt: f32) -> bool {
+        let decay = damping * stiffness;
+        let freq = stiffness * (1.0 - damping * damping).sqrt();
+        let (sin, cos) = (freq * dt).sin_cos();
+        let envelope = (-decay * dt).exp();
+        let x0 = self.pos - target;
+        let b = (self.vel + decay * x0) / freq;
+        let x = envelope * (x0 * cos + b * sin);
+        self.vel = envelope * freq * (b * cos - x0 * sin) - decay * x;
+        self.pos = target + x;
+        if x.abs() < 0.001 && self.vel.abs() < 0.02 {
+            self.snap(target);
+        }
+        self.pos != target
+    }
+}
+
+pub fn lerp_palette(a: Palette, b: Palette, t: f32) -> Palette {
+    Palette {
+        bg_void: lerp_rgb(a.bg_void, b.bg_void, t),
+        bg_canvas: lerp_rgb(a.bg_canvas, b.bg_canvas, t),
+        bg_surface: lerp_rgb(a.bg_surface, b.bg_surface, t),
+        bg_elevated: lerp_rgb(a.bg_elevated, b.bg_elevated, t),
+        bg_panel: lerp_rgb(a.bg_panel, b.bg_panel, t),
+        line_subtle: lerp_rgba(a.line_subtle, b.line_subtle, t),
+        line_default: lerp_rgba(a.line_default, b.line_default, t),
+        ink_1: lerp_rgb(a.ink_1, b.ink_1, t),
+        ink_2: lerp_rgb(a.ink_2, b.ink_2, t),
+        ink_3: lerp_rgb(a.ink_3, b.ink_3, t),
+        green: lerp_rgb(a.green, b.green, t),
+        green_soft: lerp_rgb(a.green_soft, b.green_soft, t),
+        green_hover: lerp_rgb(a.green_hover, b.green_hover, t),
+        accent: lerp_rgb(a.accent, b.accent, t),
+        green_deep: lerp_rgb(a.green_deep, b.green_deep, t),
+        green_ink: lerp_rgb(a.green_ink, b.green_ink, t),
+        partner: lerp_rgb(a.partner, b.partner, t),
+        partner_soft: lerp_rgb(a.partner_soft, b.partner_soft, t),
+        partner_deep: lerp_rgb(a.partner_deep, b.partner_deep, t),
+        partner_ink: lerp_rgb(a.partner_ink, b.partner_ink, t),
+        amber: lerp_rgb(a.amber, b.amber, t),
+        is_dark: if t < 0.5 { a.is_dark } else { b.is_dark },
+    }
+}
+
+/// The palette on screen, and the cross-fade bringing in the next one.
 pub struct AnimState {
-    pub phase: f32,
     pub palette: Palette,
-    pub dl_progress: f32,
-    pub preset_pos: f32,
-    hovered: HashSet<&'static str>,
-    hover_t: HashMap<&'static str, f32>,
-    pressed: HashSet<&'static str>,
-    press_t: HashMap<&'static str, f32>,
-    toggle_t: HashMap<&'static str, f32>,
+    fade: Option<Fade>,
+}
+
+struct Fade {
+    from: Palette,
+    to: Palette,
+    t: f32,
+    clock: Clock,
 }
 
 impl AnimState {
-    pub fn new(initial_palette: Palette, initial_preset_pos: f32) -> Self {
-        Self {
-            phase: 0.0,
-            palette: initial_palette,
-            dl_progress: 0.0,
-            preset_pos: initial_preset_pos.clamp(0.0, 3.0),
-            hovered: HashSet::new(),
-            hover_t: HashMap::new(),
-            pressed: HashSet::new(),
-            press_t: HashMap::new(),
-            toggle_t: HashMap::new(),
+    pub fn new(palette: Palette) -> Self {
+        Self { palette, fade: None }
+    }
+
+    /// Starts cross-fading from whatever is on screen now.
+    pub fn fade_to(&mut self, to: Palette) {
+        self.fade = Some(Fade { from: self.palette, to, t: 0.0, clock: Clock::default() });
+    }
+
+    /// Ends any running fade on its final colours.
+    pub fn finish(&mut self) {
+        if let Some(fade) = self.fade.take() {
+            self.palette = fade.to;
         }
     }
 
-    pub fn set_hover(&mut self, id: &'static str, active: bool) {
-        if active {
-            self.hovered.insert(id);
-            self.hover_t.entry(id).or_insert(0.0);
-        } else {
-            self.hovered.remove(id);
-        }
+    pub fn is_animating(&self) -> bool {
+        self.fade.is_some()
     }
 
-    pub fn set_press(&mut self, id: &'static str, active: bool) {
-        if active {
-            self.pressed.insert(id);
-            self.press_t.entry(id).or_insert(0.0);
-        } else {
-            self.pressed.remove(id);
-        }
-    }
-
-    pub fn snap_preset(&mut self, pos: f32) {
-        self.preset_pos = pos.clamp(0.0, 3.0);
-    }
-
-    /// Clears stuck hover/press states when the window loses focus or minimizes.
-    pub fn clear_pointer(&mut self) {
-        self.hovered.clear();
-        self.pressed.clear();
-    }
-
-    pub fn hover(&self, id: &'static str) -> f32 {
-        self.hover_t.get(id).copied().unwrap_or(0.0)
-    }
-
-    pub fn press(&self, id: &'static str) -> f32 {
-        self.press_t.get(id).copied().unwrap_or(0.0)
-    }
-
-    pub fn toggle_val(&self, key: &'static str, on: bool) -> f32 {
-        self.toggle_t
-            .get(key)
-            .copied()
-            .unwrap_or(if on { 1.0 } else { 0.0 })
-    }
-
-    pub fn step_toggle(&mut self, key: &'static str, on: bool, dt: f32) {
-        let tgt = if on { 1.0 } else { 0.0 };
-        let entry = self.toggle_t.entry(key).or_insert(tgt);
-        *entry = damp(*entry, tgt, 24.0, dt);
-    }
-
-    fn palette_close(a: Palette, b: Palette) -> bool {
-        let rgb_close = |x: [f32; 3], y: [f32; 3]| {
-            (x[0] - y[0]).abs() < 0.002
-                && (x[1] - y[1]).abs() < 0.002
-                && (x[2] - y[2]).abs() < 0.002
+    pub fn step(&mut self, now: Instant) {
+        let Some(fade) = &mut self.fade else {
+            return;
         };
-        a.is_dark == b.is_dark
-            && rgb_close(a.bg_canvas, b.bg_canvas)
-            && rgb_close(a.bg_surface, b.bg_surface)
-            && rgb_close(a.green, b.green)
-            && rgb_close(a.partner, b.partner)
-            && rgb_close(a.ink_1, b.ink_1)
-    }
-
-    pub fn is_settling(
-        &self,
-        target_palette: Palette,
-        dl_progress: f32,
-        preset_pos: f32,
-        toggles: &[(&'static str, bool)],
-    ) -> bool {
-        if !Self::palette_close(self.palette, target_palette)
-            || (self.dl_progress - dl_progress.clamp(0.0, 1.0)).abs() > 0.002
-            || (self.preset_pos - preset_pos).abs() > 0.002
-        {
-            return true;
-        }
-        for (&id, &val) in &self.hover_t {
-            let tgt = if self.hovered.contains(id) { 1.0 } else { 0.0 };
-            if (val - tgt).abs() > 0.004 {
-                return true;
-            }
-        }
-        for &id in &self.hovered {
-            if self.hover_t.get(id).copied().unwrap_or(0.0) < 0.996 {
-                return true;
-            }
-        }
-        for (&id, &val) in &self.press_t {
-            let tgt = if self.pressed.contains(id) { 1.0 } else { 0.0 };
-            if (val - tgt).abs() > 0.004 {
-                return true;
-            }
-        }
-        for &(key, on) in toggles {
-            let tgt = if on { 1.0 } else { 0.0 };
-            if let Some(&cur) = self.toggle_t.get(key)
-                && (cur - tgt).abs() > 0.003
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn step(
-        &mut self,
-        dt: f32,
-        target_palette: Palette,
-        dl_progress: f32,
-        preset_pos: f32,
-    ) {
-        let dt = dt.clamp(0.001, 0.05);
-        self.phase = (self.phase + dt * 1.15) % (std::f32::consts::TAU * 200.0);
-
-        if Self::palette_close(self.palette, target_palette) {
-            self.palette = target_palette;
+        fade.t += fade.clock.tick(now) / FADE_SECS;
+        if fade.t >= 1.0 {
+            self.finish();
         } else {
-            let pal_alpha = 1.0 - (-14.0 * dt).exp();
-            self.palette = lerp_palette(self.palette, target_palette, pal_alpha);
+            let eased = fade.t * fade.t * (3.0 - 2.0 * fade.t);
+            self.palette = lerp_palette(fade.from, fade.to, eased);
         }
+    }
+}
 
-        self.dl_progress = damp(self.dl_progress, dl_progress.clamp(0.0, 1.0), 14.0, dt);
-        self.preset_pos = damp(self.preset_pos, preset_pos, 20.0, dt);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_core::ThemeKind;
+    use std::time::Duration;
 
-        for (&id, val) in self.hover_t.iter_mut() {
-            let tgt = if self.hovered.contains(id) { 1.0 } else { 0.0 };
-            *val = damp(*val, tgt, 22.0, dt);
+    #[test]
+    fn a_motion_lands_exactly_on_its_target_at_any_refresh_rate() {
+        for hz in [30.0_f32, 60.0, 144.0, 240.0, 500.0] {
+            let dt = 1.0 / hz;
+            let mut v = 0.0;
+            let mut s = Spring::default();
+            let mut secs = 0.0;
+            while v != 1.0 || s.pos != 1.0 {
+                v = damp(v, 1.0, 22.0, dt);
+                s.step(1.0, 26.0, 0.9, dt);
+                secs += dt;
+                assert!(secs < 0.8, "still moving after {secs}s at {hz} Hz");
+            }
         }
-        self.hover_t.retain(|_, v| *v > 0.003);
+    }
 
-        for (&id, val) in self.press_t.iter_mut() {
-            let tgt = if self.pressed.contains(id) { 1.0 } else { 0.0 };
-            *val = damp(*val, tgt, 30.0, dt);
+    #[test]
+    fn one_long_frame_equals_many_short_ones() {
+        let mut long = Spring::default();
+        long.step(1.0, 26.0, 0.8, 0.048);
+        let mut short = Spring::default();
+        for _ in 0..12 {
+            short.step(1.0, 26.0, 0.8, 0.004);
         }
-        self.press_t.retain(|_, v| *v > 0.003);
+        assert!((long.pos - short.pos).abs() < 1e-3, "{} vs {}", long.pos, short.pos);
+    }
+
+    #[test]
+    fn a_motion_starting_from_rest_does_not_count_the_time_it_was_still() {
+        let mut clock = Clock::default();
+        let t0 = Instant::now();
+        clock.tick(t0);
+        clock.rest();
+        assert_eq!(clock.tick(t0 + Duration::from_secs(60)), FIRST_FRAME);
+        assert_eq!(clock.tick(t0 + Duration::from_secs(120)), LONGEST_FRAME);
+    }
+
+    #[test]
+    fn a_fade_ends_on_the_new_palette_and_goes_quiet() {
+        let mut anim = AnimState::new(Palette::for_theme(ThemeKind::DotMatrixDark));
+        let light = Palette::for_theme(ThemeKind::MaLightMist);
+        anim.fade_to(light);
+        let t0 = Instant::now();
+        let mut frames = 0;
+        while anim.is_animating() {
+            anim.step(t0 + Duration::from_millis(frames * 7));
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert_eq!(anim.palette.bg_canvas, light.bg_canvas);
+        assert!(!anim.palette.is_dark);
     }
 }

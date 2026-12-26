@@ -1,18 +1,26 @@
-//! VIctory-MA — Pure Rust custom frameless launcher (Windows-first + Linux).
+//! VIctory-MA — pure-Rust frameless launcher (Windows first, plus Linux).
 //!
-//! - Native Windows 11 DWM rounded corners & bezel (`dwm_rounded` eliminates double borders).
-//! - Unified single-path hanging top-right notch (`— □ ×`, zero corner seams).
-//! - GPU-accelerated VSync animations via `wgpu` on focused `PLAY` & active transitions,
-//!   dropping to `0 FPS` when unfocused, while the game is running, or settled on other tabs.
-//! - Zero fake FPS/VRAM estimates, zero-picker single-exe experience, SHA-256 verified updates.
+//! - Windows 11 DWM rounds the window and draws its bezel (`dwm_rounded`), so
+//!   the shell never draws a second border.
+//! - A single-path notch hangs from the top right and holds the window controls.
+//! - Nothing is drawn while nothing changes. Widgets animate themselves and stop
+//!   (`controls`, `halftone`, `smooth_scroll`); the VSync subscription exists
+//!   only for the palette cross-fade ([`App::wants_frames`]); timers are one-shot
+//!   ([`after`]) and the game's exit arrives from a thread that waits for it, so
+//!   there is no polling tick to wake the renderer.
+//! - Every number on screen is read from this machine, this config or GitHub.
 
 mod anim;
+mod controls;
 mod halftone;
+#[cfg(test)]
+mod harness;
 mod smooth_scroll;
 mod theme;
 mod views;
 
 use anim::AnimState;
+use controls::{PresetRail, RailLook, Stop, reveal, tactile};
 use deck_config::saves::{self, ActiveSaves, BackupReason, ImportPreview, SaveBackup};
 use deck_config::{
     DeckPaths, build_launch_env, load_config, load_config_for_embedded, resolve_title_dir,
@@ -20,7 +28,8 @@ use deck_config::{
 };
 use deck_core::palette::Palette;
 use deck_core::settings::{
-    ALL_SETTINGS, ENGINE_OVERRIDES, KEYBIND_GROUPS, SettingKind, SettingsSection, SettingsSubview,
+    ALL_SETTINGS, BINDINGS_PREF_KEYS, ENGINE_OVERRIDES, ENGINE_SETTINGS_KEYS, KEYBIND_GROUPS,
+    SettingKind, SettingSpec, SettingsSection, SettingsSubview,
 };
 use deck_core::{
     ConsoleProfile, DeckConfig, DeckTab, GAME_EXE_NAME, QualityPreset, ReleaseInfo, ThemeKind,
@@ -32,18 +41,20 @@ use deck_updater::{
     DownloadProgress, cleanup_stale_update_files_report, download_and_install, fetch_releases,
     is_newer_release, take_updated_marker, write_updated_marker,
 };
-use halftone::{BrandMark, NotchBackdrop};
+use halftone::{BrandMark, Glyph, NotchBackdrop, icon};
 use iced::futures::SinkExt;
+use iced::futures::channel::oneshot;
+use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
-use iced::widget::{Space, button, canvas, column, container, mouse_area, row, stack, text};
+use iced::widget::{Space, canvas, column, container, mouse_area, row, stack, text};
 use iced::window::{self, Direction};
-use iced::{Alignment, Element, Length, Padding, Size, Subscription, Task, Theme};
+use iced::{Alignment, Element, Event, Length, Padding, Size, Subscription, Task, Theme, event};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static INSTANCE_GUARD: RefCell<Option<deck_platform::LauncherMutex>> = const { RefCell::new(None) };
@@ -55,11 +66,20 @@ const MIN_WIN_W: f32 = 860.0;
 const MIN_WIN_H: f32 = 580.0;
 const MAX_WIN_W: f32 = 3840.0;
 const MAX_WIN_H: f32 = 2160.0;
+/// Window size the screens are composed for; larger windows scale up from it.
+const ROOMY: Size = Size::new(1440.0, 800.0);
+/// How long a change waits for the next one before it is written to disk.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+/// How long a message that needs no answer stays up.
+const TOAST_LIFE: Duration = Duration::from_secs(6);
+/// Changes kept for undo.
+const UNDO_DEPTH: usize = 60;
+/// Id of the settings search field.
+const SEARCH_ID: &str = "settings_search";
 
 use theme::{
-    BODY_BOLD_FONT_BYTES, BODY_MED_FONT_BYTES, BODY_SEMI_FONT_BYTES, FONT_BODY, FONT_MONO,
-    FONT_PIXEL, MONO_BOLD_FONT_BYTES, MONO_MED_FONT_BYTES, PIXEL_FONT_BYTES,
-    btn_tab_anim, btn_wc_anim, c3, dock_style, window_shell,
+    CONTROL_H, FONT_BODY, FONT_FILES, FONT_MONO, FONT_PIXEL, R_CARD, T_LABEL, T_SMALL, bare_skin, c3,
+    caption_skin, window_shell,
 };
 
 /// Host context supplied when the launcher is compiled directly into `victory.exe`.
@@ -110,21 +130,18 @@ pub fn run_with_host(host: LaunchHost) -> iced::Result {
     };
 
     let _ = HOST_CTX.set(host);
-    iced::application(App::boot, App::update, App::view)
+    let mut app = iced::application(App::boot, App::update, App::view)
         .executor::<CompactTokio>()
         .title("VIctory-MA")
         .theme(App::theme)
         .scale_factor(App::scale_factor)
         .style(App::app_style)
         .subscription(App::subscription)
-        .default_font(FONT_BODY)
-        .font(PIXEL_FONT_BYTES)
-        .font(BODY_MED_FONT_BYTES)
-        .font(BODY_SEMI_FONT_BYTES)
-        .font(BODY_BOLD_FONT_BYTES)
-        .font(MONO_MED_FONT_BYTES)
-        .font(MONO_BOLD_FONT_BYTES)
-        .window(window::Settings {
+        .default_font(FONT_BODY);
+    for face in FONT_FILES {
+        app = app.font(*face);
+    }
+    app.window(window::Settings {
             size: initial_size,
             min_size: Some(Size::new(MIN_WIN_W, MIN_WIN_H)),
             icon: window::icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok(),
@@ -236,7 +253,6 @@ pub enum ToastKind {
 pub struct StatusToast {
     pub text: String,
     pub kind: ToastKind,
-    pub created: Instant,
 }
 
 pub struct App {
@@ -249,11 +265,16 @@ pub struct App {
     pub maximized: bool,
     pub dwm_rounded: bool,
     pub anim: AnimState,
-    last_frame: Instant,
+    /// Client area in 96-DPI units, before the interface scale.
+    native: Size,
     is_focused: bool,
+    /// Bumped when something happens the PLAY hero should react to.
+    pub hero_kick: u64,
 
-    // Cached toggle flags (recomputed only when cfg changes)
-    cached_toggle_states: Vec<(&'static str, bool)>,
+    /// Counts config changes; the delayed save runs if none followed it.
+    change_seq: u64,
+    saved_seq: u64,
+    undo: Vec<UndoStep>,
 
     // Releases & self-update state
     pub embedded_build: Option<String>,
@@ -261,6 +282,7 @@ pub struct App {
     pub nv_fix_busy: bool,
     pub releases: Vec<ReleaseInfo>,
     pub available_update: Option<ReleaseInfo>,
+    pub checking_releases: bool,
     pub installed_tag: Option<String>,
     pub pending_restart_tag: Option<String>,
     pub pending_confirm_update: Option<ReleaseInfo>,
@@ -280,68 +302,41 @@ pub struct App {
     pub settings_changed_only: bool,
     pub settings_search: String,
     pub hovered_setting: Option<&'static str>,
-    pub preset_undo: Option<PresetBackup>,
 
     // Save backup & import state
     pub active_saves: ActiveSaves,
     pub save_backups: Vec<SaveBackup>,
+    /// Whether the save folder has been read yet.
+    pub saves_loaded: bool,
     pub save_import_preview: Option<ImportPreview>,
     pub last_undo_backup_id: Option<String>,
+    /// Restore or delete waiting for a second click.
+    pub pending_save_action: Option<SaveAction>,
     pub save_busy: bool,
 
-    // Transient bottom status message (severity-colored, auto-clears non-errors).
+    // Bottom status message (severity-coloured; errors stay until dismissed).
     pub status_toast: Option<StatusToast>,
+    toast_seq: u64,
 
     // Multi-app Rich Presence + live child process tracking
     pub rpc: RpcService,
     rpc_session_start: u64,
-    last_rpc_push: Instant,
-    game_child: Option<Child>,
     game_started_unix: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PresetBackup {
-    pub preset: QualityPreset,
-    pub console: ConsoleProfile,
-    pub upscaler_mode: UpscalerMode,
-    pub frame_gen_mult: u8,
-    pub output_width: u32,
-    pub output_height: u32,
-    pub draw_scale_pct: u8,
-    pub crowd_density_pct: u8,
-    pub traffic_density_pct: u8,
-    pub texture_detail_drop: u8,
+/// A backup operation that replaces or removes data, held until confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveAction {
+    Restore(String),
+    Delete(String),
 }
 
-impl PresetBackup {
-    fn from_cfg(c: &DeckConfig) -> Self {
-        Self {
-            preset: c.preset,
-            console: c.console,
-            upscaler_mode: c.upscaler_mode,
-            frame_gen_mult: c.frame_gen_mult,
-            output_width: c.output_width,
-            output_height: c.output_height,
-            draw_scale_pct: c.draw_scale_pct,
-            crowd_density_pct: c.crowd_density_pct,
-            traffic_density_pct: c.traffic_density_pct,
-            texture_detail_drop: c.texture_detail_drop,
-        }
-    }
-
-    fn apply(self, c: &mut DeckConfig) {
-        c.preset = self.preset;
-        c.console = self.console;
-        c.upscaler_mode = self.upscaler_mode;
-        c.frame_gen_mult = self.frame_gen_mult;
-        c.output_width = self.output_width;
-        c.output_height = self.output_height;
-        c.draw_scale_pct = self.draw_scale_pct;
-        c.crowd_density_pct = self.crowd_density_pct;
-        c.traffic_density_pct = self.traffic_density_pct;
-        c.texture_detail_drop = self.texture_detail_drop;
-    }
+/// The configuration as it was before a change.
+struct UndoStep {
+    label: String,
+    /// Setting that was changed; consecutive changes to one setting are one step.
+    key: Option<String>,
+    before: DeckConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -349,27 +344,26 @@ pub enum Message {
     WindowOpened(Option<window::Id>),
     DwmStyled(bool),
     WindowEvent(window::Id, window::Event),
+    WindowMeasured(Option<deck_platform::WindowMetrics>),
     DragWindow,
     ToggleMaximize,
     MinimizeWindow,
     CloseWindow,
     ResizeWindow(Direction),
     Frame(Instant),
-    PollGameChild,
-    ClearToast,
-    Hover(&'static str, bool),
-    Press(&'static str, bool),
+    GameExited { code: Option<i32>, ran_secs: u64 },
+    SaveIfQuiet(u64),
+    ToastExpired(u64),
+    DismissToast,
+    KickHero,
+    FocusNext,
+    FocusPrevious,
+    FocusSearch,
+    Escape,
+    Idle,
 
     SwitchTab(DeckTab),
     SelectPreset(QualityPreset),
-    SetConsole(ConsoleProfile),
-    SetFrameGen(u8),
-    SetUpscaler(Upscaler),
-    SetResolution(u32, u32),
-    SetCrowd(u8),
-    SetLightbar([u8; 3]),
-    ToggleRainFix,
-    SetTheme(ThemeKind),
 
     SetSettingsSection(SettingsSection),
     SetSettingsSubview(SettingsSubview),
@@ -379,11 +373,11 @@ pub enum Message {
     ResetKeybinds,
     ResetExperimental,
     SettingsSearchChanged(String),
-    FocusSetting(Option<&'static str>),
+    FocusSetting(&'static str),
     SetExtraIni(String, String),
     ResetSetting(&'static str),
     ResetSettingsSection(SettingsSection),
-    UndoPreset,
+    Undo,
     PickSettingPath(&'static str, bool),
     SettingPathPicked(&'static str, Option<PathBuf>),
 
@@ -406,6 +400,7 @@ pub enum Message {
     RefreshSaves,
     SavesLoaded(ActiveSaves, Vec<SaveBackup>),
     BackupSavesNow,
+    AskSaveAction(Option<SaveAction>),
     RestoreSaveBackup(String),
     DeleteSaveBackup(String),
     OpenSavesFolder(Option<String>),
@@ -419,6 +414,69 @@ pub enum Message {
 }
 
 impl App {
+    /// Builds the launcher state from already-resolved inputs. `boot` feeds it the
+    /// real machine; the layout tests feed it a scratch profile so they never
+    /// read or write the player's own config or saves.
+    fn assemble(paths: DeckPaths, cfg: DeckConfig, hw: HardwareSpecs, host: &LaunchHost) -> Self {
+        let checks = RuntimeChecks::probe(&paths, &cfg);
+        let maximized = cfg.remember_window && cfg.window.maximized;
+        let palette = Palette::for_theme(cfg.theme);
+        let rpc = RpcService::start(rpc_config_from(&cfg), paths.rpc_status_path.clone(), LOGO_SVG);
+
+        Self {
+            paths,
+            cfg,
+            hw,
+            checks,
+            tab: DeckTab::Play,
+            window_id: None,
+            maximized,
+            dwm_rounded: false,
+            anim: AnimState::new(palette),
+            native: Size::new(1120.0, 700.0),
+            is_focused: true,
+            hero_kick: 0,
+            change_seq: 0,
+            saved_seq: 0,
+            undo: Vec::new(),
+            embedded_build: host.embedded_build.clone(),
+            query_nv_heap: host.query_nv_heap,
+            nv_fix_busy: false,
+            releases: Vec::new(),
+            available_update: None,
+            checking_releases: false,
+            installed_tag: host.embedded_build.clone(),
+            pending_restart_tag: None,
+            pending_confirm_update: None,
+            downloading: false,
+            download_gen: 0,
+            dl_progress: 0.0,
+            dl_bytes: 0,
+            dl_total: 0,
+            dl_bps: 0.0,
+            dl_message: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            settings_section: SettingsSection::Graphics,
+            settings_subview: SettingsSubview::None,
+            look_keys_open: false,
+            settings_changed_only: false,
+            settings_search: String::new(),
+            hovered_setting: None,
+            active_saves: ActiveSaves::default(),
+            save_backups: Vec::new(),
+            saves_loaded: false,
+            save_import_preview: None,
+            last_undo_backup_id: None,
+            pending_save_action: None,
+            save_busy: false,
+            status_toast: None,
+            toast_seq: 0,
+            rpc,
+            rpc_session_start: unix_now(),
+            game_started_unix: None,
+        }
+    }
+
     fn boot() -> (Self, Task<Message>) {
         let host = HOST_CTX.get().cloned().unwrap_or_default();
         let paths = DeckPaths::resolve();
@@ -435,21 +493,12 @@ impl App {
         {
             cfg.game_dir = Some(parent.to_path_buf());
         }
-        let updated_toast = take_updated_marker(&paths.victory_home).map(|tag| StatusToast {
-            text: format!("Updated to {tag}!"),
-            kind: ToastKind::Success,
-            created: Instant::now(),
-        });
+        let updated_to = take_updated_marker(&paths.victory_home);
         let mut hw = HardwareSpecs::detect();
         if let Some(live_nv) = host.nv_heap_mb {
             hw.nvidia_shader_heap_mb = Some(live_nv.unwrap_or(512));
         }
-        let installed_tag = host.embedded_build.clone();
         let auto_check = cfg.auto_check_updates;
-        let initial_maximized = cfg.remember_window && cfg.window.maximized;
-        let initial_pal = Palette::for_theme(cfg.theme);
-        let rpc_cfg = rpc_config_from(&cfg);
-        let rpc = RpcService::start(rpc_cfg, paths.rpc_status_path.clone(), LOGO_SVG);
 
         let start_tab = match std::env::var("VICTORY_DECK_START_TAB")
             .unwrap_or_default()
@@ -484,64 +533,16 @@ impl App {
             _ => SettingsSubview::None,
         };
 
-        let checks = RuntimeChecks::probe(&paths, &cfg);
-        let initial_preset_pos = match cfg.preset {
-            QualityPreset::Fast => 0.0,
-            QualityPreset::Good => 1.0,
-            QualityPreset::Pretty => 2.0,
-            QualityPreset::Max => 3.0,
-            QualityPreset::Custom => 0.0,
-        };
-        let cached_toggle_states = compute_toggle_states(&cfg);
-
-        let mut app = Self {
-            paths,
-            cfg,
-            hw,
-            checks,
-            tab: start_tab,
-            window_id: None,
-            maximized: initial_maximized,
-            dwm_rounded: false,
-            anim: AnimState::new(initial_pal, initial_preset_pos),
-            last_frame: Instant::now(),
-            is_focused: true,
-            cached_toggle_states,
-            embedded_build: host.embedded_build,
-            query_nv_heap: host.query_nv_heap,
-            nv_fix_busy: false,
-            releases: Vec::new(),
-            available_update: None,
-            installed_tag,
-            pending_restart_tag: None,
-            pending_confirm_update: None,
-            downloading: false,
-            download_gen: 0,
-            dl_progress: 0.0,
-            dl_bytes: 0,
-            dl_total: 0,
-            dl_bps: 0.0,
-            dl_message: None,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            settings_section: start_section,
-            settings_subview: start_subview,
-            look_keys_open: false,
-            settings_changed_only: false,
-            settings_search: String::new(),
-            hovered_setting: None,
-            preset_undo: None,
-            active_saves: ActiveSaves::default(),
-            save_backups: Vec::new(),
-            save_import_preview: None,
-            last_undo_backup_id: None,
-            save_busy: false,
-            status_toast: updated_toast,
-            rpc,
-            rpc_session_start: unix_now(),
-            last_rpc_push: Instant::now(),
-            game_child: None,
-            game_started_unix: None,
-        };
+        let mut app = Self::assemble(paths, cfg, hw, &host);
+        app.tab = start_tab;
+        app.settings_section = start_section;
+        app.settings_subview = start_subview;
+        app.native = window_size(&app.cfg);
+        let mut startup = Vec::new();
+        if let Some(tag) = updated_to {
+            app.set_toast(format!("Updated to {tag}."), ToastKind::Success);
+            startup.push(after(TOAST_LIFE, Message::ToastExpired(app.toast_seq)));
+        }
         app.push_rpc();
 
         let get_win = window::oldest().map(Message::WindowOpened);
@@ -562,22 +563,13 @@ impl App {
                     })
                     .await;
                 },
-                |()| Message::Hover("", false),
+                |()| Message::Idle,
             )
         } else {
             Task::none()
         };
-        let saves_title = resolve_title_dir(&app.paths, &app.cfg);
-        let load_saves = Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    (saves::current_saves(&saves_title), saves::list_backups(&saves_title))
-                })
-                .await
-                .unwrap_or_default()
-            },
-            |(cur, list)| Message::SavesLoaded(cur, list),
-        );
+        let load_saves = app.refresh_saves();
+        app.checking_releases = auto_check;
         let check_rel = if auto_check {
             Task::perform(
                 async { fetch_releases().await.map_err(|e| e.to_string()) },
@@ -587,11 +579,38 @@ impl App {
             Task::none()
         };
 
-        (app, Task::batch([get_win, cleanup_task, load_saves, check_rel]))
+        startup.extend([get_win, cleanup_task, load_saves, check_rel]);
+        (app, Task::batch(startup))
     }
 
     pub fn is_game_running(&self) -> bool {
-        self.game_child.is_some()
+        self.game_started_unix.is_some()
+    }
+
+    /// Whether anything on screen may animate right now.
+    pub fn awake(&self) -> bool {
+        self.is_focused && !self.is_game_running()
+    }
+
+    /// The build this window is running, as tagged at build time.
+    pub fn running_tag(&self) -> &str {
+        self.embedded_build.as_deref().or(self.installed_tag.as_deref()).unwrap_or("Local build")
+    }
+
+    /// Whether a running download has been told to stop.
+    pub fn cancelling(&self) -> bool {
+        self.downloading && self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    /// What undo would take back.
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|step| step.label.as_str())
+    }
+
+    /// Room the screens have to lay out in, in interface units.
+    pub fn viewport(&self) -> Size {
+        let scale = self.scale_factor();
+        Size::new(self.native.width / scale, self.native.height / scale)
     }
 
     pub fn installed_exe(&self) -> Option<PathBuf> {
@@ -619,28 +638,50 @@ impl App {
         self.releases.first()
     }
 
-    fn recompute_caches(&mut self) {
-        self.cached_toggle_states = compute_toggle_states(&self.cfg);
-    }
-
     fn set_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
-        self.status_toast = Some(StatusToast {
-            text: text.into(),
-            kind,
-            created: Instant::now(),
-        });
+        self.toast_seq += 1;
+        self.status_toast = Some(StatusToast { text: text.into(), kind });
     }
 
-    fn persist(&mut self) {
-        self.recompute_caches();
-        if let Err(err) = save_config(&self.paths, &self.cfg) {
-            self.set_toast(format!("Save failed: {err}"), ToastKind::Error);
-        }
+    /// Notes a changed setting. The files are written once changes pause
+    /// ([`Self::update`]): a save flushes up to five files to disk, and doing
+    /// that on every step of a dragged slider or window edge stalls the window.
+    fn changed(&mut self) {
+        self.change_seq += 1;
         self.push_rpc();
     }
 
+    /// Writes any unsaved change now.
+    fn persist(&mut self) {
+        self.saved_seq = self.change_seq;
+        if let Err(err) = save_config(&self.paths, &self.cfg) {
+            self.set_toast(format!("Settings could not be saved: {err}"), ToastKind::Error);
+        }
+    }
+
+    fn persist_pending(&mut self) {
+        if self.saved_seq != self.change_seq {
+            self.persist();
+        }
+    }
+
+    /// Remembers the config before a change, so `Undo` can bring it back.
+    fn remember(&mut self, label: impl Into<String>, key: Option<&str>) {
+        if key.is_some() && self.undo.last().is_some_and(|step| step.key.as_deref() == key) {
+            return;
+        }
+        if self.undo.len() == UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push(UndoStep {
+            label: label.into(),
+            key: key.map(str::to_owned),
+            before: self.cfg.clone(),
+        });
+    }
+
     fn push_rpc(&mut self) {
-        let playing = self.game_child.is_some();
+        let playing = self.is_game_running();
         let tab_name = match self.tab {
             DeckTab::Play => "PLAY",
             DeckTab::Saves => "SAVES",
@@ -717,7 +758,6 @@ impl App {
             discord_connected: false,
             discord_status: String::new(),
         });
-        self.last_rpc_push = Instant::now();
     }
 
     fn apply_win_style(&self) -> Task<Message> {
@@ -725,14 +765,56 @@ impl App {
             return Task::none();
         };
         let maximized = self.maximized;
+        let p = Palette::for_theme(self.cfg.theme);
+        let edge = theme::mix(p.bg_canvas, p.ink_1, 0.18);
         window::run(id, move |win| {
-            if let Ok(handle) = win.window_handle() {
-                deck_platform::style_frameless_window(handle, maximized)
-            } else {
-                false
-            }
+            win.window_handle()
+                .is_ok_and(|handle| deck_platform::style_frameless_window(handle, maximized, edge))
         })
         .map(Message::DwmStyled)
+    }
+
+    fn measure_window(&self) -> Task<Message> {
+        let Some(id) = self.window_id else {
+            return Task::none();
+        };
+        window::run(id, |win| win.window_handle().ok().and_then(|h| deck_platform::measure_window(h)))
+            .map(Message::WindowMeasured)
+    }
+
+    fn refresh_saves(&self) -> Task<Message> {
+        let title_dir = resolve_title_dir(&self.paths, &self.cfg);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    (saves::current_saves(&title_dir), saves::list_backups(&title_dir))
+                })
+                .await
+                .unwrap_or_default()
+            },
+            |(cur, list)| Message::SavesLoaded(cur, list),
+        )
+    }
+
+    /// Escape closes the innermost thing that is open.
+    fn step_back(&mut self) {
+        match self.tab {
+            DeckTab::Downloads => self.pending_confirm_update = None,
+            DeckTab::Saves => {
+                self.save_import_preview = None;
+                self.pending_save_action = None;
+            }
+            DeckTab::Settings => {
+                if !self.settings_search.is_empty() {
+                    self.settings_search.clear();
+                } else if self.settings_changed_only {
+                    self.settings_changed_only = false;
+                } else {
+                    self.settings_subview = SettingsSubview::None;
+                }
+            }
+            DeckTab::Play => {}
+        }
     }
 
     fn query_nv_heap_task(&self, after_fix: bool) -> Task<Message> {
@@ -749,13 +831,7 @@ impl App {
     }
 
     fn scale_factor(&self) -> f32 {
-        match self.cfg.ui_scale_pct {
-            90 => 0.9,
-            100 => 1.0,
-            110 => 1.1,
-            125 => 1.25,
-            other => (other as f32 / 100.0).clamp(0.85, 1.5),
-        }
+        ui_scale(self.native, self.cfg.ui_scale_pct)
     }
 
     fn theme(&self) -> Theme {
@@ -778,81 +854,42 @@ impl App {
         }
     }
 
-    fn preset_target_pos(&self) -> f32 {
-        match self.cfg.preset {
-            QualityPreset::Fast => 0.0,
-            QualityPreset::Good => 1.0,
-            QualityPreset::Pretty => 2.0,
-            QualityPreset::Max => 3.0,
-            QualityPreset::Custom => self.anim.preset_pos,
-        }
-    }
-
-    fn is_animating(&self) -> bool {
-        self.anim.is_settling(
-            Palette::for_theme(self.cfg.theme),
-            self.dl_progress,
-            self.preset_target_pos(),
-            &self.cached_toggle_states,
-        )
-    }
-
-    fn poll_game_child(&mut self) -> Task<Message> {
-        let mut child_exited = false;
-        if let Some(ref mut child) = self.game_child
-            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
-        {
-            child_exited = true;
-        }
-        if child_exited {
-            self.game_child = None;
-            self.game_started_unix = None;
-            self.last_frame = Instant::now();
-            self.checks = RuntimeChecks::probe(&self.paths, &self.cfg);
-            self.push_rpc();
-            if self.cfg.auto_minimize
-                && let Some(id) = self.window_id
-            {
-                return window::minimize(id, false);
-            }
-        }
-        Task::none()
+    /// Whether the application itself needs the next VSync tick. Widgets ask for
+    /// their own frames and are not counted here.
+    fn wants_frames(&self) -> bool {
+        self.awake() && self.anim.is_animating()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let events = window::events().map(|(id, ev)| Message::WindowEvent(id, ev));
-        let mut subs = vec![events];
-
-        if self.is_focused && self.game_child.is_none() {
-            // VSync-locked GPU frames on PLAY or during active animations (zero timer-swap hitch).
-            if self.is_animating()
-                || self.tab == DeckTab::Play
-                || (self.tab == DeckTab::Downloads && self.downloading)
-            {
-                subs.push(window::frames().map(Message::Frame));
-            }
+        let mut subs = vec![event::listen_with(relevant_event)];
+        if self.wants_frames() {
+            subs.push(window::frames().map(Message::Frame));
         }
-
-        if self.game_child.is_some() {
-            subs.push(
-                iced::time::every(std::time::Duration::from_secs(1))
-                    .map(|_| Message::PollGameChild),
-            );
-        }
-
-        if let Some(ref toast) = self.status_toast
-            && toast.kind != ToastKind::Error
-        {
-            subs.push(
-                iced::time::every(std::time::Duration::from_secs(2))
-                    .map(|_| Message::ClearToast),
-            );
-        }
-
         Subscription::batch(subs)
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let (toast, change, theme) = (self.toast_seq, self.change_seq, self.cfg.theme);
+        let mut tasks = vec![self.handle(msg)];
+        if self.toast_seq != toast
+            && self.status_toast.as_ref().is_some_and(|t| t.kind != ToastKind::Error)
+        {
+            tasks.push(after(TOAST_LIFE, Message::ToastExpired(self.toast_seq)));
+        }
+        if self.change_seq != change && self.saved_seq != self.change_seq {
+            tasks.push(after(SAVE_DELAY, Message::SaveIfQuiet(self.change_seq)));
+        }
+        if self.cfg.theme != theme {
+            self.anim.fade_to(Palette::for_theme(self.cfg.theme));
+            if !self.awake() {
+                self.anim.finish();
+            }
+            tasks.push(self.apply_win_style());
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::WindowOpened(id) => {
                 self.window_id = id;
@@ -862,6 +899,7 @@ impl App {
                 {
                     tasks.push(window::maximize(win_id, true));
                 }
+                tasks.push(self.measure_window());
                 if self.query_nv_heap.is_some() {
                     tasks.push(self.query_nv_heap_task(false));
                 }
@@ -872,51 +910,69 @@ impl App {
             }
             Message::WindowEvent(id, ev) => match ev {
                 window::Event::Resized(size) => {
-                    if self.cfg.remember_window && !self.maximized {
-                        let w = size.width.clamp(MIN_WIN_W, MAX_WIN_W);
-                        let h = size.height.clamp(MIN_WIN_H, MAX_WIN_H);
-                        if (self.cfg.window.width - w).abs() >= 1.0
-                            || (self.cfg.window.height - h).abs() >= 1.0
-                        {
-                            self.cfg.window.width = w;
-                            self.cfg.window.height = h;
-                            self.persist();
-                        }
+                    if cfg!(target_os = "windows") {
+                        return self.measure_window();
                     }
+                    let scale = self.scale_factor();
+                    let (width, height) = (size.width * scale, size.height * scale);
+                    return window::is_maximized(id).map(move |maximized| {
+                        Message::WindowMeasured(Some(deck_platform::WindowMetrics { width, height, maximized }))
+                    });
                 }
+                window::Event::Rescaled(_) => return self.measure_window(),
                 window::Event::CloseRequested => {
                     self.persist();
                     return window::close(id);
                 }
-                window::Event::Focused => {
-                    self.is_focused = true;
-                    self.last_frame = Instant::now();
-                }
+                window::Event::Focused => self.is_focused = true,
                 window::Event::Unfocused => {
                     self.is_focused = false;
-                    self.anim.clear_pointer();
+                    self.anim.finish();
+                    self.persist_pending();
                 }
                 _ => {}
             },
+            Message::WindowMeasured(None) => {}
+            Message::WindowMeasured(Some(m)) => {
+                self.native = Size::new(m.width, m.height);
+                let toggled = self.maximized != m.maximized;
+                self.maximized = m.maximized;
+                if self.cfg.remember_window {
+                    let user = f32::from(self.cfg.ui_scale_pct) / 100.0;
+                    let mut seen = self.cfg.window.clone();
+                    seen.maximized = m.maximized;
+                    if !m.maximized {
+                        seen.width = (m.width / user).clamp(MIN_WIN_W, MAX_WIN_W);
+                        seen.height = (m.height / user).clamp(MIN_WIN_H, MAX_WIN_H);
+                    }
+                    let old = &self.cfg.window;
+                    if seen.maximized != old.maximized
+                        || (seen.width - old.width).abs() >= 1.0
+                        || (seen.height - old.height).abs() >= 1.0
+                    {
+                        self.cfg.window = seen;
+                        self.change_seq += 1;
+                    }
+                }
+                if toggled {
+                    return self.apply_win_style();
+                }
+            }
             Message::DragWindow => {
                 if let Some(id) = self.window_id {
                     return window::drag(id);
                 }
             }
             Message::ToggleMaximize => {
+                // The size event that follows reports what the window became.
                 if let Some(id) = self.window_id {
-                    self.maximized = !self.maximized;
-                    self.cfg.window.maximized = self.maximized;
-                    self.anim.clear_pointer();
-                    self.persist();
-                    return Task::batch([window::toggle_maximize(id), self.apply_win_style()]);
+                    return window::toggle_maximize(id);
                 }
             }
             Message::MinimizeWindow => {
                 if let Some(id) = self.window_id
                     && !self.hw.is_hyprland
                 {
-                    self.anim.clear_pointer();
                     return window::minimize(id, true);
                 }
             }
@@ -933,133 +989,70 @@ impl App {
                     return window::drag_resize(id, dir);
                 }
             }
-            Message::Frame(now) => {
-                let dt = now.saturating_duration_since(self.last_frame).as_secs_f32();
-                self.last_frame = now;
-
-                let preset_pos = self.preset_target_pos();
-                self.anim.step(
-                    dt,
-                    Palette::for_theme(self.cfg.theme),
-                    self.dl_progress,
-                    preset_pos,
-                );
-
-                for &(key, is_on) in &self.cached_toggle_states {
-                    self.anim.step_toggle(key, is_on, dt);
+            Message::Frame(now) => self.anim.step(now),
+            Message::GameExited { code, ran_secs } => {
+                self.game_started_unix = None;
+                self.hero_kick += 1;
+                self.checks = RuntimeChecks::probe(&self.paths, &self.cfg);
+                self.push_rpc();
+                if let Some(code) = code.filter(|c| *c != 0 && ran_secs < 20) {
+                    self.set_toast(
+                        format!("The game closed after {ran_secs} s (exit code {code})."),
+                        ToastKind::Error,
+                    );
                 }
-
-                if self.last_rpc_push.elapsed().as_secs() >= 4 && self.game_child.is_some() {
-                    self.push_rpc();
+                let restore = match self.window_id {
+                    Some(id) if self.cfg.auto_minimize => window::minimize(id, false),
+                    _ => Task::none(),
+                };
+                return Task::batch([restore, self.refresh_saves()]);
+            }
+            Message::SaveIfQuiet(seq) => {
+                if seq == self.change_seq {
+                    self.persist_pending();
                 }
-                return self.poll_game_child();
             }
-            Message::PollGameChild => {
-                return self.poll_game_child();
-            }
-            Message::ClearToast => {
-                if let Some(ref toast) = self.status_toast
-                    && toast.kind != ToastKind::Error
-                    && toast.created.elapsed().as_secs() >= 5
-                {
+            Message::ToastExpired(seq) => {
+                if seq == self.toast_seq {
                     self.status_toast = None;
                 }
             }
-            Message::Hover(id, active) => {
-                if !id.is_empty() {
-                    if !self.is_animating() {
-                        self.last_frame = Instant::now();
-                    }
-                    self.anim.set_hover(id, active);
-                }
+            Message::DismissToast => self.status_toast = None,
+            Message::KickHero => self.hero_kick += 1,
+            Message::FocusNext => return iced::widget::operation::focus_next(),
+            Message::FocusPrevious => return iced::widget::operation::focus_previous(),
+            Message::FocusSearch => {
+                self.tab = DeckTab::Settings;
+                self.settings_subview = SettingsSubview::None;
+                return iced::widget::operation::focus(SEARCH_ID);
             }
-            Message::Press(id, active) => {
-                if !self.is_animating() {
-                    self.last_frame = Instant::now();
-                }
-                self.anim.set_press(id, active);
-            }
+            Message::Escape => self.step_back(),
+            Message::Idle => {}
 
             Message::SwitchTab(t) => {
                 if self.tab != t {
                     self.tab = t;
-                    self.last_frame = Instant::now();
                     if t == DeckTab::Play {
                         self.checks = RuntimeChecks::probe(&self.paths, &self.cfg);
                     }
                     self.push_rpc();
                 }
-                if self.status_toast.as_ref().is_some_and(|s| s.kind != ToastKind::Error) {
-                    self.status_toast = None;
-                }
             }
             Message::SelectPreset(preset) => {
-                let was_custom = self.cfg.preset == QualityPreset::Custom;
                 if self.cfg.preset != preset {
-                    self.preset_undo = Some(PresetBackup::from_cfg(&self.cfg));
-                }
-                self.cfg.apply_preset(preset);
-                if was_custom {
-                    let target = match preset {
-                        QualityPreset::Fast => 0.0,
-                        QualityPreset::Good => 1.0,
-                        QualityPreset::Pretty => 2.0,
-                        QualityPreset::Max => 3.0,
-                        QualityPreset::Custom => 0.0,
-                    };
-                    self.anim.snap_preset(target);
-                }
-                self.last_frame = Instant::now();
-                self.persist();
-            }
-            Message::UndoPreset => {
-                if let Some(prev) = self.preset_undo.take() {
-                    prev.apply(&mut self.cfg);
-                    self.persist();
+                    self.remember(format!("{} preset", preset.label()), Some("preset"));
+                    self.cfg.apply_preset(preset);
+                    self.hero_kick += 1;
+                    self.changed();
                 }
             }
-            Message::SetConsole(c) => {
-                self.cfg.console = c;
-                self.cfg.preset = QualityPreset::Custom;
-                self.persist();
-            }
-            Message::SetFrameGen(m) => {
-                self.cfg.frame_gen_mult = m.clamp(1, 4);
-                self.cfg.preset = QualityPreset::Custom;
-                self.persist();
-            }
-            Message::SetUpscaler(u) => {
-                self.cfg.upscaler = u;
-                self.cfg.preset = QualityPreset::Custom;
-                self.persist();
-            }
-            Message::SetResolution(w, h) => {
-                self.cfg.output_width = w;
-                self.cfg.output_height = h;
-                self.cfg.preset = QualityPreset::Custom;
-                self.persist();
-            }
-            Message::SetCrowd(pct) => {
-                let snapped = snap_density(pct);
-                self.cfg.crowd_density_pct = snapped;
-                self.cfg.traffic_density_pct = snapped;
-                self.cfg.preset = QualityPreset::Custom;
-                self.persist();
-            }
-            Message::SetLightbar(rgb) => {
-                self.cfg.dualsense_color = rgb;
-                self.persist();
-            }
-            Message::ToggleRainFix => {
-                self.cfg.rain_fix = !self.cfg.rain_fix;
-                self.cfg
-                    .extra_ini
-                    .insert("rain_fix".into(), on_off(self.cfg.rain_fix).into());
-                self.persist();
-            }
-            Message::SetTheme(theme) => {
-                self.cfg.theme = theme;
-                self.persist();
+            Message::Undo => {
+                if let Some(step) = self.undo.pop() {
+                    restore_settings(&mut self.cfg, step.before);
+                    self.rpc.reconfigure(rpc_config_from(&self.cfg));
+                    self.set_toast(format!("Undid {}.", step.label), ToastKind::Info);
+                    self.changed();
+                }
             }
             Message::SetSettingsSection(s) => {
                 self.settings_section = s;
@@ -1084,25 +1077,25 @@ impl App {
                 self.settings_subview = SettingsSubview::None;
             }
             Message::SetKeybind(action, bind) => {
+                self.remember(format!("{action} key"), Some(&action));
                 let t = bind.trim();
-                if t.is_empty() {
-                    self.cfg.keybinds.insert(action, "none".to_string());
-                } else {
-                    self.cfg.keybinds.insert(action, t.to_string());
-                }
-                self.persist();
+                let bind = if t.is_empty() { "none" } else { t };
+                self.cfg.keybinds.insert(action, bind.to_string());
+                self.changed();
             }
             Message::ResetKeybinds => {
+                self.remember("key binding reset", None);
                 reset_keybinds_to_default(&mut self.cfg);
-                self.set_toast("Reset key bindings to defaults.", ToastKind::Success);
-                self.persist();
+                self.set_toast("Key bindings are back to their defaults.", ToastKind::Success);
+                self.changed();
             }
             Message::ResetExperimental => {
+                self.remember("engine override reset", None);
                 for ov in ENGINE_OVERRIDES {
-                    self.cfg.extra_ini.remove(ov.key);
+                    store_default(&mut self.cfg, ov.key);
                 }
-                self.set_toast("Cleared engine overrides.", ToastKind::Success);
-                self.persist();
+                self.set_toast("Engine overrides cleared.", ToastKind::Success);
+                self.changed();
             }
             Message::SettingsSearchChanged(q) => {
                 if self.settings_search != q {
@@ -1113,124 +1106,45 @@ impl App {
                 }
             }
             Message::FocusSetting(key) => {
-                self.hovered_setting = key;
+                self.hovered_setting = Some(key);
             }
             Message::SetExtraIni(k, v) => {
-                let rpc_dirty = apply_setting_value(&mut self.cfg, &k, &v);
-                self.last_frame = Instant::now();
-                if rpc_dirty {
+                self.remember(setting_label(&k), Some(&k));
+                if apply_setting_value(&mut self.cfg, &k, &v) {
                     self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 }
-                self.persist();
+                self.changed();
             }
             Message::ResetSetting(key) => {
-                if let Some(spec) = ALL_SETTINGS.iter().find(|s| s.key == key) {
-                    if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
-                        return Task::none();
-                    }
-                    let rpc_dirty = apply_setting_value(&mut self.cfg, key, spec.default_val);
-                    if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&key) {
-                        self.cfg.extra_ini.insert(key.to_string(), "default".to_string());
-                    } else {
-                        self.cfg.extra_ini.remove(key);
-                    }
-                    if rpc_dirty {
-                        self.rpc.reconfigure(rpc_config_from(&self.cfg));
-                    }
-                    self.persist();
-                } else if ENGINE_OVERRIDES.iter().any(|ov| ov.key == key) {
-                    self.cfg.extra_ini.remove(key);
-                    self.persist();
-                }
-            }
-            Message::ResetSettingsSection(sec) => {
-                let mut rpc_dirty = false;
-                match sec {
-                    SettingsSection::Graphics => {
-                        for spec in ALL_SETTINGS.iter().filter(|s| s.section == sec) {
-                            if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action)
-                                || spec.key == "preset"
-                            {
-                                continue;
-                            }
-                            rpc_dirty |=
-                                apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
-                                self.cfg
-                                    .extra_ini
-                                    .insert(spec.key.to_string(), "default".to_string());
-                            } else {
-                                self.cfg.extra_ini.remove(spec.key);
-                            }
-                        }
-                        self.cfg.apply_preset(QualityPreset::Good);
-                    }
-                    SettingsSection::Launcher => {
-                        for spec in ALL_SETTINGS.iter().filter(|s| s.section == sec) {
-                            if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action)
-                                || matches!(spec.key, "dataDir" | "cacheDir" | "bindings")
-                            {
-                                continue;
-                            }
-                            rpc_dirty |=
-                                apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            self.cfg.extra_ini.remove(spec.key);
-                        }
-                    }
-                    SettingsSection::Controls => {
-                        reset_keybinds_to_default(&mut self.cfg);
-                        for spec in ALL_SETTINGS.iter().filter(|s| s.section == sec) {
-                            if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
-                                continue;
-                            }
-                            rpc_dirty |=
-                                apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            self.cfg.extra_ini.remove(spec.key);
-                        }
-                    }
-                    SettingsSection::Advanced => {
-                        for ov in ENGINE_OVERRIDES {
-                            self.cfg.extra_ini.remove(ov.key);
-                        }
-                        for spec in ALL_SETTINGS.iter().filter(|s| s.section == sec) {
-                            if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action)
-                                || matches!(spec.key, "mfgUnlocker" | "shaderReplace")
-                            {
-                                continue;
-                            }
-                            rpc_dirty |=
-                                apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
-                                self.cfg
-                                    .extra_ini
-                                    .insert(spec.key.to_string(), "default".to_string());
-                            } else {
-                                self.cfg.extra_ini.remove(spec.key);
-                            }
-                        }
-                    }
-                    SettingsSection::Display | SettingsSection::Game => {
-                        for spec in ALL_SETTINGS.iter().filter(|s| s.section == sec) {
-                            if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
-                                continue;
-                            }
-                            rpc_dirty |=
-                                apply_setting_value(&mut self.cfg, spec.key, spec.default_val);
-                            if deck_core::settings::ENGINE_SETTINGS_KEYS.contains(&spec.key) {
-                                self.cfg
-                                    .extra_ini
-                                    .insert(spec.key.to_string(), "default".to_string());
-                            } else {
-                                self.cfg.extra_ini.remove(spec.key);
-                            }
-                        }
-                    }
-                }
-                if rpc_dirty {
+                self.remember(setting_label(key), Some(key));
+                if reset_setting(&mut self.cfg, key) {
                     self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 }
-                self.set_toast(format!("Reset {} to defaults.", sec.pro_label()), ToastKind::Success);
-                self.persist();
+                self.changed();
+            }
+            Message::ResetSettingsSection(sec) => {
+                self.remember(format!("{} reset", sec.pro_label()), None);
+                if sec == SettingsSection::Controls {
+                    reset_keybinds_to_default(&mut self.cfg);
+                }
+                if sec == SettingsSection::Advanced {
+                    for ov in ENGINE_OVERRIDES {
+                        store_default(&mut self.cfg, ov.key);
+                    }
+                }
+                // Paths point at the player's own files; a reset keeps them.
+                for spec in ALL_SETTINGS
+                    .iter()
+                    .filter(|s| s.section == sec && s.kind != SettingKind::Path && s.key != "preset")
+                {
+                    reset_setting(&mut self.cfg, spec.key);
+                }
+                if sec == SettingsSection::Graphics {
+                    self.cfg.apply_preset(QualityPreset::Good);
+                }
+                self.rpc.reconfigure(rpc_config_from(&self.cfg));
+                self.set_toast(format!("{} settings are back to their defaults.", sec.pro_label()), ToastKind::Success);
+                self.changed();
             }
             Message::PickSettingPath(key, is_dir) => {
                 return Task::perform(
@@ -1250,10 +1164,10 @@ impl App {
                 );
             }
             Message::SettingPathPicked(key, Some(path)) => {
+                self.remember(setting_label(key), Some(key));
                 let val = path.to_string_lossy().into_owned();
                 let _ = apply_setting_value(&mut self.cfg, key, &val);
-                self.status_toast = None;
-                self.persist();
+                self.changed();
             }
             Message::SettingPathPicked(_, None) => {}
             Message::FixNvidiaHeap => {
@@ -1313,8 +1227,8 @@ impl App {
                 }
             }
             Message::PlayClicked => {
-                if self.game_child.is_some() {
-                    self.set_toast("Game is already running.", ToastKind::Info);
+                if self.is_game_running() {
+                    self.set_toast("The game is already running.", ToastKind::Info);
                     return Task::none();
                 }
                 let Some(exe) = self.installed_exe() else {
@@ -1332,22 +1246,20 @@ impl App {
                 let launch_cfg = cfg_for_launch(&self.cfg);
                 match deck_platform::launch_victory(&exe, &launch_cfg) {
                     Ok(child) => {
-                        self.game_child = Some(child);
                         self.game_started_unix = Some(unix_now());
+                        self.anim.finish();
                         self.push_rpc();
-                        self.set_toast("Launched VIctory-MA.", ToastKind::Success);
-                        if self.cfg.auto_minimize
-                            && let Some(id) = self.window_id
-                        {
-                            self.anim.clear_pointer();
-                            return window::minimize(id, true);
-                        }
+                        let minimize = match self.window_id {
+                            Some(id) if self.cfg.auto_minimize => window::minimize(id, true),
+                            _ => Task::none(),
+                        };
+                        return Task::batch([watch_game(child), minimize]);
                     }
                     Err(e) => self.set_toast(e.to_string(), ToastKind::Error),
                 }
             }
             Message::RestartApp => {
-                if self.game_child.is_some() {
+                if self.is_game_running() {
                     self.set_toast(
                         "Close the running game before restarting to apply the update.",
                         ToastKind::Info,
@@ -1379,13 +1291,15 @@ impl App {
                 }
             }
             Message::RefreshReleases => {
-                self.dl_message = Some("Checking GitHub...".into());
+                self.checking_releases = true;
+                self.dl_message = None;
                 return Task::perform(
                     async { fetch_releases().await.map_err(|e| e.to_string()) },
                     Message::ReleasesLoaded,
                 );
             }
             Message::ReleasesLoaded(Ok(list)) => {
+                self.checking_releases = false;
                 let current_tag = self
                     .embedded_build
                     .as_deref()
@@ -1404,10 +1318,11 @@ impl App {
                         None
                     }
                 });
-                self.dl_message = Some(format!("Found {} releases on GitHub.", list.len()));
+                self.dl_message = None;
                 self.releases = list;
             }
             Message::ReleasesLoaded(Err(err)) => {
+                self.checking_releases = false;
                 self.dl_message = Some(format!("GitHub check failed: {err}"));
             }
             Message::RequestUpdate(rel) => {
@@ -1420,7 +1335,7 @@ impl App {
             }
             Message::ConfirmUpdate => {
                 if let Some(rel) = self.pending_confirm_update.take() {
-                    return self.update(Message::StartDownload(rel));
+                    return self.handle(Message::StartDownload(rel));
                 }
             }
             Message::StartDownload(rel) => {
@@ -1448,7 +1363,7 @@ impl App {
                 self.dl_bytes = 0;
                 self.dl_total = rel.asset_size;
                 self.dl_bps = 0.0;
-                self.dl_message = Some(if self.game_child.is_some() {
+                self.dl_message = Some(if self.is_game_running() {
                     format!("Staging {} for next launch...", rel.tag)
                 } else {
                     format!("Downloading {}...", rel.tag)
@@ -1486,7 +1401,6 @@ impl App {
             Message::CancelDownload => {
                 if self.downloading {
                     self.cancel_flag.store(true, Ordering::Relaxed);
-                    self.dl_message = Some("Cancelling...".into());
                 }
             }
             Message::DownloadTick(dl_gen, prog) => {
@@ -1505,11 +1419,11 @@ impl App {
                 self.dl_progress = 1.0;
                 self.available_update = None;
                 if self.embedded_build.is_some() {
-                    if self.game_child.is_none() {
+                    if !self.is_game_running() {
                         write_updated_marker(&self.paths.victory_home, &tag);
                         self.pending_restart_tag = Some(tag);
                         self.persist();
-                        return self.update(Message::RestartApp);
+                        return self.handle(Message::RestartApp);
                     }
                     self.pending_restart_tag = Some(tag.clone());
                     self.dl_message = Some(format!(
@@ -1535,25 +1449,14 @@ impl App {
                     self.set_toast(err, ToastKind::Error);
                 }
             }
-            Message::RefreshSaves => {
-                let title_dir = resolve_title_dir(&self.paths, &self.cfg);
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            (saves::current_saves(&title_dir), saves::list_backups(&title_dir))
-                        })
-                        .await
-                        .unwrap_or_default()
-                    },
-                    |(cur, list)| Message::SavesLoaded(cur, list),
-                );
-            }
+            Message::RefreshSaves => return self.refresh_saves(),
             Message::SavesLoaded(cur, list) => {
                 self.active_saves = cur;
                 self.save_backups = list;
+                self.saves_loaded = true;
             }
             Message::BackupSavesNow => {
-                if self.save_busy || self.game_child.is_some() {
+                if self.save_busy || self.is_game_running() {
                     return Task::none();
                 }
                 self.save_busy = true;
@@ -1571,8 +1474,10 @@ impl App {
                     |msg| Message::SaveActionDone { msg, undo_id: None },
                 );
             }
+            Message::AskSaveAction(action) => self.pending_save_action = action,
             Message::RestoreSaveBackup(id) => {
-                if self.save_busy || self.game_child.is_some() {
+                self.pending_save_action = None;
+                if self.save_busy || self.is_game_running() {
                     return Task::none();
                 }
                 self.save_busy = true;
@@ -1594,6 +1499,7 @@ impl App {
                 );
             }
             Message::DeleteSaveBackup(id) => {
+                self.pending_save_action = None;
                 if self.save_busy {
                     return Task::none();
                 }
@@ -1623,6 +1529,7 @@ impl App {
                 }
             }
             Message::OpenConfigFolder => {
+                self.persist_pending();
                 let title_dir = resolve_title_dir(&self.paths, &self.cfg);
                 let target = if title_dir.is_dir() {
                     title_dir
@@ -1681,7 +1588,7 @@ impl App {
                 self.save_import_preview = None;
             }
             Message::ConfirmImportSaves => {
-                if self.save_busy || self.game_child.is_some() {
+                if self.save_busy || self.is_game_running() {
                     return Task::none();
                 }
                 let Some(prev) = self.save_import_preview.take() else {
@@ -1722,7 +1629,7 @@ impl App {
                     Ok(ok) => self.set_toast(ok, ToastKind::Success),
                     Err(err) => self.set_toast(err, ToastKind::Error),
                 }
-                return self.update(Message::RefreshSaves);
+                return self.refresh_saves();
             }
         }
         Task::none()
@@ -1730,93 +1637,43 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let p = self.anim.palette;
-        let pulse = 0.5 + 0.5 * (self.anim.phase * 1.4).sin();
 
         let drag_band = mouse_area(
             row![
-                canvas(BrandMark { palette: p, pulse }).width(22).height(22),
-                text("VIctory-MA")
-                    .size(17)
-                    .font(FONT_PIXEL)
-                    .color(c3(p.ink_1)),
+                canvas(BrandMark { palette: p }).width(20).height(20),
+                text("VIctory-MA").size(17).font(FONT_PIXEL).color(c3(p.ink_1)),
                 Space::new().width(Length::Fill),
             ]
             .spacing(10)
-            .padding(Padding::from([0, 18]))
-            .height(40)
+            .padding(Padding::from([0, 20]))
+            .height(44)
             .align_y(Alignment::Center),
         )
         .on_press(Message::DragWindow)
         .on_double_click(Message::ToggleMaximize);
 
-        // Unified single-path MA Music notch: seamless concave fillet + buttons!
-        let notch_buttons = row![
-            Space::new().width(14),
-            mouse_area(
-                button(
-                    text("—")
-                        .size(11)
-                        .font(FONT_MONO)
-                        .align_x(iced::alignment::Horizontal::Center),
-                )
-                .width(28)
-                .height(24)
-                .style(btn_wc_anim(p, false, self.hw.is_hyprland, self.anim.hover("wc_min")))
-                .on_press_maybe(if self.hw.is_hyprland {
-                    None
-                } else {
-                    Some(Message::MinimizeWindow)
-                }),
-            )
-            .on_enter(Message::Hover("wc_min", true))
-            .on_exit(Message::Hover("wc_min", false)),
-            mouse_area(
-                button(
-                    text(if self.maximized { "❐" } else { "□" })
-                        .size(11)
-                        .font(FONT_MONO)
-                        .align_x(iced::alignment::Horizontal::Center),
-                )
-                .width(28)
-                .height(24)
-                .style(btn_wc_anim(p, false, false, self.anim.hover("wc_max")))
-                .on_press(Message::ToggleMaximize),
-            )
-            .on_enter(Message::Hover("wc_max", true))
-            .on_exit(Message::Hover("wc_max", false)),
-            mouse_area(
-                button(
-                    text("×")
-                        .size(13)
-                        .font(FONT_MONO)
-                        .align_x(iced::alignment::Horizontal::Center),
-                )
-                .width(28)
-                .height(24)
-                .style(btn_wc_anim(p, true, false, self.anim.hover("wc_close")))
-                .on_press(Message::CloseWindow),
-            )
-            .on_enter(Message::Hover("wc_close", true))
-            .on_exit(Message::Hover("wc_close", false)),
-        ]
-        .spacing(3)
-        .padding(Padding {
-            top: 0.0,
-            right: 8.0,
-            bottom: 2.0,
-            left: 8.0,
-        })
-        .height(34)
-        .align_y(Alignment::Center);
-
+        let caption = |glyph, close, message| {
+            tactile(p, icon(glyph, 16.0), caption_skin(p, close))
+                .width(34)
+                .height(34)
+                .inset(4.0)
+                .pointer_only()
+                .on_press_maybe(message)
+        };
         let notch = stack![
-            canvas(NotchBackdrop { palette: p }).width(122).height(34),
-            notch_buttons,
+            canvas(NotchBackdrop { palette: p }).width(128).height(36),
+            row![
+                caption(Glyph::Minimize, false, (!self.hw.is_hyprland).then_some(Message::MinimizeWindow)),
+                caption(
+                    if self.maximized { Glyph::Restore } else { Glyph::Maximize },
+                    false,
+                    Some(Message::ToggleMaximize)
+                ),
+                caption(Glyph::Close, true, Some(Message::CloseWindow)),
+            ]
+            .padding(Padding { left: 20.0, ..Padding::ZERO }),
         ];
-
-        let topbar = row![drag_band, notch]
-            .height(40)
-            .align_y(Alignment::Start);
+        let topbar = row![drag_band, notch].height(44).align_y(Alignment::Start);
 
         let page: Element<'_, Message> = match self.tab {
             DeckTab::Play => views::play::view(self, p),
@@ -1824,69 +1681,37 @@ impl App {
             DeckTab::Downloads => views::downloads::view(self, p),
             DeckTab::Settings => views::settings::view(self, p),
         };
+        let page = reveal(
+            container(page).padding(Padding { top: 4.0, right: 20.0, bottom: 0.0, left: 20.0 }),
+            self.tab as u64,
+            c3(p.bg_canvas),
+        );
 
-        // Zero layout-padding jitter on tab switch — instant crisp native feel.
-        let page_wrap = container(page)
-            .padding(Padding {
-                top: 6.0,
-                right: 18.0,
-                bottom: 0.0,
-                left: 18.0,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let tabs = container(
-            row![
-                tab_btn(self, p, "tab_play", self.tab == DeckTab::Play, "PLAY", DeckTab::Play, false),
-                tab_btn(self, p, "tab_saves", self.tab == DeckTab::Saves, "SAVES", DeckTab::Saves, false),
-                tab_btn(
-                    self,
-                    p,
-                    "tab_dl",
-                    self.tab == DeckTab::Downloads,
-                    "UPDATES",
-                    DeckTab::Downloads,
-                    self.available_update.is_some() || self.pending_restart_tag.is_some(),
-                ),
-                tab_btn(self, p, "tab_set", self.tab == DeckTab::Settings, "SETTINGS", DeckTab::Settings, false),
-            ]
-            .spacing(5),
-        )
-        .padding(5)
-        .style(move |_| dock_style(p));
-
-        let right_footer: Element<'_, Message> = if let Some(ref toast) = self.status_toast {
-            let col = match toast.kind {
-                ToastKind::Success => p.green_soft,
-                ToastKind::Info => p.ink_2,
-                ToastKind::Error => p.partner_soft,
-            };
-            text(&toast.text).size(11).font(FONT_MONO).color(c3(col)).into()
-        } else if let Some(ref dir) = self.cfg.game_dir {
-            text(dir.to_string_lossy().into_owned())
-                .size(11)
-                .font(FONT_MONO)
-                .color(c3(p.ink_3))
-                .into()
-        } else {
-            Space::new().into()
+        let tab = |label: &'static str, target| {
+            Stop::new(text(label).size(T_LABEL).font(FONT_PIXEL), Message::SwitchTab(target))
         };
+        let news = self.available_update.is_some() || self.pending_restart_tag.is_some();
+        let dock = row![
+            PresetRail::new(
+                p,
+                RailLook::Solid,
+                vec![
+                    tab("PLAY", DeckTab::Play),
+                    tab("SAVES", DeckTab::Saves),
+                    tab("UPDATES", DeckTab::Downloads).badge(news),
+                    tab("SETTINGS", DeckTab::Settings),
+                ],
+                Some(self.tab as usize),
+            )
+            .slot(36.0, 20.0)
+            .frame(4.0, R_CARD),
+            container(self.footer_status(p)).width(Length::Fill).align_x(Alignment::End),
+        ]
+        .spacing(20)
+        .padding(Padding { top: 12.0, right: 20.0, bottom: 16.0, left: 20.0 })
+        .align_y(Alignment::Center);
 
-        let dock = row![tabs, Space::new().width(Length::Fill), right_footer]
-            .padding(Padding {
-                top: 10.0,
-                right: 18.0,
-                bottom: 14.0,
-                left: 18.0,
-            })
-            .align_y(Alignment::Center);
-
-        let inner = column![topbar, page_wrap, dock]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let shell = container(inner)
+        let shell = container(column![topbar, page, dock])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| window_shell(p, self.maximized, self.dwm_rounded));
@@ -1931,6 +1756,108 @@ impl App {
 
         stack![shell, resize_overlay].into()
     }
+
+    /// Right end of the dock: the last message, or the folder being launched.
+    fn footer_status(&self, p: Palette) -> Element<'_, Message> {
+        let Some(toast) = &self.status_toast else {
+            let folder = self.cfg.game_dir.as_ref().map(|d| views::parts::short_path(d, 46)).unwrap_or_default();
+            return text(folder).size(T_SMALL).font(FONT_MONO).color(c3(p.ink_3)).into();
+        };
+        let (tint, glyph) = match toast.kind {
+            ToastKind::Success => (p.accent, Glyph::Check),
+            ToastKind::Info => (p.ink_2, Glyph::ChevronRight),
+            ToastKind::Error => (p.partner_soft, Glyph::Alert),
+        };
+        row![
+            icon(glyph, 14.0).colour(c3(tint)),
+            text(&toast.text).size(T_SMALL).font(FONT_MONO).color(c3(tint)),
+            tactile(p, icon(Glyph::Close, 12.0), bare_skin(p, p.ink_1))
+                .width(CONTROL_H - 6.0)
+                .height(CONTROL_H - 6.0)
+                .on_press(Message::DismissToast),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+}
+
+/// Runs `message` once, `delay` from now. One-shot on purpose: a repeating
+/// subscription redraws the window on every tick for as long as it lives.
+fn after(delay: Duration, message: Message) -> Task<Message> {
+    Task::perform(async move { tokio::time::sleep(delay).await }, move |()| message.clone())
+}
+
+/// Reports the game's exit from a thread that does nothing but wait for it.
+///
+/// Not `spawn_blocking`: the runtime joins its blocking threads when the
+/// launcher closes, which would hold the window's process open until the game
+/// ends too.
+fn watch_game(mut child: Child) -> Task<Message> {
+    let (done, exited) = oneshot::channel();
+    let started = Instant::now();
+    let _ = std::thread::Builder::new().name("victory-ui-game".into()).spawn(move || {
+        let _ = done.send(child.wait().ok().and_then(|status| status.code()));
+    });
+    Task::perform(exited, move |code| Message::GameExited {
+        code: code.ok().flatten(),
+        ran_secs: started.elapsed().as_secs(),
+    })
+}
+
+/// The window and keyboard events the launcher acts on. Everything else is
+/// dropped here: each message redraws the window, and moving it alone sends
+/// hundreds.
+fn relevant_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        Event::Window(
+            ev @ (window::Event::Resized(_)
+            | window::Event::Rescaled(_)
+            | window::Event::CloseRequested
+            | window::Event::Focused
+            | window::Event::Unfocused),
+        ) => Some(Message::WindowEvent(id, ev)),
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored =>
+        {
+            match key.as_ref() {
+                Key::Named(Named::Tab) if modifiers.shift() => Some(Message::FocusPrevious),
+                Key::Named(Named::Tab) => Some(Message::FocusNext),
+                Key::Named(Named::Escape) => Some(Message::Escape),
+                Key::Character(c) if modifiers.command() => match c {
+                    "1" => Some(Message::SwitchTab(DeckTab::Play)),
+                    "2" => Some(Message::SwitchTab(DeckTab::Saves)),
+                    "3" => Some(Message::SwitchTab(DeckTab::Downloads)),
+                    "4" => Some(Message::SwitchTab(DeckTab::Settings)),
+                    "f" => Some(Message::FocusSearch),
+                    "z" => Some(Message::Undo),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Client size a new window is asked for, in 96-DPI units.
+fn window_size(cfg: &DeckConfig) -> Size {
+    let user = f32::from(cfg.ui_scale_pct) / 100.0;
+    Size::new(cfg.window.width * user, cfg.window.height * user)
+}
+
+/// Interface scale for a window of `native` size (96-DPI units).
+///
+/// The player's own setting, times a step up on windows much larger than the
+/// screens are composed for, so a maximized 1440p or 4K window shows the same
+/// layout larger instead of a small one adrift. Never so large that the layout
+/// falls below its minimum size and clips.
+fn ui_scale(native: Size, user_pct: u16) -> f32 {
+    let user = (f32::from(user_pct) / 100.0).clamp(0.85, 1.5);
+    let roomy = (native.width / ROOMY.width).min(native.height / ROOMY.height);
+    let auto = ((roomy * 8.0).floor() / 8.0).clamp(1.0, 2.5);
+    let fits = (native.width / MIN_WIN_W).min(native.height / MIN_WIN_H);
+    (user * auto).min(fits.max(0.6))
 }
 
 pub(crate) fn toggle_is_on(cur: &str, default_val: &str) -> bool {
@@ -1955,27 +1882,92 @@ fn cfg_for_launch(cfg: &DeckConfig) -> DeckConfig {
     launch_cfg
 }
 
-fn compute_toggle_states(cfg: &DeckConfig) -> Vec<(&'static str, bool)> {
-    ALL_SETTINGS
-        .iter()
-        .filter(|spec| spec.kind == SettingKind::Toggle)
-        .map(|spec| {
-            let cur = effective_setting_value(cfg, spec.key, spec.default_val);
-            (spec.key, toggle_is_on(&cur, spec.default_val))
-        })
-        .collect()
+/// Name of a setting for messages.
+fn setting_label(key: &str) -> String {
+    let known = ALL_SETTINGS.iter().map(|s| (s.key, s.label));
+    let overrides = ENGINE_OVERRIDES.iter().map(|o| (o.key, o.label));
+    known.chain(overrides).find(|(k, _)| *k == key).map_or(key, |(_, label)| label).to_owned()
 }
 
 fn reset_keybinds_to_default(cfg: &mut DeckConfig) {
-    cfg.keybinds.clear();
-    for grp in KEYBIND_GROUPS {
-        for act in grp.actions {
-            if !act.default_bind.is_empty() && !act.default_bind.eq_ignore_ascii_case("none") {
-                cfg.keybinds
-                    .insert(act.key.to_string(), act.default_bind.to_string());
-            }
+    // Unbound actions are written as `none`: `bindings.ini` is patched line by
+    // line, so an action left out would keep its old key there.
+    for act in KEYBIND_GROUPS.iter().flat_map(|g| g.actions) {
+        cfg.keybinds.insert(act.key.to_string(), act.default_bind.to_string());
+    }
+}
+
+/// Puts an untyped setting back to its default in `extra_ini`.
+///
+/// The INI files are patched key by key and read back on the next start. An
+/// entry merely removed here keeps its old line in the file, so the game goes
+/// on using it and the launcher shows it again. Keys that live in a file are
+/// therefore written back as their default; only launch variables, which exist
+/// nowhere else, are dropped.
+fn store_default(cfg: &mut DeckConfig, key: &str) {
+    if ENGINE_SETTINGS_KEYS.contains(&key) {
+        cfg.extra_ini.insert(key.into(), "default".into());
+    } else if BINDINGS_PREF_KEYS.contains(&key) || key == "perfOverlay" {
+        let default = ALL_SETTINGS.iter().find(|s| s.key == key).map_or("off", |s| s.default_val);
+        cfg.extra_ini.insert(key.into(), default.into());
+    } else {
+        cfg.extra_ini.remove(key);
+    }
+}
+
+/// Resets one setting or engine override; returns whether Rich Presence needs
+/// reconfiguring.
+fn reset_setting(cfg: &mut DeckConfig, key: &str) -> bool {
+    let Some(spec) = ALL_SETTINGS.iter().find(|s| s.key == key) else {
+        store_default(cfg, key);
+        return false;
+    };
+    if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
+        return false;
+    }
+    apply_typed(cfg, key, spec.default_val).unwrap_or_else(|| {
+        store_default(cfg, key);
+        false
+    })
+}
+
+/// Brings back the settings in `before`, keeping what is not a setting (where
+/// the window and the game are) and writing defaults over keys set since.
+fn restore_settings(cfg: &mut DeckConfig, before: DeckConfig) {
+    let now = std::mem::replace(cfg, before);
+    cfg.window = now.window;
+    cfg.game_dir = now.game_dir;
+    cfg.victory_exe = now.victory_exe;
+    for key in now.extra_ini.keys() {
+        if !cfg.extra_ini.contains_key(key) {
+            store_default(cfg, key);
         }
     }
+    for action in now.keybinds.into_keys() {
+        let default = KEYBIND_GROUPS
+            .iter()
+            .flat_map(|g| g.actions)
+            .find(|a| a.key == action)
+            .map_or("none", |a| a.default_bind);
+        cfg.keybinds.entry(action).or_insert_with(|| default.into());
+    }
+}
+
+/// Whether a setting differs from its default.
+pub fn is_modified(cfg: &DeckConfig, spec: &SettingSpec) -> bool {
+    if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
+        return false;
+    }
+    let cur = effective_setting_value(cfg, spec.key, spec.default_val);
+    if spec.kind == SettingKind::Toggle {
+        return toggle_is_on(&cur, spec.default_val) != toggle_is_on(spec.default_val, spec.default_val);
+    }
+    !cur.eq_ignore_ascii_case(spec.default_val)
+}
+
+/// The value of an engine override; `"default"` leaves it to the game.
+pub fn override_value<'a>(cfg: &'a DeckConfig, key: &str) -> &'a str {
+    cfg.extra_ini.get(key).map_or("default", String::as_str)
 }
 
 pub fn effective_setting_value(cfg: &DeckConfig, key: &str, default_val: &str) -> String {
@@ -2046,9 +2038,11 @@ pub fn effective_setting_value(cfg: &DeckConfig, key: &str, default_val: &str) -
         "bindings" => path_str(&cfg.bindings_path),
         "mfgUnlocker" => path_str(&cfg.mfg_unlocker_path),
         "shaderReplace" => path_str(&cfg.shader_replace_dir),
+        // An explicit `default` in the file and no entry at all mean the same.
         _ => cfg
             .extra_ini
             .get(key)
+            .filter(|v| !v.eq_ignore_ascii_case("default"))
             .cloned()
             .unwrap_or_else(|| default_val.to_string()),
     }
@@ -2084,26 +2078,33 @@ fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// Applies any setting key to typed `DeckConfig` fields or (only for untyped
-/// engine/override keys) `cfg.extra_ini`. Never writes Subview/Action keys or
-/// typed `DeckConfig` fields into `extra_ini`. Returns `true` if RPC needs live
-/// reconfiguration.
+/// Applies a value to a setting or engine override. Rows that only open a page
+/// or run an action hold none and are ignored. Returns whether Rich Presence
+/// needs reconfiguring.
 pub fn apply_setting_value(cfg: &mut DeckConfig, key: &str, value: &str) -> bool {
-    if matches!(key, "keybinds" | "experimental" | "version" | "driverProfile") {
-        return false;
-    }
     if let Some(spec) = ALL_SETTINGS.iter().find(|s| s.key == key)
         && matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action)
     {
         return false;
     }
+    apply_typed(cfg, key, value).unwrap_or_else(|| {
+        if value.trim().eq_ignore_ascii_case("default") {
+            store_default(cfg, key);
+        } else {
+            cfg.extra_ini.insert(key.to_string(), value.trim().to_string());
+        }
+        false
+    })
+}
 
+/// Applies `value` if `key` is one of `DeckConfig`'s own fields; `None` if it
+/// lives in `extra_ini`.
+fn apply_typed(cfg: &mut DeckConfig, key: &str, value: &str) -> Option<bool> {
     let trimmed = value.trim();
     let lower = trimmed.to_ascii_lowercase();
     let is_on = lower == "on" || lower == "true" || lower == "1";
     let mut rpc_dirty = false;
     let mut custom_gfx = false;
-    let mut typed = true;
 
     match key {
         "preset" => match lower.as_str() {
@@ -2220,7 +2221,8 @@ pub fn apply_setting_value(cfg: &mut DeckConfig, key: &str, value: &str) -> bool
                     ..=94 => 90,
                     95..=104 => 100,
                     105..=117 => 110,
-                    _ => 125,
+                    118..=137 => 125,
+                    _ => 150,
                 };
             }
         }
@@ -2254,27 +2256,13 @@ pub fn apply_setting_value(cfg: &mut DeckConfig, key: &str, value: &str) -> bool
         "bindings" => cfg.bindings_path = opt_path(trimmed),
         "mfgUnlocker" => cfg.mfg_unlocker_path = opt_path(trimmed),
         "shaderReplace" => cfg.shader_replace_dir = opt_path(trimmed),
-        _ => {
-            typed = false;
-        }
+        _ => return None,
     }
 
     if custom_gfx {
         cfg.preset = QualityPreset::Custom;
     }
-    if !typed {
-        if let Some(ov) = ENGINE_OVERRIDES.iter().find(|o| o.key == key) {
-            let _ = ov;
-            if lower == "default" {
-                cfg.extra_ini.remove(key);
-            } else {
-                cfg.extra_ini.insert(key.to_string(), trimmed.to_string());
-            }
-        } else {
-            cfg.extra_ini.insert(key.to_string(), trimmed.to_string());
-        }
-    }
-    rpc_dirty
+    Some(rpc_dirty)
 }
 
 fn rpc_config_from(cfg: &DeckConfig) -> RpcConfig {
@@ -2288,31 +2276,6 @@ fn rpc_config_from(cfg: &DeckConfig) -> RpcConfig {
         show_elapsed: true,
         large_image: "logo".into(),
     }
-}
-
-fn tab_btn<'a>(
-    app: &'a App,
-    p: Palette,
-    id: &'static str,
-    active: bool,
-    label: &'a str,
-    target: DeckTab,
-    update_mark: bool,
-) -> Element<'a, Message> {
-    let text_el = if update_mark && !active {
-        format!("{label} •")
-    } else {
-        label.to_string()
-    };
-    mouse_area(
-        button(text(text_el).size(15).font(FONT_PIXEL))
-            .padding([10, 18])
-            .style(btn_tab_anim(p, active, app.anim.hover(id)))
-            .on_press(Message::SwitchTab(target)),
-    )
-    .on_enter(Message::Hover(id, true))
-    .on_exit(Message::Hover(id, false))
-    .into()
 }
 
 #[cfg(test)]
