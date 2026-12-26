@@ -2,20 +2,24 @@
 //!
 //! Avoids fighting `iced::widget::scrollable`'s discrete wheel steps by accumulating
 //! mouse-wheel / touchpad deltas into `target_y` and damping `current_y` cleanly on
-//! every `window::Event::RedrawRequested` tick. Also supports draggable thumb scrolling
-//! and automatic scroll reset when `reset_key` changes (e.g. switching settings tabs).
+//! every `window::Event::RedrawRequested` tick. Also supports draggable thumb scrolling,
+//! Page Up/Down and Home/End, bringing a keyboard-focused control into view, and
+//! automatic scroll reset when `reset_key` changes (e.g. switching settings tabs).
 
-use crate::theme::{c3, c3a};
+use crate::anim::{Clock, damp};
+use crate::theme::{c3, mix};
 use deck_core::palette::Palette;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
-use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use iced::advanced::Renderer as _;
 use iced::advanced::{Clipboard, Shell};
+use iced::keyboard::{self, key};
 use iced::mouse;
 use iced::window;
 use iced::{Background, Border, Element, Event, Length, Point, Rectangle, Size, Vector};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const WHEEL_LINE_PX: f32 = 96.0;
 const DAMP_RATE: f32 = 18.0;
@@ -23,6 +27,10 @@ const THUMB_WIDTH: f32 = 5.0;
 const THUMB_MARGIN_RIGHT: f32 = 2.0;
 const THUMB_MIN_HEIGHT: f32 = 28.0;
 const THUMB_HIT_PAD: f32 = 6.0;
+/// How long the thumb stays lit after the last scroll.
+const THUMB_LINGER: Duration = Duration::from_millis(650);
+/// Room kept around a control scrolled into view.
+const FOCUS_MARGIN: f32 = 56.0;
 
 pub fn smooth_scroll<'a, Message>(
     content: impl Into<Element<'a, Message>>,
@@ -58,34 +66,18 @@ impl<'a, Message> SmoothScroll<'a, Message> {
     }
 }
 
+#[derive(Default)]
 struct State {
     current_y: f32,
     target_y: f32,
     last_max_scroll: f32,
-    last_frame: Option<Instant>,
+    clock: Clock,
     last_scrolled: Option<Instant>,
     grabbed_at: Option<f32>,
     thumb_hover: bool,
     container_hover: bool,
     thumb_mix: f32,
     last_reset_key: Option<u64>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            current_y: 0.0,
-            target_y: 0.0,
-            last_max_scroll: 0.0,
-            last_frame: None,
-            last_scrolled: None,
-            grabbed_at: None,
-            thumb_hover: false,
-            container_hover: false,
-            thumb_mix: 0.0,
-            last_reset_key: None,
-        }
-    }
 }
 
 impl State {
@@ -101,6 +93,12 @@ impl State {
         } else {
             self.last_reset_key = Some(key);
         }
+    }
+
+    /// Glides so that `top..bottom` (content coordinates) is on screen.
+    fn bring_into_view(&mut self, top: f32, bottom: f32, height: f32) {
+        let (first, last) = (bottom + FOCUS_MARGIN - height, top - FOCUS_MARGIN);
+        self.target_y = self.target_y.max(first).min(last.max(0.0)).clamp(0.0, self.last_max_scroll);
     }
 
     fn clamp_to(&mut self, max_scroll: f32) {
@@ -145,6 +143,21 @@ impl State {
             y: track.y,
             width: track.width + THUMB_HIT_PAD + THUMB_MARGIN_RIGHT,
             height: track.height,
+        }
+    }
+}
+
+/// Finds the focused control among the ones an operation has just visited.
+struct FindFocused(Option<Rectangle>);
+
+impl Operation for FindFocused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.0 = Some(bounds);
         }
     }
 }
@@ -258,6 +271,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
                 op,
             );
         });
+
+        // Tabbing may have moved the focus to a control outside the viewport.
+        let mut focused = FindFocused(None);
+        self.content.as_widget_mut().operate(&mut tree.children[0], content_layout, renderer, &mut focused);
+        if let Some(at) = focused.0 {
+            state.bring_into_view(at.y - bounds.y, at.y + at.height - bounds.y, bounds.height);
+        }
     }
 
     fn update(
@@ -281,12 +301,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
         state.clamp_to(max_scroll);
 
         let cursor_pos = cursor.position_over(bounds);
+        let was_hovered = (state.container_hover, state.thumb_hover);
         state.container_hover = cursor_pos.is_some();
         let thumb_info = state.thumb_rect(bounds, content_bounds.height);
         let hit_bar = thumb_info
             .map(|(track, _, _)| State::hit_rect(track))
             .is_some_and(|hr| cursor.position_over(hr).is_some());
         state.thumb_hover = hit_bar;
+        if was_hovered != (state.container_hover, state.thumb_hover) {
+            shell.request_redraw();
+        }
 
         // Handle scrollbar drag & release before forwarding to children.
         match event {
@@ -336,42 +360,34 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
 
         // Exponentially damp scroll offset and thumb glow on every redraw tick.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let dt = state
-                .last_frame
-                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-                .unwrap_or(1.0 / 60.0)
-                .clamp(0.001, 0.05);
-            state.last_frame = Some(*now);
+            let dt = state.clock.tick(*now);
+            let left = state.target_y - state.current_y;
+            state.current_y = if left.abs() > 0.3 {
+                (state.current_y + left * (1.0 - (-DAMP_RATE * dt).exp())).clamp(0.0, max_scroll)
+            } else {
+                state.target_y
+            };
 
-            let diff = state.target_y - state.current_y;
-            if diff.abs() > 0.3 {
-                let k = 1.0 - (-DAMP_RATE * dt).exp();
-                state.current_y = (state.current_y + diff * k).clamp(0.0, max_scroll);
-                shell.request_redraw();
-            } else if diff.abs() > 0.0 {
-                state.current_y = state.target_y;
-                shell.request_redraw();
-            }
-
-            let active_recently = state
-                .last_scrolled
-                .is_some_and(|t| t.elapsed().as_secs_f32() < 0.65);
-            let target_mix = if state.grabbed_at.is_some() || state.thumb_hover {
+            let lit_until = state.last_scrolled.map(|t| t + THUMB_LINGER).filter(|t| t > now);
+            let glow = if state.grabbed_at.is_some() || state.thumb_hover {
                 1.0
-            } else if active_recently {
+            } else if lit_until.is_some() {
                 0.55
             } else if state.container_hover {
                 0.22
             } else {
                 0.0
             };
-            let mix_diff = target_mix - state.thumb_mix;
-            if mix_diff.abs() > 0.015 {
-                let k = 1.0 - (-12.0 * dt).exp();
-                state.thumb_mix += mix_diff * k;
+            state.thumb_mix = damp(state.thumb_mix, glow, 12.0, dt);
+
+            if state.current_y != state.target_y || state.thumb_mix != glow {
                 shell.request_redraw();
             } else {
-                state.thumb_mix = target_mix;
+                state.clock.rest();
+                // One more frame when the thumb is due to dim; none until then.
+                if let Some(at) = lit_until {
+                    shell.request_redraw_at(at);
+                }
             }
         }
 
@@ -398,6 +414,28 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
             shell,
             &child_viewport,
         );
+
+        if !shell.is_event_captured()
+            && cursor_pos.is_some()
+            && max_scroll > 0.5
+            && let Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), .. }) = event
+        {
+            let page = bounds.height * 0.85;
+            let target = match named {
+                key::Named::PageDown => state.target_y + page,
+                key::Named::PageUp => state.target_y - page,
+                key::Named::Home => 0.0,
+                key::Named::End => max_scroll,
+                _ => state.target_y,
+            }
+            .clamp(0.0, max_scroll);
+            if target != state.target_y {
+                state.target_y = target;
+                state.last_scrolled = Some(Instant::now());
+                shell.capture_event();
+                shell.request_redraw();
+            }
+        }
 
         // Handle smooth wheel scrolling if child didn't consume it.
         if !shell.is_event_captured()
@@ -473,18 +511,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SmoothScroll<'_, 
 
         if let Some((_, thumb, _)) = state.thumb_rect(bounds, content_bounds.height) {
             let p = self.palette;
-            let base_alpha = 0.14;
-            let green_alpha = (state.thumb_mix * 0.62).clamp(0.0, 0.72);
-            let bg = if state.thumb_mix > 0.35 {
-                c3a(p.green, green_alpha.max(base_alpha))
+            let idle = mix(p.bg_canvas, p.ink_1, 0.18 + state.thumb_mix * 0.20);
+            let thumb_col = c3(if state.grabbed_at.is_some() {
+                p.accent
             } else {
-                c3a(p.ink_1, base_alpha + state.thumb_mix * 0.16)
-            };
-            let thumb_col = if state.grabbed_at.is_some() {
-                c3(p.green)
-            } else {
-                bg
-            };
+                crate::anim::lerp_rgb(idle, p.accent, (state.thumb_mix - 0.35) * 0.9)
+            });
             renderer.with_layer(visible_bounds, |renderer| {
                 renderer.fill_quad(
                     Quad {

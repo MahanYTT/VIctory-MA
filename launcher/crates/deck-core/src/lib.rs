@@ -64,14 +64,20 @@ impl QualityPreset {
         }
     }
 
-    pub fn short_hint(self) -> &'static str {
-        match self {
-            Self::Fast => "720p · low VRAM",
-            Self::Good => "1080p · balanced",
-            Self::Pretty => "1080p · sharp",
-            Self::Max => "1440p · full detail",
-            Self::Custom => "custom settings",
+    /// Output size and draw distance this preset sets, read back from
+    /// [`DeckConfig::apply_preset`] so the caption cannot drift from it.
+    pub fn short_hint(self) -> String {
+        if self == Self::Custom {
+            return "your own mix".into();
         }
+        let mut cfg = DeckConfig::default();
+        cfg.apply_preset(self);
+        format!("{} · {}% LOD", cfg.resolution_label(), cfg.draw_scale_pct)
+    }
+
+    /// Position on the four-stop preset rail; `None` for a custom mix.
+    pub fn stop(self) -> Option<usize> {
+        Self::ALL.iter().position(|p| *p == self)
     }
 }
 
@@ -416,5 +422,13 @@ mod tests {
         assert_eq!(cfg.console, ConsoleProfile::SeriesS);
         assert!(cfg.extra_ini.is_empty());
         assert!(cfg.env_overrides.is_empty());
+    }
+
+    #[test]
+    fn preset_captions_state_what_the_preset_sets() {
+        assert_eq!(QualityPreset::Fast.short_hint(), "720p · 50% LOD");
+        assert_eq!(QualityPreset::Max.short_hint(), "1440p · 100% LOD");
+        assert_eq!(QualityPreset::Pretty.stop(), Some(2));
+        assert_eq!(QualityPreset::Custom.stop(), None);
     }
 }

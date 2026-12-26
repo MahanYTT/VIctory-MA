@@ -12,7 +12,10 @@ use std::process::{Command, Stdio};
 /// Applies native rounded corners + subtle optical hairline border on Windows 11.
 /// Returns `true` if native hardware DWM rounding was applied (so the UI shell
 /// should not draw a competing larger software border radius).
-pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool) -> bool {
+///
+/// `_edge` is the bezel colour (sRGB, `0.0..=1.0`), so a light palette is not
+/// framed in the dark one's charcoal.
+pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool, _edge: [f32; 3]) -> bool {
     #[cfg(target_os = "windows")]
     {
         use raw_window_handle::RawWindowHandle;
@@ -28,8 +31,9 @@ pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool) -> bo
             } else {
                 DWMWCP_ROUND
             };
-            // Subtle pistachio-charcoal bezel (#2B352D in BGR COLORREF: 0x002D352B)
-            let border_color: u32 = if _maximized { 0xFFFF_FFFE } else { 0x002D_352B };
+            // COLORREF is 0x00BBGGRR; 0xFFFFFFFE is DWMWA_COLOR_NONE.
+            let [r, g, b] = _edge.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
+            let border_color: u32 = if _maximized { 0xFFFF_FFFE } else { b << 16 | g << 8 | r };
             // SAFETY: Valid Win32 HWND returned from winit/iced during live window lifetime.
             let hr = unsafe {
                 let hr1 = DwmSetWindowAttribute(
@@ -52,6 +56,53 @@ pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool) -> bo
     false
 }
 
+/// A window's client area in 96-DPI units, and whether it is maximized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+/// Measures the window behind `_handle`, asking Windows itself.
+///
+/// The toolkit reports sizes divided by the interface scale in force when the
+/// event was made. Deriving the next scale from those feeds back on itself.
+pub fn measure_window(_handle: WindowHandle<'_>) -> Option<WindowMetrics> {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::RawWindowHandle;
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetClientRect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32;
+            fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+            fn IsZoomed(hwnd: *mut c_void) -> i32;
+        }
+        let RawWindowHandle::Win32(win) = _handle.as_raw() else {
+            return None;
+        };
+        let hwnd = win.hwnd.get() as *mut c_void;
+        let mut rect = [0i32; 4];
+        // SAFETY: `hwnd` is the live window the toolkit lent for this call and
+        // `rect` is a writable RECT (four `i32`: left, top, right, bottom).
+        let (ok, dpi, zoomed) =
+            unsafe { (GetClientRect(hwnd, &raw mut rect), GetDpiForWindow(hwnd), IsZoomed(hwnd)) };
+        // A minimized window has an empty client area, which measures nothing.
+        if ok == 0 || dpi == 0 || rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return None;
+        }
+        let unit = 96.0 / dpi as f32;
+        Some(WindowMetrics {
+            width: (rect[2] - rect[0]) as f32 * unit,
+            height: (rect[3] - rect[1]) as f32 * unit,
+            maximized: zoomed != 0,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    None
+}
+
 /// Builds and spawns `victory.exe play ...` with the user's selected settings.
 /// Graphics knobs live in `<title>/settings.ini` and `menu_style.ini` so the
 /// in-game F10 menu stays unlocked and live-editable; CLI-only / env-backed
@@ -59,7 +110,7 @@ pub fn style_frameless_window(_handle: WindowHandle<'_>, _maximized: bool) -> bo
 pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Child, DeckError> {
     if !exe.is_file() {
         return Err(DeckError::Process(format!(
-            "{} not found yet. Open Downloads first.",
+            "{} not found yet. Open Updates first.",
             exe.display()
         )));
     }
@@ -555,4 +606,50 @@ fn which_bin(name: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_core::settings::{ALL_SETTINGS, LAUNCH_ENV, SettingKind};
+    use std::collections::BTreeSet;
+
+    /// The settings inspector names a variable for each launch-time setting.
+    /// Hold it to what the launch really passes.
+    #[test]
+    fn launch_env_table_names_the_variables_really_set() {
+        let mut covered = BTreeSet::new();
+        for spec in ALL_SETTINGS {
+            let values: Vec<&str> = match spec.kind {
+                SettingKind::Toggle => vec!["on", "off"],
+                SettingKind::Choice(options) => options.to_vec(),
+                _ => vec!["4096"],
+            };
+            for value in values {
+                let mut cfg = DeckConfig::default();
+                cfg.extra_ini.insert(spec.key.into(), value.into());
+                let mut cmd = Command::new("unused");
+                apply_backed_env(&mut cmd, &cfg);
+                for (name, _) in cmd.get_envs() {
+                    let name = name.to_string_lossy().into_owned();
+                    let table = LAUNCH_ENV.iter().find(|(k, _)| *k == spec.key).map(|(_, vars)| *vars);
+                    let known = match spec.key {
+                        "perfOverlay" => name == "VICTORY_PERF_OVERLAY",
+                        "prompts" => name == "VICTORY_PROMPTS",
+                        _ => table.is_some_and(|vars| vars.contains(&name.as_str())),
+                    };
+                    assert!(known, "{} sets {name}, which the table does not say", spec.key);
+                    covered.insert(name);
+                }
+            }
+        }
+        // The first 22 rows are deck-config's; the typed fields and paths need
+        // more than a value in `extra_ini` to show up here.
+        let elsewhere = ["weatherFix", "mfgUnlocker", "shaderReplace", "bindings"];
+        for (key, vars) in LAUNCH_ENV.iter().skip(22).filter(|(k, _)| !elsewhere.contains(k)) {
+            for var in *vars {
+                assert!(covered.contains(*var), "{key}: {var} is never set");
+            }
+        }
+    }
 }

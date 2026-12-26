@@ -1,674 +1,334 @@
-use crate::anim::lerp_rgb;
-use crate::halftone::{HeroMatrix, PresetRail};
+//! PLAY: the state of the launch on the left, what it will run with on the
+//! right, and one key that starts it.
+//!
+//! Everything in the read-out is looked up: detected hardware, the saved
+//! configuration, files found on disk. The panel comes in three densities: all of
+//! it, the shader-heap fix included, has to fit an 860x580 window without
+//! looking lost in a maximized one.
+
+use super::parts::{Kind, action, banner, chip, divider, dot, eyebrow, fmt_age, mono, one_line, plural, strong};
+use crate::controls::{PresetRail, RailLook, Stop, tactile};
+use crate::halftone::{Glyph, HeroMatrix, Mood, icon};
 use crate::theme::{
-    FONT_BODY, FONT_BODY_BOLD, FONT_BODY_SEMI, FONT_MONO, FONT_MONO_BOLD, FONT_PIXEL,
-    btn_alert_anim, btn_ghost_anim, btn_partner_anim, btn_play_anim, btn_preset_clear, c3, c3a,
-    c4, card_style, dock_style, tag_tinted,
+    FONT_BODY, FONT_BODY_SEMI, FONT_MONO, FONT_PIXEL, PLAY_LIP, R_CARD, T_BODY, T_DISPLAY, T_LABEL, T_MICRO, T_SMALL,
+    bare_skin, c3, card_style, card_tinted, play_skin,
 };
-use crate::{App, Message};
+use crate::{App, Message, effective_setting_value};
 use deck_core::palette::Palette;
-use deck_core::{DeckTab, GAME_EXE_NAME, QualityPreset, Upscaler};
+use deck_core::{DeckTab, GAME_EXE_NAME, QualityPreset, Upscaler, UpscalerMode};
 use deck_hw::GpuVendor;
-use iced::widget::{Space, button, canvas, column, container, mouse_area, row, stack, text};
-use iced::{Alignment, Border, Element, Length, Padding};
+use iced::widget::{Column, Space, canvas, column, container, row, text};
+use iced::{Alignment, Element, Length, Padding};
+
+/// Row pitch and gaps of the read-out.
+#[derive(Clone, Copy)]
+struct Density {
+    row: f32,
+    gap: f32,
+    pad: f32,
+    compact: bool,
+}
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
-    let pulse = 0.5 + 0.5 * (app.anim.phase * 1.4).sin();
-    let has_game = app.cfg.has_valid_game_dir();
-    let is_running = app.is_game_running();
-    let fg_shown = app.cfg.frame_gen_mult.clamp(1, 4);
-    let is_custom = app.cfg.preset == QualityPreset::Custom;
-
-    let build_label = app
-        .embedded_build
-        .as_deref()
-        .or(app.installed_tag.as_deref())
-        .unwrap_or("Local build");
-
-    let top_chip: Element<'_, Message> = if let Some(ref tag) = app.pending_restart_tag {
-        mouse_area(
-            button(
-                text(format!("Restart to apply {tag} →"))
-                    .size(11)
-                    .font(FONT_MONO),
-            )
-            .padding([6, 12])
-            .style(btn_partner_anim(
-                p,
-                app.anim.hover("restart_chip"),
-                app.anim.press("restart_chip"),
-            ))
-            .on_press(Message::RestartApp),
-        )
-        .on_enter(Message::Hover("restart_chip", true))
-        .on_exit(Message::Hover("restart_chip", false))
-        .on_release(Message::Press("restart_chip", false))
-        .into()
-    } else if let Some(ref rel) = app.available_update {
-        mouse_area(
-            button(
-                text(format!("Update {} →", rel.tag))
-                    .size(11)
-                    .font(FONT_MONO),
-            )
-            .padding([6, 12])
-            .style(btn_alert_anim(p, true, app.anim.hover("upd_chip")))
-            .on_press(Message::SwitchTab(DeckTab::Downloads)),
-        )
-        .on_enter(Message::Hover("upd_chip", true))
-        .on_exit(Message::Hover("upd_chip", false))
-        .into()
+    let room = app.viewport();
+    let compact = room.height < 660.0 || room.width < 980.0;
+    let density = if compact {
+        Density { row: 20.0, gap: 9.0, pad: 14.0, compact }
+    } else if room.height < 800.0 {
+        Density { row: 27.0, gap: 14.0, pad: 20.0, compact }
     } else {
-        container(
-            text(build_label)
-                .size(11)
-                .font(FONT_MONO)
-                .color(c3(p.ink_3)),
-        )
-        .padding([4, 10])
-        .style(move |_| tag_tinted(p.ink_3, 0.08, 0.22))
-        .into()
+        Density { row: 36.0, gap: 24.0, pad: 26.0, compact }
     };
-
-    // Preset header cleanly indicates CUSTOM instead of leaving an old preset highlighted.
-    let mut preset_hdr = row![
-        text("PRESET")
-            .size(10)
-            .font(FONT_MONO_BOLD)
-            .color(c3(p.ink_3)),
-        Space::new().width(Length::Fill),
-    ]
-    .align_y(Alignment::Center);
-    if is_custom {
-        preset_hdr = preset_hdr.push(
-            container(
-                text("CUSTOM")
-                    .size(9.5)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.green_soft)),
-            )
-            .padding([2, 8])
-            .style(move |_| tag_tinted(p.green, 0.14, 0.42)),
-        );
-    }
-
-    let preset_ids = ["preset_0", "preset_1", "preset_2", "preset_3"];
-    let preset_buttons = row(QualityPreset::ALL.into_iter().enumerate().map(|(i, preset)| {
-        let active = app.cfg.preset == preset;
-        let id = preset_ids[i];
-        let h = app.anim.hover(id);
-        mouse_area(
-            button(
-                container(
-                    column![
-                        text(preset.label())
-                            .size(13.5)
-                            .font(FONT_PIXEL)
-                            .color(c3(if active {
-                                p.green
-                            } else {
-                                lerp_rgb(p.ink_2, p.ink_1, h)
-                            })),
-                        text(preset.short_hint())
-                            .size(9.5)
-                            .font(FONT_MONO)
-                            .color(c3(if active {
-                                p.green_soft
-                            } else {
-                                lerp_rgb(p.ink_3, p.ink_2, h)
-                            })),
-                    ]
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .spacing(2),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(44)
-            .padding([0, 4])
-            .style(btn_preset_clear(p, active, h))
-            .on_press(Message::SelectPreset(preset)),
-        )
-        .on_enter(Message::Hover(id, true))
-        .on_exit(Message::Hover(id, false))
-        .into()
-    }))
-    .spacing(6)
-    .padding(5)
-    .width(Length::Fill)
-    .height(54)
-    .align_y(Alignment::Center);
-
-    let preset_bar = container(stack![
-        canvas(PresetRail {
-            palette: p,
-            pos: app.anim.preset_pos,
-            visible: !is_custom,
-        })
-        .width(Length::Fill)
-        .height(54),
-        preset_buttons,
-    ])
-    .width(Length::Fill)
-    .height(54)
-    .style(move |_| dock_style(p));
-
-    let save_chip_txt = if app.active_saves.exists {
-        format!(
-            "{} save {}",
-            app.active_saves.slots,
-            if app.active_saves.slots == 1 { "slot" } else { "slots" }
-        )
-    } else {
-        "No saves yet".into()
-    };
-
-    let stage_status_row = row![
-        status_pill(
-            p,
-            if is_running {
-                p.green
-            } else if has_game {
-                p.green_soft
-            } else {
-                p.partner
-            },
-            if is_running {
-                "GAME RUNNING"
-            } else if has_game {
-                "READY TO LAUNCH"
-            } else {
-                "GAME EXE MISSING"
-            },
-        ),
-        status_pill(p, p.ink_3, &save_chip_txt),
-        Space::new().width(Length::Fill),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let stage_overlay = column![
-        row![
-            column![
-                text("NATIVE WINDOWS RUNTIME")
-                    .size(10)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.green)),
-                text("VIctory-MA")
-                    .size(34)
-                    .font(FONT_PIXEL)
-                    .color(c3(p.ink_1)),
-            ]
-            .spacing(2),
-            Space::new().width(Length::Fill),
-            top_chip,
-        ]
-        .align_y(Alignment::Start),
-        Space::new().height(Length::Fill),
-        stage_status_row,
-        Space::new().height(10),
-        column![preset_hdr, preset_bar].spacing(7),
-    ]
-    .padding(20)
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    let stage = container(stack![
-        canvas(HeroMatrix {
-            palette: p,
-            phase: app.anim.phase,
-            intensity: if is_running {
-                0.38
-            } else if has_game {
-                0.78
-            } else {
-                0.55
-            },
-        })
-        .width(Length::Fill)
-        .height(Length::Fill),
-        stage_overlay,
-    ])
-    .width(Length::FillPortion(13))
-    .height(Length::Fill)
-    .style(move |_| card_style(p));
-
-    // ---- Right Column: 100% real hardware, active setup, runtime checks, PLAY CTA ----
-    let pc_card = container(
-        column![
-            text("THIS PC")
-                .size(10)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.ink_3)),
-            row![
-                text(app.hw.gpu_name.as_str())
-                    .size(14)
-                    .font(FONT_BODY_BOLD)
-                    .color(c3(p.ink_1)),
-                Space::new().width(Length::Fill),
-                text(format!("{:.1} GB VRAM", app.hw.vram_gb()))
-                    .size(11)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.green_soft)),
-            ]
-            .align_y(Alignment::Center),
-            row![
-                text(app.hw.cpu_brand.as_str())
-                    .size(12)
-                    .font(FONT_BODY)
-                    .color(c3(p.ink_2)),
-                Space::new().width(Length::Fill),
-                text(format!(
-                    "{}T · {:.0} GB RAM",
-                    app.hw.logical_cpus,
-                    app.hw.ram_mb as f32 / 1024.0
-                ))
-                .size(11)
-                .font(FONT_MONO)
-                .color(c3(p.ink_3)),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(7),
-    )
-    .padding([14, 16])
-    .width(Length::Fill)
-    .style(move |_| card_style(p));
-
-    let fg_text = if fg_shown > 1 {
-        format!("{fg_shown}× FG")
-    } else {
-        "Off".into()
-    };
-    let mode_short = match app.cfg.upscaler_mode {
-        deck_core::UpscalerMode::UltraPerformance => "Ultra Perf",
-        deck_core::UpscalerMode::Performance => "Perf",
-        deck_core::UpscalerMode::Balanced => "Balanced",
-        deck_core::UpscalerMode::Quality => "Quality",
-        deck_core::UpscalerMode::UltraQuality => "Ultra Qual",
-        deck_core::UpscalerMode::Native => "Native",
-    };
-    let upscaler_txt = if app.cfg.upscaler == Upscaler::Off {
-        "Title TAAU".into()
-    } else {
-        format!("{} · {mode_short}", app.cfg.upscaler.label())
-    };
-    let display_txt = app
-        .cfg
-        .extra_ini
-        .get("display_mode")
-        .map(|s| {
-            if s.eq_ignore_ascii_case("windowed") {
-                "Windowed"
-            } else {
-                "Borderless"
-            }
-        })
-        .unwrap_or("Borderless");
-    let reflex_txt = app
-        .cfg
-        .extra_ini
-        .get("reflex")
-        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
-            "off" => "Off",
-            "boost" => "Boost",
-            _ => "On",
-        })
-        .unwrap_or("On");
-
-    let setup_card = container(
-        column![
-            row![
-                text("ACTIVE SETUP")
-                    .size(10)
-                    .font(FONT_MONO_BOLD)
-                    .color(c3(p.ink_3)),
-                Space::new().width(Length::Fill),
-                mouse_area(
-                    button(text("Edit →").size(11).font(FONT_MONO))
-                        .padding([3, 9])
-                        .style(btn_ghost_anim(p, app.anim.hover("play_edit")))
-                        .on_press(Message::SwitchTab(DeckTab::Settings)),
-                )
-                .on_enter(Message::Hover("play_edit", true))
-                .on_exit(Message::Hover("play_edit", false)),
-            ]
-            .align_y(Alignment::Center),
-            row![
-                setup_cell(p, "PROFILE", app.cfg.console.label().into()),
-                setup_cell(p, "RESOLUTION", app.cfg.resolution_label()),
-                setup_cell(p, "DISPLAY", display_txt.into()),
-            ]
-            .spacing(8),
-            row![
-                setup_cell(p, "UPSCALER", upscaler_txt),
-                setup_cell(p, "FRAME GEN", fg_text),
-                setup_cell(p, "REFLEX", reflex_txt.into()),
-            ]
-            .spacing(8),
-        ]
-        .spacing(9),
-    )
-    .padding([14, 16])
-    .width(Length::Fill)
-    .style(move |_| card_style(p));
-
-    // Real filesystem & driver checks (zero guesses).
-    let (upscaler_lbl, upscaler_ready) = match app.cfg.upscaler {
-        Upscaler::Dlss | Upscaler::Nis => ("DLSS / Streamline", app.checks.dlss_ok),
-        Upscaler::Fsr => ("AMD FSR", app.checks.fsr_ok),
-        Upscaler::Xess => ("Intel XeSS", app.checks.xess_ok),
-        Upscaler::Off => ("Upscaler SDK", true),
-    };
-    let mut check_rows = column![
-        text("RUNTIME CHECKS")
-            .size(10)
-            .font(FONT_MONO_BOLD)
-            .color(c3(p.ink_3)),
-        check_line(
-            p,
-            "Game executable",
-            if has_game {
-                GAME_EXE_NAME
-            } else {
-                "Place victory.exe beside game"
-            },
-            has_game,
-            false,
-        ),
-        check_line(
-            p,
-            "DirectX 12 Agility SDK",
-            if app.checks.agility_ok {
-                "Installed"
-            } else if app.cfg.auto_runtimes {
-                "Auto-fetch on launch"
-            } else {
-                "Missing"
-            },
-            app.checks.agility_ok,
-            !app.checks.agility_ok && app.cfg.auto_runtimes,
-        ),
-    ]
-    .spacing(7);
-
-    if app.cfg.upscaler != Upscaler::Off {
-        check_rows = check_rows.push(check_line(
-            p,
-            upscaler_lbl,
-            if upscaler_ready {
-                "Installed"
-            } else if app.cfg.auto_runtimes {
-                "Auto-fetch on launch"
-            } else {
-                "Missing"
-            },
-            upscaler_ready,
-            !upscaler_ready && app.cfg.auto_runtimes,
-        ));
-    }
-
-    if app.hw.gpu_vendor == GpuVendor::Nvidia && cfg!(target_os = "windows") {
-        if app.hw.needs_nv_heap_fix() {
-            let mb = app.hw.nvidia_shader_heap_mb.unwrap_or(512);
-            check_rows = check_rows.push(
-                row![
-                    dot(p.amber),
-                    text("NVIDIA shader heap")
-                        .size(12)
-                        .font(FONT_BODY)
-                        .color(c3(p.ink_2)),
-                    Space::new().width(Length::Fill),
-                    mouse_area(
-                        button(
-                            text(if app.nv_fix_busy {
-                                "Applying..."
-                            } else {
-                                "Fix (2 GB)"
-                            })
-                            .size(10.5)
-                            .font(FONT_MONO_BOLD),
-                        )
-                        .padding([3, 10])
-                        .style(btn_alert_anim(p, true, app.anim.hover("nv_fix")))
-                        .on_press_maybe(if app.nv_fix_busy {
-                            None
-                        } else {
-                            Some(Message::FixNvidiaHeap)
-                        }),
-                    )
-                    .on_enter(Message::Hover("nv_fix", true))
-                    .on_exit(Message::Hover("nv_fix", false)),
-                    text(format!("{mb} MB"))
-                        .size(11)
-                        .font(FONT_MONO)
-                        .color(c3(p.amber)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        } else if let Some(mb) = app.hw.nvidia_shader_heap_mb {
-            check_rows = check_rows.push(check_line(
-                p,
-                "NVIDIA shader heap",
-                &format!("{mb} MB"),
-                true,
-                false,
-            ));
-        }
-    }
-
-    let checks_card = container(check_rows)
-        .padding([14, 16])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| card_style(p));
-
-    // ---- Primary PLAY CTA ----
-    let has_exe = app.installed_exe().is_some();
-    let can_play = !is_running && has_exe && has_game;
-    let play_sub = if is_running {
-        "Close game to change startup options or apply updates".into()
-    } else if !has_game {
-        format!("Put victory.exe beside {GAME_EXE_NAME}")
-    } else {
-        format!(
-            "{} · {} · {}",
-            app.cfg.console.label(),
-            app.cfg.resolution_label(),
-            app.cfg.upscaler.label()
-        )
-    };
-    let play_title = if is_running { "RUNNING" } else { "PLAY" };
-    let play_right = if is_running {
-        "ACTIVE"
-    } else if can_play {
-        "START →"
-    } else {
-        "WAITING"
-    };
-
-    let play_btn = mouse_area(
-        button(
-            row![
-                text(if is_running { "●" } else { "▶" })
-                    .size(20)
-                    .font(FONT_MONO),
-                column![
-                    text(play_title).size(26).font(FONT_PIXEL),
-                    text(play_sub).size(10.5).font(FONT_MONO),
-                ]
-                .spacing(0),
-                Space::new().width(Length::Fill),
-                text(play_right).size(11).font(FONT_MONO_BOLD),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .padding([2, 4]),
-        )
-        .width(Length::Fill)
-        .height(66)
-        .padding(Padding::from([0, 18]))
-        .style(btn_play_anim(
-            p,
-            app.anim.hover("play_cta"),
-            app.anim.press("play_cta"),
-            pulse,
-        ))
-        .on_press_maybe(if can_play {
-            Some(Message::PlayClicked)
-        } else {
-            None
-        }),
-    )
-    .on_enter(Message::Hover("play_cta", true))
-    .on_exit(Message::Hover("play_cta", false))
-    .on_release(Message::Press("play_cta", false));
-
-    let mut right_col = column![pc_card, setup_card, checks_card].spacing(10);
-    if let Some(ref tag) = app.pending_restart_tag {
-        right_col = right_col.push(
-            mouse_area(
-                button(
-                    row![
-                        text(format!("RESTART TO APPLY ({tag})"))
-                            .size(14)
-                            .font(FONT_PIXEL),
-                        Space::new().width(Length::Fill),
-                        text("RESTART →").size(10).font(FONT_MONO_BOLD),
-                    ]
-                    .align_y(Alignment::Center)
-                    .padding([2, 4]),
-                )
-                .width(Length::Fill)
-                .height(42)
-                .padding(Padding::from([0, 16]))
-                .style(btn_partner_anim(
-                    p,
-                    app.anim.hover("play_restart"),
-                    app.anim.press("play_restart"),
-                ))
-                .on_press_maybe(if is_running {
-                    None
-                } else {
-                    Some(Message::RestartApp)
-                }),
-            )
-            .on_enter(Message::Hover("play_restart", true))
-            .on_exit(Message::Hover("play_restart", false))
-            .on_release(Message::Press("play_restart", false)),
-        );
-    }
-    right_col = right_col.push(play_btn);
-
     row![
-        stage,
-        right_col.width(Length::FillPortion(10)).height(Length::Fill),
+        container(stage(app, p, density)).width(Length::FillPortion(13)),
+        container(column![readout(app, p, density), launch_key(app, p)].spacing(12)).width(Length::FillPortion(10)),
     ]
     .spacing(14)
-    .width(Length::Fill)
     .height(Length::Fill)
     .into()
 }
 
-fn setup_cell<'a>(p: Palette, label: &'static str, value: String) -> Element<'a, Message> {
-    container(
-        column![
-            text(label).size(9.5).font(FONT_MONO).color(c3(p.ink_3)),
-            text(value)
-                .size(12.5)
-                .font(FONT_BODY_SEMI)
-                .color(c3(p.ink_1)),
-        ]
-        .spacing(2),
-    )
-    .width(Length::Fill)
-    .padding([8, 10])
-    .style(move |_| container::Style {
-        background: Some(c3a(p.ink_1, 0.03).into()),
-        border: Border {
-            color: c4(p.line_subtle),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
+fn stage(app: &App, p: Palette, density: Density) -> Element<'_, Message> {
+    let running = app.is_game_running();
+    let found = app.cfg.has_valid_game_dir();
+    let (mood, headline) = match (running, found) {
+        (true, _) => (Mood::Running, "RUNNING"),
+        (false, true) => (Mood::Ready, "READY"),
+        (false, false) => (Mood::Dark, "GAME NOT FOUND"),
+    };
+    let detail = if running {
+        "Changes made now apply on the next launch".to_owned()
+    } else if !found {
+        format!("Put victory.exe in the folder that holds {GAME_EXE_NAME}")
+    } else if app.active_saves.exists {
+        let slots = plural(app.active_saves.slots, "save slot");
+        match app.active_saves.newest_unix {
+            Some(at) => format!("{slots} · last saved {}", fmt_age(at, deck_rpc::unix_now())),
+            None => slots,
+        }
+    } else {
+        "No saves yet".to_owned()
+    };
 
-fn status_pill<'a>(p: Palette, tint: [f32; 3], label: &str) -> Element<'a, Message> {
-    container(
-        row![
-            dot(tint),
-            text(label.to_string())
-                .size(10)
-                .font(FONT_MONO_BOLD)
-                .color(c3(p.ink_1)),
+    let header = row![
+        column![
+            text(headline).size(T_DISPLAY).line_height(1.0).font(FONT_PIXEL).color(c3(p.ink_1)),
+            mono(p, detail),
         ]
         .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(move |_| container::Style {
-        background: Some(c3a(p.bg_void, 0.65).into()),
-        border: Border {
-            color: c3a(tint, 0.32),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
+        .width(Length::Fill),
+        chip(p, p.ink_3, app.running_tag()),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Start);
+
+    let mut content = column![
+        header,
+        canvas(HeroMatrix { palette: p, mood, kick: app.hero_kick, awake: app.awake() })
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .spacing(12);
+
+    if let Some(tag) = &app.pending_restart_tag {
+        let label = if running { format!("{tag} is staged; close the game to apply it") } else { format!("{tag} is ready") };
+        let button = action(p, Kind::Partner, "Restart", (!running).then_some(Message::RestartApp)).height(28);
+        content = content.push(banner(p, p.partner_soft, Glyph::Check, label, button));
+    } else if let Some(rel) = &app.available_update {
+        let button = action(p, Kind::Tinted(p.partner_soft), "View", Some(Message::SwitchTab(DeckTab::Downloads)));
+        content = content.push(banner(p, p.partner_soft, Glyph::ArrowRight, format!("{} is out", rel.tag), button.height(28)));
+    }
+
+    let custom = app.cfg.preset == QualityPreset::Custom;
+    let mut caption = row![eyebrow(p, "PRESET"), Space::new().width(Length::Fill)].align_y(Alignment::Center);
+    if custom {
+        caption = caption.push(chip(p, p.accent, "CUSTOM"));
+    }
+    content = content.push(
+        column![caption.height(20), preset_rail(app, p, density.compact)].spacing(6),
+    );
+
+    container(content.padding(20)).width(Length::Fill).height(Length::Fill).style(move |_| card_style(p)).into()
 }
 
-fn dot<'a>(color: [f32; 3]) -> Element<'a, Message> {
-    container(Space::new().width(6).height(6))
-        .style(move |_| container::Style {
-            background: Some(c3(color).into()),
-            border: Border {
-                radius: 3.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
+/// The four quality presets; none is marked while the setup is a custom mix.
+pub fn preset_rail(app: &App, p: Palette, compact: bool) -> PresetRail<'_, Message> {
+    let stops = QualityPreset::ALL
+        .into_iter()
+        .map(|preset| {
+            let hint = preset.short_hint();
+            let hint = if compact { hint.split(" · ").next().unwrap_or(&hint).to_owned() } else { hint };
+            Stop::new(text(preset.label()).size(T_LABEL).font(FONT_PIXEL), Message::SelectPreset(preset))
+                .hint(text(hint).size(T_MICRO).font(FONT_MONO))
         })
+        .collect();
+    PresetRail::new(p, RailLook::Tint, stops, app.cfg.preset.stop()).fill().slot(46.0, 8.0).frame(4.0, R_CARD)
+}
+
+fn readout(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
+    let edit = tactile(
+        p,
+        row![text("Edit").size(T_SMALL).font(FONT_BODY_SEMI), icon(Glyph::ChevronRight, 11.0)]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        bare_skin(p, p.ink_1),
+    )
+    .height(20)
+    .padding([0, 6])
+    .on_press(Message::SwitchTab(DeckTab::Settings));
+
+    // Any height left over opens up around the dividers.
+    let split = || column![Space::new().height(Length::Fill), divider(p), Space::new().height(Length::Fill)].spacing(d.gap);
+    let sections: Column<'_, Message> = column![
+        system(app, p, d),
+        split(),
+        column![
+            row![eyebrow(p, "SETUP"), Space::new().width(Length::Fill), edit].height(20).align_y(Alignment::Center),
+            setup(app, p, d),
+        ]
+        .spacing(d.gap * 0.5),
+        split(),
+        checks(app, p, d),
+    ];
+    container(sections)
+        .padding([d.pad, 18.0])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| card_style(p))
         .into()
 }
 
-fn check_line<'a>(
-    p: Palette,
-    name: &'static str,
-    status: &str,
-    ok: bool,
-    warn: bool,
-) -> Element<'a, Message> {
-    let col = if ok {
-        p.green
-    } else if warn {
-        p.amber
-    } else {
-        p.partner
+fn system(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
+    let line = |label: &'static str, name: String, detail: String| {
+        row![
+            text(label).size(T_SMALL).font(FONT_MONO).color(c3(p.ink_3)).width(36),
+            one_line(strong(p, name)),
+            text(detail).size(T_SMALL).font(FONT_MONO).color(c3(p.ink_2)),
+        ]
+        .spacing(8)
+        .height(d.row)
+        .align_y(Alignment::Center)
     };
-    let txt_col = if ok {
-        p.green_soft
-    } else if warn {
-        p.amber
-    } else {
-        p.partner_soft
-    };
-    row![
-        dot(col),
-        text(name).size(12).font(FONT_BODY).color(c3(p.ink_2)),
-        Space::new().width(Length::Fill),
-        text(status.to_string())
-            .size(11)
-            .font(FONT_MONO)
-            .color(c3(txt_col)),
+    let hw = &app.hw;
+    let unknown = || "unknown".to_owned();
+    column![
+        eyebrow(p, "THIS PC"),
+        Space::new().height(d.gap * 0.5),
+        line("GPU", hw.gpu_short(), hw.vram_label().unwrap_or_else(unknown)),
+        line("CPU", hw.cpu_short(), plural(hw.logical_cpus, "thread")),
+        line("RAM", hw.ram_label().unwrap_or_else(unknown), String::new()),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center)
+    .into()
+}
+
+fn setup(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
+    let cell = |portion: u16, label: &'static str, value: String| {
+        container(column![eyebrow(p, label), one_line(strong(p, value))].spacing(2)).width(Length::FillPortion(portion))
+    };
+    let value = |key: &str, default: &str| effective_setting_value(&app.cfg, key, default);
+    let mode = match app.cfg.upscaler_mode {
+        UpscalerMode::UltraPerformance => "Ultra Perf",
+        UpscalerMode::Performance => "Perf",
+        UpscalerMode::Balanced => "Balanced",
+        UpscalerMode::Quality => "Quality",
+        UpscalerMode::UltraQuality => "Ultra Qual",
+        UpscalerMode::Native => "Native",
+    };
+    let upscaler = match app.cfg.upscaler {
+        Upscaler::Off => "Off".to_owned(),
+        on => format!("{} {mode}", on.label()),
+    };
+    let frame_gen = match app.cfg.frame_gen_mult {
+        0 | 1 => "Off".to_owned(),
+        n => format!("{n}×"),
+    };
+    let display = if value("display_mode", "borderless") == "windowed" { "Windowed" } else { "Borderless" };
+    let reflex = match value("reflex", "on").as_str() {
+        "off" => "Off",
+        "boost" => "Boost",
+        _ => "On",
+    };
+    column![
+        row![
+            cell(5, "PROFILE", app.cfg.console.label().into()),
+            cell(4, "OUTPUT", app.cfg.resolution_label()),
+            cell(4, "DISPLAY", display.into()),
+        ]
+        .spacing(8),
+        row![
+            cell(5, "UPSCALER", upscaler),
+            cell(4, "FRAME GEN", frame_gen),
+            cell(4, "REFLEX", reflex.into()),
+        ]
+        .spacing(8),
+    ]
+    .spacing(d.gap)
+    .into()
+}
+
+/// Files and driver state the launch depends on, as found on this machine.
+fn checks(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
+    let line = |tint: [f32; 3], name: &'static str, tail: Element<'static, Message>| {
+        row![dot(tint), one_line(text(name).size(T_BODY).font(FONT_BODY).color(c3(p.ink_2))), tail]
+            .spacing(9)
+            .height(d.row)
+            .align_y(Alignment::Center)
+    };
+    let status = |tint: [f32; 3], label: String| -> Element<'static, Message> {
+        text(label).size(T_SMALL).font(FONT_MONO).color(c3(tint)).into()
+    };
+    let component = |name, present: bool| {
+        let (tint, label) = if present {
+            (p.accent, "installed")
+        } else if app.cfg.auto_runtimes {
+            (p.amber, "fetched at launch")
+        } else {
+            (p.partner_soft, "missing")
+        };
+        line(tint, name, status(tint, label.into()))
+    };
+
+    let found = app.cfg.has_valid_game_dir();
+    let (tint, label) = if found { (p.accent, "found") } else { (p.partner_soft, "not in this folder") };
+    let mut rows = column![
+        eyebrow(p, "CHECKS"),
+        Space::new().height(d.gap * 0.5),
+        line(tint, "Game executable", status(tint, label.into())),
+        component("D3D12 Agility SDK", app.checks.agility_ok),
+    ];
+    match app.cfg.upscaler {
+        Upscaler::Dlss | Upscaler::Nis => rows = rows.push(component("NVIDIA DLSS", app.checks.dlss_ok)),
+        Upscaler::Fsr => rows = rows.push(component("AMD FSR", app.checks.fsr_ok)),
+        Upscaler::Xess => rows = rows.push(component("Intel XeSS", app.checks.xess_ok)),
+        Upscaler::Off => {}
+    }
+    if app.hw.gpu_vendor == GpuVendor::Nvidia
+        && cfg!(target_os = "windows")
+        && let Some(mb) = app.hw.nvidia_shader_heap_mb
+    {
+        rows = rows.push(if app.hw.needs_nv_heap_fix() {
+            let label = if app.nv_fix_busy { "Applying…" } else { "Set 2048 MB" };
+            let fix = tactile(
+                p,
+                text(label).size(T_SMALL).font(FONT_BODY_SEMI),
+                crate::theme::tinted_skin(p, p.amber),
+            )
+            .height(20)
+            .padding([0, 8])
+            .on_press_maybe((!app.nv_fix_busy).then_some(Message::FixNvidiaHeap));
+            let tail = row![status(p.amber, format!("{mb} MB")), fix].spacing(8).align_y(Alignment::Center);
+            line(p.amber, "Driver shader heap", tail.into())
+        } else {
+            line(p.accent, "Driver shader heap", status(p.accent, format!("{mb} MB")))
+        });
+    }
+    rows.into()
+}
+
+fn launch_key(app: &App, p: Palette) -> Element<'_, Message> {
+    let running = app.is_game_running();
+    let found = app.cfg.has_valid_game_dir();
+    let ready = !running && found && app.installed_exe().is_some();
+    let (glyph, label, detail) = if running {
+        (Glyph::Running, "RUNNING", "Close the game to launch again")
+    } else if ready {
+        (Glyph::Play, "PLAY", GAME_EXE_NAME)
+    } else if found {
+        (Glyph::Alert, "PLAY", "victory.exe is not installed")
+    } else {
+        (Glyph::Alert, "PLAY", "Game not found in this folder")
+    };
+    let face = row![
+        icon(glyph, 24.0),
+        column![
+            text(label).size(27).line_height(1.05).font(FONT_PIXEL),
+            text(detail).size(T_SMALL).font(FONT_MONO),
+        ]
+        .spacing(1),
+        Space::new().width(Length::Fill),
+        if ready { Element::from(icon(Glyph::ArrowRight, 18.0)) } else { Space::new().into() },
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    if running {
+        // Lit, but plainly not a button.
+        return container(container(face).center_y(Length::Fill))
+            .padding([0, 22])
+            .width(Length::Fill)
+            .height(66)
+            .style(move |_| container::Style { text_color: Some(c3(p.accent)), ..card_tinted(p, p.accent) })
+            .into();
+    }
+    container(
+        tactile(p, face, play_skin(p))
+            .width(Length::Fill)
+            .height(66)
+            .padding([0, 22])
+            .travel(PLAY_LIP)
+            .on_enter(Message::KickHero)
+            .on_press_maybe(ready.then_some(Message::PlayClicked)),
+    )
+    .padding(Padding { bottom: PLAY_LIP, ..Padding::ZERO })
     .into()
 }

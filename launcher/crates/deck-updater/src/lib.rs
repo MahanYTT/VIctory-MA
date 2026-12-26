@@ -79,6 +79,12 @@ fn cached_digest(url: &str) -> Option<String> {
         .cloned()
 }
 
+/// Whether `release` publishes a SHA-256 that [`download_and_install`] can hold
+/// the file to; without one it refuses the download.
+pub fn has_digest(release: &ReleaseInfo) -> bool {
+    cached_digest(&release.asset_url).is_some() || release.sha256_url.is_some()
+}
+
 pub fn is_allowed_download_url(url: &str) -> bool {
     url.starts_with("https://github.com/") || url.starts_with("https://objects.githubusercontent.com/")
 }
@@ -667,6 +673,28 @@ async fn fetch_expected_sha256(url: &str, asset_name: &str) -> Result<String, De
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_without_a_digest_is_reported_as_unverifiable() {
+        let url = "https://github.com/o/r/releases/download/has-digest-test/victory.exe";
+        let mut rel = ReleaseInfo {
+            tag: "v1.0.0".into(),
+            name: String::new(),
+            published_at: String::new(),
+            body_summary: Vec::new(),
+            asset_name: VICTORY_ASSET_NAME.into(),
+            asset_url: url.into(),
+            asset_size: MIN_ASSET_BYTES,
+            sha256_url: None,
+        };
+        assert!(!has_digest(&rel));
+        rel.sha256_url = Some("https://github.com/o/r/releases/download/x/SHA256SUMS.txt".into());
+        assert!(has_digest(&rel));
+        rel.sha256_url = None;
+        store_cached_digest(url, Some("0".repeat(64)));
+        assert!(has_digest(&rel));
+        store_cached_digest(url, None);
+    }
 
     #[test]
     fn summarize_notes_strips_markdown_and_caps_at_three() {
